@@ -497,6 +497,8 @@ ytmusic-assistant \
     "Create a playlist with 25 alternative rock songs"
 ```
 
+After creation, the assistant reads the playlist back and verifies the requested track order and contents. For themed additions it checks that each requested new track is present. If verification fails after a write, inspect the destination playlist before retrying; the assistant does not automatically repeat the write.
+
 New playlists are unlisted by default. For a conflicting playlist title, interactive creation can offer adding to the existing playlist, creating a separately named playlist or cancelling. With `--yes`, a conflicting creation request is rejected rather than silently choosing.
 
 ### Add songs to an existing playlist
@@ -1386,7 +1388,6 @@ The music library under `~/Music/` is not removed by these commands.
 - Embedded cover artwork is not currently supported.
 - Some external playlist imports may leave unmatched tracks that require manual resolution.
 - AI-ranked albums are catalogue-based estimates, not verified chart or sales rankings.
-- Playlist creation and themed append currently call a missing `verify_write` helper after attempting a write; the operation may succeed remotely but report an error locally. Inspect the destination playlist before retrying. This is a known implementation issue, not a feature of the import path.
 
 ## Updating the application
 
