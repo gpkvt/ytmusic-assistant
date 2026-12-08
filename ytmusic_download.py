@@ -3470,9 +3470,10 @@ def download(yt, model, command, args, confirm, config):
             print(f'  ... and {len(entries) - 20} more')
     if any(kind == 'playlist' for kind, _, _, _, _ in plans) and not getattr(args, 'playlist_directory', False):
         print('Warning: playlist tracks will be stored by artist/album, with M3U8 files in ~/Music/Playlists/.', flush=True)
-        print('Use --playlist-directory to keep each playlist and its audio together in ~/Music/<playlist>/.', flush=True)
         if retry:
-            print('This retry uses the layout saved in the retry file.', flush=True)
+            print('This retry uses its saved layout; start a new download with --playlist-directory to use ~/Music/<playlist>/.', flush=True)
+        else:
+            print('Use --playlist-directory to keep each playlist and its audio together in ~/Music/<playlist>/.', flush=True)
     if args.dry_run:
         print('Dry run: no files written.')
         return
