@@ -54,7 +54,7 @@
 - Keep download output compact by default. End confirmed download runs with unique-destination outcome counts, separate recovery/post-processing metrics, and concise sanitized failure reasons. Do not equate observed resume candidates with confirmed resumed bytes or duration warnings with failures. Preserve dry-run safety.
 - Preserve native audio formats when requested; avoid unnecessary transcoding.
 - Ensure parallel downloads remain thread-safe and support graceful cancellation and recovery.
-- Preserve existing directory organization and playlist generation behavior.
+- Preserve existing directory organization and playlist generation behavior. Explicit local playlist migration may relocate audio referenced by a selected M3U/M3U8 manifest into its dedicated playlist directory. Validate all source paths before writing, preserve repeated entries and shared originals referenced by other local manifests, never overwrite different files, publish and verify the rewritten manifest before removing source references, and remove only empty source directories. Preserve dry-run and confirmation; retain originals when reference checks are uncertain.
 
 ## Metadata
 
