@@ -1459,6 +1459,22 @@ The music library under `~/Music/` is not removed by these commands.
 - Some external playlist imports may leave unmatched tracks that require manual resolution.
 - AI-ranked albums are catalogue-based estimates, not verified chart or sales rankings.
 
+## Makefile shortcuts
+
+With GNU Make installed (`sudo apt install make` on Debian/Ubuntu), run these commands from the repository root:
+
+```bash
+make                         # Show available targets
+make install                 # Full installer, including local AI
+make install MODEL=small     # Select the lightweight GGUF model
+make install-dry-run         # Preview installation
+make check                   # Syntax checks and pytest
+make test                    # Regression tests only
+make clean                   # Remove repository Python/pytest caches
+```
+
+`make update` reruns the installer with `--skip-system` using the current checkout. It updates Python dependencies and application files, reuses the configured model by default, and does not pull Git changes automatically. `MODEL`, `PYTHON` and `BUILD_JOBS` can be overridden on the command line. For example, `make install MODEL="/path/to/my model.gguf" BUILD_JOBS=4` selects an existing model. Install and update targets delegate to `install.sh`; they preserve user data. The clean target removes only the named repository-local caches, not the installed application, models, configuration or music.
+
 ## Updating the application
 
 From an existing checkout, review local changes, pull updates and rerun the installer:
@@ -1483,6 +1499,13 @@ This leaves the existing configuration and downloaded music in place. See [CHANG
 ## Development and validation
 
 From the repository root (use a development virtual environment):
+
+```bash
+make dev-deps PYTHON=python
+make check PYTHON=python
+```
+
+Alternatively, run the underlying commands directly:
 
 ```bash
 python -m pip install -r requirements.txt pytest
