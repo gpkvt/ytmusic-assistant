@@ -575,7 +575,8 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--server URL` | Local HTTP inference endpoint (`YTMUSIC_LLAMA_SERVER` or `http://127.0.0.1:8080`) |
 | `--auth PATH` | YouTube Music request-header JSON for API access; defaults to `browser.json` under `$XDG_CONFIG_HOME/ytmusic-assistant` or `~/.config/ytmusic-assistant`; restrict permissions with `chmod 600` |
 | `--timeout SECONDS` | Local AI startup and per-request timeout in seconds (default: 180) |
-| `--select-albums` | Interactively select artist releases |
+| `--select-albums` | Interactively select artist releases or competing album-completion candidates |
+| `--complete-albums N` | Download verified albums with at least N distinct matching local songs |
 | `--prefer-m4a` | Prefer native M4A over other audio formats |
 | `--convert-mp3` | Create MP3 versions of downloaded audio |
 | `--overwrite-tags` | Refresh existing supported metadata |
@@ -1116,6 +1117,31 @@ Existing files are reused where possible.
 Unsupported or unavailable metadata fields are not deliberately cleared.
 
 Embedded cover artwork is not currently managed.
+
+## Complete albums from your local music library
+
+```bash
+# Preview albums with at least three distinct songs in ~/Music/
+ytmusic-assistant --complete-albums 3 --dry-run
+
+# Download qualifying albums after confirmation
+ytmusic-assistant --complete-albums 3
+
+# Choose between competing releases manually
+ytmusic-assistant --complete-albums 3 --select-albums
+
+# Apply without confirmation
+ytmusic-assistant --complete-albums 3 --yes
+
+# Natural-language equivalent
+ytmusic-assistant 'Download every album that has at least 3 songs in ~/Music'
+```
+
+This mode reads embedded metadata from local audio files recursively using ffprobe. It discovers albums using artist/album tags and exact catalogue song searches for loose tracks without usable album metadata, then checks each real album's track list against local titles and artists throughout the library. It counts distinct matching normalized titles within each album, not copies, alternative encodings, hardlinks or duplicate catalogue rows. Hidden files, symlinks, incomplete downloads and unreadable files are excluded; absent or ambiguous artist/album tags may prevent discovery. Catalogue singles and EPs explicitly labeled as such are excluded.
+
+Qualifying releases with different local-song evidence are downloaded separately. Competing editions of the same artist/title or same-artist releases backed by the identical set of local song titles are grouped, with one release selected by the existing local commercial-success ranker. This ranking is an estimate based on musical knowledge, not verified sales/chart data. Use `--select-albums` to choose one of the alternatives manually. Unresolved catalogue searches or rankings are reported and skipped. Local tags and the bounded catalogue searches cannot guarantee exhaustive discovery, and title/artist matches cannot guarantee recording or edition identity. No persistent inventory is created.
+
+The existing download pipeline is reused, including authentication, format options, dry-run, confirmation, metadata, album directories and M3U generation, validation/resumption and retry files. Existing valid files in the chosen album directory are reused; a copy only present in a different directory is not automatically moved, linked or reused across albums. No existing playlist or separate recording is removed. Local tags are read only during discovery. This mode requires authenticated YouTube Music catalogue access; local AI is used for competing release rankings and existing metadata fallback.
 
 ## Hardlink identical local files
 
