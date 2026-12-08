@@ -32,7 +32,8 @@ def test_partial_artifacts_are_destination_specific(tmp_path):
 
 def test_retry_file_roundtrip(tmp_path):
     args = options(prefer_m4a=True, playlist_directory=True)
-    target = {"kind": "album", "id": "MPREb_test", "requested_artist": "Test Artist"}
+    target = {"kind": "album", "id": "MPREb_test", "requested_artist": "Test Artist",
+              "track_ids": ["b" * 11], "unresolved": [], "rebuild_manifest": False}
     path = dl.write_retry_file(tmp_path, [target, target], "original", args)
     assert path.stat().st_mode & 0o777 == 0o600
     new_args = options()
@@ -43,7 +44,7 @@ def test_retry_file_roundtrip(tmp_path):
 
 
 def test_invalid_retry_cannot_supply_destination_or_command(tmp_path):
-    path = dl.write_retry_file(tmp_path, [{"kind": "song", "id": "a" * 11}], "original", options())
+    path = dl.write_retry_file(tmp_path, [{"kind": "song", "id": "a" * 11, "track_ids": ["a" * 11]}], "original", options())
     data = json.loads(path.read_text())
     data["targets"][0]["folder"] = "/etc"
     path.write_text(json.dumps(data))
@@ -78,9 +79,9 @@ def fake_download(monkeypatch, tmp_path):
     monkeypatch.setattr(dl, "ensure_ytdlp_current", Mock(return_value="yt-dlp"))
     monkeypatch.setattr(dl, "downloader_js_runtime", Mock(return_value=[]))
     monkeypatch.setattr(dl, "repair_existing_filename", Mock())
-    monkeypatch.setattr(dl, "find_audio", lambda folder, filename, fmt, row: (
+    monkeypatch.setattr(dl, "find_audio", lambda folder, filename, fmt, row, **kwargs: (
         folder / (filename + ".webm") if (folder / (filename + ".webm")).exists() else None))
-    monkeypatch.setattr(dl, "find_intact_audio", lambda folder, filename, fmt: (
+    monkeypatch.setattr(dl, "find_intact_audio", lambda folder, filename, fmt, **kwargs: (
         folder / (filename + ".webm") if (folder / (filename + ".webm")).exists() else None))
     monkeypatch.setattr(dl, "audio_integrity", Mock(return_value=(True, 123)))
     monkeypatch.setattr(dl, "duration_matches", Mock(return_value=True))
@@ -111,7 +112,10 @@ def test_failed_download_then_retry_reuses_existing_files(fake_download, monkeyp
     with pytest.raises(dl.DownloadError, match="Download incomplete"):
         dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
     retry = next(config.glob("download-retry-*.json"))
-    assert json.loads(retry.read_text())["targets"] == [target]
+    recipe = json.loads(retry.read_text())
+    assert recipe["version"] == 2
+    assert recipe["targets"] == [dict(target, track_ids=["b" * 11], unresolved=[], rebuild_manifest=False)]
+    assert "a" * 11 not in retry.read_text()
     output = capsys.readouterr().out
     assert "1 downloaded | 0 skipped | 1 failed" in output
     assert "network timeout" in output
@@ -119,7 +123,8 @@ def test_failed_download_then_retry_reuses_existing_files(fake_download, monkeyp
     state["fail"] = False
     dl.download(Mock(), Mock(), f'Download retry file "{retry}"', options(), Mock(), config)
     output = capsys.readouterr().out
-    assert "1 downloaded | 1 skipped | 0 failed" in output
+    assert "1 downloaded | 0 skipped | 0 failed" in output
+    assert "1 other entries for manifest context only" in output
     assert "1 resume candidates" in output
     assert len(list(config.glob("download-retry-*.json"))) == 1
     assert dl.download_with_auth_fallback.call_count == 3
@@ -143,7 +148,7 @@ def test_retry_on_runtime_failure(fake_download, monkeypatch, capsys):
         dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
     output = capsys.readouterr().out
     assert "2 not completed" in output
-    assert json.loads(next(config.glob("download-retry-*.json")).read_text())["targets"] == [target]
+    assert json.loads(next(config.glob("download-retry-*.json")).read_text())["targets"] == [dict(target, track_ids=["a" * 11, "b" * 11], unresolved=[], rebuild_manifest=True)]
 
 
 def test_catalogue_unavailable_names_are_retained(fake_download, monkeypatch, capsys):
@@ -191,3 +196,43 @@ def test_playlist_layout_warning_with_yes(fake_download, capsys, monkeypatch):
     monkeypatch.setattr(dl, "ensure_ytdlp_current", check_before_transfer)
     with pytest.raises(dl.DownloadError, match="stop before transfer"):
         dl.download(Mock(), Mock(), "Download my playlist", options(yes=True), Mock(), config)
+
+
+def test_targeted_retry_never_downloads_unlisted_track(fake_download, monkeypatch, capsys):
+    music, config, target = fake_download
+    retry = dl.write_retry_file(config, [dict(target, track_ids=["b" * 11])], "original", options())
+    def transfer(cmd, folder, config):
+        assert cmd[-1].endswith("b" * 11)
+        (folder / "Bad.webm").touch()
+        return SimpleNamespace(returncode=0, retry_events=0)
+    monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
+    with pytest.raises(dl.DownloadError, match="Download incomplete"):
+        dl.download(Mock(), Mock(), f'Download retry file "{retry}"', options(), Mock(), config)
+    dl.download_with_auth_fallback.assert_called_once()
+    dl.write_album_m3u.assert_not_called()
+    dl.MusicMetadataTagger.return_value.apply.assert_called_once()
+    assert "Manifest retained" in capsys.readouterr().out
+    recipes = [p for p in config.glob("download-retry-*.json") if p != retry]
+    assert json.loads(recipes[0].read_text())["targets"] == [
+        dict(target, track_ids=[], unresolved=[], rebuild_manifest=True)]
+
+
+def test_retry_unavailable_keeps_only_original_scope():
+    target = {"track_ids": ["b" * 11, "c" * 11], "unresolved": ["Unknown"]}
+    rows = [{"videoId": "a" * 11}]
+    unavailable = [{"title": "Bad", "videoId": "b" * 11},
+                   {"title": "New", "videoId": "d" * 11}]
+    result = dl.retry_unavailable(target, rows, unavailable)
+    assert [dl.unavailable_id(entry) for entry in result] == ["b" * 11, "c" * 11, None]
+    assert dl.unavailable_title(result[-1]) == "Unknown"
+
+
+def test_legacy_retry_file_is_still_readable(tmp_path, capsys):
+    path = tmp_path / "legacy.json"
+    target = {"kind": "album", "id": "MPREb_test"}
+    path.write_text(json.dumps({"version": 1, "format": "original", "targets": [target],
+                                "options": {flag: False for flag in dl.RETRY_FLAGS}}))
+    targets, fmt = dl.read_retry_file(path, options())
+    assert targets == [target]
+    assert fmt == "original"
+    assert "Legacy retry file" in capsys.readouterr().out
