@@ -20,6 +20,7 @@
 - `CHANGELOG.md`: relevant changes.
 - `requirements.txt`: Python dependencies.
 - `install.sh`: per-user Linux installer for system dependencies, the virtual environment, local inference runtime and GGUF models. Keep installation instructions synchronized with the runtime requirements; verify downloaded components, preserve user configuration and use sudo only for system packages.
+- `Makefile`: local installation, updates and validation shortcuts. Delegate installation to `install.sh`; keep `make check` synchronized with CI validation and restrict cleanup to repository-local caches.
 - `.github/workflows/ci.yml`: continuous integration.
 - Linux is the primary target platform. Maintain compatibility with supported Python versions; the current CI matrix covers Python 3.11–3.14.
 - Existing runtime components include ytmusicapi, yt-dlp, FFmpeg, ffprobe, Node.js and local llama.cpp inference with GGUF models.
@@ -123,9 +124,10 @@ Distinguish confirmed facts from assumptions. Never claim that a bug has been fi
 - Do not weaken tests merely to make them pass.
 - Update README.md and CHANGELOG.md for relevant changes.
 
-Use the existing CI validation commands from the repository root:
+Prefer `make check` from the repository root (use `PYTHON` to select the development interpreter). It runs Bash syntax validation and the existing Python CI validation commands:
 
 ```sh
+bash -n install.sh
 python3 -m py_compile ytmusic-assistant
 python3 -m py_compile ytmusic_download.py
 python3 -m pytest -q
