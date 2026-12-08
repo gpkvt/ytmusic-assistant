@@ -3118,6 +3118,7 @@ class MusicMetadataTagger:
 
 
 GENRE_AUDIO_SUFFIXES = {".mp3", ".m4a", ".webm", ".opus", ".ogg", ".aac", ".flac", ".wav", ".mka", ".mp4", ".mkv"}
+TAG_AUDIO_SUFFIXES = GENRE_AUDIO_SUFFIXES | {".m4b", ".oga", ".wma", ".aiff", ".aif", ".alac", ".ape", ".wv"}
 
 
 def genre_refresh_request(command):
@@ -3208,13 +3209,15 @@ class AudioTagCache:
 
     def eligible(self, path):
         # Only complete visible local music files, no symlinks or outside paths.
-        path = Path(path).absolute()
+        original = Path(path).absolute()
+        path = Path(os.path.abspath(original))
         try:
             relative = path.relative_to(self.root)
             return (not any(part.startswith(".") for part in relative.parts)
-                    and path.suffix.lower() in GENRE_AUDIO_SUFFIXES
+                    and path.suffix.lower() in TAG_AUDIO_SUFFIXES
                     and not self.root.is_symlink()
-                    and path.resolve(strict=True) == self.root.resolve(strict=True) / relative
+                    and not path.is_symlink()
+                    and original.resolve(strict=True) == self.root.resolve(strict=True) / relative
                     and path.is_file())
         except (OSError, ValueError, RuntimeError):
             return False
@@ -3239,9 +3242,9 @@ class AudioTagCache:
         path = Path(path).absolute()
         if not self.eligible(path):
             return probe()
+        path = Path(os.path.abspath(path))
         stamp = self.stamp(path)
         # One inode entry also serves all its hardlinked names.
-        key = (str(self.root), *stamp[:2])
         tags = self.session.get(stamp)
         if tags is None and self.db is not None and not self.unavailable:
             try:
@@ -3253,7 +3256,7 @@ class AudioTagCache:
                     candidate = json.loads(row[0])
                     if isinstance(candidate, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in candidate.items()):
                         tags = candidate
-            except (sqlite3.Error, ValueError, UnicodeError):
+            except (sqlite3.Error, ValueError, UnicodeError, OverflowError):
                 self.warn()
         if tags is not None:
             if self.stamp(path) != stamp:
@@ -3279,7 +3282,7 @@ class AudioTagCache:
                          json.dumps(tags, ensure_ascii=False),
                          *(tags.get(name, "") for name in ("title", "artist", "album_artist", "album", "genre", "date", "track", "disc")),
                          time.time()))
-            except (OSError, sqlite3.Error, UnicodeError, DownloadError):
+            except (OSError, sqlite3.Error, UnicodeError, OverflowError, DownloadError):
                 self.warn()
         return dict(tags)
 
@@ -3328,7 +3331,7 @@ def refresh_tag_cache(args, *, root=None, config=None):
             dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
             for filename in sorted(filenames):
                 path = base / filename
-                if filename.startswith(".") or path.suffix.lower() not in GENRE_AUDIO_SUFFIXES or path.is_symlink() or not path.is_file():
+                if filename.startswith(".") or path.suffix.lower() not in TAG_AUDIO_SUFFIXES or path.is_symlink() or not path.is_file():
                     continue
                 try:
                     key = cache.stamp(path)[:2]
@@ -4535,7 +4538,7 @@ def local_album_tracks(root, *, preview=False):
             dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
             for filename in sorted(filenames):
                 path = base / filename
-                if filename.startswith(".") or path.suffix.lower() not in GENRE_AUDIO_SUFFIXES or path.is_symlink() or not path.is_file():
+                if filename.startswith(".") or path.suffix.lower() not in TAG_AUDIO_SUFFIXES or path.is_symlink() or not path.is_file():
                     continue
                 try:
                     info = path.stat()
