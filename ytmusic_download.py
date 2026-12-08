@@ -3415,16 +3415,26 @@ def download(yt, model, command, args, confirm, config):
     global VERBOSE_DOWNLOADS
     VERBOSE_DOWNLOADS = getattr(args, "verbose_downloads", False)
 
-    retry = re.fullmatch(r'\s*download\s+retry\s+file\s+("([^"\n]+)"|\'([^\'\n]+)\')\s*', command, re.I)
+    import shlex
+    retry = re.match(r'\s*download\s+retry\s+file\b', command, re.I)
+    retry_file = None
+    if retry:
+        try:
+            paths = shlex.split(command[retry.end():])
+        except ValueError:
+            paths = []
+        if len(paths) != 1:
+            raise DownloadError('Specify one retry file: Download retry file "path.json"')
+        retry_file = paths[0]
     # Copy flags so retry settings do not leak into later interactive commands.
     import copy
     args = copy.copy(args)
     if retry:
-        selected_targets, fmt = read_retry_file(retry[2] or retry[3], args)
+        selected_targets, fmt = read_retry_file(retry_file, args)
     else:
         selected_targets = None
         fmt = setting(config, 'download-format', 'original').lower()
-    override = re.search('\\s+(?:as|in)\\s+(mp3|m4a|original)\\s*$', command, re.I)
+    override = None if retry else re.search('\\s+(?:as|in)\\s+(mp3|m4a|original)\\s*$', command, re.I)
     if override:
         fmt = override[1].lower()
         command = command[:override.start()]
@@ -3455,18 +3465,9 @@ def download(yt, model, command, args, confirm, config):
     if args.dry_run:
         print('Dry run: no files written.')
         return
-    executable = ensure_ytdlp_current()
-    if not executable:
-        raise DownloadError('Install yt-dlp using APT.')
-    if fmt != 'original' and (not shutil.which('ffmpeg')):
-        raise DownloadError('Install ffmpeg using APT.')
     if not args.yes and confirm('Download selected audio? [y/N] ').strip().lower() not in ('y', 'yes'):
         print('Cancelled.')
         return
-    config.mkdir(parents=True, exist_ok=True)
-    pass
-    pass
-    pass
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from threading import Lock
     worker_lock = Lock()
@@ -3721,6 +3722,11 @@ def download(yt, model, command, args, confirm, config):
                 manifest.append(key)
             manifests.append((kind, title, entries, manifest, unavailable, target))
         if pending:
+            executable = ensure_ytdlp_current()
+            if not executable:
+                raise DownloadError('Install yt-dlp using APT.')
+            if fmt != 'original' and not shutil.which('ffmpeg'):
+                raise DownloadError('Install ffmpeg using APT.')
             runtime_options = downloader_js_runtime()
         print(f'{len(pending)} unique pending downloads; maximum 8 simultaneous downloads.', flush=True)
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -3784,6 +3790,8 @@ def download(yt, model, command, args, confirm, config):
         raise
     finally:
         incomplete = print_download_summary(jobs, unavailable_entries, interrupted)
+        if aborted:
+            print("  Run stopped before all processing completed; see the error below.")
         if incomplete or interrupted or aborted:
             targets = [target for kind, title, entries, keys, unavailable, target in manifests
                        if unavailable or any(jobs[key].status in ("failed", "pending") or jobs[key].post_errors for key in keys)]
@@ -3793,7 +3801,8 @@ def download(yt, model, command, args, confirm, config):
                 retry_path = write_retry_file(config, targets, fmt, args)
                 if retry_path:
                     print(f"Retry file: {retry_path}")
-                    print(f'  ytmusic-assistant \'Download retry file "{retry_path}"\'')
+                    request = "Download retry file " + shlex.quote(str(retry_path))
+                    print("  ytmusic-assistant " + shlex.quote(request))
             except OSError:
                 print("Could not save retry file; retry the original download request.", flush=True)
     if incomplete:
