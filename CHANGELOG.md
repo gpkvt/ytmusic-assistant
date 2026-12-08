@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add offline `Inspect databases`, `Inspect database TABLE`, `Browse database TABLE` and `Search database TABLE [FIELD:]TEXT` commands for the audio tags, genre knowledge/evidence and release-year caches. Provide literal Unicode-aware searches, paginated JSON rows and read-only safety without authentication or AI.
+
 ## 0.1.0
 
 - Introduce semantic versioning, a version-reporting CLI option, and tag-triggered Debian/source archive releases with SHA-256 checksums.
