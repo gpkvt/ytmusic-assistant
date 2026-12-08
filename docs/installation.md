@@ -37,20 +37,33 @@ The installer targets APT-based Linux distributions with Python 3.11 or newer (f
 
 The installer downloads one official Qwen2.5 Instruct GGUF model when no model is configured. The default is the 3B Q4_K_M model (2.1 GB); the 1.5B Q4_K_M model (1.12 GB) is available for lower-memory machines. Downloaded models are verified against the publisher's SHA-256 digest; Node.js archives are checked against the official release checksum manifest. Existing configured models are reused, with a GGUF header check. Allow additional disk space for the Python environment, system packages and a possible llama.cpp source build, as well as RAM for model inference and compilation. GPU-specific builds are not installed automatically; existing compatible GPU-enabled llama.cpp installations can be reused.
 
+#### Preview without installing packages, downloading or writing files
+
 ```bash
-# Preview without installing packages, downloading or writing files
 bash install.sh --dry-run
+```
 
-# Smaller model
+#### Smaller model
+
+```bash
 bash install.sh --model small
+```
 
-# Reuse an existing model (explicitly select a different model if configured)
+#### Reuse an existing model (explicitly select a different model if configured)
+
+```bash
 bash install.sh --model /absolute/path/to/model.gguf
+```
 
-# Use existing system packages, on APT or other Linux distributions
+#### Use existing system packages, on APT or other Linux distributions
+
+```bash
 bash install.sh --skip-system
+```
 
-# Use a different installed Python or limit compilation parallelism
+#### Use a different installed Python or limit compilation parallelism
+
+```bash
 PYTHON=python3.12 BUILD_JOBS=2 bash install.sh
 ```
 
@@ -58,11 +71,15 @@ When using a custom Python executable, its virtual-environment support must alre
 
 The installer performs dependency, syntax and CLI help checks and discovers current-user browser profiles for Chrome, Chromium, Firefox, Vivaldi and Mullvad Browser. When no `browser.json` exists and the installer is interactive, it offers to import YouTube Music request headers using ytmusicapi with hidden input. Existing authentication is preserved. Discovery checks cookie-store file presence only; it does not read or decrypt cookies, select an account automatically or log in to a service. See the authentication section below. Spotify app setup and MusicBrainz contact configuration are optional.
 
-```bash
-# Discover browser profiles without installing anything
-bash install.sh --find-browsers
+#### Discover browser profiles without installing anything
 
-# Skip discovery and the authentication prompt
+```bash
+bash install.sh --find-browsers
+```
+
+#### Skip discovery and the authentication prompt
+
+```bash
 bash install.sh --skip-browser-setup
 ```
 
@@ -73,7 +90,11 @@ For GNU Make users, the corresponding commands are:
 ```bash
 make install-dry-run
 make install
-# Or explicitly select a smaller model:
+```
+
+#### Or explicitly select a smaller model
+
+```bash
 make install MODEL=small
 ```
 
