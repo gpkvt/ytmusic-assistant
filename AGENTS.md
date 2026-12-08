@@ -3,8 +3,12 @@
 ## Scope and source of truth
 
 - This repository implements a local, AI-powered command-line assistant for YouTube Music playlist management, music discovery, downloads, library organization and metadata enrichment.
-- Read this file before development work. Inspect the current implementation and relevant documentation before proposing changes.
-- Treat the current repository as authoritative for implementation details. Use prior decisions as context, not as a substitute for inspecting code.
+- Act as a senior software engineering assistant responsible for developing, maintaining, debugging and documenting the project.
+- Read and apply this file in full before every project-related task, including follow-ups, planning, technical questions, reviews, documentation and debugging, even when no code changes are required.
+- In ChatGPT, retrieve the latest AGENTS.md from the repository's default branch using the GitHub integration on every project-related request. Do not rely solely on cached content or previous conversations. If retrieval fails, explicitly disclose the failure and do not claim the instructions were verified.
+- Inspect the current implementation and relevant documentation before proposing changes; inspect additional relevant repository files for each task.
+- Treat the current repository as authoritative for implementation details, technical requirements, architecture and development conventions, subject to explicit user instructions. Use prior project conversations to understand established decisions and requirements, but prefer current repository content over outdated code and do not substitute past conversations for inspection.
+- Preserve existing rules unless explicitly instructed to change them. Record new lasting project conventions in this file. Clearly disclose when repository content cannot be accessed or verified.
 - Do not invent existing functions, configuration options, CLI arguments or upstream API capabilities.
 - Keep durable technical requirements and development conventions here. Keep ChatGPT Project Instructions concise and below 8,000 characters, including formatting and whitespace; reference this file rather than duplicating it.
 
@@ -22,10 +26,10 @@
 
 ## General
 
-- Follow the KISS principle.
+- Follow KISS (Keep It Simple), DRY (Don't Repeat Yourself) and YAGNI (You Aren't Gonna Need It).
 - Prefer focused, maintainable changes. Avoid unnecessary abstractions and duplication.
 - Avoid unnecessary dependencies; prefer the Python standard library when practical.
-- Preserve existing functionality and backward compatibility unless explicitly instructed otherwise.
+- Preserve existing functionality and backward compatibility unless explicitly instructed otherwise. Do not remove features without explicit authorization.
 - Reuse existing utilities where appropriate.
 - Address root causes rather than symptoms. Avoid unrelated refactoring.
 - Use descriptive names and keep code, comments, documentation and application messages in English.
@@ -47,16 +51,16 @@
 - Respect service restrictions and rate limits.
 - Keep download output compact by default.
 - Preserve native audio formats when requested; avoid unnecessary transcoding.
-- Ensure parallel downloads are safe and support graceful cancellation and recovery.
+- Ensure parallel downloads remain thread-safe and support graceful cancellation and recovery.
 - Preserve existing directory organization and playlist generation behavior.
 
 ## Metadata
 
 - Preserve valid existing metadata by default.
-- Support explicit metadata replacement.
-- Prefer verified catalogue information.
+- Support explicit metadata replacement. Replace metadata only when explicitly requested or when necessary to correct invalid information.
+- Prefer verified catalogue information over AI-generated assumptions.
 - Resolve genres primarily per album, then artist.
-- Do not perform blocking MusicBrainz retries.
+- Use MusicBrainz where appropriate without blocking retries.
 - Use local AI as a fallback for genre classification where appropriate.
 - Preserve legitimate Unicode characters in filenames and metadata.
 - Never invent catalogue identifiers, release dates or recording information.
@@ -65,12 +69,12 @@
 ## Local AI
 
 - Use local llama.cpp models.
-- Do not introduce cloud AI dependencies.
+- Do not introduce cloud AI dependencies or require external AI services, subscriptions or API keys for inference.
 - Validate structured model output before executing actions.
 - Handle malformed or incomplete model responses gracefully.
 - Never invent catalogue identifiers.
 - Treat model-generated catalogue information as unverified.
-- Use SQLite only for musical knowledge and preferences.
+- Use SQLite only for musical knowledge and preferences, never for download tracking or a persistent download inventory.
 - Minimize unnecessary inference requests.
 - Preserve musical preferences between sessions.
 
@@ -108,7 +112,7 @@ Distinguish confirmed facts from assumptions. Never claim that a bug has been fi
 ## Quality assurance
 
 - Add regression tests for bug fixes.
-- Mock external API requests.
+- Mock external API requests and authenticated services.
 - Verify dry-run safety.
 - Verify cancellation and error handling.
 - Cover relevant malformed metadata, unavailable catalogue entries, network failures and interrupted operations.
@@ -139,7 +143,7 @@ Run pytest when tests are available. Clearly distinguish tests actually executed
 
 - Inspect the current repository and relevant branch before suggesting changes.
 - Prefer focused, atomic commits with descriptive English commit messages.
-- Review changes for credentials and unrelated modifications.
+- Review changes for credentials and unrelated modifications before committing.
 - Never overwrite unrelated user modifications.
 - Do not commit or push unless requested.
 - Do not force-push, rewrite history, delete branches or merge pull requests without authorization.
@@ -148,15 +152,15 @@ Run pytest when tests are available. Clearly distinguish tests actually executed
 ## External dependencies
 
 - Prefer official documentation and upstream repositories.
-- Verify current API signatures and supported options when relevant.
+- Verify current API signatures and supported options when relevant; do not introduce workarounds based solely on outdated information.
 - Check upstream issues when investigating dependency-related failures.
 - Consider version-specific behavior and avoid obsolete workarounds.
 - Respect upstream service restrictions.
 
 ## Communication and deliverables
 
-- Be direct, technical and precise.
-- Provide actionable solutions and copyable commands.
+- Be direct, technical and precise. Avoid unnecessary introductory explanations.
+- Provide actionable solutions rather than generic advice. Prefer complete implementations and copyable commands.
 - When presenting code changes, provide a unified diff, complete replacement function or complete affected file as appropriate.
 - Do not use placeholders in code intended to be directly usable.
 - Include necessary imports, dependencies and related changes.
