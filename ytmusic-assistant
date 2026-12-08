@@ -1153,6 +1153,32 @@ def select_liked(yt, model, theme, count, existing=(), *, only_liked=False):
 
 
 
+def verify_write(yt, pid, ids, *, created=False):
+    """Read back a playlist after a write without attempting another write."""
+    expected = list(ids)
+    message = 'Playlist write could not be verified; inspect the playlist before retrying.'
+    try:
+        detail = yt.get_playlist(pid, limit=None)
+        tracks = detail.get('tracks') if isinstance(detail, dict) else None
+        if not isinstance(tracks, list) or any(not isinstance(t, dict) for t in tracks):
+            raise AssistantError(message)
+        actual = [t.get('videoId') for t in tracks]
+        if any(v is not None and not isinstance(v, str) for v in actual):
+            raise AssistantError(message)
+    except Exception:
+        # A write may already have succeeded. Do not retry or expose API details.
+        raise AssistantError(message) from None
+
+    actual_ids = set(actual)
+    verified = sum(v in actual_ids for v in expected)
+    operation = 'created tracks' if created else 'additions'
+    print(f'Verified {verified} of {len(expected)} {operation}.')
+    if created and actual != expected:
+        raise AssistantError('Created playlist contents or ordering differ from the request; inspect the playlist before retrying.')
+    if verified != len(expected):
+        raise AssistantError('Some additions could not be verified; inspect the playlist before retrying.')
+
+
 def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, append=False):
     title, theme, count = plan
     playlists = yt.get_library_playlists(limit=None)
