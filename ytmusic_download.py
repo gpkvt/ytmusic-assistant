@@ -1,0 +1,3622 @@
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unicodedata
+from pathlib import Path
+from urllib.parse import urlsplit, parse_qs
+
+
+class DownloadError(Exception):
+    pass
+
+
+def is_download_request(command):
+    return bool(re.match(
+        r"^\s*(?:(?:please|could you|can you|would you|i want to)\s+)*"
+        r"(?:download\b|(?:save|make|get)\b.*\b(?:offline|locally|local copy)\b|"
+        r"lade\b.*\bherunter\b)", command, re.I | re.S))
+
+
+def norm(value):
+    return ' '.join(
+        unicodedata.normalize('NFKC', str(value or '')).casefold().split()
+    )
+
+
+
+import unicodedata
+
+
+def repair_music_text(value):
+    if not isinstance(value, str):
+        return value
+
+    def damage(text):
+        markers = (
+            "‚Ä", "‚Ç", "‚Ñ", "√", "Ã", "Â",
+            "â€", "â€™", "ðŸ", "\ufffd"
+        )
+
+        return sum(text.count(marker) for marker in markers)
+
+    result = value
+
+    for _ in range(3):
+        original_score = damage(result)
+
+        if not original_score:
+            break
+
+        candidates = []
+
+        for encoding in ("mac_roman", "cp1252", "latin-1"):
+            try:
+                candidate = result.encode(encoding).decode("utf-8")
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                continue
+
+            if damage(candidate) < original_score:
+                candidates.append(candidate)
+
+        if not candidates:
+            break
+
+        result = min(candidates, key=damage)
+
+    return unicodedata.normalize("NFC", result)
+
+
+def repair_existing_filename(folder, title):
+    folder = Path(folder)
+
+    if not folder.is_dir():
+        return
+
+    extensions = {
+        ".webm", ".mp3", ".m4a", ".opus", ".ogg",
+        ".flac", ".aac", ".wav", ".mka", ".mp4"
+    }
+
+    for candidate in folder.iterdir():
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+
+        if candidate.suffix.lower() not in extensions:
+            continue
+
+        corrected = repair_music_text(candidate.stem)
+
+        if corrected != title or corrected == candidate.stem:
+            continue
+
+        target = candidate.with_name(
+            corrected + candidate.suffix
+        )
+
+        if target.exists():
+            print(
+                "Filename correction skipped: destination exists:",
+                target.name
+            )
+            continue
+
+        # Create the corrected name without overwriting
+        # any existing recording.
+        try:
+            os.link(candidate, target)
+            candidate.unlink()
+        except OSError as exc:
+            print("Filename correction failed:", exc)
+            continue
+
+        print(
+            f"Filename corrected: {candidate.name} -> {target.name}",
+            flush=True
+        )
+
+
+def clean(value, size=130):
+    value = repair_music_text(value)
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', '_', str(value or ''))
+    value = value.strip(' .').encode('utf-8')[:size].decode(
+        'utf-8', 'ignore'
+    ).rstrip(' .')
+    return value or 'Untitled'
+
+
+def valid_id(value, kind):
+    return isinstance(value, str) and bool(re.fullmatch(
+        r'[A-Za-z0-9_-]{11}' if kind == 'song'
+        else r'[A-Za-z0-9_-]{1,160}', value))
+
+
+def credits(row):
+    data = row.get('artists') or row.get('author') or []
+    if isinstance(data, (str, dict)):
+        data = [data]
+    if not isinstance(data, list):
+        return []
+    return [
+        s for x in data
+        if isinstance(
+            s := (x.get('name') if isinstance(x, dict) else x), str
+        ) and s
+    ]
+
+
+def label(row):
+    return str(row.get('title') or 'Untitled') + (
+        ' — ' + ', '.join(credits(row)) if credits(row) else ''
+    )
+
+
+def row_id(row, kind):
+    if kind == 'song':
+        return row.get('videoId')
+    if kind == 'album':
+        return row.get('browseId')
+    pid = row.get('playlistId') or row.get('browseId')
+    return pid[2:] if isinstance(pid, str) and pid.startswith('VL') else pid
+
+
+def api(method, *args, **kwargs):
+    try:
+        return method(*args, **kwargs)
+    except Exception as exc:
+        raise DownloadError(
+            f'Catalogue request failed ({type(exc).__name__}); '
+            'check the requested item and connection.'
+        ) from None
+
+
+def url_target(url, command):
+    u = urlsplit(url)
+    if u.scheme not in ('http', 'https') or u.hostname not in (
+        'music.youtube.com', 'www.youtube.com',
+        'youtube.com', 'm.youtube.com', 'youtu.be'
+    ) or u.username or u.password:
+        raise DownloadError(
+            'Only YouTube and YouTube Music links are supported.'
+        )
+
+    q = parse_qs(u.query)
+    vid = q.get('v', [''])[0]
+    pid = q.get('list', [''])[0]
+
+    if u.hostname == 'youtu.be':
+        vid = u.path.strip('/')
+
+    if u.path.startswith('/browse/MPREb_'):
+        kind, ident = 'album', u.path.split('/')[-1]
+    elif pid and (
+        u.path == '/playlist' or not vid
+        or re.search(r'\b(?:album|playlist)\b', command, re.I)
+    ):
+        kind = 'album' if pid.startswith('OLAK5uy_') else 'playlist'
+        ident = pid
+    else:
+        kind, ident = 'song', vid
+
+    if not valid_id(ident, kind):
+        raise DownloadError('Invalid or unsupported YouTube Music link.')
+
+    return {'kind': kind, 'id': ident}
+
+
+def targets(model, command):
+    urls = re.findall(r'https?://[^\s<>"\']+', command, re.I)
+
+    if urls:
+        return [url_target(u.rstrip(').,;'), command) for u in urls]
+
+    # Straightforward requests do not need to start Llama.
+    m = re.fullmatch(
+        r'\s*(?:please\s+)?download\s+(.+?)\s*',
+        command, re.I | re.S
+    )
+
+    if m:
+        text = m[1].strip()
+
+        if re.fullmatch(
+            r'(?:all\s+)?(?:my\s+)?(?:liked songs|likes|favou?rites)'
+            r'(?:\s+playlist)?', text, re.I
+        ):
+            return [{'kind': 'playlist', 'id': 'LM'}]
+
+        personal = bool(re.match(r'my\s+', text, re.I))
+        text = re.sub(r'^(?:the|my)\s+', '', text, flags=re.I)
+        kind = None
+
+        prefix = re.match(
+            r'^(album|song|track|playlist)\s+(.+)$',
+            text, re.I | re.S
+        )
+
+        suffix = re.fullmatch(
+            r'(.+?)\s+(album|song|track|playlist)',
+            text, re.I | re.S
+        )
+
+        if prefix:
+            kind, text = prefix[1].lower(), prefix[2]
+        elif suffix:
+            kind, text = suffix[2].lower(), suffix[1]
+
+        if kind == 'playlist':
+            return [{
+                'kind': kind,
+                'title': text.strip(' "\''),
+                'artist': '',
+                'personal': personal
+            }]
+
+        pair = re.split(r'\s+by\s+', text, maxsplit=1, flags=re.I)
+        title, artist = pair if len(pair) == 2 else (text, '')
+
+        if (kind or artist) and not re.search(r'\band\b|,', title, re.I):
+            return [{
+                'kind': 'song' if kind in (None, 'track') else kind,
+                'title': title.strip(' "\''),
+                'artist': artist.strip(' "\''),
+                'personal': personal
+            }]
+
+    # Use the existing local AI for more complicated requests.
+    try:
+        result = model.ask(
+            'Extract the named music items the user wants downloaded. '
+            'Return only JSON '
+            '{"targets":[{"kind":"song","title":"literal title",'
+            '"artist":"literal artist or empty","personal":false}]}. '
+            'kind is song, album, or playlist. '
+            'personal=true for the user\'s own playlist. '
+            'Include every explicitly requested item. '
+            'Use only titles and artists present in the request. '
+            'Do not invent music, IDs, URLs, paths or additional tracks. '
+            'If no identifiable target, return an empty array.',
+            {'request': command}
+        )
+    except Exception as exc:
+        raise DownloadError(
+            f'Could not interpret download request ({type(exc).__name__}). '
+            'A direct link also works.'
+        ) from None
+
+    rows = result.get('targets') if isinstance(result, dict) else None
+
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 50:
+        raise DownloadError(
+            'No identifiable download targets. '
+            'Specify a song, album, playlist or link.'
+        )
+
+    for row in rows:
+        if not isinstance(row, dict) or row.get('kind') not in (
+            'song', 'album', 'playlist'
+        ):
+            raise DownloadError(
+                'Invalid download interpretation; nothing downloaded.'
+            )
+
+        for field in ('title', 'artist'):
+            value = row.get(field, '')
+
+            if (
+                not isinstance(value, str)
+                or len(value) > 300
+                or (value and norm(value) not in norm(command))
+            ):
+                raise DownloadError(
+                    'Model invented a download target; nothing downloaded.'
+                )
+
+            row[field] = value.strip()
+
+        if (
+            not row['title']
+            or 'id' in row
+            or not isinstance(row.get('personal', False), bool)
+        ):
+            raise DownloadError('Invalid download target.')
+
+    return rows
+
+
+def pick(rows, kind, title, artist, args, confirm):
+    if not isinstance(rows, list):
+        raise DownloadError('Unexpected catalogue search response.')
+
+    unique = {}
+
+    for row in rows:
+        if not isinstance(row, dict) or row.get('isAvailable') is False:
+            continue
+
+        ident = row_id(row, kind)
+
+        if not valid_id(ident, kind) or not row.get('title'):
+            continue
+
+        if artist and norm(artist) not in map(norm, credits(row)):
+            continue
+
+        unique.setdefault(ident, row)
+
+    exact = [
+        (i, r) for i, r in unique.items()
+        if norm(r['title']) == norm(title)
+    ]
+
+    if len(exact) == 1:
+        return exact[0]
+
+    choices = (exact or list(unique.items()))[:20]
+
+    if not choices:
+        raise DownloadError(
+            f'No matching {kind}: {title}'
+            + (f' by {artist}' if artist else '')
+        )
+
+    print(f'Choose {kind} for {title}:')
+
+    for n, (ident, row) in enumerate(choices, 1):
+        album = row.get('album')
+        edition = album.get('name', '') if isinstance(album, dict) else ''
+        detail = ' | '.join(
+            str(v) for v in (
+                edition, row.get('year'), row.get('duration'), ident
+            ) if v
+        )
+        print(f'  {n}. {label(row)} ({detail})')
+
+    if args.yes and not args.dry_run:
+        raise DownloadError(
+            'Ambiguous or inexact download target; '
+            'run without --yes to select.'
+        )
+
+    answer = confirm('Choose number (Enter cancels): ').strip()
+
+    if not answer.isdecimal() or not 1 <= int(answer) <= len(choices):
+        raise DownloadError('Cancelled; nothing downloaded.')
+
+    return choices[int(answer)-1]
+
+
+
+def album_download_location(data):
+    def usable(value):
+        if not isinstance(value, str):
+            return False
+
+        return bool(value.strip()) and norm(value) not in {
+            "various artists",
+            "various",
+            "unknown artist",
+            "unknown",
+            "multiple artists",
+            "verschiedene interpreten",
+            "verschiedene künstler",
+            "n/a"
+        }
+
+    def metadata_name(value):
+        if isinstance(value, dict):
+            return value.get("name") or value.get("title")
+        return value
+
+    title = data.get("title") or "Unknown Album"
+    root = Path.home() / "Music"
+
+    # Explicit album artist takes priority.
+    for field in ("albumArtist", "albumArtists", "mainArtist"):
+        value = data.get(field)
+
+        if isinstance(value, list):
+            value = value[0] if len(value) == 1 else None
+
+        name = metadata_name(value)
+
+        if usable(name):
+            return root / clean(name) / clean(title)
+
+    # Use album-level credits, never individual track performers.
+    names = list(dict.fromkeys(
+        name for name in credits(data)
+        if usable(name)
+    ))
+
+    if len(names) == 1:
+        return root / clean(names[0]) / clean(title)
+
+    if len(names) > 1:
+        # A jointly credited album has no single main artist.
+        # Keep the entire release together.
+        pass
+
+    # Prefer factual compilation or series metadata.
+    for field in (
+        "compilationName",
+        "compilation",
+        "seriesName",
+        "series",
+        "collectionName",
+        "collection"
+    ):
+        name = metadata_name(data.get(field))
+
+        if usable(name) and norm(name) != norm(title):
+            return root / clean(name) / clean(title)
+
+    # Do not invent a compilation name or use a track artist.
+    return root / clean(title)
+
+
+def write_album_m3u(folder, title, entries):
+    folder.mkdir(parents=True, exist_ok=True)
+
+    target = folder / (clean(title) + ".m3u")
+
+    fd, name = tempfile.mkstemp(
+        prefix=".album-playlist-", dir=folder
+    )
+
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write("#EXTM3U\n")
+
+            for entry in entries:
+                relative = os.path.relpath(entry, folder)
+
+                if not relative.startswith("../"):
+                    relative = "./" + relative
+
+                out.write(relative + "\n")
+
+        os.replace(name, target)
+
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+    print("Album playlist saved:", target)
+
+
+
+
+def apply_requested_album_artist(data, target):
+    artist = target.get("requested_artist")
+
+    if isinstance(artist, str) and artist.strip():
+        album = data.get("title") or "Unknown Album"
+        return Path.home() / "Music" / clean(artist) / clean(album)
+
+    return album_download_location(data)
+
+
+def resolve(yt, target, args, confirm):
+    kind = target['kind']
+    ident = target.get('id')
+    chosen = None
+
+    if not ident:
+        title, artist = target['title'], target.get('artist', '')
+
+        if kind == 'playlist':
+            library = api(yt.get_library_playlists, limit=None)
+
+            if not isinstance(library, list):
+                raise DownloadError('Unexpected playlist library response.')
+
+            rows = [
+                r for r in library
+                if isinstance(r, dict)
+                and norm(title) in norm(r.get('title'))
+            ]
+
+            if not rows:
+                if target.get('personal'):
+                    raise DownloadError(f'Your playlist was not found: {title}')
+                rows = api(yt.search, title, filter='playlists', limit=30)
+        else:
+            rows = api(
+                yt.search,
+                ' '.join(filter(None, (artist, title))),
+                filter=kind+'s',
+                limit=30
+            )
+
+        ident, chosen = pick(rows, kind, title, artist, args, confirm)
+
+    if kind == 'song':
+        if chosen is None:
+            data = api(yt.get_song, ident)
+
+            if not isinstance(data, dict):
+                raise DownloadError('Unexpected song metadata.')
+
+            details = data.get('videoDetails') or {}
+
+            if (
+                data.get('playabilityStatus', {}).get('status', 'OK') != 'OK'
+                or details.get('videoId') != ident
+                or not details.get('title')
+            ):
+                raise DownloadError(
+                    'The linked song is unavailable or could not be verified.'
+                )
+
+            chosen = dict(
+                details,
+                artists=[{'name': details.get('author') or ''}]
+            )
+
+        return kind, 'Songs', '', [chosen], 0
+
+    if kind == 'album':
+        if ident.startswith('OLAK5uy_'):
+            ident = api(yt.get_album_browse_id, ident)
+
+            if not valid_id(ident, 'album'):
+                raise DownloadError('Could not resolve album link.')
+
+        data = api(yt.get_album, ident)
+
+        if not isinstance(data, dict):
+            raise DownloadError('Unexpected album metadata.')
+
+        title = ' - '.join(filter(None, (
+            ', '.join(credits(data)), data.get('title')
+        )))
+
+    else:
+        data = api(yt.get_playlist, ident, limit=None)
+
+        if not isinstance(data, dict):
+            raise DownloadError('Unexpected playlist metadata.')
+
+        title = data.get('title')
+
+    rows = data.get('tracks')
+
+    if not isinstance(rows, list) or not title:
+        raise DownloadError(f'Invalid {kind} metadata; nothing downloaded.')
+
+    tracks = [
+        r for r in rows
+        if isinstance(r, dict)
+        and r.get('title')
+        and valid_id(r.get('videoId'), 'song')
+        and r.get('isAvailable') is not False
+    ]
+
+    if not tracks:
+        raise DownloadError(f'No available tracks in {title}.')
+
+    if kind == 'album' and credits(data):
+        tracks = [
+            r if credits(r) else dict(r, artists=data.get('artists'))
+            for r in tracks
+        ]
+
+
+    if kind == 'album':
+        tracks = [
+            dict(
+                track,
+                album={
+                    'id': ident,
+                    'name': data.get('title') or 'Singles'
+                }
+            )
+            for track in tracks
+        ]
+
+    if kind == 'album':
+        album_folder = apply_requested_album_artist(data, target)
+        tracks = [
+            dict(track,
+                 album_download_folder=str(album_folder),
+                 album_download_title=data.get('title') or title)
+            for track in tracks
+        ]
+        title = data.get('title') or title
+    return kind, title, ident, tracks, len(rows)-len(tracks)
+
+
+def setting(config, name, default):
+    path = config / name
+    return path.read_text().strip() if path.is_file() else default
+
+
+def existing_file(folder, vid, fmt):
+    extensions = {
+        '.mp3', '.m4a', '.webm', '.opus', '.ogg',
+        '.aac', '.flac', '.wav', '.mka', '.mp4'
+    } if fmt == 'original' else {'.'+fmt}
+
+    for p in sorted(folder.iterdir()):
+        if (
+            p.stem.endswith('['+vid+']')
+            and p.suffix.lower() in extensions
+            and not p.is_symlink()
+            and p.is_file()
+            and p.stat().st_size > 0
+        ):
+            return p
+
+    return None
+
+
+def save_manifest(folder, entries):
+    fd, name = tempfile.mkstemp(prefix='.m3u8-', dir=folder)
+
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            out.write('#EXTM3U\n')
+
+            for path in entries:
+                out.write('./'+path.name+'\n')
+
+        os.replace(name, folder/'ytmusic-assistant.m3u8')
+
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def music_location(yt, row):
+    if row.get("album_download_folder"):
+        return (
+            Path(row["album_download_folder"]),
+            clean(row.get("title"))
+        )
+
+    row = dict(row)
+    vid = row["videoId"]
+    album = row.get("album")
+
+    if not isinstance(album, dict) or not album.get("name") or not credits(row):
+        try:
+            results = yt.search(
+                label(row), filter="songs", limit=15
+            )
+
+            for candidate in results:
+                if candidate.get("videoId") != vid:
+                    continue
+
+                if credits(candidate):
+                    row["artists"] = candidate["artists"]
+
+                if candidate.get("album"):
+                    row["album"] = candidate["album"]
+
+                break
+        except Exception:
+            pass
+
+    names = credits(row)
+    artist = names[0] if names else "Unknown Artist"
+
+    album = row.get("album")
+
+    if isinstance(album, dict):
+        album = album.get("name") or album.get("title")
+
+    if not isinstance(album, str) or not album.strip():
+        album = "Singles"
+
+    root = Path.home() / "Music"
+
+    folder = root / clean(artist) / clean(album)
+    title = clean(row.get("title"))
+
+    return folder, title
+
+
+
+def expected_audio_duration(row):
+    for field in ("duration_seconds", "durationSeconds", "lengthSeconds"):
+        try:
+            value = float(row.get(field) or 0)
+            if value > 0:
+                return value
+        except (ValueError, TypeError):
+            pass
+
+    duration = row.get("duration")
+
+    if isinstance(duration, str):
+        parts = duration.split(":")
+
+        if len(parts) in (2, 3) and all(
+            part.isdecimal() for part in parts
+        ):
+            seconds = 0
+
+            for part in parts:
+                seconds = seconds * 60 + int(part)
+
+            return seconds
+
+    return None
+
+
+from functools import lru_cache
+
+
+@lru_cache(maxsize=8192)
+def inspect_audio_stream(filename, size, modified, inode):
+    ffmpeg = shutil.which("ffmpeg")
+
+    if not ffmpeg:
+        raise DownloadError(
+            "Audio validation requires ffmpeg."
+        )
+
+    result = subprocess.run(
+        [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-v", "error",
+            "-xerror",
+            "-i", filename,
+            "-map", "0:a:0",
+            "-progress", "pipe:1",
+            "-nostats",
+            "-f", "null",
+            "-"
+        ],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=600,
+        check=False
+    )
+
+    duration = 0.0
+
+    for line in result.stdout.splitlines():
+        if line.startswith("out_time_us="):
+            try:
+                duration = max(
+                    duration,
+                    int(line.split("=", 1)[1]) / 1_000_000
+                )
+            except ValueError:
+                pass
+
+    errors = result.stderr.casefold()
+
+    if any(message in errors for message in (
+        "permission denied",
+        "input/output error",
+        "cannot allocate memory",
+        "resource temporarily unavailable",
+        "decoder not found"
+    )):
+        raise DownloadError(
+            "Cannot validate audio: " + result.stderr.strip()
+        )
+
+    premature = any(message in errors for message in (
+        "file ended prematurely",
+        "unexpected end",
+        "truncated",
+        "invalid data",
+        "error while decoding",
+        "corrupt"
+    ))
+
+    return (
+        result.returncode == 0
+        and not premature
+        and duration > 0,
+        duration
+    )
+
+
+
+
+def audio_candidates(folder, title, fmt):
+    title = repair_music_text(title)
+    repair_existing_filename(folder, title)
+
+    extensions = {
+        ".mp3", ".m4a", ".webm", ".opus", ".ogg",
+        ".aac", ".flac", ".wav", ".mka", ".mp4"
+    }
+
+    if fmt != "original":
+        extensions = {"." + fmt}
+
+    if not folder.is_dir():
+        return []
+
+    return [
+        path for path in sorted(folder.iterdir())
+        if path.stem == title
+        and path.suffix.lower() in extensions
+        and path.is_file()
+        and not path.is_symlink()
+    ]
+
+
+
+
+
+
+
+
+def write_music_playlist(title, entries):
+    folder = Path.home() / "Music" / "Playlists"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    target = folder / (clean(title) + ".m3u8")
+
+    fd, name = tempfile.mkstemp(
+        prefix=".playlist-", dir=folder
+    )
+
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write("#EXTM3U\n")
+
+            for entry in entries:
+                out.write(
+                    os.path.relpath(entry, folder) + "\n"
+                )
+
+        os.replace(name, target)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+    print("Playlist saved:", target)
+
+
+
+def ensure_ytdlp_current():
+    import time
+    from datetime import date
+
+    config = Path.home() / ".config/ytmusic-assistant"
+    venv = Path.home() / ".local/share/ytmusic-assistant/venv"
+
+    python = venv / "bin/python"
+    executable = venv / "bin/yt-dlp"
+
+    if not python.is_file():
+        raise DownloadError("Assistant virtual environment not found.")
+
+    config.mkdir(parents=True, exist_ok=True)
+    stamp = config / "yt-dlp-venv-last-update"
+
+    try:
+        last_check = float(stamp.read_text().strip())
+    except (OSError, ValueError):
+        last_check = 0
+
+    if not executable.is_file() or time.time() - last_check >= 86400:
+        print("Checking for yt-dlp updates...", flush=True)
+
+        result = subprocess.run(
+            [
+                str(python),
+                "-m", "pip",
+                "--disable-pip-version-check",
+                "install",
+                "--upgrade",
+                "yt-dlp[default]"
+            ],
+            check=False
+        )
+
+        if result.returncode:
+            raise DownloadError("yt-dlp update failed.")
+
+        if not executable.is_file():
+            raise DownloadError("yt-dlp installation failed.")
+
+        stamp.write_text(str(time.time()))
+        stamp.chmod(0o600)
+
+    result = subprocess.run(
+        [str(executable), "--version"],
+        capture_output=True,
+        text=True,
+        check=False
+    )
+
+    if result.returncode:
+        raise DownloadError("Could not determine yt-dlp version.")
+
+    print("yt-dlp version:", result.stdout.strip())
+
+    return str(executable)
+
+
+
+def artist_download_request(command):
+    patterns = [
+        r"download\s+(?:all|every)\s+albums?\s+(?:by|from|of)\s+(.+)",
+        r"download\s+(?:the\s+)?(?:(?:entire|complete|full)\s+)?discography\s+(?:by|from|of)\s+(.+)",
+        r"download\s+(?:all|every)\s+releases?\s+(?:by|from|of)\s+(.+)",
+        r"download\s+(.+?)(?:'s|’s)\s+(?:entire\s+|complete\s+|full\s+)?discography",
+        r"download\s+all\s+(.+?)(?:'s|’s)?\s+albums",
+        r"download\s+(?:the\s+)?(?:complete|entire|full)\s+(.+?)\s+discography",
+        r"download\s+(?:the\s+)?artist\s+(.+)"
+    ]
+
+    command = re.sub(
+        r"^\s*please\s+", "", command.strip(), flags=re.I
+    )
+
+    for pattern in patterns:
+        match = re.fullmatch(pattern, command, re.I)
+
+        if match:
+            name = match[1].strip(" \"'")
+            include_singles = bool(re.search(
+                r"\b(?:discography|releases)\b", command, re.I
+            ))
+
+            suffix = re.search(
+                r"\s+(?:including|and|with)\s+singles(?:\s+and\s+EPs)?$",
+                name, re.I
+            )
+
+            if suffix:
+                include_singles = True
+                name = name[:suffix.start()].strip()
+
+            return name, include_singles
+
+    return None
+
+
+def expand_artist_discography(yt, name, include_singles, args, confirm):
+    print("Looking up artist:", name)
+
+    rows = api(
+        yt.search, name, filter="artists", limit=20
+    )
+
+    candidates = {}
+
+    for row in rows:
+        ident = row.get("browseId")
+        artist = row.get("artist") or row.get("title")
+
+        if valid_id(ident, "album") and isinstance(artist, str):
+            candidates[ident] = artist
+
+    exact = [
+        (ident, artist)
+        for ident, artist in candidates.items()
+        if norm(artist) == norm(name)
+    ]
+
+    if len(exact) == 1:
+        ident, artist = exact[0]
+    else:
+        choices = exact or list(candidates.items())
+
+        if not choices:
+            raise DownloadError("Artist not found: " + name)
+
+        if args.yes and not args.dry_run:
+            raise DownloadError(
+                "Ambiguous artist. Run without --yes."
+            )
+
+        print("Select artist:")
+
+        for i, (_, artist) in enumerate(choices, 1):
+            print(f"  {i}. {artist}")
+
+        answer = confirm(
+            "Choose number (Enter cancels): "
+        ).strip()
+
+        if not answer.isdecimal() or not 1 <= int(answer) <= len(choices):
+            raise DownloadError("Cancelled.")
+
+        ident, artist = choices[int(answer)-1]
+
+    data = api(yt.get_artist, ident)
+
+    if not isinstance(data, dict):
+        raise DownloadError("Invalid artist catalogue response.")
+
+    sections = ["albums"]
+
+    if include_singles:
+        sections.append("singles")
+
+    releases = {}
+
+    for section in sections:
+        block = data.get(section)
+
+        if not isinstance(block, dict):
+            continue
+
+        rows = list(block.get("results") or [])
+
+        browse_id = block.get("browseId")
+        params = block.get("params")
+
+        if browse_id and params:
+            print(f"Fetching complete {section} catalogue...")
+
+            full = api(
+                yt.get_artist_albums,
+                browse_id,
+                params,
+                limit=None
+            )
+
+            if not isinstance(full, list):
+                raise DownloadError(
+                    "Invalid full release catalogue response."
+                )
+
+            rows.extend(full)
+
+        elif browse_id or params:
+            raise DownloadError(
+                "Incomplete catalogue pagination metadata."
+            )
+
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+
+            album_id = row.get("browseId")
+
+            if not valid_id(album_id, "album"):
+                continue
+
+            releases.setdefault(album_id, row)
+
+    if not releases:
+        raise DownloadError(
+            "No releases found for " + artist
+        )
+
+    ordered = sorted(
+        releases.items(),
+        key=lambda item: (
+            str(item[1].get("year") or "9999"),
+            norm(item[1].get("title"))
+        )
+    )
+
+    print(f"\n{artist}: {len(ordered)} releases found")
+
+    for _, row in ordered:
+        year = row.get("year") or "unknown year"
+        print(f"  {year}: {row.get('title', 'Untitled')}")
+
+    return [
+        {"kind": "album", "id": album_id, "requested_artist": artist}
+        for album_id, _ in ordered
+    ]
+
+
+
+def parse_album_selection(value, total):
+    value = value.strip().casefold()
+
+    if value in {"q", "quit", "cancel", "exit"}:
+        return None
+
+    if value in {"all", "*", "a"}:
+        return list(range(total))
+
+    selected = set()
+
+    for item in value.split(","):
+        item = item.strip()
+
+        if not item:
+            raise ValueError("Empty selection.")
+
+        if "-" in item:
+            parts = item.split("-")
+
+            if len(parts) != 2:
+                raise ValueError("Invalid range: " + item)
+
+            start, end = map(int, parts)
+
+            if not 1 <= start <= end <= total:
+                raise ValueError("Invalid range: " + item)
+
+            selected.update(range(start - 1, end))
+
+        else:
+            number = int(item)
+
+            if not 1 <= number <= total:
+                raise ValueError("Invalid album number: " + item)
+
+            selected.add(number - 1)
+
+    return sorted(selected)
+
+
+def select_artist_albums(albums, artist):
+    if not albums:
+        raise DownloadError("No albums found.")
+
+    print(f"\nAvailable releases by {artist}:\n")
+
+    width = len(str(len(albums)))
+
+    for index, album in enumerate(albums, 1):
+        title = (
+            album.get("title")
+            or album.get("name")
+            or album.get("query")
+            or album.get("browseId")
+            or album.get("id")
+            or str(album)
+        )
+        title = album.get("_selection_title") or title
+
+        title = str(title)
+        year = album.get("year")
+        year = album.get("_selection_year") or year
+        release_type = album.get("type")
+        release_type = album.get("_selection_type") or release_type
+
+        details = []
+
+        if year and str(year) not in title:
+            details.append(str(year))
+
+        if release_type and str(release_type).lower() != "album":
+            details.append(str(release_type))
+
+        suffix = (
+            " (" + ", ".join(details) + ")"
+            if details else ""
+        )
+
+        print(f"  {index:>{width}}. {title}{suffix}")
+
+    print("\nExamples: 1,3,5 | 1-5,8 | all | q")
+    print("Press Enter to cancel.")
+
+    while True:
+        try:
+            value = input("\nSelect albums: ").strip()
+
+            if not value:
+                raise DownloadError("Album selection cancelled.")
+
+            selected = parse_album_selection(
+                value, len(albums)
+            )
+
+            if selected is None:
+                raise DownloadError("Album selection cancelled.")
+
+            if not selected:
+                print("Select at least one album.")
+                continue
+
+            result = [albums[index] for index in selected]
+
+            print(
+                f"\nSelected {len(result)} "
+                f"of {len(albums)} releases."
+            )
+
+            return result
+
+        except ValueError as exc:
+            print("Invalid selection:", exc)
+
+        except (KeyboardInterrupt, EOFError):
+            raise DownloadError(
+                "Album selection cancelled."
+            ) from None
+
+
+
+class AlbumSelectionCatalogue:
+    def __init__(self, yt):
+        self.yt = yt
+        self.releases = {}
+
+    def collect(self, data):
+        if isinstance(data, (list, tuple)):
+            for item in data:
+                self.collect(item)
+
+        elif isinstance(data, dict):
+            ident = (
+                data.get("browseId")
+                or data.get("id")
+                or data.get("albumId")
+            )
+
+            title = data.get("title") or data.get("name")
+
+            if (
+                isinstance(ident, str)
+                and isinstance(title, str)
+                and ident.startswith("MPRE")
+            ):
+                release = self.releases.setdefault(ident, {})
+
+                release["title"] = title
+
+                if data.get("year"):
+                    release["year"] = data["year"]
+
+                if data.get("type"):
+                    release["type"] = data["type"]
+
+            for value in data.values():
+                if isinstance(value, (dict, list, tuple)):
+                    self.collect(value)
+
+        return data
+
+    def get_artist(self, *args, **kwargs):
+        return self.collect(
+            self.yt.get_artist(*args, **kwargs)
+        )
+
+    def get_artist_albums(self, *args, **kwargs):
+        return self.collect(
+            self.yt.get_artist_albums(*args, **kwargs)
+        )
+
+    def __getattr__(self, name):
+        return getattr(self.yt, name)
+
+    def enrich(self, albums):
+        result = []
+
+        for album in albums:
+            entry = dict(album)
+
+            for value in entry.values():
+                if not isinstance(value, str):
+                    continue
+
+                release = self.releases.get(value)
+
+                if release:
+                    entry["_selection_title"] = release["title"]
+                    entry["_selection_year"] = release.get("year")
+                    entry["_selection_type"] = release.get("type")
+                    break
+
+            result.append(entry)
+
+        return result
+
+
+def interactive_album_targets(original):
+    import functools
+    import inspect
+
+    signature = inspect.signature(original)
+
+    @functools.wraps(original)
+    def wrapped(*positional, **keywords):
+        bound = signature.bind(*positional, **keywords)
+        bound.apply_defaults()
+
+        args = bound.arguments.get("args")
+
+        if not getattr(args, "select_albums", False):
+            return original(*positional, **keywords)
+
+        command = str(bound.arguments["command"]).strip()
+
+        # Normalize the interactive request to the existing
+        # complete-discography discovery command.
+        patterns = (
+            r"^(?:please\s+)?download\s+"
+            r"(?:(?:all|some|selected)\s+)?"
+            r"(?:albums|releases|discography)\s+"
+            r"(?:from|by|of)\s+(.+)$",
+
+            r"^(?:list|show|select|choose)\s+"
+            r"(?:all\s+)?(?:albums|releases)\s+"
+            r"(?:from|by|of)\s+(.+)$",
+
+            r"^download\s+(?:the\s+)?(?:full|complete)\s+"
+            r"discography\s+(?:from|by|of)\s+(.+)$"
+        )
+
+        artist = None
+
+        for pattern in patterns:
+            match = re.fullmatch(
+                pattern, command, flags=re.IGNORECASE
+            )
+
+            if match:
+                artist = match.group(1).strip()
+                break
+
+        if not artist:
+            raise DownloadError(
+                'Use --select-albums "Download albums from ARTIST"'
+            )
+
+        bound.arguments["command"] = (
+            "download all albums from " + artist
+        )
+
+        catalogue = None
+        
+        for key, value in bound.arguments.items():
+            if callable(getattr(value, "get_artist", None)) and callable(
+                getattr(value, "get_artist_albums", None)
+            ):
+                catalogue = AlbumSelectionCatalogue(value)
+                bound.arguments[key] = catalogue
+                break
+        
+        albums = original(*bound.args, **bound.kwargs)
+        
+        if catalogue is not None and isinstance(albums, (list, tuple)):
+            albums = catalogue.enrich(albums)
+
+        if not isinstance(albums, (list, tuple)):
+            raise DownloadError(
+                "Unexpected discography lookup result."
+            )
+
+        if any(not isinstance(album, dict) for album in albums):
+            raise DownloadError(
+                "Unexpected album catalogue structure."
+            )
+
+        return select_artist_albums(albums, artist)
+
+    return wrapped
+
+
+def download_targets(yt, model, command, args, confirm):
+    request = artist_download_request(command)
+
+    if request:
+        artist, include_singles = request
+
+        return expand_artist_discography(
+            yt, artist, include_singles, args, confirm
+        )
+
+    return targets(model, command)
+
+download_targets = interactive_album_targets(download_targets)
+
+
+def parse_ranked_album_request(command):
+    import re
+
+    match = re.fullmatch(
+        r"(?:please\s+)?download\s+(?:the\s+)?"
+        r"(?P<count>\d+)\s+"
+        r"(?P<criterion>.*?)\s*"
+        r"albums?\s+(?:from|by|of)\s+"
+        r"(?P<artist>.+)",
+        command.strip(),
+        flags=re.IGNORECASE
+    )
+
+    if not match:
+        return None
+
+    count = int(match.group("count"))
+
+    if count < 1:
+        raise DownloadError(
+            "The number of albums must be greater than zero."
+        )
+
+    criterion = match.group("criterion").strip()
+    artist = match.group("artist").strip()
+
+    criterion = criterion.replace(
+        "successfull", "successful"
+    )
+
+    return count, criterion or "most representative", artist
+
+
+def album_selection_title(album):
+    return (
+        album.get("_selection_title")
+        or album.get("title")
+        or album.get("name")
+        or ""
+    )
+
+
+def album_selection_year(album):
+    import re
+
+    value = str(
+        album.get("_selection_year")
+        or album.get("year")
+        or ""
+    )
+
+    match = re.search(r"\b(?:19|20)\d{2}\b", value)
+
+    return int(match.group()) if match else None
+
+
+
+
+def ask_album_ranking(model, prompt):
+    instruction = (
+        "You are a music catalogue assistant. "
+        "Follow the supplied album selection criteria. "
+        "Select only albums from the supplied catalogue. "
+        "Return a JSON object containing an albums array "
+        "with the selected catalogue numbers."
+    )
+
+    try:
+        return model.ask(
+            instruction,
+            {"request": prompt}
+        )
+    except Exception as exc:
+        raise DownloadError(
+            f"Album ranking failed: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+
+
+
+def rank_artist_albums(model, albums, count, criterion, artist):
+    import json
+    import re
+
+    criterion_lower = criterion.casefold()
+
+    if any(word in criterion_lower.split() for word in (
+        "latest", "newest", "recent", "youngest", "last"
+    )):
+        dated = [
+            album for album in albums
+            if album_selection_year(album) is not None
+        ]
+
+        return sorted(
+            dated,
+            key=album_selection_year,
+            reverse=True
+        )[:count]
+
+    if any(word in criterion_lower.split() for word in (
+        "oldest", "earliest", "first"
+    )):
+        dated = [
+            album for album in albums
+            if album_selection_year(album) is not None
+        ]
+
+        return sorted(
+            dated,
+            key=album_selection_year
+        )[:count]
+
+    # Supply only real catalogue entries to the model.
+    catalogue = [
+        {
+            "number": index,
+            "title": album_selection_title(album),
+            "year": album_selection_year(album),
+            "type": (
+                album.get("_selection_type")
+                or album.get("type")
+            )
+        }
+        for index, album in enumerate(albums, 1)
+    ]
+
+    prompt = (
+        "Select the requested albums from the supplied "
+        "music catalogue.\n"
+        "Artist: " + artist + "\n"
+        "Selection criterion: " + criterion + "\n"
+        "Number of albums: " + str(count) + "\n\n"
+        "Use your musical knowledge to rank the releases. "
+        "For commercial success, consider known chart "
+        "performance, sales, recognition and popularity. "
+        "Do not invent sales figures or chart positions. "
+        "Prefer original studio albums over compilations, "
+        "live albums, singles, EPs and deluxe reissues "
+        "unless the user's criterion suggests otherwise. "
+        "Avoid selecting multiple editions of the same "
+        "original album unless requested. "
+        "Only select numbers present in the catalogue. "
+        "Return exactly " + str(count) + " distinct numbers "
+        'as a JSON object: {"albums": [1, 2, 3]}. '
+        "Do not include explanations or Markdown.\n\n"
+        "Catalogue:\n"
+        + json.dumps(catalogue, ensure_ascii=False)
+    )
+
+    result = ask_album_ranking(model, prompt)
+
+    if isinstance(result, str):
+        result = re.sub(
+            r"<think>.*?</think>",
+            "",
+            result,
+            flags=re.DOTALL
+        ).strip()
+
+        try:
+            result = json.loads(result)
+        except ValueError:
+            match = re.search(
+                r'\{\s*"albums"\s*:\s*\[[^\]]*\]\s*\}',
+                result,
+                flags=re.DOTALL
+            )
+
+            if not match:
+                raise DownloadError(
+                    "The local model returned an invalid album ranking."
+                )
+
+            result = json.loads(match.group())
+
+    if isinstance(result, dict):
+        result = result.get("albums")
+
+    if not isinstance(result, list):
+        raise DownloadError(
+            "The local model did not return an album list."
+        )
+
+    selected = []
+    seen = set()
+
+    for number in result:
+        if isinstance(number, bool):
+            continue
+
+        if isinstance(number, str) and number.isdecimal():
+            number = int(number)
+
+        if not isinstance(number, int):
+            continue
+
+        if not 1 <= number <= len(albums):
+            continue
+
+        if number in seen:
+            continue
+
+        seen.add(number)
+        selected.append(albums[number - 1])
+
+        if len(selected) == count:
+            break
+
+    if len(selected) != count:
+        raise DownloadError(
+            f"The local model selected only {len(selected)} "
+            f"of {count} requested albums. "
+            "Use --select-albums to select them manually."
+        )
+
+    return selected
+
+
+def ranked_album_targets(original):
+    import functools
+    import inspect
+
+    signature = inspect.signature(original)
+
+    @functools.wraps(original)
+    def wrapped(*positional, **keywords):
+        bound = signature.bind(*positional, **keywords)
+        bound.apply_defaults()
+
+        command = str(bound.arguments.get("command", ""))
+
+        request = parse_ranked_album_request(command)
+
+        if request is None:
+            return original(*positional, **keywords)
+
+        count, criterion, artist = request
+
+        args = bound.arguments.get("args")
+        model = bound.arguments.get("model")
+
+        catalogue = None
+
+        for key, value in bound.arguments.items():
+            if (
+                callable(getattr(value, "get_artist", None))
+                and callable(
+                    getattr(value, "get_artist_albums", None)
+                )
+            ):
+                catalogue = AlbumSelectionCatalogue(value)
+                bound.arguments[key] = catalogue
+                break
+
+        if catalogue is None:
+            raise DownloadError(
+                "YouTube Music catalogue client unavailable."
+            )
+
+        if model is None:
+            raise DownloadError(
+                "Local language model unavailable."
+            )
+
+        # Retrieve the full artist catalogue using the
+        # existing discography discovery implementation.
+        bound.arguments["command"] = (
+            "download all albums from " + artist
+        )
+
+        # Bypass the interactive selection wrapper until
+        # ranking has been completed.
+        resolver = getattr(original, "__wrapped__", original)
+
+        albums = resolver(*bound.args, **bound.kwargs)
+
+        if not isinstance(albums, (list, tuple)):
+            raise DownloadError(
+                "Unexpected artist catalogue response."
+            )
+
+        albums = catalogue.enrich(albums)
+
+        albums = [
+            album for album in albums
+            if album_selection_title(album)
+            and not album_selection_title(album).startswith("MPRE")
+        ]
+
+        if not albums:
+            raise DownloadError(
+                "No identifiable albums found for " + artist
+            )
+
+        if count > len(albums):
+            print(
+                f"Only {len(albums)} identifiable releases available.",
+                flush=True
+            )
+            count = len(albums)
+
+        print(
+            f"\nSelecting {count} {criterion} albums "
+            f"from {artist}...",
+            flush=True
+        )
+
+        selected = rank_artist_albums(
+            model,
+            albums,
+            count,
+            criterion,
+            artist
+        )
+
+        if not selected:
+            raise DownloadError(
+                "No releases matched the selection criterion."
+            )
+
+        print(f"\nSelected releases ({criterion}):\n")
+
+        for index, album in enumerate(selected, 1):
+            title = album_selection_title(album)
+            year = album_selection_year(album)
+            suffix = f" ({year})" if year else ""
+
+            print(f"  {index}. {title}{suffix}")
+
+        print()
+
+        if getattr(args, "select_albums", False):
+            return select_artist_albums(selected, artist)
+
+        return selected
+
+    return wrapped
+
+
+
+download_targets = ranked_album_targets(download_targets)
+
+
+
+
+
+
+
+
+def downloader_authentication(config):
+    import json
+    import atexit
+
+    auth = config / "browser.json"
+
+    try:
+        headers = json.loads(auth.read_text())
+        cookies = next(
+            (v for k, v in headers.items()
+             if k.lower() == "cookie"),
+            ""
+        )
+    except (OSError, ValueError, AttributeError):
+        raise DownloadError(
+            "Cannot read existing YouTube Music authentication."
+        ) from None
+
+    lines = ["# Netscape HTTP Cookie File"]
+    names = set()
+
+    for item in cookies.split(";"):
+        name, sep, value = item.strip().partition("=")
+
+        if not sep or not name:
+            continue
+
+        if any(c in name + value for c in "\t\r\n"):
+            continue
+
+        names.add(name)
+
+        lines.append("\t".join([
+            ".youtube.com",
+            "TRUE",
+            "/",
+            "TRUE",
+            "0",
+            name,
+            value
+        ]))
+
+    if not names.intersection({
+        "LOGIN_INFO",
+        "SAPISID",
+        "__Secure-1PSAPISID",
+        "__Secure-3PSAPISID"
+    }):
+        raise DownloadError(
+            "No YouTube authentication cookies found."
+        )
+
+    directory = tempfile.TemporaryDirectory(
+        prefix="ytmusic-auth-"
+    )
+
+    cookie_path = Path(directory.name) / "cookies.txt"
+
+    try:
+        cookie_path.touch(mode=0o600)
+        cookie_path.write_text("\n".join(lines) + "\n")
+    except BaseException:
+        directory.cleanup()
+        raise
+
+    atexit.register(directory.cleanup)
+
+    print(
+        f"Reusing YouTube Music authentication "
+        f"({len(lines)-1} cookies)."
+    )
+
+    return ["--cookies", str(cookie_path)]
+
+
+def downloader_js_runtime():
+    import re
+    import shutil
+    import subprocess
+
+    venv = Path.home() / ".local/share/ytmusic-assistant/venv/bin"
+
+    runtimes = (
+        ("deno", "deno", (2, 3, 0)),
+        ("node", "node", (22, 0, 0)),
+        ("node", "nodejs", (22, 0, 0)),
+    )
+
+    checked = set()
+
+    for runtime, binary, minimum in runtimes:
+        candidates = [
+            venv / binary,
+            shutil.which(binary),
+            Path("/usr/bin") / binary,
+            Path("/usr/local/bin") / binary,
+        ]
+
+        for candidate in candidates:
+            if not candidate:
+                continue
+
+            executable = Path(candidate)
+
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                continue
+
+            resolved = executable.resolve()
+
+            if resolved in checked:
+                continue
+
+            checked.add(resolved)
+
+            try:
+                result = subprocess.run(
+                    [str(executable), "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(f"Runtime check failed: {executable}: {exc}")
+                continue
+
+            output = result.stdout + "\n" + result.stderr
+            match = re.search(r"(\d+)\.(\d+)\.(\d+)", output)
+
+            if result.returncode or not match:
+                print(f"Cannot determine runtime version: {executable}")
+                continue
+
+            version = tuple(map(int, match.groups()))
+            version_text = ".".join(map(str, version))
+
+            if version < minimum:
+                print(f"Ignoring outdated runtime: {executable} ({version_text})")
+                continue
+
+            print(f"JavaScript runtime: {runtime} {version_text}")
+            print(f"Runtime executable: {executable}")
+
+            return [
+                "--no-js-runtimes",
+                "--js-runtimes",
+                f"{runtime}:{executable}"
+            ]
+
+    raise DownloadError(
+        "No compatible JavaScript runtime found. "
+        "Checked deno, node and nodejs."
+    )
+
+
+
+VERBOSE_DOWNLOADS = False
+
+
+def show_download_output(line):
+    if globals().get("VERBOSE_DOWNLOADS", False):
+        return True
+
+    text = line.strip()
+    lower = text.casefold()
+
+    if not text:
+        return False
+
+    # Preserve errors, warnings and service restrictions.
+    if any(marker in lower for marker in (
+        "error:",
+        "warning:",
+        "http error",
+        "sign in",
+        "rate limit",
+        "too many requests",
+        "failed",
+        "unavailable",
+        "forbidden",
+        "retrying",
+        "unable to",
+        "bot verification"
+    )):
+        return True
+
+    # Preserve meaningful recovery information.
+    if any(marker in lower for marker in (
+        "resuming download",
+        "resuming at",
+        "already been downloaded",
+        "unable to resume"
+    )):
+        return True
+
+    # Suppress routine extractor and progress messages.
+    if text.startswith("["):
+        return False
+
+    return True
+
+
+def download_with_auth_fallback(cmd, folder, config):
+    from collections import deque
+
+    recent = deque(maxlen=200)
+
+    with subprocess.Popen(
+        cmd,
+        cwd=folder,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        bufsize=1
+    ) as process:
+        try:
+            for line in process.stdout:
+                recent.append(line)
+                if show_download_output(line):
+                    print(line, end="", flush=True)
+
+            returncode = process.wait()
+
+        except BaseException:
+            process.terminate()
+            process.wait()
+            raise
+
+    result = subprocess.CompletedProcess(cmd, returncode)
+
+    if returncode == 0:
+        return result
+
+    output = "".join(recent).casefold()
+
+    authentication_errors = (
+        "sign in to confirm your age",
+        "sign in to confirm",
+        "sign in to view",
+        "sign in to watch",
+        "login required",
+        "authentication required",
+        "age-restricted",
+        "this video is private",
+        "members-only"
+    )
+
+    if not any(
+        message in output
+        for message in authentication_errors
+    ):
+        return result
+
+    print(
+        "Anonymous access rejected. Retrying authenticated...",
+        flush=True
+    )
+
+    auth = downloader_authentication(config)
+
+    if not auth:
+        return result
+
+    try:
+        return subprocess.run(
+            (([cmd[0], *auth, *cmd[1:]]) if VERBOSE_DOWNLOADS else ([[cmd[0], *auth, *cmd[1:]][0], '--quiet', '--no-progress'] + [cmd[0], *auth, *cmd[1:]][1:])),
+            cwd=folder,
+            check=False
+        )
+    finally:
+        if len(auth) == 2 and auth[0] == "--cookies":
+            cookie_path = Path(auth[1])
+
+            if cookie_path.parent.name.startswith("ytmusic-auth-"):
+                cookie_path.unlink(missing_ok=True)
+
+                try:
+                    cookie_path.parent.rmdir()
+                except OSError:
+                    pass
+
+
+
+
+class MusicGenreResolver:
+    def __init__(self, model):
+        import sqlite3
+
+        self.model = model
+        self.last_request = 0
+        self.requests = {}
+        self.offline = False
+
+        config = Path.home() / ".config/ytmusic-assistant"
+        config.mkdir(parents=True, exist_ok=True)
+
+        database = config / "genres.sqlite3"
+
+        fd = os.open(
+            database,
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+            0o600
+        )
+        os.fchmod(fd, 0o600)
+        os.close(fd)
+
+        self.db = sqlite3.connect(database)
+
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS genres ("
+            "key TEXT PRIMARY KEY, "
+            "genre TEXT NOT NULL, "
+            "source TEXT NOT NULL, "
+            "checked REAL NOT NULL)"
+        )
+        self.db.commit()
+
+    def close(self):
+        self.db.close()
+
+    def cached(self, key):
+        import time
+
+        row = self.db.execute(
+            "SELECT genre, source, checked "
+            "FROM genres WHERE key=?",
+            (key,)
+        ).fetchone()
+
+        if row is None:
+            return None
+
+        genre, source, checked = row
+
+        # Retry unsuccessful lookups and periodically
+        # reconsider AI-inferred genres.
+        if source == "unknown":
+            if time.time() - checked > 7 * 86400:
+                return None
+
+        elif source == "qwen":
+            if time.time() - checked > 90 * 86400:
+                return None
+
+        if getattr(self, "overwrite_tags", False) and source in ("qwen", "unknown"):
+            return None
+        return genre, source
+
+    def remember(self, key, genre, source):
+        import time
+
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO genres "
+                "VALUES (?,?,?,?)",
+                (key, genre, source, time.time())
+            )
+
+        return genre, source
+
+    @staticmethod
+    def quoted(value):
+        return '"' + str(value).replace(
+            "\\", "\\\\"
+        ).replace('"', '\\"') + '"'
+
+    def request(self, endpoint, parameters):
+        import json
+        import time
+        import urllib.request
+        import urllib.parse
+        import urllib.error
+
+        url = (
+            "https://musicbrainz.org/ws/2/"
+            + endpoint
+            + "?"
+            + urllib.parse.urlencode(
+                dict(parameters, fmt="json")
+            )
+        )
+
+        if url in self.requests:
+            return self.requests[url]
+
+        if time.monotonic() < getattr(self, "cooldown", 0):
+            self.offline = True
+            return {}
+
+        self.offline = False
+
+        contact_file = (
+            Path.home()
+            / ".config/ytmusic-assistant/musicbrainz-contact"
+        )
+
+        contact = (
+            contact_file.read_text().strip()
+            if contact_file.is_file()
+            else ""
+        )
+
+        if not contact or "\n" in contact or "\r" in contact:
+            if not getattr(self, "contact_warning", False):
+                print("MusicBrainz: contact not configured.")
+                self.contact_warning = True
+
+            self.offline = True
+            return {}
+
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": f"YTMusicAssistant/1.2 ({contact})",
+                "Accept": "application/json"
+            }
+        )
+
+        # Respect the API rate limit during normal operation.
+        delay = 1.2 - (
+            time.monotonic() - self.last_request
+        )
+
+        if delay > 0:
+            time.sleep(delay)
+
+        try:
+            self.last_request = time.monotonic()
+
+            with urllib.request.urlopen(
+                request, timeout=5
+            ) as response:
+                data = json.loads(response.read(8_000_000))
+
+            if not isinstance(data, dict):
+                raise ValueError("Unexpected API response")
+
+            self.requests[url] = data
+            self.offline = False
+
+            if not getattr(self, "connected", False):
+                print("MusicBrainz: connected successfully.")
+                self.connected = True
+
+            return data
+
+        except urllib.error.HTTPError as exc:
+            print(
+                f"MusicBrainz: HTTP {exc.code}; "
+                "using genre fallback.",
+                flush=True
+            )
+            exc.close()
+
+        except (OSError, ValueError) as exc:
+            print(
+                f"MusicBrainz: {type(exc).__name__}; "
+                "using genre fallback.",
+                flush=True
+            )
+
+        # Non-blocking cooldown. Never sleep after an error.
+        self.offline = True
+        self.cooldown = time.monotonic() + 300
+
+        return {}
+
+    @staticmethod
+    def genre_names(data):
+        rows = data.get("genres") or []
+
+        rows = sorted(
+            (
+                row for row in rows
+                if isinstance(row, dict)
+                and isinstance(row.get("name"), str)
+            ),
+            key=lambda row: row.get("count") or 0,
+            reverse=True
+        )
+
+        names = []
+
+        for row in rows:
+            name = row["name"].strip()
+
+            if not name or norm(name) in map(norm, names):
+                continue
+
+            names.append(name.title())
+
+            if len(names) >= 3:
+                break
+
+        return "; ".join(names)
+
+    @staticmethod
+    def artist_matches(row, artists):
+        credits = row.get("artist-credit") or []
+        names = set()
+
+        for credit in credits:
+            if not isinstance(credit, dict):
+                continue
+
+            artist = credit.get("artist") or {}
+
+            for name in (
+                credit.get("name"),
+                artist.get("name")
+            ):
+                if name:
+                    names.add(norm(name))
+
+        return bool(
+            names.intersection(map(norm, artists))
+        )
+
+    def search_entity(
+        self, entity, title, artists
+    ):
+        if not title or not artists:
+            return None
+
+        field = {
+            "recording": "recording",
+            "release-group": "releasegroup",
+            "artist": "artist"
+        }[entity]
+
+        query = field + ":" + self.quoted(title)
+
+        if entity != "artist":
+            query += " AND artist:" + self.quoted(artists[0])
+
+        data = self.request(
+            entity,
+            {"query": query, "limit": 10}
+        )
+
+        matches = []
+
+        for row in data.get(entity + "s", []):
+            if not isinstance(row, dict):
+                continue
+
+            name = row.get(
+                "name" if entity == "artist" else "title"
+            )
+
+            if norm(name) != norm(title):
+                continue
+
+            if (
+                entity != "artist"
+                and not self.artist_matches(row, artists)
+            ):
+                continue
+
+            ident = row.get("id")
+
+            if not isinstance(ident, str) or not re.fullmatch(
+                r"[0-9a-fA-F-]{36}", ident
+            ):
+                continue
+
+            matches.append(ident)
+
+        matches = list(dict.fromkeys(matches))
+
+        # Avoid selecting the wrong recording or artist
+        # when several exact matches are available.
+        if len(matches) != 1:
+            return None
+
+        return matches[0]
+
+    def entity_genre(self, entity, title, artists):
+        import json
+
+        key = json.dumps([
+            entity,
+            norm(title),
+            sorted(map(norm, artists))
+        ], ensure_ascii=False)
+
+        cached = self.cached(key)
+
+        if cached is not None:
+            return cached[0]
+
+        ident = self.search_entity(
+            entity, title, artists
+        )
+
+        genre = ""
+
+        if ident:
+            data = self.request(
+                entity + "/" + ident,
+                {"inc": "genres"}
+            )
+            genre = self.genre_names(data)
+
+        if genre:
+            self.remember(key, genre, "musicbrainz-" + entity)
+
+        elif not self.offline:
+            self.remember(key, "", "unknown")
+
+        return genre
+
+    def classify(self, tags):
+        try:
+            result = self.model.ask(
+                "Classify the musical genre of the supplied album or artist. "
+                "Return only JSON with a genres array containing "
+                "up to three established musical genre names. "
+                "Use the supplied title, artists and album. "
+                "Do not invent genre names. "
+                "Do not infer genre merely from language, mood, "
+                "release date or song title. "
+                "Return an empty array if uncertain.",
+                tags
+            )
+
+            if not isinstance(result, dict):
+                return ""
+
+            genres = result.get("genres")
+
+            if not isinstance(genres, list):
+                return ""
+
+            names = []
+
+            for value in genres[:3]:
+                if not isinstance(value, str):
+                    continue
+
+                value = value.strip()
+
+                if not value or len(value) > 60:
+                    continue
+
+                if norm(value) in {
+                    "unknown", "none", "n/a", "unsure"
+                }:
+                    continue
+
+                if norm(value) not in map(norm, names):
+                    names.append(value)
+
+            return "; ".join(names)
+
+        except Exception:
+            return ""
+
+    def resolve(self, row, tags):
+        import json
+
+        album = tags.get("album", "").strip()
+
+        track_artists = credits(row)
+
+        if not track_artists:
+            track_artists = [
+                name.strip()
+                for name in tags.get("artist", "").split(";")
+                if name.strip()
+            ]
+
+        album_artists = [
+            name.strip()
+            for name in tags.get("album_artist", "").split(";")
+            if name.strip()
+            and norm(name) not in {
+                "various artists",
+                "various",
+                "unknown artist",
+                "unknown",
+                "verschiedene interpreten"
+            }
+        ]
+
+        artists = album_artists or track_artists
+        artist = artists[0] if artists else ""
+
+        if tags.get("genre"):
+            return tags["genre"], "youtube-music"
+
+        if not album and not artist:
+            return "", "unknown"
+
+        if not hasattr(self, "session_genres"):
+            self.session_genres = {}
+
+        album_data = row.get("album")
+        album_id = (
+            album_data.get("id")
+            if isinstance(album_data, dict)
+            else None
+        )
+
+        album_key = json.dumps([
+            "album-genre-v2",
+            album_id or norm(album),
+            [] if album_id else sorted(map(norm, artists))
+        ], ensure_ascii=False)
+
+        artist_key = json.dumps([
+            "artist-genre-v2",
+            norm(artist)
+        ], ensure_ascii=False)
+
+        key = album_key if album else artist_key
+
+        # Always reuse results within this execution,
+        # including failed lookups and AI classifications.
+        if key in self.session_genres:
+            return self.session_genres[key]
+
+        def finish(genre, source):
+            result = (genre, source)
+            self.session_genres[key] = result
+
+            # Do not persist temporary network failures.
+            if not self.offline or source.startswith("musicbrainz"):
+                self.remember(key, genre, source)
+
+            return result
+
+        cached = self.cached(key)
+
+        if cached is not None:
+            self.session_genres[key] = cached
+            return cached
+
+        # Prefer an album-level MusicBrainz lookup.
+        if album and artists:
+            genre = self.entity_genre(
+                "release-group", album, artists
+            )
+
+            if genre:
+                return finish(genre, "musicbrainz-album")
+
+        # Reuse artist-level genre across multiple albums.
+        if artist:
+            cached_artist = self.session_genres.get(artist_key)
+
+            if cached_artist is None:
+                cached_artist = self.cached(artist_key)
+
+            if cached_artist is not None:
+                self.session_genres[artist_key] = cached_artist
+
+                genre, origin = cached_artist
+
+                if genre:
+                    return finish(genre, origin)
+
+            else:
+                genre = self.entity_genre(
+                    "artist", artist, [artist]
+                )
+
+                if genre:
+                    result = (genre, "musicbrainz-artist")
+                    self.session_genres[artist_key] = result
+                    self.remember(artist_key, *result)
+                    return finish(*result)
+
+                self.session_genres[artist_key] = ("", "unknown")
+
+        # Classify the release, never each individual song.
+        genre = self.classify({
+            "title": album or artist,
+            "album": album,
+            "artist": "; ".join(artists),
+            "classification_scope": "album" if album else "artist"
+        })
+
+        if genre:
+            return finish(genre, "qwen")
+
+        return finish("", "unknown")
+
+
+class MusicMetadataTagger:
+    def __init__(self, yt):
+        self.yt = yt
+        self.albums = {}
+        self.tracks = {}
+        self.processed = set()
+        self.updated = 0
+        self.unchanged = 0
+        self.failed = 0
+
+        self.ffmpeg = shutil.which("ffmpeg")
+        self.ffprobe = shutil.which("ffprobe")
+
+        if not self.ffmpeg or not self.ffprobe:
+            raise DownloadError(
+                "Metadata tagging requires ffmpeg and ffprobe."
+            )
+
+    @staticmethod
+    def text(value):
+        if isinstance(value, str):
+            return value.strip()
+
+        if isinstance(value, int):
+            return str(value)
+
+        if isinstance(value, list):
+            return "; ".join(
+                str(item).strip()
+                for item in value
+                if isinstance(item, str) and item.strip()
+            )
+
+        return ""
+
+    def lookup_track(self, row):
+        vid = row.get("videoId")
+
+        if vid not in self.tracks:
+            match = {}
+
+            try:
+                results = self.yt.search(
+                    label(row),
+                    filter="songs",
+                    limit=15
+                )
+
+                for candidate in results:
+                    if candidate.get("videoId") == vid:
+                        match = candidate
+                        break
+
+            except Exception:
+                pass
+
+            self.tracks[vid] = match
+
+        return self.tracks[vid]
+
+    def lookup_album(self, ident):
+        if not ident:
+            return {}
+
+        if ident not in self.albums:
+            try:
+                data = self.yt.get_album(ident)
+                self.albums[ident] = (
+                    data if isinstance(data, dict) else {}
+                )
+            except Exception:
+                self.albums[ident] = {}
+
+        return self.albums[ident]
+
+    def metadata(self, row):
+        row = dict(row)
+        vid = row.get("videoId")
+
+        album = row.get("album")
+
+        if not isinstance(album, dict) or not album.get("id"):
+            match = self.lookup_track(row)
+
+            if match.get("album"):
+                row["album"] = match["album"]
+
+            if len(credits(match)) > len(credits(row)):
+                row["artists"] = match["artists"]
+
+        album = row.get("album")
+
+        if isinstance(album, dict):
+            album_id = album.get("id")
+            album_name = album.get("name") or album.get("title")
+        else:
+            album_id = None
+            album_name = album if isinstance(album, str) else ""
+
+        data = self.lookup_album(album_id)
+        album_tracks = data.get("tracks") or []
+
+        track_number = None
+        album_track = {}
+
+        for index, track in enumerate(album_tracks, 1):
+            if not isinstance(track, dict):
+                continue
+
+            if track.get("videoId") == vid:
+                track_number = index
+                album_track = track
+                break
+
+        artist_names = credits(row)
+
+        # Supplement incomplete track credits.
+        for artist in credits(album_track):
+            if norm(artist) not in map(norm, artist_names):
+                artist_names.append(artist)
+
+        tags = {
+            "title": self.text(
+                album_track.get("title") or row.get("title")
+            ),
+            "artist": "; ".join(artist_names),
+            "album": self.text(
+                data.get("title") or album_name
+            ),
+            "album_artist": "; ".join(
+                dict.fromkeys(credits(data))
+            ),
+            "genre": self.text(
+                album_track.get("genre")
+                or row.get("genre")
+                or data.get("genre")
+            ),
+            "composer": self.text(
+                album_track.get("composer")
+                or row.get("composer")
+            ),
+        }
+
+        year = self.text(data.get("year"))
+
+        if re.fullmatch(r"\d{4}", year):
+            tags["date"] = year
+
+        if track_number is not None:
+            tags["track"] = str(track_number)
+
+        disc = (
+            album_track.get("discNumber")
+            or row.get("discNumber")
+        )
+
+        if isinstance(disc, int) and disc > 0:
+            tags["disc"] = str(disc)
+
+        return {
+            key: value
+            for key, value in tags.items()
+            if isinstance(value, str) and value.strip()
+        }
+
+    def read_tags(self, path):
+        import json
+
+        result = subprocess.run(
+            [
+                self.ffprobe,
+                "-v", "error",
+                "-show_format",
+                "-show_streams",
+                "-of", "json",
+                str(path)
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False
+        )
+
+        if result.returncode:
+            raise DownloadError("Cannot inspect audio metadata.")
+
+        data = json.loads(result.stdout)
+        tags = {}
+
+        for stream in data.get("streams", []):
+            if stream.get("codec_type") == "audio":
+                tags.update({
+                    k.casefold(): str(v)
+                    for k, v in stream.get("tags", {}).items()
+                })
+
+        tags.update({
+            k.casefold(): str(v)
+            for k, v in data.get("format", {}).get("tags", {}).items()
+        })
+
+        aliases = {
+            "albumartist": "album_artist",
+            "tracknumber": "track",
+            "part_number": "track",
+            "discnumber": "disc",
+            "disc_number": "disc",
+            "year": "date",
+            "date_released": "date"
+        }
+
+        for old, new in aliases.items():
+            if old in tags and new not in tags:
+                tags[new] = tags[old]
+
+        return tags
+
+    @staticmethod
+    def missing(value):
+        return not value or norm(value) in {
+            "",
+            "unknown",
+            "unknown artist",
+            "unknown album",
+            "untitled",
+            "undefined",
+            "n/a",
+            "none"
+        }
+
+    def changes(self, current, expected):
+        if getattr(self, "overwrite_tags", False):
+            return {
+                key: value
+                for key, value in expected.items()
+                if value and norm(current.get(key)) != norm(value)
+            }
+
+        updates = {}
+
+        for key, value in expected.items():
+            old = current.get(key, "")
+
+            if self.missing(old):
+                updates[key] = value
+                continue
+
+            if key in ("artist", "album_artist"):
+                old_names = {
+                    norm(name)
+                    for name in re.split(r"[;,]", old)
+                    if name.strip()
+                }
+
+                new_names = {
+                    norm(name)
+                    for name in re.split(r"[;,]", value)
+                    if name.strip()
+                }
+
+                # Add missing credits without replacing
+                # unrelated existing artist metadata.
+                if old_names < new_names:
+                    updates[key] = value
+
+            elif key in ("track", "disc"):
+                number = old.split("/", 1)[0].strip()
+
+                if not number.isdecimal() or int(number) < 1:
+                    updates[key] = value
+
+            elif key == "date":
+                if not re.match(r"^\d{4}", old):
+                    updates[key] = value
+
+        return updates
+
+    def apply(self, path, row):
+        path = Path(path)
+
+        if path in self.processed:
+            return
+
+        self.processed.add(path)
+
+        temporary = None
+
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise DownloadError("Invalid audio file.")
+
+            expected = self.metadata(row)
+            expected = {
+                key: repair_music_text(value)
+                for key, value in expected.items()
+            }
+            current = self.read_tags(path)
+            if getattr(self, "overwrite_tags", False) or self.missing(current.get("genre")):
+                genre, genre_source = self.genre_resolver.resolve(row, expected)
+                if genre:
+                    expected["genre"] = genre
+                    print(f"Genre: {genre} ({genre_source})", flush=True)
+                    if path.suffix.lower() in (".webm", ".mka", ".mkv"):
+                        expected["genre_source"] = genre_source
+            updates = self.changes(current, expected)
+
+            if not updates:
+                self.unchanged += 1
+                return
+
+            fd, name = tempfile.mkstemp(
+                prefix=".ytmusic-tags-",
+                suffix=path.suffix,
+                dir=path.parent
+            )
+
+            os.close(fd)
+            temporary = Path(name)
+
+            command = [
+                self.ffmpeg,
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-y",
+                "-i", str(path),
+                "-map", "0",
+                "-map_metadata", "0",
+                "-c", "copy"
+            ]
+
+            for key, value in updates.items():
+                command += [
+                    "-metadata",
+                    f"{key}={value}"
+                ]
+
+            command.append(str(temporary))
+
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False
+            )
+
+            if result.returncode:
+                raise DownloadError(
+                    "FFmpeg could not update metadata."
+                )
+
+            if temporary.stat().st_size == 0:
+                raise DownloadError("Empty tagged output.")
+
+            # Verify metadata before replacing the audio.
+            verified = self.read_tags(temporary)
+
+            missing = [
+                key for key, value in updates.items()
+                if norm(verified.get(key, "")) != norm(value)
+            ]
+
+            if missing:
+                raise DownloadError(
+                    "Container did not preserve tags: "
+                    + ", ".join(missing)
+                )
+
+            temporary.chmod(path.stat().st_mode & 0o777)
+            os.replace(temporary, path)
+
+            self.updated += 1
+
+            print(
+                f"Metadata updated: {path.name} "
+                f"({', '.join(updates)})",
+                flush=True
+            )
+
+        except Exception as exc:
+            self.failed += 1
+
+            print(
+                f"Metadata update failed: {path.name}: {exc}",
+                flush=True
+            )
+
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def report(self):
+        print(
+            f"Metadata: {self.updated} updated; "
+            f"{self.unchanged} unchanged; "
+            f"{self.failed} failed."
+        )
+        self.genre_resolver.close()
+
+
+
+def playlist_directory(title):
+    return Path.home() / "Music" / clean(title)
+
+
+def materialize_playlist_track(audio, folder, filename):
+    audio = Path(audio)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    target = folder / (filename + audio.suffix)
+
+    if target.exists():
+        if target.is_file() and target.samefile(audio):
+            return target
+
+        # Do not overwrite another recording with the same title.
+        number = 2
+
+        while target.exists():
+            target = folder / (
+                f"{filename} ({number})" + audio.suffix
+            )
+
+            if target.is_file() and target.samefile(audio):
+                return target
+
+            number += 1
+
+    try:
+        os.link(audio, target)
+    except OSError:
+        fd, name = tempfile.mkstemp(
+            prefix=".playlist-track-",
+            suffix=audio.suffix,
+            dir=folder
+        )
+
+        os.close(fd)
+
+        try:
+            shutil.copy2(audio, name)
+            os.link(name, target)
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+    return target
+
+
+
+def convert_audio_to_mp3(audio, row):
+    audio = Path(audio)
+
+    if audio.suffix.lower() == ".mp3":
+        return audio
+
+    ffmpeg = shutil.which("ffmpeg")
+
+    if not ffmpeg:
+        raise DownloadError("MP3 conversion requires ffmpeg.")
+
+    target = audio.with_suffix(".mp3")
+
+    if target.is_file() and not target.is_symlink():
+        if validate_downloaded_audio(target, row):
+            print("MP3 already available:", target.name)
+            return target
+
+    fd, name = tempfile.mkstemp(
+        prefix=".ytmusic-mp3-",
+        suffix=".mp3",
+        dir=audio.parent
+    )
+
+    os.close(fd)
+    temporary = Path(name)
+
+    try:
+        print("Converting to MP3:", audio.name, flush=True)
+
+        result = subprocess.run(
+            [
+                ffmpeg,
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-y",
+                "-i", str(audio),
+                "-map", "0:a:0",
+                "-map_metadata", "0",
+                "-c:a", "libmp3lame",
+                "-q:a", "0",
+                "-id3v2_version", "3",
+                str(temporary)
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=600
+        )
+
+        if result.returncode:
+            raise DownloadError(
+                "MP3 conversion failed: "
+                + result.stderr.strip()
+            )
+
+        if not validate_downloaded_audio(temporary, row):
+            raise DownloadError(
+                "Converted MP3 failed audio validation."
+            )
+
+        temporary.chmod(audio.stat().st_mode & 0o777)
+        os.replace(temporary, target)
+
+        print("MP3 created:", target.name, flush=True)
+
+        return target
+
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+
+def audio_integrity(path):
+    path = Path(path)
+
+    if path.is_symlink() or not path.is_file():
+        return False, 0.0
+
+    stat = path.stat()
+
+    if stat.st_size <= 0:
+        return False, 0.0
+
+    return inspect_audio_stream(
+        str(path),
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ino
+    )
+
+
+def duration_matches(duration, row):
+    expected = expected_audio_duration(row)
+
+    if expected is None:
+        return True
+
+    tolerance = max(3.0, expected * 0.02)
+
+    return abs(duration - expected) <= tolerance
+
+
+def validate_downloaded_audio(path, row):
+    # Audio integrity and recording identity are separate checks.
+    valid, duration = audio_integrity(path)
+    return valid
+
+
+def find_audio(folder, title, fmt, row=None):
+    for candidate in audio_candidates(folder, title, fmt):
+        valid, duration = audio_integrity(candidate)
+
+        if valid and duration_matches(duration, row or {}):
+            return candidate
+
+    return None
+
+
+def find_intact_audio(folder, title, fmt):
+    for candidate in audio_candidates(folder, title, fmt):
+        valid, duration = audio_integrity(candidate)
+
+        if valid:
+            return candidate
+
+    return None
+
+
+def report_version_mismatch(audio, row):
+    valid, duration = audio_integrity(audio)
+    expected = expected_audio_duration(row)
+
+    if valid and expected is not None:
+        print(
+            f"WARNING: Recording duration mismatch: "
+            f"{audio.name} "
+            f"({duration:.1f}/{expected:.1f} seconds). "
+            "Audio is intact and has been retained.",
+            flush=True
+        )
+
+
+def find_matching_recording(yt, row):
+    expected = expected_audio_duration(row)
+
+    if expected is None:
+        return None
+
+    album = row.get("album")
+
+    if isinstance(album, dict):
+        album_id = album.get("id")
+        album_name = album.get("name") or album.get("title")
+    else:
+        album_id = None
+        album_name = album if isinstance(album, str) else None
+
+    album_name = (
+        album_name or row.get("album_download_title")
+    )
+
+    # Do not substitute an unrelated recording when the
+    # intended release cannot be established.
+    if not album_id and not album_name:
+        return None
+
+    artists = credits(row)
+
+    if not artists:
+        return None
+
+    query = " ".join(filter(None, [
+        row.get("title"),
+        artists[0],
+        album_name
+    ]))
+
+    print(
+        "Searching for matching album recording:",
+        query,
+        flush=True
+    )
+
+    try:
+        results = yt.search(
+            query,
+            filter="songs",
+            limit=30
+        )
+    except Exception as exc:
+        print(
+            "Recording lookup failed:",
+            type(exc).__name__,
+            flush=True
+        )
+        return None
+
+    matches = {}
+
+    for candidate in results:
+        if not isinstance(candidate, dict):
+            continue
+
+        vid = candidate.get("videoId")
+
+        if not valid_id(vid, "song"):
+            continue
+
+        if vid == row.get("videoId"):
+            continue
+
+        if candidate.get("isAvailable") is False:
+            continue
+
+        if norm(candidate.get("title")) != norm(row.get("title")):
+            continue
+
+        if not set(map(norm, artists)).intersection(
+            map(norm, credits(candidate))
+        ):
+            continue
+
+        release = candidate.get("album")
+
+        if not isinstance(release, dict):
+            continue
+
+        release_id = release.get("id")
+        release_name = release.get("name") or release.get("title")
+
+        if album_id:
+            if release_id != album_id:
+                continue
+        elif norm(release_name) != norm(album_name):
+            continue
+
+        duration = expected_audio_duration(candidate)
+
+        if duration is None:
+            continue
+
+        if not duration_matches(duration, row):
+            continue
+
+        matches[vid] = candidate
+
+    if not matches:
+        print(
+            "No matching album recording found.",
+            flush=True
+        )
+        return None
+
+    # Prefer catalogue audio over music videos.
+    ordered = sorted(
+        matches.values(),
+        key=lambda item: (
+            item.get("videoType") != "MUSIC_VIDEO_TYPE_ATV",
+            abs(
+                expected_audio_duration(item) - expected
+            )
+        )
+    )
+
+    candidate = ordered[0]
+
+    print(
+        "Matching recording found:",
+        label(candidate),
+        f"({expected_audio_duration(candidate):.0f} seconds)",
+        flush=True
+    )
+
+    return candidate
+
+
+def download(yt, model, command, args, confirm, config):
+    global VERBOSE_DOWNLOADS
+    VERBOSE_DOWNLOADS = getattr(args, "verbose_downloads", False)
+
+    fmt = setting(config, 'download-format', 'original').lower()
+    override = re.search('\\s+(?:as|in)\\s+(mp3|m4a|original)\\s*$', command, re.I)
+    if override:
+        fmt = override[1].lower()
+        command = command[:override.start()]
+    if fmt not in ('original', 'mp3', 'm4a'):
+        raise DownloadError('Invalid audio format.')
+    if getattr(args, 'convert_mp3', False):
+        fmt = 'original'
+        print('MP3 conversion enabled.')
+    plans = []
+    for target in download_targets(yt, model, command, args, confirm):
+        kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
+        entries = []
+        for row in tracks:
+            folder, filename = music_location(yt, row)
+            if kind == 'playlist' and getattr(args, 'playlist_directory', False):
+                folder = playlist_directory(title)
+                filename = clean(row.get('title'))
+            entries.append((row, folder, filename))
+        plans.append((kind, title, entries, unavailable))
+        print(f'{kind.title()}: {title}')
+        print(f'  {len(entries)} tracks')
+        print(f'  {unavailable} unavailable')
+        for row, folder, filename in entries[:20]:
+            print('  ' + label(row))
+            print('    ' + str(folder / filename))
+        if len(entries) > 20:
+            print(f'  ... and {len(entries) - 20} more')
+    if args.dry_run:
+        print('Dry run: no files written.')
+        return
+    executable = ensure_ytdlp_current()
+    if not executable:
+        raise DownloadError('Install yt-dlp using APT.')
+    if fmt != 'original' and (not shutil.which('ffmpeg')):
+        raise DownloadError('Install ffmpeg using APT.')
+    if not args.yes and confirm('Download selected audio? [y/N] ').strip().lower() not in ('y', 'yes'):
+        print('Cancelled.')
+        return
+    config.mkdir(parents=True, exist_ok=True)
+    pass
+    pass
+    pass
+    downloaded = skipped = failed = unavailable_total = 0
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from threading import Lock
+    worker_lock = Lock()
+    active_workers = 0
+
+    def run_tracked_download(row, folder, filename):
+        nonlocal active_workers
+        with worker_lock:
+            active_workers += 1
+            if globals().get('VERBOSE_DOWNLOADS', False):
+                print(f'[ACTIVE {active_workers}/8] START: {label(row)}', flush=True)
+        try:
+            return parallel_download_track(row, folder, filename)
+        finally:
+            with worker_lock:
+                active_workers -= 1
+                if globals().get('VERBOSE_DOWNLOADS', False):
+                    print(f'[ACTIVE {active_workers}/8] END: {label(row)}', flush=True)
+
+    from threading import Lock
+    recording_lookup_lock = Lock()
+
+    def parallel_download_track(row, folder, filename):
+        repair_existing_filename(folder, filename)
+        vid = row["videoId"]
+
+        folder.mkdir(parents=True, exist_ok=True)
+
+        existing = find_audio(folder, filename, fmt, row)
+
+        if existing:
+            return existing, "skipped"
+
+        intact = find_intact_audio(folder, filename, fmt)
+
+        def alternative():
+            # Serialize catalogue requests made by download workers.
+            with recording_lookup_lock:
+                return find_matching_recording(yt, row)
+
+        def fetch(video_id, destination):
+            destination.mkdir(parents=True, exist_ok=True)
+
+            output = (
+                "./" + filename.replace("%", "%%")
+                + ".%(ext)s"
+            )
+
+            cmd = [
+                executable,
+                "--ignore-config",
+                "--no-playlist",
+                "--no-overwrites",
+                "--continue",
+                "--socket-timeout", "20",
+                "--retries", "3",
+                "--fragment-retries", "3",
+                "-f", ("bestaudio[ext=m4a]/bestaudio" if getattr(args, "prefer_m4a", False) else "bestaudio"),
+                "-o", output
+            ]
+
+            if fmt != "original":
+                cmd += [
+                    "-x",
+                    "--audio-format", fmt,
+                    "--audio-quality", "0"
+                ]
+
+            cmd += [
+                "--",
+                "https://www.youtube.com/watch?v=" + video_id
+            ]
+
+            cmd[1:1] = runtime_options
+
+            print("Downloading:", label(row), flush=True)
+
+            result = download_with_auth_fallback(
+                cmd, destination, config
+            )
+
+            if result.returncode:
+                return None
+
+            return find_intact_audio(
+                destination, filename, fmt
+            )
+
+        def staged_replacement(video_id, require_match):
+            # Keep the existing file until its replacement
+            # has been downloaded and validated successfully.
+            import hashlib
+
+            key = hashlib.sha256(
+                (filename + "\0" + video_id + "\0" + fmt).encode()
+            ).hexdigest()[:20]
+
+            staging = folder / ".ytmusic-partial" / key
+
+            staging.mkdir(parents=True, exist_ok=True)
+
+            replacement = find_intact_audio(
+                staging, filename, fmt
+            )
+
+            if replacement is None:
+                # Remove only invalid staging files, not originals.
+                for candidate in audio_candidates(
+                    staging, filename, fmt
+                ):
+                    candidate.unlink()
+
+                replacement = fetch(video_id, staging)
+
+            if replacement is None:
+                return None
+
+            valid, duration = audio_integrity(replacement)
+
+            if not valid:
+                return None
+
+            if require_match and not duration_matches(duration, row):
+                print(
+                    "Replacement has incorrect duration.",
+                    flush=True
+                )
+                replacement.unlink(missing_ok=True)
+                return None
+
+            target = folder / replacement.name
+
+            os.replace(replacement, target)
+
+            # Remove obsolete final files only after successful
+            # replacement, and only if invalid or mismatched.
+            for candidate in audio_candidates(
+                folder, filename, fmt
+            ):
+                if candidate == target:
+                    continue
+
+                valid, duration = audio_integrity(candidate)
+
+                if not valid or not duration_matches(duration, row):
+                    candidate.unlink()
+
+            try:
+                staging.rmdir()
+                staging.parent.rmdir()
+            except OSError:
+                pass
+
+            return target
+
+        # Existing audio is intact, but its duration does not
+        # match the requested recording.
+        if intact is not None:
+            candidate = alternative()
+
+            if candidate:
+                replacement = staged_replacement(
+                    candidate["videoId"],
+                    require_match=True
+                )
+
+                if replacement:
+                    return replacement, "downloaded"
+
+            report_version_mismatch(intact, row)
+            return intact, "skipped"
+
+        # Existing final files are damaged. Preserve them until
+        # a validated replacement is available.
+        if audio_candidates(folder, filename, fmt):
+            audio = staged_replacement(
+                vid,
+                require_match=False
+            )
+        else:
+            # Resume ordinary yt-dlp .part files in place.
+            audio = fetch(vid, folder)
+
+        if audio is None:
+            return None, "failed"
+
+        valid, duration = audio_integrity(audio)
+
+        if not valid:
+            return None, "failed"
+
+        if duration_matches(duration, row):
+            return audio, "downloaded"
+
+        # The source downloaded successfully, but represents
+        # a different recording or has inconsistent metadata.
+        candidate = alternative()
+
+        if candidate:
+            replacement = staged_replacement(
+                candidate["videoId"],
+                require_match=True
+            )
+
+            if replacement:
+                return replacement, "downloaded"
+
+        report_version_mismatch(audio, row)
+        return audio, "downloaded"
+    try:
+        runtime_options = downloader_js_runtime()
+        jobs = {}
+        destination_jobs = {}
+        results = {}
+        manifests = []
+        downloaded = skipped = failed = unavailable_total = 0
+        for kind, title, entries, unavailable in plans:
+            unavailable_total += unavailable
+            manifest = []
+            for row, folder, filename in entries:
+                vid = row['videoId']
+                destination = str(folder / filename)
+                existing = find_audio(folder, filename, fmt, row)
+                if existing:
+                    key = ('existing', str(existing))
+                    results[key] = (existing, 'skipped')
+                elif destination in destination_jobs:
+                    key = destination_jobs[destination]
+                else:
+                    key = ('download', len(jobs))
+                    jobs[key] = (row, folder, filename)
+                    destination_jobs[destination] = key
+                manifest.append((vid, key))
+            manifests.append((kind, title, entries, manifest))
+        print(f'{len(jobs)} unique pending downloads; maximum 8 simultaneous downloads.', flush=True)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = {pool.submit(run_tracked_download, row, folder, filename): key for key, (row, folder, filename) in jobs.items()}
+            completed = 0
+            for future in as_completed(futures):
+                key = futures[future]
+                row, folder, filename = jobs[key]
+                try:
+                    audio, status = future.result()
+                except Exception as exc:
+                    audio, status = (None, 'failed')
+                    print(f'Download failed: {label(row)} ({type(exc).__name__})', flush=True)
+                results[key] = (audio, status)
+                completed += 1
+                if audio is not None:
+                    pass
+                print(f'[{completed}/{len(jobs)}] {status}: {label(row)}', flush=True)
+        counted = set()
+        metadata_tagger = MusicMetadataTagger(yt)
+        metadata_tagger.overwrite_tags = getattr(args, 'overwrite_tags', False)
+        metadata_tagger.genre_resolver = MusicGenreResolver(model)
+        metadata_tagger.genre_resolver.overwrite_tags = getattr(args, 'overwrite_tags', False)
+        for kind, title, entries, manifest in manifests:
+            ordered_audio = []
+            for (vid, key), (row, _, _) in zip(manifest, entries):
+                audio, status = results[key]
+                if audio is None:
+                    failed += 1
+                    continue
+                metadata_tagger.apply(audio, row)
+                if kind == 'playlist' and getattr(args, 'playlist_directory', False):
+                    audio = materialize_playlist_track(audio, playlist_directory(title), clean(row.get('title')))
+                if getattr(args, 'convert_mp3', False):
+                    try:
+                        audio = convert_audio_to_mp3(audio, row)
+                        metadata_tagger.apply(audio, row)
+                        pass
+                    except Exception as exc:
+                        failed += 1
+                        print(f'Conversion failed: {exc}', flush=True)
+                        continue
+                ordered_audio.append(audio)
+                if key not in counted and status == 'downloaded':
+                    downloaded += 1
+                else:
+                    skipped += 1
+                counted.add(key)
+                pass
+            if kind == 'playlist' and ordered_audio:
+                if getattr(args, 'playlist_directory', False):
+                    write_album_m3u(playlist_directory(title), title, ordered_audio)
+                else:
+                    write_music_playlist(title, ordered_audio)
+            if kind == 'album' and ordered_audio:
+                write_album_m3u(entries[0][1], title, ordered_audio)
+        metadata_tagger.report()
+    finally:
+        pass
+    print(f'Downloaded: {downloaded}; already present: {skipped}; failed: {failed}; unavailable: {unavailable_total}.')
+    if failed or unavailable_total:
+        raise DownloadError('Download incomplete. Successful files retained.')
+
+

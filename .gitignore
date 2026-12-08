@@ -1,0 +1,71 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+venv/
+.venv/
+
+# Authentication
+browser.json
+headers_auth.json
+cookies.txt
+cookies-*.txt
+*cookie*.json
+*.pem
+*.key
+.env
+.env.*
+
+# Personal configuration
+model-path
+musicbrainz-contact
+config.json
+.config/
+
+# Musical knowledge
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+
+# Models
+*.gguf
+models/
+
+# Downloaded audio
+*.webm
+*.m4a
+*.mp3
+*.opus
+*.ogg
+*.flac
+*.wav
+*.aac
+*.mka
+*.mp4
+*.m3u
+*.m3u8
+
+# Incomplete downloads
+*.part
+*.ytdl
+.ytmusic-partial/
+.ytmusic-*/
+
+# Runtime state
+yt-dlp-venv-last-update
+*.log
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*~
