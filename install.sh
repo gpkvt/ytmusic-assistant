@@ -5,22 +5,27 @@ umask 077
 
 usage() {
     cat <<'HELP'
-Usage: bash install.sh [--model small|balanced|PATH] [--skip-system] [--dry-run]
+Usage: bash install.sh [--model small|balanced|PATH] [--skip-system] [--skip-browser-setup] [--dry-run]
+       bash install.sh --find-browsers
   small       Qwen2.5 1.5B Instruct Q4_K_M (1.12 GB)
   balanced    Qwen2.5 3B Instruct Q4_K_M (2.1 GB; default)
   PATH        Use an existing GGUF model instead of downloading one
   --skip-system  Do not run APT; prerequisites must already be installed
   --dry-run      Print the installation plan without changing anything
+  --find-browsers       List detected browser profiles with cookie stores; do not install
+  --skip-browser-setup Skip browser discovery and authentication prompt
 Environment: PYTHON (Python 3.11+ executable), BUILD_JOBS (default 2)
 HELP
 }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-model_choice=; skip_system=0; dry_run=0
+model_choice=; skip_system=0; dry_run=0; find_only=0; skip_browser=0
 while (($#)); do
     case "$1" in
         --model) (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || die '--model requires a value'; model_choice=$2; shift 2 ;;
         --skip-system) skip_system=1; shift ;;
         --dry-run) dry_run=1; shift ;;
+        --find-browsers) find_only=1; shift ;;
+        --skip-browser-setup) skip_browser=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown option: $1" ;;
     esac
@@ -32,11 +37,150 @@ userbin="$HOME/.local/bin"
 python=${PYTHON:-python3}
 jobs=${BUILD_JOBS:-2}
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die 'BUILD_JOBS must be a positive integer'
+# Inspect file metadata only. Never read or decrypt browser cookie databases.
+find_browser_profiles() {
+    "$1" - <<'BROWSER_DISCOVERY'
+import json
+import os
+import stat
+from pathlib import Path
+
+home = Path.home().resolve()
+config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+chrome = Path(os.environ.get("CHROME_CONFIG_HOME") or config)
+uid = os.getuid()
+
+
+def owned(path, kind):
+    try:
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(home):
+            return None
+        info = resolved.stat()
+        if info.st_uid == uid and kind(info.st_mode):
+            return resolved
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def children(path, pattern="*"):
+    directory = owned(path, stat.S_ISDIR)
+    if directory is not None:
+        try:
+            return sorted(directory.glob(pattern))
+        except OSError:
+            pass
+    return []
+
+
+roots = {
+    "Chrome": [chrome / name for name in ("google-chrome", "google-chrome-beta", "google-chrome-unstable")]
+        + [home / ".var/app/com.google.Chrome/config/google-chrome"],
+    "Chromium": [chrome / "chromium", home / "snap/chromium/common/chromium",
+                 home / "snap/chromium/current/.config/chromium",
+                 home / ".var/app/org.chromium.Chromium/config/chromium"],
+    "Firefox": [home / ".mozilla/firefox", config / "mozilla/firefox",
+                home / "snap/firefox/common/.mozilla/firefox",
+                home / ".var/app/org.mozilla.firefox/.mozilla/firefox"],
+    "Vivaldi": [config / "vivaldi", config / "vivaldi-snapshot",
+                home / "snap/vivaldi/common/.config/vivaldi",
+                home / "snap/vivaldi/current/.config/vivaldi",
+                home / ".var/app/com.vivaldi.Vivaldi/config/vivaldi"],
+    "Mullvad Browser": [home / ".mullvad/mullvadbrowser", home / ".mullvad-browser",
+                        home / ".mullvad-browser/.mullvad/mullvadbrowser",
+                        config / "mullvad-browser", config / "mullvad/mullvadbrowser",
+                        home / ".local/share/mullvad-browser",
+                        home / ".var/app/net.mullvad.MullvadBrowser/.mullvad-browser/.mullvad/mullvadbrowser"],
+}
+if os.environ.get("CHROME_USER_DATA_DIR"):
+    roots["Chrome"].append(Path(os.environ["CHROME_USER_DATA_DIR"]))
+for base in (home, home / "Downloads", home / "Applications", home / ".local/share"):
+    for folder in children(base, "mullvad-browser*"):
+        roots["Mullvad Browser"].append(folder / "Browser/TorBrowser/Data/Browser")
+
+found = set()
+print("Browser profiles with cookie stores (presence only; sign-in not verified):")
+for browser, locations in roots.items():
+    stores = ("cookies.sqlite",) if browser in ("Firefox", "Mullvad Browser") else ("Network/Cookies", "Cookies")
+    for root in locations:
+        for profile in [root, *children(root), *children(root / "Profiles")]:
+            directory = owned(profile, stat.S_ISDIR)
+            if directory is None or (browser, directory) in found:
+                continue
+            if any(owned(directory / store, stat.S_ISREG) is not None for store in stores):
+                found.add((browser, directory))
+                print(f"  {browser}: {json.dumps(str(directory))}")
+if not found:
+    print("  None found in standard current-user locations.")
+print("Custom profiles and private browsing sessions may not have a discoverable store.")
+BROWSER_DISCOVERY
+}
+
+# Use the supported ytmusicapi request-header setup, only after explicit consent.
+setup_browser_auth() {
+    "$venv" -c '
+import contextlib
+import io
+import os
+from pathlib import Path
+import sys
+import tempfile
+import termios
+
+config = Path(sys.argv[1])
+target = config / "browser.json"
+if os.path.lexists(target):
+    print("Existing YouTube Music authentication preserved.")
+    sys.exit(0)
+print("In your signed-in browser, visit https://music.youtube.com/.")
+print("Open Developer Tools > Network, reload, and copy request headers from a successful POST /browse request.")
+print("Paste the headers here, then press Ctrl+D on an empty line (input hidden).", flush=True)
+fd = sys.stdin.fileno()
+original = termios.tcgetattr(fd)
+settings = termios.tcgetattr(fd)
+settings[3] &= ~(termios.ECHO | termios.ECHONL)
+try:
+    termios.tcsetattr(fd, termios.TCSANOW, settings)
+    raw = sys.stdin.read()
+finally:
+    termios.tcsetattr(fd, termios.TCSANOW, original)
+    print()
+if not raw.strip():
+    print("No headers supplied; authentication setup skipped.")
+    sys.exit(0)
+fd, name = tempfile.mkstemp(prefix=".browser-setup-", dir=config)
+os.close(fd)
+try:
+    from ytmusicapi import setup
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        setup(filepath=name, headers_raw=raw)
+    if not Path(name).stat().st_size:
+        raise ValueError
+    os.chmod(name, 0o600)
+    os.link(name, target)
+    print("YouTube Music authentication saved (0600); verify with List my playlists.")
+except FileExistsError:
+    print("Existing YouTube Music authentication preserved.")
+except Exception:
+    print("Could not import request headers; follow README.md authentication instructions.", file=sys.stderr)
+    sys.exit(1)
+finally:
+    Path(name).unlink(missing_ok=True)
+' "$config"
+}
+
 if ((dry_run)); then
     printf 'Application: %s\nConfiguration: %s\nLauncher: %s\n' "$app" "$config" "$userbin/ytmusic-assistant"
     printf 'System packages: %s\n' "$( ((skip_system)) && echo skipped || echo APT )"
     printf 'Python: %s; reuse or create virtual environment\n' "$python"
     printf 'Reuse compatible JavaScript runtime and llama.cpp, or install missing components\nModel: %s\n' "${model_choice:-reuse configured model or download balanced}"
+    printf 'Browser setup: %s\n' "$( ((skip_browser)) && echo skipped || echo discover-and-offer-authentication )"
+    exit 0
+fi
+if ((find_only)); then
+    command -v "$python" >/dev/null || die "Missing Python interpreter: $python"
+    find_browser_profiles "$python"
     exit 0
 fi
 [[ "$EUID" != 0 ]] || die 'Run as your normal user, not with sudo; APT alone uses sudo.'
@@ -146,6 +290,15 @@ install -m 755 "$work/launcher" "$userbin/ytmusic-assistant"
 printf '\nInstallation complete. Model: %s\n' "$model"
 printf 'Launcher: %s\n' "$userbin/ytmusic-assistant"
 printf 'If needed, add ~/.local/bin to your shell PATH.\n'
+if (( ! skip_browser )); then
+    find_browser_profiles "$venv" || printf 'Browser profile discovery failed; use manual authentication setup.\n' >&2
+    if [[ ! -e "$config/browser.json" && ! -L "$config/browser.json" && -t 0 && -t 1 ]]; then
+        printf 'Set up YouTube Music authentication now using request headers? [y/N] '
+        if read -r answer && [[ "$answer" =~ ^([yY]|[yY][eE][sS])$ ]]; then
+            setup_browser_auth || printf 'Authentication not configured; installation is otherwise complete.\n' >&2
+        fi
+    fi
+fi
 if [[ ! -f "$config/browser.json" ]]; then
     printf 'YouTube Music login is still required: see README.md, YouTube Music authentication.\n'
 fi
