@@ -145,7 +145,17 @@ PYTHON=python3.12 BUILD_JOBS=2 bash install.sh
 
 When using a custom Python executable, its virtual-environment support must already be installed. If the existing configured model is missing or invalid, use --model to select a replacement. Re-running the installer preserves authentication, configuration, cached knowledge and downloaded music; it updates the application and Python dependencies. It does not modify shell startup files. Add ~/.local/bin to your PATH if necessary.
 
-The installer performs dependency, syntax and CLI help checks. It does not log in to YouTube Music or Spotify on your behalf. Complete the authentication section below before running authenticated commands; Spotify app setup and MusicBrainz contact configuration are optional.
+The installer performs dependency, syntax and CLI help checks and discovers current-user browser profiles for Chrome, Chromium, Firefox, Vivaldi and Mullvad Browser. When no `browser.json` exists and the installer is interactive, it offers to import YouTube Music request headers using ytmusicapi with hidden input. Existing authentication is preserved. Discovery checks cookie-store file presence only; it does not read or decrypt cookies, select an account automatically or log in to a service. See the authentication section below. Spotify app setup and MusicBrainz contact configuration are optional.
+
+```bash
+# Discover browser profiles without installing anything
+bash install.sh --find-browsers
+
+# Skip discovery and the authentication prompt
+bash install.sh --skip-browser-setup
+```
+
+Discovery checks standard current-user locations (including supported Snap, Flatpak and common portable Mullvad Browser layouts). Custom locations and private browsing sessions may not have a discoverable store. A discovered store does not establish that the account is signed in to YouTube Music.
 
 For GNU Make users, the corresponding commands are:
 
@@ -554,11 +564,11 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--help` | Display available options |
 | `--dry-run` | Preview planned actions |
 | `--yes` | Accept supported confirmation prompts |
-| `--model PATH` | Select a GGUF model |
-| `--backend {auto,server,cli}` | Select inference mode (default: `auto`) |
-| `--server URL` | Local HTTP inference endpoint (default: `http://127.0.0.1:8080` or `YTMUSIC_LLAMA_SERVER`) |
-| `--auth PATH` | YouTube Music authentication file (default: `browser.json` in the configuration directory) |
-| `--timeout SECONDS` | Model startup/request timeout (default: 180) |
+| `--model PATH` | Select a GGUF model for local inference; defaults to `YTMUSIC_MODEL`, saved `model-path` or discovery. With an existing server, the value is its model identifier |
+| `--backend {auto,server,cli}` | `auto`: launch a local server as needed (default); `server`: use an existing local server; `cli`: run llama CLI per request |
+| `--server URL` | Local HTTP inference endpoint (`YTMUSIC_LLAMA_SERVER` or `http://127.0.0.1:8080`) |
+| `--auth PATH` | YouTube Music request-header JSON for API access; defaults to `browser.json` under `$XDG_CONFIG_HOME/ytmusic-assistant` or `~/.config/ytmusic-assistant`; restrict permissions with `chmod 600` |
+| `--timeout SECONDS` | Local AI startup and per-request timeout in seconds (default: 180) |
 | `--select-albums` | Interactively select artist releases |
 | `--prefer-m4a` | Prefer native M4A over other audio formats |
 | `--convert-mp3` | Create MP3 versions of downloaded audio |
