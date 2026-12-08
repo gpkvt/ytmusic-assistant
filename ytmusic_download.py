@@ -2089,7 +2089,7 @@ def genre_vocabulary(evidence=()):
     names = {norm(name): name for parent, children in GENRE_FAMILIES.items()
              for name in [parent, *children.split("; ")]}
     for name in evidence:
-        if isinstance(name, str) and name.strip() and len(name) <= 80:
+        if isinstance(name, str) and name.strip() and len(name) <= 80 and name.isprintable() and norm(name) not in {"unknown", "none", "n/a", "unsure"}:
             names.setdefault(norm(name), name.strip())
     for alias, name in GENRE_ALIASES.items():
         names[alias] = name
@@ -2566,7 +2566,7 @@ class MusicGenreResolver:
             result = (genre, source)
             self.session_genres[key] = result
 
-            # Do not persist temporary network failures.
+            # Persist usable local inference, but not temporary negative network results.
             if genre or not self.offline:
                 self.remember(key, genre, source, evidence)
 
@@ -2607,7 +2607,7 @@ class MusicGenreResolver:
             "description": str(context.get("description", ""))[:1000],
             "known_release_genres": context.get("known_release_genres", [])[:12],
         }
-        local_evidence = [name for name in facts["known_release_genres"] if isinstance(name, str)]
+        local_evidence = list(dict.fromkeys(name.strip() for value in facts["known_release_genres"] if isinstance(value, str) for name in value.split(";") if name.strip()))
         genre = self.classify(facts, evidence + local_evidence)
         if genre:
             return finish(genre, "local-ai-assisted" if evidence or local_evidence else "local-ai", facts | {"artist_genres": evidence})
@@ -2717,6 +2717,8 @@ class MusicMetadataTagger:
 
         data = self.lookup_album(album_id)
         album_tracks = data.get("tracks") or []
+        if not isinstance(album_tracks, list):
+            album_tracks = []
         self.genre_context = {
             "tracks": [str(t["title"])[:160] for t in album_tracks[:20] if isinstance(t, dict) and t.get("title")],
             "description": self.text(data.get("description"))[:1000],
