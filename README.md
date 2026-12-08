@@ -43,13 +43,13 @@ Update an existing installation with `git pull --ff-only` followed by `make upda
 
 ## Browse the MkDocs site locally
 
-From the repository root, preferably in a development virtual environment:
+From the repository root (the documentation targets create and use their own `.venv-docs/` virtual environment):
 
 ```bash
-make docs-deps
-make docs-build
-xdg-open site/index.html
+make docs-deps && make docs-build && xdg-open site/index.html
 ```
+
+On Debian/Ubuntu, install `python3-venv` if virtual environment creation fails (`sudo apt install python3-venv`). No system pip installation or `--break-system-packages` is needed.
 
 The generated `site/` directory is self-contained, including full-text search. Open `site/index.html` directly in your browser without a server or internet connection; keep the entire directory together if copying it elsewhere. For live editing, use `make docs-serve` and open http://127.0.0.1:8000/. Installing the optional documentation dependencies initially requires an internet connection or locally cached packages. No public deployment is configured.
 
