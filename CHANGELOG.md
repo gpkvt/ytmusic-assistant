@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Move the detailed README into ten navigable MkDocs pages, preserving command examples and guides; keep a short README landing page. Add optional documentation dependencies, strict build, local preview and cleanup targets. No public deployment configured.
+- Cache actual local audio tags in SQLite with filesystem freshness checks, reuse for album completion, genre refresh, tagging and playlist imports, and add offline `--refresh-tag-cache` maintenance with a read-only preview.
+- Serialize persistent genre, release-year and audio-tag cache writes with a shared private advisory `sqlite-write.lock`; use bounded waits and release on rollback, interruption or process exit.
 - Add a consolidated README example reference covering every supported command family, CLI flag, backend, installer option and Makefile target; clarify album download syntax and maintenance flag compatibility.
 - Add `--complete-albums N` to discover albums from local music tags and exact loose-track searches, verify at least N distinct local song matches, rank competing releases by estimated commercial success or manual selection, and reuse the normal download, preview and retry pipeline.
 - Add explicit offline `--hardlink-identical` (`--hardlink`) maintenance for visible nonempty local files in `~/Music/`. Compare complete bytes and filesystem attributes, stage atomic hardlink replacements, preserve every path, support dry-run and confirmation, and report logical duplicate bytes saved. Keep automatic download deduplication unchanged.
