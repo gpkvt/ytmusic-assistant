@@ -1,6 +1,7 @@
 
 import os
 import re
+from dataclasses import dataclass, field
 import shutil
 import subprocess
 import tempfile
@@ -555,7 +556,7 @@ def resolve(yt, target, args, confirm):
                 artists=[{'name': details.get('author') or ''}]
             )
 
-        return kind, 'Songs', '', [chosen], 0
+        return kind, 'Songs', ident, [chosen], []
 
     if kind == 'album':
         if ident.startswith('OLAK5uy_'):
@@ -594,7 +595,9 @@ def resolve(yt, target, args, confirm):
         and r.get('isAvailable') is not False
     ]
 
-    if not tracks:
+    unavailable = [label(r) if isinstance(r, dict) else '(unknown track)' for r in rows
+                   if not isinstance(r, dict) or not r.get('title') or not valid_id(r.get('videoId'), 'song') or r.get('isAvailable') is False]
+    if not rows:
         raise DownloadError(f'No available tracks in {title}.')
 
     if kind == 'album' and credits(data):
@@ -625,7 +628,7 @@ def resolve(yt, target, args, confirm):
             for track in tracks
         ]
         title = data.get('title') or title
-    return kind, title, ident, tracks, len(rows)-len(tracks)
+    return kind, title, ident, tracks, unavailable
 
 
 def setting(config, name, default):
@@ -1958,87 +1961,94 @@ def show_download_output(line):
     return True
 
 
+def download_failure_reason(output, returncode):
+    """Return a short known category, never raw subprocess output or credentials."""
+    output = output.casefold()
+    categories = (
+        (("http error 429", "too many requests", "rate limit"), "rate limited (HTTP 429)"),
+        (("confirm you're not a bot", "bot verification"), "bot verification required"),
+        (("sign in to confirm your age", "age-restricted"), "age restriction / authentication required"),
+        (("this video is private", "private video"), "private video / access denied"),
+        (("members-only", "members only"), "members-only video"),
+        (("sign in", "login required", "authentication required"), "authentication required"),
+        (("no space left", "disk full"), "disk full"),
+        (("permission denied", "read-only file system"), "filesystem permission error"),
+        (("requested format is not available", "no video formats"), "requested audio format unavailable"),
+        (("video unavailable", "not available", "has been removed", "http error 404"), "video unavailable"),
+        (("http error 403", "forbidden"), "access denied (HTTP 403)"),
+        (("timed out", "timeout"), "network timeout"),
+        (("unable to download", "connection reset", "network is unreachable", "name resolution", "connection refused"), "network/download error"),
+        (("ffmpeg", "postprocessing"), "audio post-processing error"),
+    )
+    for markers, reason in categories:
+        if any(marker in output for marker in markers):
+            return reason
+    return f"yt-dlp exit code {returncode}"
+
+
 def download_with_auth_fallback(cmd, folder, config):
     from collections import deque
 
-    recent = deque(maxlen=200)
+    def attempt(command):
+        recent = deque(maxlen=200)
+        retries = 0
+        with subprocess.Popen(
+            command, cwd=folder, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1
+        ) as process:
+            try:
+                for line in process.stdout:
+                    recent.append(line)
+                    if "retrying" in line.casefold():
+                        retries += 1
+                    if show_download_output(line):
+                        print(line, end="", flush=True)
+                returncode = process.wait()
+            except BaseException:
+                process.terminate()
+                process.wait()
+                raise
+        result = subprocess.CompletedProcess(command, returncode)
+        output = "".join(recent).casefold()
+        result.retry_events = retries
+        result.reason = download_failure_reason(output, returncode) if returncode else ""
+        return result, output
 
-    with subprocess.Popen(
-        cmd,
-        cwd=folder,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        bufsize=1
-    ) as process:
-        try:
-            for line in process.stdout:
-                recent.append(line)
-                if show_download_output(line):
-                    print(line, end="", flush=True)
-
-            returncode = process.wait()
-
-        except BaseException:
-            process.terminate()
-            process.wait()
-            raise
-
-    result = subprocess.CompletedProcess(cmd, returncode)
-
-    if returncode == 0:
+    result, output = attempt(cmd)
+    if result.returncode == 0:
         return result
-
-    output = "".join(recent).casefold()
-
     authentication_errors = (
-        "sign in to confirm your age",
-        "sign in to confirm",
-        "sign in to view",
-        "sign in to watch",
-        "login required",
-        "authentication required",
-        "age-restricted",
-        "this video is private",
-        "members-only"
+        "sign in to confirm your age", "sign in to confirm",
+        "sign in to view", "sign in to watch", "login required",
+        "authentication required", "age-restricted",
+        "this video is private", "members-only"
     )
-
-    if not any(
-        message in output
-        for message in authentication_errors
-    ):
+    if not any(message in output for message in authentication_errors):
         return result
-
-    print(
-        "Anonymous access rejected. Retrying authenticated...",
-        flush=True
-    )
-
-    auth = downloader_authentication(config)
-
+    print("Anonymous access rejected. Retrying authenticated...", flush=True)
+    try:
+        auth = downloader_authentication(config)
+    except DownloadError:
+        result.reason = "authentication required; no usable configured session"
+        return result
     if not auth:
         return result
-
     try:
-        return subprocess.run(
-            (([cmd[0], *auth, *cmd[1:]]) if VERBOSE_DOWNLOADS else ([[cmd[0], *auth, *cmd[1:]][0], '--quiet', '--no-progress'] + [cmd[0], *auth, *cmd[1:]][1:])),
-            cwd=folder,
-            check=False
-        )
+        retry_cmd = [cmd[0], *auth, *cmd[1:]]
+        if not VERBOSE_DOWNLOADS:
+            retry_cmd[1:1] = ["--quiet", "--no-progress"]
+        retried, _ = attempt(retry_cmd)
+        retried.retry_events += result.retry_events + 1
+        return retried
     finally:
         if len(auth) == 2 and auth[0] == "--cookies":
             cookie_path = Path(auth[1])
-
             if cookie_path.parent.name.startswith("ytmusic-auth-"):
                 cookie_path.unlink(missing_ok=True)
-
                 try:
                     cookie_path.parent.rmdir()
                 except OSError:
                     pass
-
-
 
 
 class MusicGenreResolver:
@@ -3274,11 +3284,146 @@ def find_matching_recording(yt, row):
     return candidate
 
 
+@dataclass
+class DownloadJob:
+    row: dict
+    folder: Path
+    filename: str
+    audio: object = None
+    status: str = "pending"
+    reason: str = ""
+    attempts: int = 0
+    retry_events: int = 0
+    resumed: bool = False
+    mismatch: bool = False
+    partial_dirs: set = field(default_factory=set)
+    post_errors: set = field(default_factory=set)
+
+
+def partial_download_present(folder, filename):
+    # Only count yt-dlp artifacts for this specific destination.
+    pattern = re.compile(re.escape(filename) + r"\.(?:webm|m4a|mp3|opus|ogg|aac|flac|wav|mka|mp4)(?:\.[^/]+)?\.(?:part(?:-Frag\d+)?|ytdl|temp)(?:\.[^/]+)?$", re.I)
+    try:
+        return any(p.is_file() and not p.is_symlink() and pattern.fullmatch(p.name)
+                   for p in folder.iterdir())
+    except OSError:
+        return False
+
+
+def retry_target(target, kind, ident):
+    if not valid_id(ident, kind):
+        return None
+    result = {"kind": kind, "id": ident}
+    artist = target.get("requested_artist")
+    if kind == "album" and isinstance(artist, str) and artist.strip():
+        result["requested_artist"] = artist
+    return result
+
+
+RETRY_FLAGS = ("convert_mp3", "prefer_m4a", "playlist_directory", "overwrite_tags")
+
+
+def read_retry_file(path, args):
+    import json
+    try:
+        with Path(path).expanduser().open("rb") as stream:
+            raw = stream.read(8 * 1024 * 1024 + 1)
+        if len(raw) > 8 * 1024 * 1024:
+            raise ValueError
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get("version") != 1 or data.get("format") not in ("original", "mp3", "m4a"):
+            raise ValueError
+        targets = data.get("targets")
+        options = data.get("options")
+        if not isinstance(targets, list) or not targets or not isinstance(options, dict) or set(options) != set(RETRY_FLAGS):
+            raise ValueError
+        if any(type(options[name]) is not bool for name in RETRY_FLAGS):
+            raise ValueError
+        result = []
+        for target in targets:
+            if not isinstance(target, dict) or set(target) - {"kind", "id", "requested_artist"}:
+                raise ValueError
+            kind, ident = target.get("kind"), target.get("id")
+            if kind not in ("song", "album", "playlist") or not valid_id(ident, kind):
+                raise ValueError
+            artist = target.get("requested_artist")
+            if artist is not None and (kind != "album" or not isinstance(artist, str) or not artist.strip() or len(artist) > 300):
+                raise ValueError
+            result.append(retry_target(target, kind, ident))
+    except (OSError, ValueError, TypeError):
+        raise DownloadError("Invalid or unreadable download retry file.") from None
+    for name in RETRY_FLAGS:
+        setattr(args, name, options[name])
+    return result, data["format"]
+
+
+def write_retry_file(config, targets, fmt, args):
+    import json
+    # This is an explicitly requested replay recipe, not a download inventory.
+    # No credentials, source paths, raw errors or success history are stored.
+    unique = []
+    for target in targets:
+        if target and target not in unique:
+            unique.append(target)
+    if not unique:
+        return None
+    config.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix="download-retry-", suffix=".json", dir=config)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"version": 1, "format": fmt, "targets": unique,
+                       "options": {flag: bool(getattr(args, flag, False)) for flag in RETRY_FLAGS}},
+                      stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        return Path(name)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
+def summary_text(value):
+    # Keep one line per issue and avoid emitting terminal control characters.
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in str(value)).split())[:220]
+
+
+def print_download_summary(jobs, unavailable, interrupted=False):
+    from collections import Counter
+    counts = Counter(job.status for job in jobs.values())
+    partial = sum(any(partial_download_present(path, job.filename)
+                      for path in job.partial_dirs | {job.folder}) for job in jobs.values())
+    retried = sum(job.attempts > 1 or job.retry_events > 0 for job in jobs.values())
+    resumed = sum(job.resumed for job in jobs.values())
+    mismatches = sum(job.mismatch for job in jobs.values())
+    post_failed = sum(bool(job.post_errors) for job in jobs.values())
+    print("\nDownload summary" + (" (interrupted)" if interrupted else ""))
+    print(f"  Files: {counts['downloaded']} downloaded | {counts['skipped']} skipped | {counts['failed']} failed | {counts['pending']} not completed")
+    print(f"  Recovery: {partial} with partial data retained | {resumed} resume candidates | {retried} retried | {mismatches} duration warnings")
+    print(f"  Other: {len(unavailable)} unavailable catalogue entries | {post_failed} post-processing failures")
+    for job in jobs.values():
+        reasons = []
+        if job.status in ("failed", "pending"):
+            reasons.append(job.reason or ("not completed" if job.status == "pending" else "download failed"))
+        reasons.extend(sorted(job.post_errors))
+        if reasons:
+            print(f"  - {summary_text(label(job.row))} [{summary_text(job.folder.name)}]: {summary_text('; '.join(reasons))}")
+    for title, track in unavailable:
+        print(f"  - {summary_text(track)} [{summary_text(title)}]: unavailable in catalogue")
+    return bool(counts["failed"] or counts["pending"] or unavailable or post_failed)
+
+
 def download(yt, model, command, args, confirm, config):
     global VERBOSE_DOWNLOADS
     VERBOSE_DOWNLOADS = getattr(args, "verbose_downloads", False)
 
-    fmt = setting(config, 'download-format', 'original').lower()
+    retry = re.fullmatch(r'\s*download\s+retry\s+file\s+("([^"\n]+)"|\'([^\'\n]+)\')\s*', command, re.I)
+    # Copy flags so retry settings do not leak into later interactive commands.
+    import copy
+    args = copy.copy(args)
+    if retry:
+        selected_targets, fmt = read_retry_file(retry[2] or retry[3], args)
+    else:
+        selected_targets = None
+        fmt = setting(config, 'download-format', 'original').lower()
     override = re.search('\\s+(?:as|in)\\s+(mp3|m4a|original)\\s*$', command, re.I)
     if override:
         fmt = override[1].lower()
@@ -3289,7 +3434,7 @@ def download(yt, model, command, args, confirm, config):
         fmt = 'original'
         print('MP3 conversion enabled.')
     plans = []
-    for target in download_targets(yt, model, command, args, confirm):
+    for target in (selected_targets if retry else download_targets(yt, model, command, args, confirm)):
         kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
         entries = []
         for row in tracks:
@@ -3298,10 +3443,10 @@ def download(yt, model, command, args, confirm, config):
                 folder = playlist_directory(title)
                 filename = clean(row.get('title'))
             entries.append((row, folder, filename))
-        plans.append((kind, title, entries, unavailable))
+        plans.append((kind, title, entries, unavailable, retry_target(target, kind, ident)))
         print(f'{kind.title()}: {title}')
         print(f'  {len(entries)} tracks')
-        print(f'  {unavailable} unavailable')
+        print(f'  {len(unavailable)} unavailable')
         for row, folder, filename in entries[:20]:
             print('  ' + label(row))
             print('    ' + str(folder / filename))
@@ -3322,20 +3467,27 @@ def download(yt, model, command, args, confirm, config):
     pass
     pass
     pass
-    downloaded = skipped = failed = unavailable_total = 0
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from threading import Lock
     worker_lock = Lock()
     active_workers = 0
 
-    def run_tracked_download(row, folder, filename):
+    def run_tracked_download(job):
+        row, folder, filename = job.row, job.folder, job.filename
         nonlocal active_workers
         with worker_lock:
             active_workers += 1
             if globals().get('VERBOSE_DOWNLOADS', False):
                 print(f'[ACTIVE {active_workers}/8] START: {label(row)}', flush=True)
         try:
-            return parallel_download_track(row, folder, filename)
+            try:
+                job.audio, job.status = parallel_download_track(job)
+            except Exception as exc:
+                job.status = 'failed'
+                job.reason = f'worker error ({type(exc).__name__})'
+            if job.status == 'failed' and not job.reason:
+                job.reason = 'downloaded audio missing or failed validation'
+            return job
         finally:
             with worker_lock:
                 active_workers -= 1
@@ -3345,7 +3497,8 @@ def download(yt, model, command, args, confirm, config):
     from threading import Lock
     recording_lookup_lock = Lock()
 
-    def parallel_download_track(row, folder, filename):
+    def parallel_download_track(job):
+        row, folder, filename = job.row, job.folder, job.filename
         repair_existing_filename(folder, filename)
         vid = row["videoId"]
 
@@ -3365,6 +3518,10 @@ def download(yt, model, command, args, confirm, config):
 
         def fetch(video_id, destination):
             destination.mkdir(parents=True, exist_ok=True)
+            job.partial_dirs.add(destination)
+            if partial_download_present(destination, filename):
+                job.resumed = True
+            job.attempts += 1
 
             output = (
                 "./" + filename.replace("%", "%%")
@@ -3404,12 +3561,14 @@ def download(yt, model, command, args, confirm, config):
                 cmd, destination, config
             )
 
+            job.retry_events += getattr(result, 'retry_events', 0)
             if result.returncode:
+                job.reason = getattr(result, 'reason', '') or f'yt-dlp exit code {result.returncode}'
                 return None
-
-            return find_intact_audio(
-                destination, filename, fmt
-            )
+            audio = find_intact_audio(destination, filename, fmt)
+            if audio is None:
+                job.reason = 'downloaded audio missing or failed validation'
+            return audio
 
         def staged_replacement(video_id, require_match):
             # Keep the existing file until its replacement
@@ -3423,6 +3582,7 @@ def download(yt, model, command, args, confirm, config):
             staging = folder / ".ytmusic-partial" / key
 
             staging.mkdir(parents=True, exist_ok=True)
+            job.partial_dirs.add(staging)
 
             replacement = find_intact_audio(
                 staging, filename, fmt
@@ -3450,6 +3610,7 @@ def download(yt, model, command, args, confirm, config):
                     "Replacement has incorrect duration.",
                     flush=True
                 )
+                job.reason = "replacement duration mismatch"
                 replacement.unlink(missing_ok=True)
                 return None
 
@@ -3493,6 +3654,7 @@ def download(yt, model, command, args, confirm, config):
                     return replacement, "downloaded"
 
             report_version_mismatch(intact, row)
+            job.mismatch = True
             return intact, "skipped"
 
         # Existing final files are damaged. Preserve them until
@@ -3512,6 +3674,7 @@ def download(yt, model, command, args, confirm, config):
         valid, duration = audio_integrity(audio)
 
         if not valid:
+            job.reason = "audio failed integrity validation"
             return None, "failed"
 
         if duration_matches(duration, row):
@@ -3531,80 +3694,79 @@ def download(yt, model, command, args, confirm, config):
                 return replacement, "downloaded"
 
         report_version_mismatch(audio, row)
+        job.mismatch = True
         return audio, "downloaded"
+    jobs = {}
+    pending = {}
+    manifests = []
+    unavailable_entries = [(title, track) for _, title, _, unavailable, _ in plans for track in unavailable]
+    interrupted = False
+    aborted = False
+    incomplete = False
+    metadata_tagger = None
     try:
-        runtime_options = downloader_js_runtime()
-        jobs = {}
-        destination_jobs = {}
-        results = {}
-        manifests = []
-        downloaded = skipped = failed = unavailable_total = 0
-        for kind, title, entries, unavailable in plans:
-            unavailable_total += unavailable
+        for kind, title, entries, unavailable, target in plans:
             manifest = []
             for row, folder, filename in entries:
-                vid = row['videoId']
-                destination = str(folder / filename)
-                existing = find_audio(folder, filename, fmt, row)
-                if existing:
-                    key = ('existing', str(existing))
-                    results[key] = (existing, 'skipped')
-                elif destination in destination_jobs:
-                    key = destination_jobs[destination]
-                else:
-                    key = ('download', len(jobs))
-                    jobs[key] = (row, folder, filename)
-                    destination_jobs[destination] = key
-                manifest.append((vid, key))
-            manifests.append((kind, title, entries, manifest))
-        print(f'{len(jobs)} unique pending downloads; maximum 8 simultaneous downloads.', flush=True)
+                # Deduplicate work only by destination, never across album directories.
+                key = str(folder / filename)
+                if key not in jobs:
+                    job = DownloadJob(row, folder, filename)
+                    jobs[key] = job
+                    existing = find_audio(folder, filename, fmt, row)
+                    if existing:
+                        job.audio, job.status = existing, "skipped"
+                    else:
+                        pending[key] = job
+                manifest.append(key)
+            manifests.append((kind, title, entries, manifest, unavailable, target))
+        if pending:
+            runtime_options = downloader_js_runtime()
+        print(f'{len(pending)} unique pending downloads; maximum 8 simultaneous downloads.', flush=True)
         with ThreadPoolExecutor(max_workers=8) as pool:
-            futures = {pool.submit(run_tracked_download, row, folder, filename): key for key, (row, folder, filename) in jobs.items()}
-            completed = 0
-            for future in as_completed(futures):
-                key = futures[future]
-                row, folder, filename = jobs[key]
-                try:
-                    audio, status = future.result()
-                except Exception as exc:
-                    audio, status = (None, 'failed')
-                    print(f'Download failed: {label(row)} ({type(exc).__name__})', flush=True)
-                results[key] = (audio, status)
-                completed += 1
-                if audio is not None:
-                    pass
-                print(f'[{completed}/{len(jobs)}] {status}: {label(row)}', flush=True)
-        counted = set()
-        metadata_tagger = MusicMetadataTagger(yt)
-        metadata_tagger.overwrite_tags = getattr(args, 'overwrite_tags', False)
-        metadata_tagger.genre_resolver = MusicGenreResolver(model)
-        metadata_tagger.genre_resolver.overwrite_tags = getattr(args, 'overwrite_tags', False)
-        for kind, title, entries, manifest in manifests:
+            futures = {pool.submit(run_tracked_download, job): key for key, job in pending.items()}
+            try:
+                for completed, future in enumerate(as_completed(futures), 1):
+                    job = future.result()
+                    print(f'[{completed}/{len(pending)}] {job.status}: {label(job.row)}', flush=True)
+            except KeyboardInterrupt:
+                for future in futures:
+                    future.cancel()
+                raise
+        if any(job.audio is not None for job in jobs.values()):
+            metadata_tagger = MusicMetadataTagger(yt)
+            metadata_tagger.overwrite_tags = getattr(args, 'overwrite_tags', False)
+            metadata_tagger.genre_resolver = MusicGenreResolver(model)
+            metadata_tagger.genre_resolver.overwrite_tags = getattr(args, 'overwrite_tags', False)
+
+        def tag(audio, row, job):
+            before = metadata_tagger.failed
+            metadata_tagger.apply(audio, row)
+            if metadata_tagger.failed > before:
+                job.post_errors.add("metadata update failed")
+
+        for kind, title, entries, manifest, unavailable, target in manifests:
             ordered_audio = []
-            for (vid, key), (row, _, _) in zip(manifest, entries):
-                audio, status = results[key]
+            for key, (row, _, _) in zip(manifest, entries):
+                job = jobs[key]
+                audio = job.audio
                 if audio is None:
-                    failed += 1
                     continue
-                metadata_tagger.apply(audio, row)
+                tag(audio, row, job)
                 if kind == 'playlist' and getattr(args, 'playlist_directory', False):
-                    audio = materialize_playlist_track(audio, playlist_directory(title), clean(row.get('title')))
+                    try:
+                        audio = materialize_playlist_track(audio, playlist_directory(title), clean(row.get('title')))
+                    except Exception as exc:
+                        job.post_errors.add(f"playlist file creation failed ({type(exc).__name__})")
+                        continue
                 if getattr(args, 'convert_mp3', False):
                     try:
                         audio = convert_audio_to_mp3(audio, row)
-                        metadata_tagger.apply(audio, row)
-                        pass
+                        tag(audio, row, job)
                     except Exception as exc:
-                        failed += 1
-                        print(f'Conversion failed: {exc}', flush=True)
+                        job.post_errors.add(f"MP3 conversion failed ({type(exc).__name__})")
                         continue
                 ordered_audio.append(audio)
-                if key not in counted and status == 'downloaded':
-                    downloaded += 1
-                else:
-                    skipped += 1
-                counted.add(key)
-                pass
             if kind == 'playlist' and ordered_audio:
                 if getattr(args, 'playlist_directory', False):
                     write_album_m3u(playlist_directory(title), title, ordered_audio)
@@ -3612,11 +3774,27 @@ def download(yt, model, command, args, confirm, config):
                     write_music_playlist(title, ordered_audio)
             if kind == 'album' and ordered_audio:
                 write_album_m3u(entries[0][1], title, ordered_audio)
-        metadata_tagger.report()
+        if metadata_tagger:
+            metadata_tagger.report()
+    except KeyboardInterrupt:
+        interrupted = True
+        raise
+    except Exception:
+        aborted = True
+        raise
     finally:
-        pass
-    print(f'Downloaded: {downloaded}; already present: {skipped}; failed: {failed}; unavailable: {unavailable_total}.')
-    if failed or unavailable_total:
+        incomplete = print_download_summary(jobs, unavailable_entries, interrupted)
+        if incomplete or interrupted or aborted:
+            targets = [target for kind, title, entries, keys, unavailable, target in manifests
+                       if unavailable or any(jobs[key].status in ("failed", "pending") or jobs[key].post_errors for key in keys)]
+            if interrupted or aborted:
+                targets = [target for _, _, _, _, target in plans]
+            try:
+                retry_path = write_retry_file(config, targets, fmt, args)
+                if retry_path:
+                    print(f"Retry file: {retry_path}")
+                    print(f'  ytmusic-assistant \'Download retry file "{retry_path}"\'')
+            except OSError:
+                print("Could not save retry file; retry the original download request.", flush=True)
+    if incomplete:
         raise DownloadError('Download incomplete. Successful files retained.')
-
-
