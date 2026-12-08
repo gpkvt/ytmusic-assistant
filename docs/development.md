@@ -19,6 +19,45 @@ make clean                   # Remove repository Python/pytest caches
 
 `make update` reruns the installer with `--skip-system` using the current checkout. It updates Python dependencies and application files, reuses the configured model by default, and does not pull Git changes automatically. `MODEL`, `PYTHON` and `BUILD_JOBS` can be overridden on the command line. For example, `make install MODEL="/path/to/my model.gguf" BUILD_JOBS=4` selects an existing model. Install and update targets delegate to `install.sh`; they preserve user data. The clean target removes only the named repository-local caches, not the installed application, models, configuration or music.
 
+## Semantic versioning and releases
+
+`VERSION` is the canonical application version. Stable version numbers use `MAJOR.MINOR.PATCH`: major for incompatible public interface changes, minor for backward-compatible features, patch for backward-compatible fixes. While the major version is zero, the project is in initial development; increment minor for incompatible changes as well. This workflow accepts stable three-component versions only, not SemVer prerelease or build-metadata suffixes.
+
+### Check the current version
+
+```bash
+cat VERSION
+python3 ytmusic-assistant --version
+```
+
+### Build release files locally
+
+From a clean committed checkout, with Git, GNU tar/gzip and `dpkg-deb` available:
+
+```bash
+make check
+make release-build
+(cd dist && sha256sum -c SHA256SUMS)
+```
+
+The build checks `VERSION` and a matching `## VERSION` changelog heading, packages tracked sources only, and writes the `.deb`, `.tar.gz`, `SHA256SUMS` and release notes to ignored `dist/`. The package uses architecture `all` because it contains Python and shell source, not native binaries. Runtime dependencies are prepared separately by the user. Local builds do not publish anything. Use a fresh `dist/` or check the exact versioned artifact names if earlier builds remain there.
+
+### Prepare the next release
+
+Choose the next version, edit `VERSION`, and move the relevant `## Unreleased` entries in `CHANGELOG.md` into a heading for that exact version (for example `## 0.2.0`). Keep a new empty Unreleased heading. Commit the reviewed changes and run the local validation and build. Never modify a version already published; increment the appropriate component instead.
+
+### Trigger a GitHub release
+
+After reviewing the committed version and confirming that its release is intended:
+
+```bash
+version=$(cat VERSION)
+git tag -a "v$version" -m "Release v$version"
+git push origin "v$version"
+```
+
+`.github/workflows/release.yml` runs for pushed version tags. It rejects mismatches, runs the test suite, builds both packages, verifies checksums, and publishes them with version-specific changelog notes through GitHub Releases. Only the publishing job has repository contents write permission. The workflow does not change repository visibility. An existing release is not overwritten. If the private repository's Actions quota is exhausted, build the assets locally; no automated release will appear until a release workflow succeeds. Do not tag or publish without authorization.
+
 ## Dependency updates
 
 The assistant checks whether its virtual-environment yt-dlp installation requires updating.
