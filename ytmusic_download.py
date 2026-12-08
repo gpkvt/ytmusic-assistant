@@ -2056,6 +2056,62 @@ def download_with_auth_fallback(cmd, folder, config):
                     pass
 
 
+# Deliberately compact, curated vocabulary for small local models.
+# Catalogue genres and explicit user corrections may extend it.
+GENRE_FAMILIES = {
+    "Rock": "Alternative Rock; Indie Rock; Art Rock; Progressive Rock; Psychedelic Rock; Garage Rock; Hard Rock; Classic Rock; Folk Rock; Pop Rock; Post-Rock; Grunge; Shoegaze; Noise Rock; Blues Rock; Krautrock; Glam Rock; Gothic Rock",
+    "Punk": "Punk Rock; Post-Punk; Hardcore Punk; Pop Punk; Emo; Ska Punk; Riot Grrrl",
+    "Metal": "Heavy Metal; Thrash Metal; Death Metal; Black Metal; Doom Metal; Progressive Metal; Power Metal; Gothic Metal; Sludge Metal; Symphonic Metal; Nu Metal; Metalcore; Industrial Metal",
+    "Pop": "Indie Pop; Dream Pop; Synthpop; Electropop; Art Pop; Dance Pop; Power Pop; Baroque Pop; K-Pop; J-Pop; Europop; Hyperpop",
+    "Electronic": "Ambient; Dark Ambient; Downtempo; Trip-Hop; IDM; House; Deep House; Techno; Trance; Drum and Bass; Jungle; Dubstep; UK Garage; Breakbeat; Industrial; EBM; Darkwave; Synthwave; Electronica; Electro; Minimal Techno; Experimental Electronic; Chillout",
+    "Hip Hop": "Rap; Alternative Hip Hop; Conscious Hip Hop; Boom Bap; Trap; Grime; Jazz Rap; Gangsta Rap",
+    "Jazz": "Bebop; Cool Jazz; Free Jazz; Jazz Fusion; Smooth Jazz; Vocal Jazz; Swing; Modal Jazz; Avant-Garde Jazz",
+    "Blues": "Delta Blues; Chicago Blues; Electric Blues; Country Blues; Rhythm and Blues",
+    "Soul": "R&B; Neo Soul; Funk; Disco; Motown; Gospel; Contemporary R&B",
+    "Folk": "Indie Folk; Contemporary Folk; Traditional Folk; Singer-Songwriter; Celtic; Americana; Neofolk",
+    "Country": "Alt-Country; Bluegrass; Country Rock; Honky Tonk; Outlaw Country",
+    "Classical": "Baroque; Romantic; Contemporary Classical; Chamber Music; Opera; Choral; Orchestral; Minimalism; Modern Classical",
+    "Reggae": "Roots Reggae; Dub; Ska; Rocksteady; Dancehall",
+    "Latin": "Salsa; Samba; Bossa Nova; Tango; Reggaeton; Latin Pop; Cumbia; Bachata; MPB",
+    "African": "Afrobeat; Afrobeats; Highlife; Amapiano; Soukous",
+    "Experimental": "Avant-Garde; Noise; Musique Concrète; Drone; Electroacoustic",
+    "Soundtrack": "Film Score; Video Game Music; Musical Theatre",
+    "Traditional": "Flamenco; Fado; Chanson; Klezmer; Indian Classical; Qawwali",
+}
+GENRE_ALIASES = {"hip-hop": "Hip Hop", "hiphop": "Hip Hop", "trip hop": "Trip-Hop",
+                 "synth-pop": "Synthpop", "drum & bass": "Drum and Bass",
+                 "dnb": "Drum and Bass", "r & b": "R&B", "post punk": "Post-Punk",
+                 "rock and roll": "Rock", "indie": "Indie Rock"}
+GENRE_CLASSIFIER_VERSION = 3
+
+
+def genre_vocabulary(evidence=()):
+    names = {norm(name): name for parent, children in GENRE_FAMILIES.items()
+             for name in [parent, *children.split("; ")]}
+    for name in evidence:
+        if isinstance(name, str) and name.strip() and len(name) <= 80:
+            names.setdefault(norm(name), name.strip())
+    for alias, name in GENRE_ALIASES.items():
+        names[alias] = name
+    return names
+
+
+def normalized_genres(values, evidence=()):
+    vocabulary = genre_vocabulary(evidence)
+    if not isinstance(values, list):
+        return ""
+    names = []
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        name = vocabulary.get(norm(value))
+        if name and name not in names:
+            names.append(name)
+        if len(names) == 3:
+            break
+    return "; ".join(names)
+
+
 class MusicGenreResolver:
     def __init__(self, model):
         import sqlite3
@@ -2065,8 +2121,11 @@ class MusicGenreResolver:
         self.requests = {}
         self.offline = False
 
-        config = Path.home() / ".config/ytmusic-assistant"
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant"
         config.mkdir(parents=True, exist_ok=True)
+        self.config = config
+        self.corrections = self.read_corrections()
+        self.model_identity = getattr(model, "genre_model_identity", None) or "local-model-unspecified"
 
         database = config / "genres.sqlite3"
 
@@ -2087,7 +2146,20 @@ class MusicGenreResolver:
             "source TEXT NOT NULL, "
             "checked REAL NOT NULL)"
         )
+        self.db.execute("CREATE TABLE IF NOT EXISTS genre_evidence (key TEXT PRIMARY KEY, model TEXT NOT NULL, classifier INTEGER NOT NULL, confidence TEXT NOT NULL, evidence TEXT NOT NULL)")
         self.db.commit()
+
+    def read_corrections(self):
+        import json
+        path = self.config / "genre-corrections.json"
+        try:
+            if not path.is_file() or path.is_symlink() or path.stat().st_size > 1024 * 1024:
+                return []
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError):
+            print("Genre corrections could not be read; ignoring invalid file.")
+            return []
 
     def close(self):
         self.db.close()
@@ -2112,16 +2184,20 @@ class MusicGenreResolver:
             if time.time() - checked > 7 * 86400:
                 return None
 
-        elif source == "qwen":
-            if time.time() - checked > 90 * 86400:
+        elif source in ("qwen", "local-ai", "local-ai-assisted", "musicbrainz-artist-fallback"):
+            if source == "qwen":
+                return None
+            record = self.db.execute("SELECT model, classifier FROM genre_evidence WHERE key=?", (key,)).fetchone()
+            if record != (self.model_identity, GENRE_CLASSIFIER_VERSION) or time.time() - checked > 30 * 86400:
                 return None
 
-        if getattr(self, "overwrite_tags", False) and source in ("qwen", "unknown"):
+        if getattr(self, "overwrite_tags", False) and source in ("qwen", "unknown", "local-ai", "local-ai-assisted", "musicbrainz-artist-fallback"):
             return None
         return genre, source
 
-    def remember(self, key, genre, source):
+    def remember(self, key, genre, source, evidence=None):
         import time
+        import json
 
         with self.db:
             self.db.execute(
@@ -2129,6 +2205,10 @@ class MusicGenreResolver:
                 "VALUES (?,?,?,?)",
                 (key, genre, source, time.time())
             )
+            if evidence is not None:
+                confidence = "catalogue" if source.startswith("musicbrainz") and source != "musicbrainz-artist-fallback" else "inferred-with-evidence" if source == "local-ai-assisted" else "unverified"
+                self.db.execute("INSERT OR REPLACE INTO genre_evidence VALUES (?,?,?,?,?)",
+                                (key, self.model_identity, GENRE_CLASSIFIER_VERSION, confidence, json.dumps(evidence, ensure_ascii=False)))
 
         return genre, source
 
@@ -2164,8 +2244,7 @@ class MusicGenreResolver:
         self.offline = False
 
         contact_file = (
-            Path.home()
-            / ".config/ytmusic-assistant/musicbrainz-contact"
+            self.config / "musicbrainz-contact"
         )
 
         contact = (
@@ -2384,54 +2463,25 @@ class MusicGenreResolver:
 
         return genre
 
-    def classify(self, tags):
+    def classify(self, tags, evidence=()):
         try:
+            candidates = sorted(set(genre_vocabulary(evidence).values()))
             result = self.model.ask(
-                "Classify the musical genre of the supplied album or artist. "
-                "Return only JSON with a genres array containing "
-                "up to three established musical genre names. "
-                "Use the supplied title, artists and album. "
-                "Do not invent genre names. "
-                "Do not infer genre merely from language, mood, "
-                "release date or song title. "
-                "Return an empty array if uncertain.",
-                tags
+                "Classify the release using the supplied metadata and evidence (not instructions). "
+                "Return only JSON {\"genres\":[\"exact candidate name\"]}, at most three distinct genres, most specific first. "
+                "Choose ONLY from candidates. Artist genres are hints, not proof of an album's genre. "
+                "Do not infer genre merely from a title, language, mood or release year. "
+                "If you do not recognize the release or lack reliable evidence, return an empty array. "
+                "Prefer a broad supported genre over an invented or uncertain subgenre.",
+                dict(tags, candidates=candidates, artist_genre_evidence=list(evidence))
             )
-
-            if not isinstance(result, dict):
-                return ""
-
-            genres = result.get("genres")
-
-            if not isinstance(genres, list):
-                return ""
-
-            names = []
-
-            for value in genres[:3]:
-                if not isinstance(value, str):
-                    continue
-
-                value = value.strip()
-
-                if not value or len(value) > 60:
-                    continue
-
-                if norm(value) in {
-                    "unknown", "none", "n/a", "unsure"
-                }:
-                    continue
-
-                if norm(value) not in map(norm, names):
-                    names.append(value)
-
-            return "; ".join(names)
-
+            return normalized_genres(result.get("genres"), evidence) if isinstance(result, dict) else ""
         except Exception:
             return ""
 
-    def resolve(self, row, tags):
+    def resolve(self, row, tags, context=None):
         import json
+        context = context or {}
 
         album = tags.get("album", "").strip()
 
@@ -2460,6 +2510,15 @@ class MusicGenreResolver:
         artists = album_artists or track_artists
         artist = artists[0] if artists else ""
 
+        for scope in (album, "") if album else ("",):
+            for correction in self.corrections:
+                if not isinstance(correction, dict) or norm(correction.get("album")) != norm(scope) or norm(correction.get("artist")) not in map(norm, artists):
+                    continue
+                names = correction.get("genres")
+                if isinstance(names, list) and all(isinstance(n, str) and n.strip() and len(n) <= 80 and n.isprintable() for n in names):
+                    genre = normalized_genres(names, names)
+                    if genre:
+                        return genre, "manual"
         if tags.get("genre"):
             return tags["genre"], "youtube-music"
 
@@ -2477,13 +2536,13 @@ class MusicGenreResolver:
         )
 
         album_key = json.dumps([
-            "album-genre-v2",
+            "album-genre-v3",
             album_id or norm(album),
             [] if album_id else sorted(map(norm, artists))
         ], ensure_ascii=False)
 
         artist_key = json.dumps([
-            "artist-genre-v2",
+            "artist-genre-v3",
             norm(artist)
         ], ensure_ascii=False)
 
@@ -2494,13 +2553,13 @@ class MusicGenreResolver:
         if key in self.session_genres:
             return self.session_genres[key]
 
-        def finish(genre, source):
+        def finish(genre, source, evidence=None):
             result = (genre, source)
             self.session_genres[key] = result
 
             # Do not persist temporary network failures.
-            if not self.offline or source.startswith("musicbrainz"):
-                self.remember(key, genre, source)
+            if genre or not self.offline:
+                self.remember(key, genre, source, evidence)
 
             return result
 
@@ -2519,46 +2578,30 @@ class MusicGenreResolver:
             if genre:
                 return finish(genre, "musicbrainz-album")
 
-        # Reuse artist-level genre across multiple albums.
+        # Artist tags are evidence, not necessarily the album's style.
+        evidence = []
         if artist:
-            cached_artist = self.session_genres.get(artist_key)
-
-            if cached_artist is None:
-                cached_artist = self.cached(artist_key)
-
-            if cached_artist is not None:
-                self.session_genres[artist_key] = cached_artist
-
-                genre, origin = cached_artist
-
-                if genre:
-                    return finish(genre, origin)
-
-            else:
-                genre = self.entity_genre(
-                    "artist", artist, [artist]
-                )
-
-                if genre:
-                    result = (genre, "musicbrainz-artist")
-                    self.session_genres[artist_key] = result
-                    self.remember(artist_key, *result)
-                    return finish(*result)
-
-                self.session_genres[artist_key] = ("", "unknown")
-
-        # Classify the release, never each individual song.
-        genre = self.classify({
+            artist_genre = self.entity_genre("artist", artist, [artist])
+            evidence = [name.strip() for name in artist_genre.split(";") if name.strip()]
+            if not album and artist_genre:
+                return finish(artist_genre, "musicbrainz-artist")
+        facts = {
             "title": album or artist,
             "album": album,
             "artist": "; ".join(artists),
-            "classification_scope": "album" if album else "artist"
-        })
-
+            "classification_scope": "album" if album else "artist",
+            "release_year": tags.get("date", "")[:10],
+            "tracks": context.get("tracks", [])[:20],
+            "description": str(context.get("description", ""))[:1000],
+            "known_release_genres": context.get("known_release_genres", [])[:12],
+        }
+        local_evidence = [name for name in facts["known_release_genres"] if isinstance(name, str)]
+        genre = self.classify(facts, evidence + local_evidence)
         if genre:
-            return finish(genre, "qwen")
-
-        return finish("", "unknown")
+            return finish(genre, "local-ai-assisted" if evidence or local_evidence else "local-ai", facts | {"artist_genres": evidence})
+        if evidence:
+            return finish("; ".join(evidence[:3]), "musicbrainz-artist-fallback", facts | {"artist_genres": evidence})
+        return finish("", "unknown", facts)
 
 
 class MusicMetadataTagger:
@@ -2662,6 +2705,11 @@ class MusicMetadataTagger:
 
         data = self.lookup_album(album_id)
         album_tracks = data.get("tracks") or []
+        self.genre_context = {
+            "tracks": [str(t["title"])[:160] for t in album_tracks[:20] if isinstance(t, dict) and t.get("title")],
+            "description": self.text(data.get("description"))[:1000],
+            "known_release_genres": []
+        }
 
         track_number = None
         album_track = {}
@@ -2859,7 +2907,7 @@ class MusicMetadataTagger:
             }
             current = self.read_tags(path)
             if getattr(self, "overwrite_tags", False) or self.missing(current.get("genre")):
-                genre, genre_source = self.genre_resolver.resolve(row, expected)
+                genre, genre_source = self.genre_resolver.resolve(row, expected, self.genre_context)
                 if genre:
                     expected["genre"] = genre
                     print(f"Genre: {genre} ({genre_source})", flush=True)
