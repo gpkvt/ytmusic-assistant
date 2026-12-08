@@ -1557,6 +1557,110 @@ def read_spotify(pid, *, by_name=False):
     title = meta.get('name')
     return (title if isinstance(title, str) and title else 'Imported Spotify playlist'), tracks, private
 
+# Account-data exports are user-provided local files, not Spotify API requests.
+def gdpr_plan(command):
+    quoted = r'(?:"[^"\n]+"|\'[^\'\n]+\')'
+    listing = re.fullmatch(r'\s*list\s+playlists\s+from\s+(' + quoted + r')\s*', command, re.I)
+    if listing:
+        return 'list', None, listing[1][1:-1], None
+    bulk = re.fullmatch(r'\s*import\s+all\s+playlists\s+from\s+(' + quoted + r')\s*', command, re.I)
+    if bulk:
+        return 'all', None, bulk[1][1:-1], None
+    single = re.fullmatch(r'\s*import\s+(' + quoted + r')\s+from\s+(' + quoted + r')(?:\s+as\s+(' + quoted + r'))?\s*', command, re.I)
+    if single:
+        return 'single', single[1][1:-1], single[2][1:-1], single[3][1:-1] if single[3] else None
+    return None
+
+
+def read_spotify_export(source):
+    """Read only playlist JSON files, never extract ZIP contents."""
+    import zipfile
+    path = Path(source).expanduser()
+    limit = 64 * 1024 * 1024
+    total_limit = 256 * 1024 * 1024
+    total = 0
+    playlists = []
+    def is_playlist_file(name):
+        return bool(re.fullmatch(r'Playlist\d*\.json', Path(name).name, re.I))
+    def read(stream):
+        nonlocal total
+        raw = stream.read(min(limit, total_limit - total) + 1)
+        total += len(raw)
+        if len(raw) > limit or total > total_limit:
+            raise AssistantError('Spotify export exceeds the playlist data size limit.')
+        data = json.loads(raw.decode('utf-8-sig'))
+        rows = data.get('playlists') if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            raise AssistantError('Unsupported Spotify playlist JSON structure.')
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get('name'), str) or not row['name'].strip() or not isinstance(row.get('items'), list):
+                raise AssistantError('Malformed playlist in Spotify export; no import attempted.')
+            tracks = []
+            for item in row['items']:
+                track = item.get('track') if isinstance(item, dict) else None
+                if not isinstance(track, dict):
+                    tracks.append(('(unavailable or non-music item)', [], ''))
+                    continue
+                def field(key):
+                    value = track.get(key)
+                    return value.strip() if isinstance(value, str) else ''
+                name, artist, album = field('trackName'), field('artistName'), field('albumName')
+                tracks.append((name or '(unavailable track)', [artist] if artist else [], album))
+            playlists.append((row['name'], tracks))
+    try:
+        if path.is_dir():
+            for file in sorted(path.rglob('*')):
+                if is_playlist_file(file.name) and file.is_file() and not file.is_symlink():
+                    with file.open('rb') as stream:
+                        read(stream)
+        elif path.is_file() and path.suffix.casefold() == '.zip':
+            with zipfile.ZipFile(path) as archive:
+                for member in sorted(archive.infolist(), key=lambda x: x.filename):
+                    if not member.is_dir() and is_playlist_file(member.filename):
+                        if member.file_size > limit or total + member.file_size > total_limit:
+                            raise AssistantError('Spotify export exceeds the playlist data size limit.')
+                        with archive.open(member) as stream:
+                            read(stream)
+        elif path.is_file() and path.suffix.casefold() == '.json':
+            with path.open('rb') as stream:
+                read(stream)
+        else:
+            raise AssistantError('Supply a Spotify account-data ZIP, extracted directory or playlist JSON file.')
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
+        raise AssistantError('Cannot read Spotify playlist export; check the file format and permissions.') from None
+    if not playlists:
+        raise AssistantError('No playlists found in the export. Request Spotify Account data, not streaming history.')
+    return playlists
+
+
+def import_spotify_export(yt, plan, args, confirm):
+    operation, name, source, destination = plan
+    playlists = read_spotify_export(source)
+    if operation == 'list':
+        for title, tracks in playlists:
+            print(f'{title} ({len(tracks)} entries)')
+        return
+    if operation == 'single':
+        playlists = [(title, tracks) for title, tracks in playlists if norm(title) == norm(name)]
+        if len(playlists) != 1:
+            raise AssistantError('Spotify export playlist not found or ambiguous; list the export or select a specific JSON file.')
+    titles = [destination or title for title, _ in playlists]
+    if len(set(map(norm, titles))) != len(titles):
+        raise AssistantError('Duplicate playlist names in export; select individual JSON files or rename the destination.')
+    if any(not title.strip() or len(title) > 150 for title in titles):
+        raise AssistantError('Invalid destination playlist title; import individually with a valid name.')
+    existing = {norm(p.get('title') or '') for p in yt.get_library_playlists(limit=None)}
+    for title in titles:
+        if norm(title) in existing:
+            raise AssistantError('A destination playlist already exists; choose a different name or import individual playlists.')
+    for title, (_, tracks) in zip(titles, playlists):
+        if not tracks and operation == 'all':
+            print(f'Skipping empty playlist: {title}')
+            continue
+        import_playlist_tracks(yt, title, tracks, args, confirm, private=True, preserve_repeats=True)
+    return
+
+
 def convert_playlist(yt, source, title, args, confirm, *, spotify_named=False, private=False):
     pid = spotify_id(source)
     spotify_source = bool(pid or spotify_named)
@@ -1570,7 +1674,12 @@ def convert_playlist(yt, source, title, args, confirm, *, spotify_named=False, p
         if suffix in ('.m3u','.m3u8'): default_title, tracks = read_m3u(path)
         elif suffix == '.csv': default_title, tracks = read_csv_playlist(path)
         else: raise AssistantError('Unsupported file type; use M3U, M3U8 or CSV.')
-    title = title or default_title
+    if spotify_source:
+        print('Spotify source: authorized playlist')
+    return import_playlist_tracks(yt, title or default_title, tracks, args, confirm, private=private)
+
+
+def import_playlist_tracks(yt, title, tracks, args, confirm, *, private=False, preserve_repeats=False):
     if not title.strip() or len(title)>150: raise AssistantError('Invalid destination playlist title.')
     def ensure_new():
         if any(norm(p.get('title') or '') == norm(title) for p in yt.get_library_playlists(limit=None)):
@@ -1579,23 +1688,33 @@ def convert_playlist(yt, source, title, args, confirm, *, spotify_named=False, p
     selected=[]; missing=[]; duplicates=0; seen=set()
     if not tracks:
         raise AssistantError('Source playlist is empty; nothing created.')
-    if spotify_source:
-        print('Spotify source: authorized playlist')
     visibility = 'private' if private else 'unlisted'
-    for number, (name, credit) in enumerate(tracks, 1):
+    for number, entry in enumerate(tracks, 1):
+        name, credit = entry[:2]
+        album = entry[2] if len(entry) > 2 else ''
         if number == 1 or number % 25 == 0:
             print(f'Matching source track {number}/{len(tracks)}…', file=sys.stderr)
         source_key = (norm(name),tuple(sorted(map(norm,credit))))
-        if source_key in seen: duplicates+=1; continue
+        if not preserve_repeats and source_key in seen: duplicates+=1; continue
         seen.add(source_key)
         if not name or not credit:
             missing.append(f'{name or "(empty title)"} (missing artist metadata)'); continue
-        results = yt.search(' '.join(credit+[name]),filter='songs',limit=30)
-        matches = [t for t in available(results,[]) if norm(t['title']) == norm(name) and set(map(norm,credit)).issubset(set(map(norm,artists(t))))]
+        results = yt.search(' '.join(credit+[name]+([album] if album else [])),filter='songs',limit=30)
+        def matching(rows):
+            return [t for t in rows if isinstance(t, dict) and available([t], []) and norm(t['title']) == norm(name) and set(map(norm,credit)).issubset(set(map(norm,artists(t))))]
+        matches = matching(results)
+        if album and not matches:
+            matches = matching(yt.search(' '.join(credit+[name]),filter='songs',limit=30))
+        if album and matches:
+            def album_matches(t):
+                info = t.get('album')
+                candidate = info.get('name') if isinstance(info, dict) else info
+                return isinstance(candidate, str) and norm(candidate) == norm(album)
+            matches.sort(key=album_matches, reverse=True)
         if not matches:
             missing.append(f'{name} — {", ".join(credit)}'); continue
         t = matches[0]
-        if not available([t],selected): duplicates+=1; continue
+        if not preserve_repeats and not available([t],selected): duplicates+=1; continue
         selected.append(t)
     print(f'New {visibility} playlist: {title}')
     print(f'Matched {len(selected)} of {len(tracks)} source entries; {duplicates} duplicates; {len(missing)} unmatched.')
@@ -1607,21 +1726,23 @@ def convert_playlist(yt, source, title, args, confirm, *, spotify_named=False, p
         print('Cancelled.'); return
     ensure_new()
     ids=[t['videoId'] for t in selected]
-    new_id=yt.create_playlist(title,'',privacy_status=visibility.upper(),video_ids=ids[:100])
+    first_batch = [] if preserve_repeats else ids[:100]
+    new_id=yt.create_playlist(title,'',privacy_status=visibility.upper(),video_ids=first_batch)
     if not isinstance(new_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]+',new_id):
         raise AssistantError('Playlist creation not confirmed; inspect library before retrying.')
     print(f'Created playlist: https://music.youtube.com/playlist?list={new_id}')
-    for start in range(100,len(ids),100):
-        response=yt.add_playlist_items(new_id,ids[start:start+100],duplicates=False)
+    for start in range(len(first_batch),len(ids),100):
+        response=yt.add_playlist_items(new_id,ids[start:start+100],duplicates=preserve_repeats)
         if (response.get('status') if isinstance(response,dict) else response)!='STATUS_SUCCEEDED':
             raise AssistantError('Import partially completed; inspect the new playlist before retrying.')
-    actual=[t.get('videoId') for t in yt.get_playlist(new_id,limit=None)['tracks']]
-    print(f'Verified {sum(v in actual for v in ids)} of {len(ids)} tracks.')
-    if actual != ids: raise AssistantError('Playlist contents or ordering differ from requested import; inspect before retrying.')
+    verify_write(yt, new_id, ids, created=True)
 
 
 @dynamic_music_scope
 def execute(yt, model, command, args, confirm=input):
+    export = gdpr_plan(command)
+    if export:
+        return import_spotify_export(yt, export, args, confirm)
     conversion = import_plan(command)
     if conversion:
         source, title, spotify_named, private = conversion
@@ -1780,6 +1901,10 @@ def main():
     )
     args=parser.parse_args()
     try:
+        export = gdpr_plan(' '.join(args.command)) if args.command else None
+        if export and export[0] == 'list':
+            import_spotify_export(None, export, args, input)
+            return 0
         from ytmusicapi import YTMusic
         if not args.auth.is_file() or args.auth.stat().st_mode & 0o077:
             raise AssistantError('Auth file missing or accessible to other users. See README; chmod 600 the auth file.')
