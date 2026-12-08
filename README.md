@@ -4,7 +4,37 @@ A local, AI-powered command-line assistant for YouTube Music.
 
 Manage playlists, discover music, organize your music collection, download albums and complete discographies, import playlists and enrich audio metadata using natural-language commands.
 
-The assistant uses a locally hosted language model through llama.cpp. No external AI service, subscription or API key is required.
+The assistant uses a locally hosted language model through llama.cpp. No cloud AI service, AI subscription or AI API key is required. Playlist imports from local files, including Spotify Account data (GDPR exports), do not require AI inference.
+
+## Quick start
+
+From a complete repository checkout on Linux, run as your normal user:
+
+```bash
+bash install.sh
+```
+
+With GNU Make available, `make install` is equivalent. The installer sets up dependencies, llama.cpp and a compatible GGUF model, reusing existing components where possible. See [Installation](#installation) for model selection and supported platforms.
+
+Complete [YouTube Music authentication](#youtube-music-authentication), then try:
+
+```bash
+ytmusic-assistant --help
+ytmusic-assistant "List my playlists"
+ytmusic-assistant --dry-run "Download Showbiz by Muse"
+```
+
+**Migrating from Spotify without Premium?** Request your Account data ZIP and use the [local Spotify export importer](#import-spotify-account-data-no-premium-or-spotify-oauth-required). Listing the export works offline; importing matches tracks against YouTube Music and merges into existing uniquely named editable playlists. Live Spotify API access is optional and subject to Spotify's Premium and app-access requirements.
+
+To update an existing installation, run `git pull --ff-only` followed by `make update` (or `bash install.sh --skip-system`). For local development validation, use `make check`.
+
+## Documentation
+
+- [Installation](#installation), [local AI models](#local-language-model-setup) and [authentication](#youtube-music-authentication)
+- [Command-line options](#command-line-options) and [playlist management](#playlist-management)
+- [Spotify Account data imports](#import-spotify-account-data-no-premium-or-spotify-oauth-required) and [direct Spotify setup](#spotify-setup)
+- [Audio downloads](#audio-downloads), [metadata](#metadata-management) and [configuration](#configuration-files)
+- [Troubleshooting](#troubleshooting), [Makefile shortcuts](#makefile-shortcuts) and [development validation](#development-and-validation)
 
 ## Features
 
@@ -12,12 +42,15 @@ The assistant uses a locally hosted language model through llama.cpp. No externa
 
 - Natural-language commands.
 - Create, modify and populate YouTube Music playlists.
-- Create unlisted playlists by default.
+- Create unlisted playlists by default; private-source Spotify imports create private destinations unless merging into an existing private or unlisted playlist.
 - Discover music based on personal preferences.
 - Prefer liked songs when building playlists.
 - Find similar artists and songs.
 - Create genre-, theme- and decade-based playlists.
-- Import M3U, M3U8 and CSV playlists, or authorized public, private and collaborative Spotify playlists by URL, URI or exact library name.
+- Import M3U, M3U8 and CSV playlists, or authorized Spotify playlists by URL, URI or exact library name.
+- Import Spotify Account data from ZIP archives, extracted directories or playlist JSON without Spotify Premium or OAuth.
+- List exported playlists offline, import one or all, and preserve intentional repeated tracks in Account data imports.
+- Merge imports into uniquely named editable playlists without overwriting tracks, renaming or changing visibility.
 - Curate playlists using liked songs and catalogue results.
 - Interpret musical eras using local AI and cache catalogue release years.
 - Preview changes before applying them.
@@ -64,7 +97,7 @@ Required software:
 
 | Component | Purpose |
 |-----------|---------|
-| Python 3 | Assistant runtime; CI checks Python 3.11–3.14 |
+| Python 3.11+ | Assistant runtime; CI matrix targets Python 3.11–3.14 |
 | Python venv | Isolated Python dependencies |
 | ytmusicapi | YouTube Music API access |
 | yt-dlp | Audio downloads |
@@ -73,8 +106,9 @@ Required software:
 | llama.cpp | Local language model inference |
 | Node.js 22+ or Deno 2.3+ | YouTube JavaScript challenge support |
 | GGUF model | Natural-language processing |
+| GNU Make (optional) | Installation and development shortcuts |
 
-A Google account with access to YouTube Music is required for authenticated playlist management.
+A Google account with access to YouTube Music is required for authenticated playlist management. Listing playlists in a local Spotify Account data export requires neither a Google account nor Spotify authorization.
 
 YouTube Music Premium is not required for basic functionality. Some audio formats and catalogue content may require an eligible Premium account.
 
@@ -112,6 +146,15 @@ PYTHON=python3.12 BUILD_JOBS=2 bash install.sh
 When using a custom Python executable, its virtual-environment support must already be installed. If the existing configured model is missing or invalid, use --model to select a replacement. Re-running the installer preserves authentication, configuration, cached knowledge and downloaded music; it updates the application and Python dependencies. It does not modify shell startup files. Add ~/.local/bin to your PATH if necessary.
 
 The installer performs dependency, syntax and CLI help checks. It does not log in to YouTube Music or Spotify on your behalf. Complete the authentication section below before running authenticated commands; Spotify app setup and MusicBrainz contact configuration are optional.
+
+For GNU Make users, the corresponding commands are:
+
+```bash
+make install-dry-run
+make install
+# Or explicitly select a smaller model:
+make install MODEL=small
+```
 
 ### Manual installation
 
@@ -230,7 +273,7 @@ ytmusic-assistant --help
 
 ## Local language model setup
 
-The assistant uses a local GGUF language model through llama.cpp.
+The assistant uses a local GGUF language model through llama.cpp. The automated installer supplies a model and a compatible launcher when necessary; manual setup is only needed if you want to configure your own model or backend.
 
 Natural-language processing runs locally. Internet access is still required for YouTube Music, downloads and optional MusicBrainz lookups.
 
@@ -303,9 +346,10 @@ test -r "$(cat ~/.config/ytmusic-assistant/model-path)" \
 
 ### Test llama.cpp
 
-Test the model independently:
+Test the model independently. Include the installer-managed binary directory on PATH when testing outside the assistant launcher:
 
 ```bash
+export PATH="$HOME/.local/share/ytmusic-assistant/bin:$HOME/.local/bin:$PATH"
 llama cli \
     -m "$(cat ~/.config/ytmusic-assistant/model-path)" \
     -p "Return the names of three rock bands." \
@@ -588,6 +632,8 @@ The local model interprets the requested musical era, including relative dates a
 
 ### Import playlists
 
+Use the [Spotify Account data importer](#import-spotify-account-data-no-premium-or-spotify-oauth-required) for migrations without Spotify Premium. Live Spotify imports are optional and require a developer app with Web API access. Local M3U, M3U8 and CSV files also work without Spotify credentials.
+
 Import a local M3U playlist:
 
 ```bash
@@ -628,7 +674,7 @@ Sunburn,Muse
 
 CSV imports accept comma, semicolon or tab delimiters. M3U/M3U8 imports use extended playlist metadata or local audio tags when available; HLS streaming manifests are not supported.
 
-The importer matches catalogue track titles and artist credits, filters duplicates, reports unmatched entries and previews the new playlist and its visibility before creation. Spotify imports preserve privacy: private, collaborative and unknown-visibility sources produce private YouTube Music playlists; public non-collaborative sources and local file imports remain unlisted by default. `Import private Spotify playlist ...` explicitly requests a private destination even for a public source. If a uniquely named editable destination already exists, imports merge into it instead of overwriting or renaming it. Existing tracks and visibility are preserved. Private-source imports can merge into private or unlisted destinations, but not public or unknown-visibility destinations. `--dry-run` previews matches without creating a playlist. Imports do not require AI inference.
+The importer matches catalogue track titles and artist credits, reports unmatched entries and previews the planned creation or merge. Live Spotify and ordinary file imports filter duplicates; Spotify Account data imports preserve intentional repeated occurrences. Spotify imports preserve privacy: private, collaborative and unknown-visibility sources produce private YouTube Music playlists; public non-collaborative Spotify sources and ordinary M3U/M3U8/CSV imports remain unlisted by default for new destinations. `Import private Spotify playlist ...` explicitly requests a private destination even for a public source. If a uniquely named editable destination already exists, imports merge into it instead of overwriting or renaming it. Existing tracks and visibility are preserved. Private-source imports can merge into private or unlisted destinations, but not public or unknown-visibility destinations. `--dry-run` previews matches without creating or modifying a playlist. Imports do not require AI inference.
 
 #### Import Spotify Account data (no Premium or Spotify OAuth required)
 
@@ -638,17 +684,18 @@ Request **Account data** at https://www.spotify.com/account/privacy/ and save th
 ytmusic-assistant 'List playlists from "~/Downloads/spotify.zip"'
 ytmusic-assistant --dry-run 'Import "My Mix" from "~/Downloads/spotify.zip"'
 ytmusic-assistant 'Import "My Mix" from "~/Downloads/spotify.zip"'
+ytmusic-assistant 'Import "My Mix" from "~/Downloads/spotify.zip" as "Imported Mix"'
 ytmusic-assistant --dry-run 'Import all playlists from "~/Downloads/spotify.zip"'
 ytmusic-assistant 'Import all playlists from "~/Downloads/spotify.zip"'
 ```
 
-Listing works offline without YouTube Music authentication. Imports use the existing YouTube Music authentication and catalogue, but never contact Spotify or require local AI. The parser reads playlist files only, without extracting archives. It supports the Account data `playlists` / `items` / `track` structure with `trackName`, `artistName` and `albumName`. Album metadata is used to prefer matching releases; unmatched tracks and non-music entries are reported. Export files are snapshots, and unsupported schemas are rejected. Keep the export private.
+Listing works offline without YouTube Music authentication. Imports use the existing YouTube Music authentication and catalogue, but never contact Spotify or require local AI. The parser reads playlist files only, without extracting archives. ZIP and directory scans recognize `Playlist.json` and numbered files such as `Playlist1.json`; an explicitly selected JSON file can have another name. Limits are 64 MiB per playlist JSON file and 256 MiB in total. It supports the Account data `playlists` / `items` / `track` structure with `trackName`, `artistName` and `albumName`. Album metadata is used to prefer matching releases; unmatched tracks and non-music entries are reported. Export files are snapshots, and unsupported schemas are rejected. Keep the export private.
 
-New destinations from Account data are private. Existing uniquely named editable private or unlisted playlists are merged without altering visibility, deleting tracks or renaming. Existing occurrences are counted so repeated imports do not add extra copies of the same matched video ID; intentional source repeats are preserved. Existing destination order is left to YouTube Music's playlist settings; new tracks are submitted in source order. Ambiguous names, public destinations for private sources, and changes since preview are rejected. Bulk imports prompt for each playlist unless `--yes` is used; empty playlists are skipped. A failure can leave earlier imports completed, so inspect the library before retrying.
+New destinations from Account data are private. Existing uniquely named editable private or unlisted playlists are merged without altering visibility, deleting tracks or renaming. Unlisted playlists can be accessed by people who have the link; use a private destination if that is not acceptable. Existing occurrences are counted so repeated imports do not add extra copies of the same matched video ID; intentional source repeats are preserved. Existing destination order is left to YouTube Music's playlist settings; new tracks are submitted in source order. Ambiguous names, public destinations for private sources, and changes since preview are rejected. Bulk imports prompt for each playlist unless `--yes` is used; empty playlists are skipped. A failure can leave earlier imports completed, so inspect the library before retrying. Duplicate names within the export must be disambiguated before bulk import. To retry a partial import, use the same destination name so already present matched video IDs can be counted rather than imported again.
 
 #### Spotify setup
 
-Direct Spotify imports require a Spotify developer app and access to the source playlist. Register the redirect URI `http://127.0.0.1:8765/callback` in the app settings, then save its client ID (no client secret is needed):
+Direct Spotify imports are optional. They require a Spotify developer app with Web API access and access to the source playlist. If the developer dashboard reports that your app is blocked because the app owner lacks Premium, changing scopes or authorizing again will not resolve that restriction; use an authorized Account data export instead. Register the redirect URI `http://127.0.0.1:8765/callback` in the app settings, then save its client ID (no client secret is needed):
 
 ```bash
 printf '%s\n' 'YOUR_SPOTIFY_CLIENT_ID' > ~/.config/ytmusic-assistant/spotify-client-id
@@ -1096,7 +1143,9 @@ Audio download history and filesystem inventories are not stored in SQLite.
 ├── ytmusic-assistant
 ├── ytmusic_download.py
 ├── venv/
-└── models/                  # Optional
+├── bin/                     # Installer-managed runtime/llama wrapper, if needed
+├── llama.cpp-v1.1.1/        # Optional CPU source build
+└── models/                  # Downloaded GGUF models, if needed
 ```
 
 ### Configuration directory
@@ -1234,14 +1283,18 @@ If this fails, verify that:
 
 ### JavaScript runtime missing
 
-Check Node.js:
+Check for supported runtimes, including the installer's local binary directory:
 
 ```bash
-command -v node
-command -v nodejs
+export PATH="$HOME/.local/share/ytmusic-assistant/bin:$PATH"
+command -v node || true
+command -v nodejs || true
+command -v deno || true
+node --version 2>/dev/null || true
+deno --version 2>/dev/null || true
 ```
 
-Update the supported Node.js system package if necessary.
+The downloader requires Node.js 22+ or Deno 2.3+. Rerun the installer if neither is available; an older distribution Node.js package may not be sufficient.
 
 Check the yt-dlp documentation for supported runtime versions:
 
@@ -1359,11 +1412,12 @@ External network requests are nevertheless made to services required for music m
 - YouTube media servers.
 - MusicBrainz, when configured.
 - Python package repositories during dependency updates.
-- External playlist sources when importing playlists.
+- Spotify, only when using live Spotify API imports.
+- Official runtime/model download hosts during automated installation when components are missing.
 
 Genre and release-year caches are stored locally. Liked-song data is read from the authenticated account for curation; direct Spotify imports use read-only authorization.
 
-Authentication headers and cookies remain sensitive even though they are stored locally.
+Spotify Account data files are read locally; during import, track metadata is used for YouTube Music catalogue searches. Keep the entire export outside the repository and do not upload it to bug reports. Authentication headers and cookies remain sensitive even though they are stored locally.
 
 ## Recommended Git exclusions
 
@@ -1388,6 +1442,14 @@ cookies-*.txt
 # Local configuration
 model-path
 musicbrainz-contact
+spotify-client-id
+
+# Spotify personal data exports
+[Pp]laylist[0-9]*.json
+[Pp]laylist.json
+[Ss]potify*.[zZ][iI][pP]
+Spotify Account Data/
+my_spotify_data/
 
 # Personal musical knowledge
 *.sqlite3
@@ -1430,7 +1492,7 @@ Remove the application directory, including its Python virtual environment:
 rm -rf ~/.local/share/ytmusic-assistant
 ```
 
-This also removes models stored inside that directory.
+This also removes models, locally installed runtimes and llama.cpp source/build files stored inside that directory. Models located elsewhere are not removed.
 
 To additionally remove authentication, cached musical knowledge and application configuration:
 
@@ -1457,6 +1519,8 @@ The music library under `~/Music/` is not removed by these commands.
 - Existing malformed directory names are not automatically migrated.
 - Embedded cover artwork is not currently supported.
 - Some external playlist imports may leave unmatched tracks that require manual resolution.
+- Live Spotify API imports are subject to Premium, developer-app permissions and ownership restrictions. Local Account data exports are snapshots and may not include all current playlist entries; only the supported playlist JSON schema is read.
+- Import matching is based on available catalogue metadata, not a guaranteed cross-service recording identity. Existing merge destinations must be uniquely named and confirmed editable.
 - AI-ranked albums are catalogue-based estimates, not verified chart or sales rankings.
 
 ## Makefile shortcuts
@@ -1468,6 +1532,9 @@ make                         # Show available targets
 make install                 # Full installer, including local AI
 make install MODEL=small     # Select the lightweight GGUF model
 make install-dry-run         # Preview installation
+make update                  # Reinstall, skipping system packages
+make dev-deps                # Install Python dependencies and pytest
+make syntax                  # Bash and Python syntax checks
 make check                   # Syntax checks and pytest
 make test                    # Regression tests only
 make clean                   # Remove repository Python/pytest caches
@@ -1481,8 +1548,10 @@ From an existing checkout, review local changes, pull updates and rerun the inst
 
 ```bash
 git pull --ff-only
-bash install.sh
+make update
 ```
+
+Without GNU Make, run `bash install.sh --skip-system` instead. For system dependency changes, use `make install` or `bash install.sh`.
 
 For a manual application-only update:
 
@@ -1515,7 +1584,7 @@ python -m py_compile ytmusic-assistant ytmusic_download.py
 python -m pytest -q
 ```
 
-GitHub Actions validates syntax and runs tests when present on Python 3.11–3.14. Automated tests must mock external services, not use real authenticated accounts. See [AGENTS.md](AGENTS.md) for development rules.
+The GitHub Actions workflow is configured to validate syntax and run tests on Python 3.11–3.14. Private-repository workflow quota can prevent jobs from running; use `make check` locally when CI is unavailable. A quota-blocked run is not evidence that the regression tests failed. Use an isolated development virtual environment to avoid unrelated pytest plugins from the system Python installation. Automated tests must mock external services, not use real authenticated accounts. See [AGENTS.md](AGENTS.md) for development rules.
 
 ## Related projects
 
