@@ -30,6 +30,13 @@ spotify-client-id
 config.json
 .config/
 
+# Spotify personal data exports
+[Pp]laylist[0-9]*.json
+[Pp]laylist.json
+[Ss]potify*.[zZ][iI][pP]
+Spotify Account Data/
+my_spotify_data/
+
 # Musical knowledge
 *.sqlite
 *.sqlite3
