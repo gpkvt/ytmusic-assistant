@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'ytmusic-assistant'
 
-from ytmusic_download import open_sqlite_cache, sqlite_write, AudioTagCache, GENRE_AUDIO_SUFFIXES, genre_probe, genre_probe_tags
+from ytmusic_download import open_sqlite_cache, sqlite_write, AudioTagCache, TAG_AUDIO_SUFFIXES, genre_probe, genre_probe_tags
 
 class AssistantError(Exception):
     pass
@@ -1319,7 +1319,7 @@ def read_m3u(path, *, cache=None):
             if not info or not split_track(info)[1]:
                 # Local file metadata is more reliable than an arbitrary filename.
                 local = path.parent / line
-                if not urlsplit(line).scheme and local.suffix.lower() in (GENRE_AUDIO_SUFFIXES | {'.wma', '.aiff', '.alac'}) and local.is_file() and shutil.which('ffprobe'):
+                if not urlsplit(line).scheme and local.suffix.lower() in TAG_AUDIO_SUFFIXES and local.is_file() and shutil.which('ffprobe'):
                     try:
                         def probe():
                             return genre_probe_tags(genre_probe(local, shutil.which('ffprobe')))
