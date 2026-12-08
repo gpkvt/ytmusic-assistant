@@ -2968,11 +2968,15 @@ def playlist_directory(title):
 
 
 def playlist_migration_request(command):
+    if not re.match(r'\s*migrate\b', command, re.I):
+        return None
     if re.fullmatch(r'\s*migrate\s+(?:the\s+)?latest\s+playlist\s*', command, re.I):
         return ("latest", "")
     match = re.fullmatch(r'\s*migrate\s+playlist\s+(.+?)\s*', command, re.I)
     if not match:
-        return None
+        match = re.fullmatch(r'\s*migrate\s+(.+?)\s+playlist\s*', command, re.I)
+    if not match:
+        raise DownloadError('Migration syntax: Migrate latest playlist, Migrate playlist NAME, or Migrate NAME playlist.')
     name = match[1]
     if name.startswith(('"', "'")):
         if len(name) < 2 or name[-1] != name[0]:
