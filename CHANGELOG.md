@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Identify the Spotify API operation that failed and recognize safe authorization, permission and quota error categories without exposing credentials or raw responses; add mocked regression coverage.
 - Add an automated per-user Linux installer for system packages, Python dependencies, a compatible JavaScript runtime, llama.cpp and verified Qwen GGUF models. Include a dry-run, existing-model reuse and configuration preservation.
 - Import authorized Spotify playlists by exact library name, including private and collaborative playlists; keep private or unknown-visibility sources private on YouTube Music. Improve read-only authorization diagnostics and add mocked regression coverage.
 - Fix missing playlist write verification after creation and themed append. Read back the playlist, check ordered contents for new playlists and requested track presence for additions, and report uncertain writes without retrying. Add mocked regression tests for successful, partial, malformed and cancelled operations.
