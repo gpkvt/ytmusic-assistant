@@ -363,9 +363,10 @@ Dry runs return before downloader dependency updates, audio transfers, tagging a
 
 ```bash
 make docs-deps
+make docs-deps PYTHON=python3.12
 make docs-build
 make docs-serve
 make docs-clean
 ```
 
-See [Build and preview the documentation](development.md#build-and-preview-the-documentation). These targets are optional and do not install or run the music assistant.
+See [Build and preview the documentation](development.md#build-and-preview-the-documentation). These targets are optional and do not install or run the music assistant. Documentation dependencies are isolated in `.venv-docs/`; no activation or system pip installation is required.
