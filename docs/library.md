@@ -1,0 +1,224 @@
+# Local music library
+
+## Complete albums from your local music library
+
+```bash
+# Preview albums with at least three distinct songs in ~/Music/
+ytmusic-assistant --complete-albums 3 --dry-run
+
+# Download qualifying albums after confirmation
+ytmusic-assistant --complete-albums 3
+
+# Choose between competing releases manually
+ytmusic-assistant --complete-albums 3 --select-albums
+
+# Apply without confirmation
+ytmusic-assistant --complete-albums 3 --yes
+
+# Natural-language equivalent
+ytmusic-assistant 'Download every album that has at least 3 songs in ~/Music'
+```
+
+This mode reads embedded metadata from local audio files recursively using ffprobe. It discovers albums using artist/album tags and exact catalogue song searches for loose tracks without usable album metadata, then checks each real album's track list against local titles and artists throughout the library. It counts distinct matching normalized titles within each album, not copies, alternative encodings, hardlinks or duplicate catalogue rows. Hidden files, symlinks, incomplete downloads and unreadable files are excluded; absent or ambiguous artist/album tags may prevent discovery. Catalogue singles and EPs explicitly labeled as such are excluded.
+
+Qualifying releases with different local-song evidence are downloaded separately. Competing editions of the same artist/title or same-artist releases backed by the identical set of local song titles are grouped, with one release selected by the existing local commercial-success ranker. This ranking is an estimate based on musical knowledge, not verified sales/chart data. Use `--select-albums` to choose one of the alternatives manually. Unresolved catalogue searches or rankings are reported and skipped. Local tags and the bounded catalogue searches cannot guarantee exhaustive discovery, and title/artist matches cannot guarantee recording or edition identity. No persistent inventory is created.
+
+The existing download pipeline is reused, including authentication, format options, dry-run, confirmation, metadata, album directories and M3U generation, validation/resumption and retry files. Existing valid files in the chosen album directory are reused; a copy only present in a different directory is not automatically moved, linked or reused across albums. No existing playlist or separate recording is removed. Local tags are read only during discovery. This mode requires authenticated YouTube Music catalogue access; local AI is used for competing release rankings and existing metadata fallback.
+
+## Hardlink identical local files
+
+```bash
+# Preview the complete plan without modifying files
+ytmusic-assistant --hardlink-identical --dry-run
+
+# Apply after confirmation
+ytmusic-assistant --hardlink-identical
+
+# Apply without confirmation
+ytmusic-assistant --hardlink-identical --yes
+
+# Natural-language equivalent
+ytmusic-assistant 'Hardlink all identical files'
+```
+
+This explicit offline operation recursively scans visible, nonempty regular files owned by the current user in `~/Music/`, including audio, artwork and playlist files. Hidden directories/files, symbolic links, special files and recognizable partial/temporary downloads are excluded. Candidates must be on the same filesystem and match in size, SHA-256, full byte comparison, file mode, ownership and extended attributes (including ACLs). Existing links are reused when possible; different recordings or tags are never considered identical merely because the song title or audio matches. No YouTube Music authentication, AI, FFmpeg or additional packages are needed.
+
+Every filename, directory and playlist reference remains in place. Before replacing a duplicate directory entry, the tool creates a temporary hardlink and revalidates the original files. Failures leave the affected file unchanged. Reports include planned or completed links, existing links and logical duplicate bytes potentially freed; actual allocated disk-space savings depend on the filesystem, existing links, snapshots and compression. No persistent inventory is created. Dry-run reads files but does not create links or write a cache.
+
+**Important:** Hardlinked paths share one inode, including timestamps and metadata; in-place writes through any name modify all linked names. The selected source's timestamps are shared by all new links. Existing linked files outside the library may share this inode as well. Finish other library maintenance, especially `--refresh-genres`, before hardlinking: genre-only refresh deliberately skips multiply linked files, and atomic replacement by other tag editors may split links again. Back up the library, avoid concurrent downloads or edits, and rerun after changes if desired. This option is separate from ordinary downloads, whose layout and deduplication policy are unchanged.
+
+## Metadata management
+
+The assistant attempts to enrich downloaded and existing audio with available metadata.
+
+Supported fields include:
+
+| Field | Description |
+|-------|-------------|
+| Title | Track title |
+| Artist | Track artist credits |
+| Album | Album title |
+| Album artist | Primary album artist |
+| Date | Release date or year |
+| Track | Track number |
+| Disc | Disc number |
+| Genre | Musical genre |
+| Composer | Composer credits when available |
+| Genre source | Genre lookup origin where supported |
+
+By default, valid existing metadata is preserved.
+
+Missing, invalid or incomplete metadata is supplemented when reliable information is available.
+
+Metadata updates normally use stream copying rather than re-encoding audio.
+
+### Refresh existing metadata
+
+```bash
+ytmusic-assistant --overwrite-tags \
+    "Download album Showbiz by Muse"
+```
+
+Existing files are reused where possible.
+
+Unsupported or unavailable metadata fields are not deliberately cleared.
+
+Embedded cover artwork is not currently managed.
+
+## Genre detection
+
+Genre lookup is primarily performed per album rather than per song. Existing nonempty valid genre tags are preserved during ordinary downloads unless `--overwrite-tags` is requested.
+
+1. Explicit local genre corrections, when configured.
+2. Genre supplied by YouTube Music, where available.
+3. MusicBrainz release-group genre.
+4. Constrained local language model classification using album metadata, release year, available track titles, descriptions, catalogue genre evidence and MusicBrainz artist genres.
+5. MusicBrainz artist genre as fallback if the model abstains; otherwise leave unknown genres unchanged.
+
+The local classifier chooses up to three labels from a compact built-in genre taxonomy plus catalogue evidence. Aliases are normalized and invented labels rejected. The taxonomy is curated, not an exhaustive copy of the MusicBrainz genre database. AI-generated genres remain estimates. Cached inferred results are versioned and associated with the identifiable local model, evidence and a qualitative confidence category, not a model-reported probability. Inferred results are reconsidered after 30 days or on a model change; unidentified external local server models do not reuse persistent inferred results. Verified catalogue entity lookups remain cached, and failed lookups expire after seven days. The older cache is preserved; new classification keys avoid reusing obsolete AI results.
+
+### Refresh genres throughout the local library
+
+```bash
+# Preview proposed genre changes throughout ~/Music/
+ytmusic-assistant --refresh-genres --dry-run
+
+# Apply after confirming
+ytmusic-assistant --refresh-genres
+
+# Explicitly skip confirmation
+ytmusic-assistant --refresh-genres --yes
+
+# Natural-language equivalent
+ytmusic-assistant 'Refresh genres'
+```
+
+This mode reads local audio tags, groups files by album and artist, and reclassifies existing genres including already-tagged files. It does not require YouTube Music authentication, download tracks, rename or move files, modify playlists, convert codecs or refresh other musical metadata. MusicBrainz is optional; the local model may start for inference. Dry-run does not change audio or playlists and uses an in-memory copy of the genre cache, but model setup may create its normal local logs or model-path setting. Uncertain genres remain as they were.
+
+The implementation stages genre-only stream-copy remuxes with FFmpeg, compares the non-genre tags exposed by ffprobe, stream properties, chapters and encoded stream hashes before replacing files. Files that cannot pass verification, are not owned by the user or have multiple hard links are left unchanged and reported. Hidden directories and symbolic links are not traversed. File mode and modification time are preserved; container layout and muxer-generated technical duration tags may change, and unexposed container metadata cannot be guaranteed. Back up the library before a bulk edit. A genre-source tag already stored in the file is deliberately left alone in this mode. This is not a bit-for-bit container edit. The command summarizes changes, unchanged/unknown files, and failures. Avoid concurrent library changes while refreshing.
+
+### Manual genre corrections
+
+Create a private `genre-corrections.json` in the configuration directory (normally `~/.config/ytmusic-assistant/`). Use exact artist and album names, with an empty album for an artist-wide default. Album-specific corrections take priority. For example:
+
+```json
+[
+  {"artist": "Example Artist", "album": "Example Album", "genres": ["Shoegaze", "Indie Rock"]},
+  {"artist": "Example Artist", "album": "", "genres": ["Alternative Rock"]}
+]
+```
+
+Corrections are read at resolver startup, do not expire and may supply genres outside the built-in vocabulary. They affect new or explicitly refreshed genre tags; ordinary downloads still preserve valid existing tags. Keep this personal file out of Git.
+
+### MusicBrainz configuration
+
+MusicBrainz requests require an identifying application User-Agent with suitable contact information.
+
+Create the contact configuration:
+
+```bash
+printf '%s\n' 'your-email@example.com' \
+    > ~/.config/ytmusic-assistant/musicbrainz-contact
+
+chmod 600 ~/.config/ytmusic-assistant/musicbrainz-contact
+```
+
+Replace the placeholder with your actual contact information.
+
+MusicBrainz:
+
+https://musicbrainz.org/
+
+API documentation:
+
+https://musicbrainz.org/doc/MusicBrainz_API
+
+### MusicBrainz availability
+
+MusicBrainz is optional.
+
+The assistant uses:
+
+- One attempt per API request.
+- A five-second socket timeout.
+- Normal request spacing to respect API limits.
+- No blocking retries after HTTP 503 or HTTP 429.
+- A five-minute non-blocking cooldown after a failed request.
+- Cached results or local model classification as fallback.
+
+The socket timeout is not a guaranteed overall request deadline.
+
+An unavailable MusicBrainz service should not prevent music downloads.
+
+## Audio tag cache and database locking
+
+The assistant stores metadata read from existing local audio in `audio-tags.sqlite3`, under `${XDG_CONFIG_HOME:-$HOME/.config}/ytmusic-assistant/`. It caches title, artist, album artist, album, genre, date, track/disc numbers and other merged audio/container tags exposed by ffprobe. Common fields have dedicated SQL columns; the complete normalized tag dictionary is stored as JSON. Title, artist/album and genre indexes support future SQL queries.
+
+```bash
+ytmusic-assistant --refresh-tag-cache
+ytmusic-assistant --refresh-tag-cache --dry-run
+ytmusic-assistant 'Refresh audio tag cache'
+```
+
+The explicit refresh scans visible, supported local audio under `~/Music/`, reuses valid entries, probes new or changed files, and removes stale inode rows after a successful scan. It reports cache hits, probes, removed rows and failures. The command needs neither account authentication nor local AI. Preview reads an existing cache read-only and keeps newly read tags in memory; it does not persist them.
+
+Album completion, genre refresh, metadata tagging during downloads and local playlist imports reuse this cache where eligible. The first scan still requires ffprobe. Each lookup checks device, inode, size, modification time and change time against the actual file; hard-linked names share an inode entry. File replacements or edits invalidate the old signature. Stale rows may remain until an explicit refresh, and recorded paths are representative rather than a complete list of aliases. Only existing audio files supply cached tags; the cache is not a download inventory or a substitute for checking file existence and integrity. Genre-only remux verification always reads actual stream properties, not cached values. If the optional cache cannot be accessed, ordinary metadata consumers fall back to probing audio directly; explicit refresh reports failures.
+
+### Concurrent database writes
+
+All persistent writes by the assistant to the audio tag, genre and release-year SQLite caches use the same `sqlite-write.lock` file in the configuration directory. Linux advisory `flock` serializes schema creation and write transactions, including commits and rollbacks. The lock is reentrant within the same thread, released on exceptions or process exit, and retained as an empty file between invocations. Do not delete the lockfile while any assistant process may be using it. A busy lock times out after approximately 15 seconds. The lock is not held during network lookups, downloads or model inference; read-only lookups and in-memory preview writes do not acquire it. Other programs editing SQLite files directly must cooperate with the same lock if they need this additional serialization; SQLite's own transaction locking still applies.
+
+Keep caches and their lockfile private. The assistant does not upload the cache or include it in Git. If necessary, stop all assistant processes before removing a derived cache; it can be rebuilt from the local audio files. Do not delete your authentication or genre correction configuration.
+
+## Filename handling
+
+Artist names, album titles and song titles can contain Unicode characters.
+
+The assistant preserves legitimate Unicode characters while sanitizing filenames for filesystem use.
+
+Common character-encoding errors are repaired.
+
+Examples:
+
+| Incorrect filename | Correct filename |
+|--------------------|------------------|
+| `Love‚Ä¶Hate.webm` | `Love…Hate.webm` |
+| `Don‚Äôt Stop.webm` | `Don’t Stop.webm` |
+| `BeyoncÃ©.webm` | `Beyoncé.webm` |
+| `MÃ¼nchen.webm` | `München.webm` |
+
+Existing malformed audio filenames can be corrected when encountered during download processing.
+
+Filename collisions are not silently overwritten.
+
+Album and playlist manifests are regenerated to reference the resulting filenames.
+
+Existing incorrectly encoded artist or album directory names may require manual correction.
+
+## Musical preferences and local caches
+
+Liked-song curation reads the authenticated YouTube Music liked-songs playlist and uses local AI to select tracks for the requested theme. Catalogue results can supplement liked tracks unless the request explicitly restricts the selection to likes.
+
+The current implementation stores genre and release-year information in local SQLite caches (`genres.sqlite3` and `release-years.sqlite3`). It does not expose `--show-taste` or `--refresh-taste`, and does not currently maintain a separate persistent taste database.
+
+Audio download history and filesystem inventories are not stored in SQLite.
