@@ -69,6 +69,7 @@ models/
 .ytmusic-*/
 
 # Runtime state
+download-retry-*.json
 yt-dlp-venv-last-update
 *.log
 
