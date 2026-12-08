@@ -2989,19 +2989,27 @@ def migrate_playlist(request, args, confirm, *, root=None):
     audio_suffixes = {".webm", ".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav", ".aac", ".mka", ".mp4"}
 
     def local_path(path):
-        # Normalize relative components, reject symlinks below the music root.
-        path = Path(os.path.abspath(path))
+        # Check each component before processing '..', including symlinks
+        # that would otherwise disappear during lexical normalization.
+        path = Path(path)
+        if not path.is_absolute():
+            path = Path.cwd() / path
         if not path.is_relative_to(root):
             raise DownloadError("Playlist references a path outside the music directory.")
-        for part in (path, *path.parents):
-            if part == root:
-                break
-            if part.is_symlink():
-                raise DownloadError("Migration does not follow symbolic links.")
-        return path
+        current = root
+        for part in path.relative_to(root).parts:
+            if part == "..":
+                if current == root:
+                    raise DownloadError("Playlist references a path outside the music directory.")
+                current = current.parent
+            else:
+                current = current / part
+                if current.is_symlink():
+                    raise DownloadError("Migration does not follow symbolic links.")
+        return current
 
     def track_path(manifest, line):
-        text = line.strip()
+        text = line
         if re.match(r'^[A-Za-z][A-Za-z0-9+.-]*:', text):
             uri = urlsplit(text)
             if uri.scheme != "file" or uri.netloc not in ("", "localhost") or uri.query or uri.fragment:
@@ -3012,6 +3020,8 @@ def migrate_playlist(request, args, confirm, *, root=None):
         return local_path(manifest.parent / text)
 
     def read_lines(path):
+        if not path.is_file():
+            raise DownloadError("Playlist is not a regular file.")
         if path.stat().st_size > 16 * 1024 * 1024:
             raise DownloadError("Playlist exceeds the migration size limit.")
         return path.read_text(encoding="utf-8-sig").splitlines()
@@ -3119,7 +3129,7 @@ def migrate_playlist(request, args, confirm, *, root=None):
         for i, source in entries.items():
             rewritten[i] = "./" + mapping[source].name
         payload = ("\n".join(rewritten) + "\n").encode("utf-8")
-        if destination.exists() and (not destination.is_file() or destination.read_bytes() != payload):
+        if destination.exists() and (not destination.is_file() or destination.stat().st_size != len(payload) or destination.read_bytes() != payload):
             raise DownloadError("A different destination playlist already exists; nothing moved.")
         print(f"Migrate playlist: {manifest} -> {destination}")
         for source, target in mapping.items():
@@ -3173,8 +3183,10 @@ def migrate_playlist(request, args, confirm, *, root=None):
         if destination.read_bytes() != payload:
             raise DownloadError("Destination playlist verification failed; originals retained.")
         shared |= shared_sources()
-        if signature(manifest) != original:
-            raise DownloadError("Original playlist changed; originals retained.")
+        local_path(manifest)
+        local_path(destination)
+        if signature(manifest) != original or destination.read_bytes() != payload:
+            raise DownloadError("Playlist changed; originals retained.")
         # Remove the old manifest first so interruption cannot leave it pointing
         # at missing audio. The verified new manifest is already usable.
         manifest.unlink()
@@ -3184,13 +3196,15 @@ def migrate_playlist(request, args, confirm, *, root=None):
             if source == target:
                 continue
             try:
+                local_path(source)
+                local_path(target)
                 if source in shared or signature(source) != snapshots[source] or not identical(source, target):
                     retained += 1
                     continue
                 source.unlink()
                 moved += 1
                 parents.add(source.parent)
-            except OSError:
+            except (OSError, DownloadError):
                 retained += 1
         for parent in sorted(parents, key=lambda p: len(p.parts), reverse=True):
             while parent != root and parent != folder and parent.is_relative_to(root):
