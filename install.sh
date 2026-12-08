@@ -278,6 +278,7 @@ else
     mv -- "$setting" "$config/model-path"
 fi
 
+"$venv" -m pip check
 if (( ! runtime_only )); then
     install -m 755 "$root/ytmusic-assistant" "$app/ytmusic-assistant"
     install -m 644 "$root/ytmusic_download.py" "$app/ytmusic_download.py"
@@ -298,7 +299,6 @@ else
     "$venv" "$root/ytmusic-assistant" --help >/dev/null
     printf '\nRuntime setup complete. Model: %s\n' "$model"
 fi
-"$venv" -m pip check
 if (( ! skip_browser )); then
     find_browser_profiles "$venv" || printf 'Browser profile discovery failed; use manual authentication setup.\n' >&2
     if [[ ! -e "$config/browser.json" && ! -L "$config/browser.json" && -t 0 && -t 1 ]]; then
