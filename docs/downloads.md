@@ -1,0 +1,350 @@
+# Audio downloads and recovery
+
+## Audio downloads
+
+Only download content that you have permission to download. Follow applicable copyright laws and the terms of the service.
+
+### Download a song
+
+```bash
+ytmusic-assistant \
+    "Download Sunburn by Muse"
+```
+
+### Download an album
+
+```bash
+ytmusic-assistant \
+    "Download album Showbiz by Muse"
+```
+
+### Download multiple albums
+
+```bash
+ytmusic-assistant \
+    "Download albums Showbiz and Absolution by Muse"
+```
+
+### Download a complete discography
+
+```bash
+ytmusic-assistant \
+    "Download all albums from Metallica"
+```
+
+The assistant retrieves available releases from the artist catalogue, including different editions where available.
+
+### Select albums by ranking or release year
+
+```bash
+ytmusic-assistant "Download the 3 most successful albums by Muse"
+ytmusic-assistant "Download the 2 latest albums by Muse"
+ytmusic-assistant "Download the 2 oldest albums by Muse"
+```
+
+The assistant discovers real releases from the artist catalogue. Latest/oldest selection sorts releases with known years; other criteria use local AI to rank catalogue entries. AI rankings are estimates, not verified sales or chart statistics. Use `--dry-run` to preview and `--select-albums` to choose from the ranked shortlist. If ranking is invalid, select albums manually instead.
+
+### Interactively select albums
+
+```bash
+ytmusic-assistant --select-albums \
+    "Download albums from Metallica"
+```
+
+Example selection menu:
+
+```text
+Available releases by Metallica:
+
+   1. Kill 'Em All (1983)
+   2. Ride The Lightning (1984)
+   3. Master of Puppets (1986)
+   4. ...And Justice for All (1988)
+   5. Metallica (1991)
+   ...
+
+Select albums:
+```
+
+Supported selections:
+
+| Input | Result |
+|-------|--------|
+| `3` | Select release 3 |
+| `1,3,5` | Select multiple releases |
+| `1-5` | Select a range |
+| `1-5,8,10-12` | Combine ranges and individual releases |
+| `all` | Select all releases |
+| `*` | Select all releases |
+| `q` | Cancel |
+| Empty input | Cancel |
+
+The actual catalogue varies by region, availability and account.
+
+Different releases are kept independently selectable, including live recordings, deluxe editions and compilations.
+
+### Download a playlist
+
+```bash
+ytmusic-assistant \
+    "Download my indie playlist"
+```
+
+By default, playlist tracks are stored by artist and album, and the M3U8 file is saved in `~/Music/Playlists/`. The download preview warns about this layout before confirmation, including in dry-run and `--yes` mode.
+
+To store tracks and the M3U together in a dedicated playlist directory:
+
+```bash
+ytmusic-assistant --playlist-directory \
+    "Download my indie playlist"
+```
+
+### Migrate an existing local playlist
+
+If you previously downloaded a playlist without `--playlist-directory`, you can relocate its audio and playlist file without downloading anything again. Select the most recently modified M3U/M3U8 file in `~/Music/Playlists/` (or `~/Music/playlists/`), or specify its name or exact filename.
+
+```bash
+# Preview the most recently modified playlist
+ytmusic-assistant --dry-run 'Migrate latest playlist'
+
+# Preview a specific playlist (both word orders are supported)
+ytmusic-assistant --dry-run 'Migrate playlist "My Mix"'
+ytmusic-assistant --dry-run 'Migrate "My Mix" playlist'
+
+# Migrate after reviewing and confirming the plan
+ytmusic-assistant 'Migrate playlist "My Mix"'
+
+# Use the exact filename to distinguish M3U and M3U8 files
+ytmusic-assistant 'Migrate playlist "My Mix.m3u8"'
+```
+
+This works entirely offline, without YouTube Music authentication, local AI or new dependencies. It reads the selected local manifest, preserves its entry order, repeated entries and comments, and places the referenced audio under `~/Music/<playlist>/`. The original playlist filename and extension are retained, and its paths are rewritten relative to the new directory.
+
+Unshared audio is moved; audio referenced by another local M3U/M3U8 file is linked or copied instead, retaining the original to avoid breaking other playlists and album manifests. If other manifests cannot be inspected reliably, originals are retained conservatively. Different files with the same filename receive numbered suffixes; no existing different file or playlist is overwritten. Only empty directories on migrated source paths are removed. Missing tracks, remote entries and paths outside the music directory or through symbolic links cause preflight rejection. The destination playlist is published only after all referenced files are prepared and verified. An interrupted migration may leave extra copies rather than lose audio; if the old playlist remains, rerun the same migration. Avoid concurrent library changes while migrating. Playlists outside the music directory or in formats other than M3U/M3U8 are not checked for shared references.
+
+Migration does not change the default layout of subsequent downloads. Use `--playlist-directory` for new downloads that should use the dedicated layout. `--yes` skips the migration confirmation; `--dry-run` never writes or moves files.
+
+### Download directly from a URL
+
+```bash
+ytmusic-assistant \
+    "Download https://music.youtube.com/watch?v=VIDEO_ID"
+```
+
+Album and playlist URLs can also be supplied where supported by the target resolver.
+
+## Audio formats
+
+YouTube Music primarily provides native AAC and Opus audio streams.
+
+| Format | Codec | Native download |
+|--------|-------|-----------------|
+| WebM | Opus | Yes |
+| M4A | AAC | Yes |
+| MP3 | MP3 | No, conversion required |
+
+Available bitrates vary by recording, client and account eligibility.
+
+### Default format
+
+Without additional parameters, the assistant requests the best available native audio format.
+
+```bash
+ytmusic-assistant "Download album Showbiz by Muse"
+```
+
+This commonly produces WebM files containing Opus audio.
+
+Set a persistent default (`original`, `mp3` or `m4a`) in the configuration directory:
+
+```bash
+printf '%s\n' 'original' > ~/.config/ytmusic-assistant/download-format
+```
+
+A request ending in `as mp3`, `as m4a` or `as original` (also `in ...`) overrides the configured format. Unlike `--prefer-m4a`, `as m4a` requests yt-dlp audio extraction/conversion to M4A. `--convert-mp3` instead downloads/reuses original audio and creates an additional MP3.
+
+### Prefer native M4A
+
+```bash
+ytmusic-assistant --prefer-m4a \
+    "Download album Showbiz by Muse"
+```
+
+The downloader prefers:
+
+```text
+bestaudio[ext=m4a]/bestaudio
+```
+
+If native M4A is unavailable, the best available audio format is used.
+
+This does not transcode WebM audio into AAC.
+
+Existing valid WebM files are not automatically replaced merely because M4A preference is enabled.
+
+### Convert audio to MP3
+
+```bash
+ytmusic-assistant --convert-mp3 \
+    "Download album Showbiz by Muse"
+```
+
+Existing native audio can be reused for conversion.
+
+MP3 conversion uses FFmpeg and the LAME encoder with V0 variable-bitrate quality.
+
+Original source files are retained.
+
+Generated playlists reference the MP3 versions when conversion is requested.
+
+Converting an existing lossy audio format to MP3 introduces additional quality loss. Native audio is recommended when compatible with the intended playback device.
+
+## Music directory structure
+
+Downloaded files are normally stored below:
+
+```text
+~/Music/
+```
+
+Example:
+
+```text
+Music/
+├── Muse/
+│   ├── Showbiz/
+│   │   ├── Sunburn.webm
+│   │   ├── Muscle Museum.webm
+│   │   ├── Fillip.webm
+│   │   └── Showbiz.m3u
+│   └── Absolution/
+│       ├── Apocalypse Please.webm
+│       ├── Time Is Running Out.webm
+│       └── Absolution.m3u
+├── Metallica/
+│   └── Master of Puppets/
+│       ├── Battery.m4a
+│       ├── Master of Puppets.m4a
+│       └── Master of Puppets.m3u
+└── Playlists/
+    └── Alternative Rock.m3u8
+```
+
+When `--playlist-directory` is enabled, tracks are stored in the dedicated playlist directory.
+
+Tracks without an identifiable album may be stored in a `Singles` directory.
+
+Album and playlist manifests preserve the available track order.
+
+## Duplicate handling
+
+The filesystem is the source of truth for downloaded music.
+
+Downloads are not recorded in SQLite.
+
+Duplicate detection is restricted to the intended destination directory.
+
+The same song can exist independently on:
+
+- Studio albums.
+- Live albums.
+- Compilation albums.
+- Soundtracks.
+- Deluxe editions.
+- Remastered releases.
+- Dedicated playlist directories.
+
+Different albums are not automatically deduplicated against each other, even when YouTube Music references the same video ID. The explicit local hardlink maintenance command below compares complete file bytes, not catalogue identity.
+
+This preserves the structure and contents of individual releases.
+
+Different recordings with identical filenames within the same destination directory may still require manual disambiguation.
+
+## Partial-download recovery
+
+The assistant checks existing audio files before treating them as successfully downloaded.
+
+### Recovery rules
+
+| Condition | Action |
+|-----------|--------|
+| Complete and valid audio | Reuse existing file |
+| Interrupted `.part` file | Attempt to resume |
+| Corrupted audio | Attempt replacement |
+| Empty file | Download replacement |
+| Valid audio with mismatched duration | Investigate recording version |
+| Matching replacement available | Download and validate replacement |
+| No matching replacement available | Retain intact audio and warn |
+| Replacement fails | Preserve the original file |
+
+Audio validation uses FFmpeg to inspect and decode the audio stream.
+
+A difference between the catalogue duration and actual audio duration is not sufficient evidence of corruption.
+
+Radio edits, music videos and album recordings may have different durations.
+
+Interrupted replacement downloads may be stored in:
+
+```text
+.ytmusic-partial/
+```
+
+inside the intended album directory.
+
+Do not remove these files if you want to resume interrupted downloads.
+
+Repeat the original download command to continue recovery.
+
+## Parallel downloads
+
+The downloader uses up to eight simultaneous workers.
+
+Enable detailed yt-dlp output and active worker messages with:
+
+```bash
+ytmusic-assistant --verbose-downloads "Download album Showbiz by Muse"
+```
+
+Example verbose output:
+
+```text
+[ACTIVE 1/8] START: Sunburn — Muse
+[ACTIVE 2/8] START: Muscle Museum — Muse
+[ACTIVE 3/8] START: Fillip — Muse
+```
+
+The actual number of active workers depends on the number of pending tracks.
+
+Existing complete files do not require new download workers.
+
+YouTube does not provide a guaranteed safe concurrency limit. Rate limits depend on the account, IP address, request volume and other factors.
+
+Eight workers are a local configuration choice, not a guaranteed service limit.
+
+If YouTube reports rate limiting or bot verification, stop downloading and allow the restriction to clear.
+
+Do not circumvent service restrictions.
+
+## Download summary and retry files
+
+After a confirmed download run, the assistant prints a compact summary, including on handled errors or interruption. For example:
+
+```text
+Download summary
+  Files: 18 downloaded | 4 skipped | 2 failed | 0 not completed
+  Recovery: 1 with partial data retained | 1 resume candidates | 3 retried | 0 duration warnings | 0 recovered from staging
+  Other: 1 unavailable catalogue entries | 0 post-processing failures
+  - Example Song — Example Artist [Album]: network timeout; partial data retained
+  - Another Song — Example Artist [Album]: video unavailable
+  - Missing Song [Album]: unavailable in catalogue
+```
+
+File counts are unique download destinations within the run, not playlist occurrences. A recovered staged file is counted separately from a new download. A resume candidate means partial yt-dlp data existed when a transfer started; it does not prove that the server accepted a resume. Retried files are those with repeated transfer attempts, an authenticated retry or observed yt-dlp retry messages. Recovery and post-processing counts can overlap the file outcomes. Duration warnings are not classified as corrupt audio. Failure reasons are short categories rather than raw subprocess logs. An unsuccessful post-processing operation (including tagging or MP3 conversion) is reported separately; successful audio is retained, and the run reports incomplete.
+
+For incomplete or interrupted runs after planning and confirmation, a retry recipe is saved as `download-retry-*.json` under the application configuration directory (normally `~/.config/ytmusic-assistant/`), with permissions `0600`. The terminal prints the exact command to replay it. For example, replacing the filename with the actual reported path:
+
+```bash
+ytmusic-assistant 'Download retry file "~/.config/ytmusic-assistant/download-retry-EXAMPLE.json"'
+```
+
+Use `--dry-run` to preview a retry without writing audio or retry files. New retry files (version 2) record only failed or unfinished track video IDs, unavailable entries, parent song/album/playlist IDs, selected audio format, relevant download flags and any requested album artist. On replay, only listed track IDs are eligible for transfer or post-processing. Successful tracks are not listed in the retry recipe; the current collection metadata is consulted and existing audio is inspected only to rebuild the complete M3U in catalogue order. If other required audio is missing, the existing manifest is retained and a warning is printed rather than downloading unrelated tracks. Manifest-only failures can be retried without transferring audio. Entries without a usable video ID are reported for manual resolution. If a failed track no longer appears in the collection, it remains unresolved rather than being replaced with an unrelated track. Legacy version-1 retry files still work, but because they contain only whole-target IDs, they cannot recover the original failed-track list and check the whole collection as before. Retry files are not a persistent download inventory. Catalogue contents may change since the original run. Retry files are local, contain no credentials or raw subprocess errors, and are not automatically deleted. Remove old retry files when no longer needed; never commit them. No retry file is created for a successful run, preview or declined confirmation. If the original target could not be resolved before planning, correct the request and retry it directly.
