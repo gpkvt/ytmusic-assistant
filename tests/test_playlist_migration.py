@@ -153,3 +153,31 @@ def test_offline_cli_without_auth(assistant, monkeypatch, tmp_path):
                                     str(tmp_path / "missing.json"), "Migrate playlist Mix"])
     assert assistant.main() == 0
     assert not (root / "Mix").exists()
+
+
+@pytest.mark.parametrize("command", [
+    "Migrate playlist besonders",
+    "Migrate besonders playlist",
+    'Migrate "My Mix" playlist',
+    'Migrate playlist "My Mix"',
+])
+def test_migration_word_orders(command):
+    expected = "My Mix" if "My Mix" in command else "besonders"
+    assert dl.playlist_migration_request(command) == ("named", expected)
+
+
+@pytest.mark.parametrize("command", ["Migrate", "Migrate playlist", "Migrate something"])
+def test_invalid_migration_never_falls_through_to_model(command):
+    with pytest.raises(dl.DownloadError, match="Migration syntax"):
+        dl.playlist_migration_request(command)
+
+
+def test_suffix_migration_cli_without_auth(assistant, monkeypatch, tmp_path):
+    root = tmp_path / "Music"
+    audio(root, "Artist/Album/Track.m4a")
+    playlist(root, "besonders.m3u8", ["../Artist/Album/Track.m4a"])
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--dry-run", "--auth",
+                                    str(tmp_path / "missing.json"), "Migrate besonders playlist"])
+    assert assistant.main() == 0
+    assert not (root / "besonders").exists()
