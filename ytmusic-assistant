@@ -1969,6 +1969,7 @@ def main():
     maintenance = parser.add_mutually_exclusive_group()
     maintenance.add_argument('--refresh-genres', action='store_true', help='Refresh genre tags only in ~/Music recursively; no downloads or playlist changes')
     maintenance.add_argument('--hardlink-identical', '--hardlink', dest='hardlink_identical', action='store_true', help='Hardlink byte-identical local files under ~/Music, preserving names and directories')
+    maintenance.add_argument('--complete-albums', type=int, metavar='N', help='Download verified albums with at least N distinct matching local songs in ~/Music')
     parser.add_argument('--yes',action='store_true',help='Apply supported changes, downloads and migrations without confirmation')
     parser.add_argument(
         "--playlist-directory",
@@ -2001,6 +2002,12 @@ def main():
         help="Show complete yt-dlp download output"
     )
     args=parser.parse_args()
+    if args.complete_albums is not None:
+        if not 1 <= args.complete_albums <= 999999:
+            parser.error('--complete-albums requires a positive integer up to 999999')
+        if args.command:
+            parser.error('--complete-albums cannot be combined with another music request')
+        args.command = ['Download albums with at least', str(args.complete_albums), 'local songs']
     try:
         command = ' '.join(args.command)
         if args.hardlink_identical or _hardlink_request(command):
