@@ -49,7 +49,7 @@ test:
 check: syntax test
 
 docs-deps:
-	"$PYTHON" -m venv .venv-docs
+	"$$PYTHON" -m venv .venv-docs
 	.venv-docs/bin/python -m pip install -r requirements-docs.txt
 
 docs-build:
