@@ -1367,19 +1367,79 @@ def spotify_id(source):
     return None
 
 
+def spotify_operation(url):
+    """Describe only known endpoints; omit IDs, queries and credentials."""
+    path = urlsplit(url).path
+    if path == '/api/token':
+        return 'OAuth token exchange (POST /api/token)'
+    if path == '/v1/me/playlists':
+        return 'library lookup (GET /v1/me/playlists)'
+    if re.fullmatch(r'/v1/playlists/[A-Za-z0-9]{22}/items', path):
+        return 'playlist contents (GET /v1/playlists/{id}/items)'
+    if re.fullmatch(r'/v1/playlists/[A-Za-z0-9]{22}', path):
+        return 'playlist metadata (GET /v1/playlists/{id})'
+    return 'Spotify request'
+
+
+def spotify_error_detail(error):
+    """Recognize known error categories without printing arbitrary API text."""
+    try:
+        payload = json.loads(error.read(8192))
+        if not isinstance(payload, dict):
+            return ''
+        detail = payload.get('error')
+        if isinstance(detail, dict):
+            reason = detail.get('reason')
+            message = detail.get('message')
+        else:
+            reason = detail
+            message = payload.get('error_description')
+        text = ' '.join(v for v in (reason, message) if isinstance(v, str)).casefold()
+        if 'quota_exceeded' in text:
+            return ' Developer-account API quota exceeded.'
+        if 'allowlist' in text or 'whitelist' in text or 'not registered' in text:
+            return ' Spotify reports an account allowlist restriction.'
+        if 'premium' in text:
+            return ' Spotify reports a Premium subscription requirement.'
+        if 'scope' in text or 'insufficient permission' in text:
+            return ' Spotify reports insufficient permissions.'
+        if reason == 'invalid_grant':
+            return ' Spotify rejected the authorization grant; authorize again.'
+        if reason == 'invalid_client':
+            return ' Spotify rejected the developer app credentials; check the configured client ID.'
+    except (OSError, ValueError, TypeError):
+        pass
+    return ''
+
+
 def spotify_json(url, token=None, data=None):
     from urllib.request import HTTPRedirectHandler
     class NoRedirect(HTTPRedirectHandler):
         def redirect_request(self,*args,**kwargs): return None
     headers = {'Authorization':'Bearer '+token} if token else {'Content-Type':'application/x-www-form-urlencoded'}
+    operation = spotify_operation(url)
     try:
         with build_opener(NoRedirect()).open(Request(url,data=data,headers=headers),timeout=30) as response:
             return json.load(response)
     except HTTPError as e:
-        hint = ' Sign in with the account that owns or collaborates on the playlist; check the app allowlist, Premium requirement and granted permissions. If access is unavailable, import a CSV export.' if e.code in (401,403,404) else ''
-        raise AssistantError(f'Spotify API returned HTTP {e.code}.{hint}') from None
+        detail = spotify_error_detail(e)
+        if e.code in (401, 403, 404):
+            if operation.startswith('OAuth token'):
+                hint = ' Check the configured app client ID, registered callback and authorization grant.'
+            elif operation.startswith('library lookup'):
+                hint = ' Check the signed-in Spotify account, app Users Management allowlist and app owner Premium subscription. This request is independent of the playlist name.'
+            elif operation.startswith(('playlist contents', 'playlist metadata')):
+                hint = ' Check app access and whether the authorized account owns or collaborates on the playlist.'
+            else:
+                hint = ' Check Spotify authorization and app access.'
+            hint += ' If access is unavailable, import an authorized CSV export.'
+        elif e.code == 429:
+            hint = ' Respect Spotify rate and quota limits; no automatic retry was made.'
+        else:
+            hint = ''
+        raise AssistantError(f'Spotify API returned HTTP {e.code} during {operation}.{detail}{hint}') from None
     except (OSError,ValueError):
-        raise AssistantError('Spotify API connection or response failed.') from None
+        raise AssistantError(f'Spotify API connection or response failed during {operation}.') from None
 
 
 def spotify_authorize():
@@ -1428,6 +1488,7 @@ def spotify_authorize():
     granted = response.get('scope')
     if granted is not None and (not isinstance(granted, str) or 'playlist-read-private' not in granted.split()):
         raise AssistantError('Spotify private-playlist permission was not granted; authorize access again.')
+    print('Spotify authorization completed; reading playlist data.', file=sys.stderr)
     return token
 
 
