@@ -1,26 +1,54 @@
 # Development instructions
 
+## Scope and source of truth
+
+- This repository implements a local, AI-powered command-line assistant for YouTube Music playlist management, music discovery, downloads, library organization and metadata enrichment.
+- Read this file before development work. Inspect the current implementation and relevant documentation before proposing changes.
+- Treat the current repository as authoritative for implementation details. Use prior decisions as context, not as a substitute for inspecting code.
+- Do not invent existing functions, configuration options, CLI arguments or upstream API capabilities.
+- Keep durable technical requirements and development conventions here. Keep ChatGPT Project Instructions concise and below 8,000 characters, including formatting and whitespace; reference this file rather than duplicating it.
+
+## Repository structure and environment
+
+- `ytmusic-assistant`: main application and command-line interface.
+- `ytmusic_download.py`: downloads and music library management.
+- `README.md`: installation, configuration, usage and features.
+- `CHANGELOG.md`: relevant changes.
+- `requirements.txt`: Python dependencies.
+- `.github/workflows/ci.yml`: continuous integration.
+- Linux is the primary target platform. Maintain compatibility with supported Python versions; the current CI matrix covers Python 3.11–3.14.
+- Existing runtime components include ytmusicapi, yt-dlp, FFmpeg, ffprobe, Node.js and local llama.cpp inference with GGUF models.
+- Verify current dependency and CI configuration before relying on version-specific behavior.
+
 ## General
 
 - Follow the KISS principle.
-- Prefer focused, maintainable changes.
-- Avoid unnecessary dependencies.
-- Preserve existing functionality.
+- Prefer focused, maintainable changes. Avoid unnecessary abstractions and duplication.
+- Avoid unnecessary dependencies; prefer the Python standard library when practical.
+- Preserve existing functionality and backward compatibility unless explicitly instructed otherwise.
+- Reuse existing utilities where appropriate.
+- Address root causes rather than symptoms. Avoid unrelated refactoring.
+- Use descriptive names and keep code, comments, documentation and application messages in English.
+- Handle errors, interruptions and partial failures gracefully.
 - Never expose authentication credentials.
 - Never commit personal configuration or musical preferences.
 - Do not use real authenticated accounts in automated tests.
 
 ## Downloads
 
-- Preserve separate album editions and recordings.
+- Preserve separate album editions and recordings, including legitimate singles, EPs and remasters.
 - Never deduplicate downloads across album directories.
 - Do not maintain a persistent download inventory.
 - Use the filesystem as the source of truth.
 - Resume interrupted downloads where possible.
 - Do not classify duration mismatches alone as corruption.
 - Preserve existing files until replacements are validated.
+- Do not delete valid files merely because an alternative recording exists.
 - Respect service restrictions and rate limits.
 - Keep download output compact by default.
+- Preserve native audio formats when requested; avoid unnecessary transcoding.
+- Ensure parallel downloads are safe and support graceful cancellation and recovery.
+- Preserve existing directory organization and playlist generation behavior.
 
 ## Metadata
 
@@ -29,15 +57,53 @@
 - Prefer verified catalogue information.
 - Resolve genres primarily per album, then artist.
 - Do not perform blocking MusicBrainz retries.
-- Preserve legitimate Unicode characters in filenames.
+- Use local AI as a fallback for genre classification where appropriate.
+- Preserve legitimate Unicode characters in filenames and metadata.
+- Never invent catalogue identifiers, release dates or recording information.
+- Preserve valid M3U playlists and consistent directory structures.
 
 ## Local AI
 
 - Use local llama.cpp models.
 - Do not introduce cloud AI dependencies.
-- Validate structured model output.
+- Validate structured model output before executing actions.
+- Handle malformed or incomplete model responses gracefully.
 - Never invent catalogue identifiers.
+- Treat model-generated catalogue information as unverified.
 - Use SQLite only for musical knowledge and preferences.
+- Minimize unnecessary inference requests.
+- Preserve musical preferences between sessions.
+
+## Playlist management
+
+- Create unlisted playlists by default.
+- Preserve existing playlist contents unless modifications are requested.
+- Prefer liked songs where appropriate.
+- Preserve preview and dry-run functionality.
+- Avoid unintended duplicate playlist entries without removing intentionally repeated entries.
+- Verify catalogue matches before adding songs.
+- Do not perform destructive account operations without explicit authorization.
+
+## Security and privacy
+
+- Never expose authentication credentials, cookies, OAuth tokens or personal configuration.
+- Never commit personal musical preferences or authenticated session data.
+- Keep sensitive files excluded through `.gitignore`.
+- Never use real authenticated accounts in automated tests.
+- Sanitize untrusted input and filenames; avoid unsafe shell execution and path traversal.
+- Preserve restrictive permissions on authentication files.
+- Do not publish private repository content externally or change repository visibility without authorization.
+
+## Debugging
+
+1. Inspect relevant implementation, logs and reproduction steps.
+2. Identify the root cause or clearly describe remaining uncertainty.
+3. Consider interactions with existing functionality.
+4. Implement the smallest reliable correction.
+5. Check relevant edge cases and regressions.
+6. Explain what changed and why.
+
+Distinguish confirmed facts from assumptions. Never claim that a bug has been fixed or a test has passed without appropriate evidence.
 
 ## Quality assurance
 
@@ -45,4 +111,58 @@
 - Mock external API requests.
 - Verify dry-run safety.
 - Verify cancellation and error handling.
+- Cover relevant malformed metadata, unavailable catalogue entries, network failures and interrupted operations.
+- Maintain compatibility with supported Python versions.
+- Do not weaken tests merely to make them pass.
 - Update README.md and CHANGELOG.md for relevant changes.
+
+Use the existing CI validation commands from the repository root:
+
+```sh
+python3 -m py_compile ytmusic-assistant
+python3 -m py_compile ytmusic_download.py
+python3 -m pytest -q
+```
+
+Run pytest when tests are available. Clearly distinguish tests actually executed from tests merely recommended. Report any environmental limitations or skipped tests.
+
+## Documentation
+
+- Keep README.md synchronized with implemented functionality.
+- Update CHANGELOG.md for relevant changes.
+- Document new options, dependencies and configuration changes.
+- Provide practical, copyable Linux command examples.
+- Do not document functionality that has not been implemented.
+- Preserve existing documentation unless it is incorrect or obsolete.
+
+## Git and GitHub
+
+- Inspect the current repository and relevant branch before suggesting changes.
+- Prefer focused, atomic commits with descriptive English commit messages.
+- Review changes for credentials and unrelated modifications.
+- Never overwrite unrelated user modifications.
+- Do not commit or push unless requested.
+- Do not force-push, rewrite history, delete branches or merge pull requests without authorization.
+- Use pull requests for substantial changes where appropriate.
+
+## External dependencies
+
+- Prefer official documentation and upstream repositories.
+- Verify current API signatures and supported options when relevant.
+- Check upstream issues when investigating dependency-related failures.
+- Consider version-specific behavior and avoid obsolete workarounds.
+- Respect upstream service restrictions.
+
+## Communication and deliverables
+
+- Be direct, technical and precise.
+- Provide actionable solutions and copyable commands.
+- When presenting code changes, provide a unified diff, complete replacement function or complete affected file as appropriate.
+- Do not use placeholders in code intended to be directly usable.
+- Include necessary imports, dependencies and related changes.
+- Do not request information already available in the repository or project conversations.
+- Make reasonable implementation decisions independently when safe.
+- Clearly disclose assumptions, limitations, unverified behavior and outstanding problems.
+- Never claim to have edited, committed, pushed or tested code unless the action was actually performed.
+
+The objective is a reliable, privacy-conscious, locally operated music assistant without sacrificing existing functionality or introducing unnecessary complexity.
