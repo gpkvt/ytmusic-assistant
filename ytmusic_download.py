@@ -3376,7 +3376,7 @@ def inspect_connection(config, filename):
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
         db.row_factory = sqlite3.Row
-        db.create_function("cache_casefold", 1, lambda value: str(value or "").casefold(), deterministic=True)
+        db.create_function("cache_casefold", 1, lambda value: ("" if value is None else str(value)).casefold(), deterministic=True)
         yield db
     finally:
         db.close()
@@ -3413,7 +3413,7 @@ def inspect_database(request, config, *, limit=25, offset=0):
                 if action == "inspect":
                     count = db.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
                     print(f"{table} ({filename}): {count} rows")
-                    print("  Columns: " + ", ".join(available))
+                    print("  Columns: " + ", ".join(columns))
                     continue
                 where = ""
                 params = []
