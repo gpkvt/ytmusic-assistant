@@ -11,6 +11,7 @@ dist/
 *.egg-info/
 venv/
 .venv/
+/.venv-docs/
 
 # Authentication
 browser.json
