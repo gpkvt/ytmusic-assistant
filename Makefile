@@ -6,7 +6,7 @@ BUILD_JOBS ?= 2
 MODEL ?=
 export PYTHON BUILD_JOBS MODEL
 
-.PHONY: help install install-dry-run update dev-deps syntax test check clean
+.PHONY: help install install-dry-run update dev-deps syntax test check clean docs-deps docs-build docs-serve docs-clean
 
 help:
 	@printf '%s\n' \
@@ -18,6 +18,10 @@ help:
 	  'make test             Run the regression suite' \
 	  'make check            Run syntax checks and tests' \
 	  'make clean            Remove local Python and pytest caches' \
+	  'make docs-deps        Install optional MkDocs dependency' \
+	  'make docs-build       Build documentation with strict checks' \
+	  'make docs-serve       Preview documentation on loopback' \
+	  'make docs-clean       Remove generated documentation site' \
 	  '' \
 	  'Overrides: PYTHON=python3.12 BUILD_JOBS=2 MODEL=small|balanced|/path/to/model.gguf' \
 	  'Run git pull --ff-only yourself before make update if desired.'
@@ -43,6 +47,18 @@ test:
 	"$$PYTHON" -m pytest -q
 
 check: syntax test
+
+docs-deps:
+	"$PYTHON" -m pip install -r requirements-docs.txt
+
+docs-build:
+	"$PYTHON" -m mkdocs build --strict
+
+docs-serve:
+	"$PYTHON" -m mkdocs serve --dev-addr 127.0.0.1:8000
+
+docs-clean:
+	rm -rf -- site/
 
 clean:
 	rm -rf -- __pycache__ tests/__pycache__ .pytest_cache
