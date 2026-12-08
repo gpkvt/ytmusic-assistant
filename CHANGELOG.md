@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.0
+
+- Introduce semantic versioning, a version-reporting CLI option, and tag-triggered Debian/source archive releases with SHA-256 checksums.
+- Split command examples into individually titled Markdown sections.
 - Enable Material for MkDocs automatic system appearance, light mode and dark mode with a local palette toggle, preserving offline search and assets.
 - Fix documentation installation on PEP 668-managed Python distributions by creating a dedicated `.venv-docs/` environment and using it for MkDocs build and preview. Preserve offline builds after initial dependency installation.
 - Configure Material for MkDocs with offline and search plugins, explicit HTML page links and system fonts. The generated site is intended for direct local-file browsing and search without a server or external assets; fix Makefile documentation interpreter expansion.
