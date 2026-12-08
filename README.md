@@ -835,8 +835,9 @@ If you previously downloaded a playlist without `--playlist-directory`, you can 
 # Preview the most recently modified playlist
 ytmusic-assistant --dry-run 'Migrate latest playlist'
 
-# Preview a specific playlist
+# Preview a specific playlist (both word orders are supported)
 ytmusic-assistant --dry-run 'Migrate playlist "My Mix"'
+ytmusic-assistant --dry-run 'Migrate "My Mix" playlist'
 
 # Migrate after reviewing and confirming the plan
 ytmusic-assistant 'Migrate playlist "My Mix"'
