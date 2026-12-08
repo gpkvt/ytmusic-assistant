@@ -1,0 +1,103 @@
+"""Installer tests use isolated homes and mocked dependencies; no network or sudo."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+
+INSTALLER = Path(__file__).resolve().parents[1] / "install.sh"
+
+
+@pytest.fixture
+def env(tmp_path):
+    result = os.environ.copy()
+    result.update(HOME=str(tmp_path / "home"), XDG_CONFIG_HOME=str(tmp_path / "config"),
+                  PYTHON=sys.executable, BUILD_JOBS="2")
+    return result
+
+
+def run_install(script, env, *args):
+    return subprocess.run(["bash", str(script), *args], env=env, text=True,
+                          capture_output=True, timeout=30)
+
+
+def test_installer_syntax():
+    subprocess.run(["bash", "-n", str(INSTALLER)], check=True)
+
+
+def test_help(env):
+    result = run_install(INSTALLER, env, "--help")
+    assert result.returncode == 0
+    assert "--model" in result.stdout
+    assert not Path(env["HOME"]).exists()
+
+
+def test_dry_run_does_not_create_directories(env):
+    result = run_install(INSTALLER, env, "--dry-run", "--skip-system", "--model", "small")
+    assert result.returncode == 0
+    assert "Model: small" in result.stdout
+    assert "System packages: skipped" in result.stdout
+    assert not Path(env["HOME"]).exists()
+    assert not Path(env["XDG_CONFIG_HOME"]).exists()
+
+
+@pytest.mark.parametrize("args", [("--model",), ("--unknown",), ("--model", "--dry-run")])
+def test_bad_arguments(env, args):
+    result = run_install(INSTALLER, env, *args)
+    assert result.returncode != 0
+    assert not Path(env["HOME"]).exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Installer refuses root execution")
+def test_install_and_reinstall_preserve_config(tmp_path, env):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    script = repo / "install.sh"
+    shutil.copyfile(INSTALLER, script)
+    (repo / "ytmusic-assistant").write_text('print("help")\n')
+    (repo / "ytmusic_download.py").write_text("# mocked application\n")
+    (repo / "requirements.txt").write_text("")
+    config = Path(env["XDG_CONFIG_HOME"]) / "ytmusic-assistant"
+    config.mkdir(parents=True)
+    model = tmp_path / "existing model.gguf"
+    model.write_bytes(b"GGUFdummy")
+    (config / "model-path").write_text(str(model) + "\n")
+    (config / "browser.json").write_text("mock authentication\n")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+
+    def executable(name, contents):
+        path = tools / name
+        path.write_text(contents)
+        path.chmod(0o755)
+        return path
+
+    for name in ("ffmpeg", "ffprobe", "llama"):
+        executable(name, "#!/bin/sh\nexit 0\n")
+    executable("node", "#!/bin/sh\necho v22.1.0\n")
+    # Unexpected network or package-manager access must fail.
+    for name in ("curl", "sudo", "apt-get", "git", "cmake"):
+        executable(name, "#!/bin/sh\nexit 99\n")
+    fake_python = executable("fake-python", """#!/bin/bash
+if [[ "$1 $2" == '-m venv' ]]; then
+    mkdir -p "$3/bin"
+    cp "$0" "$3/bin/python"
+    exit 0
+fi
+if [[ "$1 $2" == '-m pip' ]]; then exit 0; fi
+exec "$TEST_REAL_PYTHON" "$@"
+""")
+    env.update(PATH=str(tools) + os.pathsep + env["PATH"],
+               PYTHON=str(fake_python), TEST_REAL_PYTHON=sys.executable)
+    for _ in range(2):
+        result = run_install(script, env, "--skip-system")
+        assert result.returncode == 0, result.stderr
+        assert "Installation complete." in result.stdout
+        assert (config / "browser.json").read_text() == "mock authentication\n"
+        assert (config / "model-path").read_text() == str(model) + "\n"
+        assert (config.stat().st_mode & 0o777) == 0o700
+        launcher = Path(env["HOME"]) / ".local/bin/ytmusic-assistant"
+        assert os.access(launcher, os.X_OK)
