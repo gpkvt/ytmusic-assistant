@@ -595,8 +595,12 @@ def resolve(yt, target, args, confirm):
         and r.get('isAvailable') is not False
     ]
 
-    unavailable = [label(r) if isinstance(r, dict) else '(unknown track)' for r in rows
-                   if not isinstance(r, dict) or not r.get('title') or not valid_id(r.get('videoId'), 'song') or r.get('isAvailable') is False]
+    unavailable = [
+        {"title": label(r) if isinstance(r, dict) else "(unknown track)",
+         "videoId": r.get("videoId") if isinstance(r, dict) and valid_id(r.get("videoId"), "song") else None}
+        for r in rows
+        if not isinstance(r, dict) or not r.get('title') or not valid_id(r.get('videoId'), 'song') or r.get('isAvailable') is False
+    ]
     if not rows:
         raise DownloadError(f'No available tracks in {title}.')
 
@@ -3591,7 +3595,7 @@ def read_retry_file(path, args):
         if len(raw) > 8 * 1024 * 1024:
             raise ValueError
         data = json.loads(raw)
-        if not isinstance(data, dict) or data.get("version") != 1 or data.get("format") not in ("original", "mp3", "m4a"):
+        if not isinstance(data, dict) or data.get("version") not in (1, 2) or data.get("format") not in ("original", "mp3", "m4a"):
             raise ValueError
         targets = data.get("targets")
         options = data.get("options")
@@ -3601,7 +3605,7 @@ def read_retry_file(path, args):
             raise ValueError
         result = []
         for target in targets:
-            if not isinstance(target, dict) or set(target) - {"kind", "id", "requested_artist"}:
+            if not isinstance(target, dict) or set(target) - ({"kind", "id", "requested_artist"} | ({"track_ids", "unresolved", "rebuild_manifest"} if data["version"] == 2 else set())):
                 raise ValueError
             kind, ident = target.get("kind"), target.get("id")
             if kind not in ("song", "album", "playlist") or not valid_id(ident, kind):
@@ -3609,11 +3613,26 @@ def read_retry_file(path, args):
             artist = target.get("requested_artist")
             if artist is not None and (kind != "album" or not isinstance(artist, str) or not artist.strip() or len(artist) > 300):
                 raise ValueError
-            result.append(retry_target(target, kind, ident))
+            item = retry_target(target, kind, ident)
+            if data["version"] == 2:
+                ids = target.get("track_ids")
+                unresolved = target.get("unresolved", [])
+                rebuild = target.get("rebuild_manifest", False)
+                if (not isinstance(ids, list) or any(not valid_id(v, "song") for v in ids)
+                        or not isinstance(unresolved, list)
+                        or any(not isinstance(s, str) or not s or len(s) > 500 for s in unresolved)
+                        or type(rebuild) is not bool
+                        or not (ids or unresolved or rebuild)
+                        or (kind == "song" and any(v != ident for v in ids))):
+                    raise ValueError
+                item.update(track_ids=list(dict.fromkeys(ids)), unresolved=unresolved, rebuild_manifest=rebuild)
+            result.append(item)
     except (OSError, ValueError, TypeError):
         raise DownloadError("Invalid or unreadable download retry file.") from None
     for name in RETRY_FLAGS:
         setattr(args, name, options[name])
+    if data["version"] == 1:
+        print("Legacy retry file has no failed-track IDs; whole targets will be checked as before.")
     return result, data["format"]
 
 
@@ -3631,7 +3650,7 @@ def write_retry_file(config, targets, fmt, args):
     fd, name = tempfile.mkstemp(prefix="download-retry-", suffix=".json", dir=config)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"version": 1, "format": fmt, "targets": unique,
+            json.dump({"version": 2, "format": fmt, "targets": unique,
                        "options": {flag: bool(getattr(args, flag, False)) for flag in RETRY_FLAGS}},
                       stream, ensure_ascii=False, indent=2)
             stream.write("\n")
@@ -3639,6 +3658,63 @@ def write_retry_file(config, targets, fmt, args):
     except BaseException:
         Path(name).unlink(missing_ok=True)
         raise
+
+
+def unavailable_title(entry):
+    return entry.get("title", "(unknown track)") if isinstance(entry, dict) else str(entry)
+
+
+def unavailable_id(entry):
+    vid = entry.get("videoId") if isinstance(entry, dict) else None
+    return vid if valid_id(vid, "song") else None
+
+
+def retry_unavailable(target, tracks, unavailable):
+    """Keep only the original retry scope, even if the collection has changed."""
+    if "track_ids" not in target:
+        return unavailable
+    ids = set(target["track_ids"])
+    result = [entry for entry in unavailable if unavailable_id(entry) in ids]
+    known = {row["videoId"] for row in tracks} | {unavailable_id(entry) for entry in result}
+    result.extend({"title": f"Track no longer in current collection: {vid}", "videoId": vid}
+                  for vid in target["track_ids"] if vid not in known)
+    result.extend({"title": title, "videoId": None} for title in target.get("unresolved", []))
+    return result
+
+
+def retry_selected(target, row):
+    return "track_ids" not in target or row["videoId"] in target["track_ids"]
+
+
+def failed_retry_targets(plans, jobs, processed, manifest_done):
+    """Serialize only unfinished tracks, with parent IDs for the M3U context."""
+    targets = []
+    for index, (kind, title, entries, unavailable, target) in enumerate(plans):
+        if not target:
+            continue
+        ids = []
+        unresolved = []
+        for row, folder, filename in entries:
+            if not retry_selected(target, row):
+                continue
+            key = str(folder / filename)
+            job = jobs.get(key)
+            if (job is None or job.status in ("failed", "pending")
+                    or job.post_errors or (index, key) not in processed):
+                ids.append(row["videoId"])
+        for entry in unavailable:
+            vid = unavailable_id(entry)
+            if vid:
+                ids.append(vid)
+            else:
+                unresolved.append(summary_text(unavailable_title(entry)))
+        rebuild = kind in ("album", "playlist") and index not in manifest_done
+        if ids or unresolved or rebuild:
+            item = retry_target(target, kind, target["id"])
+            item.update(track_ids=list(dict.fromkeys(ids)),
+                        unresolved=list(dict.fromkeys(unresolved)), rebuild_manifest=rebuild)
+            targets.append(item)
+    return targets
 
 
 def summary_text(value):
@@ -3716,15 +3792,24 @@ def download(yt, model, command, args, confirm, config):
                 folder = playlist_directory(title)
                 filename = clean(row.get('title'))
             entries.append((row, folder, filename))
-        plans.append((kind, title, entries, unavailable, retry_target(target, kind, ident)))
+        unavailable = retry_unavailable(target, tracks, unavailable)
+        resolved_target = retry_target(target, kind, ident)
+        if resolved_target is not None and "track_ids" in target:
+            resolved_target.update(track_ids=target["track_ids"],
+                                   unresolved=target.get("unresolved", []),
+                                   rebuild_manifest=target.get("rebuild_manifest", False))
+        plans.append((kind, title, entries, unavailable, resolved_target))
+        selected = [entry for entry in entries if retry_selected(resolved_target or {}, entry[0])]
         print(f'{kind.title()}: {title}')
-        print(f'  {len(entries)} tracks')
+        print(f'  {len(selected)} tracks to check for download')
+        if len(selected) != len(entries):
+            print(f'  {len(entries) - len(selected)} other entries for manifest context only')
         print(f'  {len(unavailable)} unavailable')
-        for row, folder, filename in entries[:20]:
+        for row, folder, filename in selected[:20]:
             print('  ' + label(row))
             print('    ' + str(folder / filename))
-        if len(entries) > 20:
-            print(f'  ... and {len(entries) - 20} more')
+        if len(selected) > 20:
+            print(f'  ... and {len(selected) - 20} more')
     if any(kind == 'playlist' for kind, _, _, _, _ in plans) and not getattr(args, 'playlist_directory', False):
         print('Warning: playlist tracks will be stored by artist/album, with M3U8 files in ~/Music/Playlists/.', flush=True)
         if retry:
@@ -3971,7 +4056,10 @@ def download(yt, model, command, args, confirm, config):
     jobs = {}
     pending = {}
     manifests = []
-    unavailable_entries = [(title, track) for _, title, _, unavailable, _ in plans for track in unavailable]
+    unavailable_entries = [(title, unavailable_title(track)) for _, title, _, unavailable, _ in plans for track in unavailable]
+    processed = set()
+    manifest_done = set()
+    manifest_problem = False
     interrupted = False
     aborted = False
     incomplete = False
@@ -3980,6 +4068,9 @@ def download(yt, model, command, args, confirm, config):
         for kind, title, entries, unavailable, target in plans:
             manifest = []
             for row, folder, filename in entries:
+                if not retry_selected(target or {}, row):
+                    manifest.append(None)
+                    continue
                 # Deduplicate work only by destination, never across album directories.
                 key = str(folder / filename)
                 if key not in jobs:
@@ -4022,9 +4113,23 @@ def download(yt, model, command, args, confirm, config):
             if metadata_tagger.failed > before:
                 job.post_errors.add("metadata update failed")
 
-        for kind, title, entries, manifest, unavailable, target in manifests:
+        for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
             ordered_audio = []
-            for key, (row, _, _) in zip(manifest, entries):
+            missing_context = False
+            for key, (row, folder, filename) in zip(manifest, entries):
+                if key is None:
+                    # Other collection entries are only inspected to preserve
+                    # the complete manifest; never download, tag or convert them.
+                    context_format = "mp3" if getattr(args, "convert_mp3", False) else fmt
+                    audio = find_audio(folder, filename, context_format, row)
+                    if audio is None:
+                        # Keep intact alternate-duration recordings as before.
+                        audio = find_intact_audio(folder, filename, context_format)
+                    if audio is None:
+                        missing_context = True
+                    else:
+                        ordered_audio.append(audio)
+                    continue
                 job = jobs[key]
                 audio = job.audio
                 if audio is None:
@@ -4044,6 +4149,11 @@ def download(yt, model, command, args, confirm, config):
                         job.post_errors.add(f"MP3 conversion failed ({type(exc).__name__})")
                         continue
                 ordered_audio.append(audio)
+                processed.add((index, key))
+            if missing_context and kind in ("album", "playlist"):
+                print(f"Manifest retained for {summary_text(title)}: non-retry audio is missing; rerun the original collection download to repair it.", flush=True)
+                manifest_problem = True
+                continue
             if kind == 'playlist' and ordered_audio:
                 if getattr(args, 'playlist_directory', False):
                     write_album_m3u(playlist_directory(title), title, ordered_audio)
@@ -4051,6 +4161,7 @@ def download(yt, model, command, args, confirm, config):
                     write_music_playlist(title, ordered_audio)
             if kind == 'album' and ordered_audio:
                 write_album_m3u(entries[0][1], title, ordered_audio)
+            manifest_done.add(index)
         if metadata_tagger:
             metadata_tagger.report()
     except KeyboardInterrupt:
@@ -4063,11 +4174,9 @@ def download(yt, model, command, args, confirm, config):
         incomplete = print_download_summary(jobs, unavailable_entries, interrupted)
         if aborted:
             print("  Run stopped before all processing completed; see the error below.")
+        incomplete = incomplete or manifest_problem
         if incomplete or interrupted or aborted:
-            targets = [target for kind, title, entries, keys, unavailable, target in manifests
-                       if unavailable or any(jobs[key].status in ("failed", "pending") or jobs[key].post_errors for key in keys)]
-            if interrupted or aborted:
-                targets = [target for _, _, _, _, target in plans]
+            targets = failed_retry_targets(plans, jobs, processed, manifest_done)
             try:
                 retry_path = write_retry_file(config, targets, fmt, args)
                 if retry_path:
