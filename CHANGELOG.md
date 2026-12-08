@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Print a compact end-of-download summary with unique-file outcomes, partial data, observed retries, staged recovery, unavailable tracks and sanitized failure categories. Save private local retry recipes for incomplete or interrupted confirmed runs, replay affected catalogue targets with saved format/options, and reuse existing valid audio. Add mocked regression tests.
 - Describe the backend, server, model, authentication and timeout options in CLI help, without changing option behavior.
 - Discover current-user Chrome, Chromium, Firefox, Vivaldi and Mullvad Browser cookie-store locations during installation, without reading cookie contents. Offer optional interactive request-header setup, preserving existing authentication; add discovery-only and skip options and mocked tests.
 - Refresh README quick start and navigation, clarify offline Spotify Account data imports and merge behavior, document all Makefile targets, local runtime paths and quota-blocked CI validation.
