@@ -1944,6 +1944,8 @@ def main():
     parser.add_argument('--timeout', type=int, default=180,
                         help='Local AI startup and per-request timeout in seconds (default: %(default)s)')
     parser.add_argument('--dry-run',action='store_true')
+    parser.add_argument('--db-limit', type=int, default=None, metavar='N', help='Rows per local database browse/search page (1–200; default 25)')
+    parser.add_argument('--db-offset', type=int, default=None, metavar='N', help='Skip N matching database rows (default 0)')
     maintenance = parser.add_mutually_exclusive_group()
     maintenance.add_argument('--refresh-genres', action='store_true', help='Refresh genre tags only in ~/Music recursively; no downloads or playlist changes')
     maintenance.add_argument('--hardlink-identical', '--hardlink', dest='hardlink_identical', action='store_true', help='Hardlink byte-identical local files under ~/Music, preserving names and directories')
@@ -1989,6 +1991,15 @@ def main():
         args.command = ['Download albums with at least', str(args.complete_albums), 'local songs']
     try:
         command = ' '.join(args.command)
+        inspection = _database_request(command)
+        if inspection:
+            if args.refresh_tag_cache or args.refresh_genres or args.hardlink_identical or args.complete_albums is not None:
+                raise AssistantError('Database inspection cannot be combined with a maintenance action.')
+            _inspect_database(inspection, CONFIG, limit=25 if args.db_limit is None else args.db_limit,
+                              offset=0 if args.db_offset is None else args.db_offset)
+            return 0
+        if args.db_limit is not None or args.db_offset is not None:
+            raise AssistantError('--db-limit and --db-offset require a database inspection command.')
         if args.refresh_tag_cache or _tag_cache_request(command):
             if args.refresh_genres or args.hardlink_identical or args.complete_albums is not None or (args.refresh_tag_cache and command and not _tag_cache_request(command)):
                 raise AssistantError('--refresh-tag-cache cannot be combined with another music request.')
@@ -2051,12 +2062,17 @@ from ytmusic_download import hardlink_request as _hardlink_request
 from ytmusic_download import hardlink_library as _hardlink_library
 from ytmusic_download import tag_cache_request as _tag_cache_request
 from ytmusic_download import refresh_tag_cache as _refresh_tag_cache
+from ytmusic_download import database_request as _database_request
+from ytmusic_download import inspect_database as _inspect_database
 
 _execute_without_download = execute
 
 
 def execute(yt, model, command, args, confirm=input):
     try:
+        inspection = _database_request(command)
+        if inspection:
+            return _inspect_database(inspection, CONFIG)
         if _tag_cache_request(command):
             return _refresh_tag_cache(args, config=CONFIG)
         if _hardlink_request(command):
