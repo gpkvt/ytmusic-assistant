@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add `--complete-albums N` to discover albums from local music tags and exact loose-track searches, verify at least N distinct local song matches, rank competing releases by estimated commercial success or manual selection, and reuse the normal download, preview and retry pipeline.
 - Add explicit offline `--hardlink-identical` (`--hardlink`) maintenance for visible nonempty local files in `~/Music/`. Compare complete bytes and filesystem attributes, stage atomic hardlink replacements, preserve every path, support dry-run and confirmation, and report logical duplicate bytes saved. Keep automatic download deduplication unchanged.
 - Improve local genre classification with a curated vocabulary, aliases, richer album context, MusicBrainz artist evidence, local corrections and version/model-aware cache provenance. Add `--refresh-genres` for recursively refreshing genre tags only under `~/Music/`, with dry-run, staged stream-copy verification and per-file failure reporting. No new mandatory dependencies.
 - Accept both `Migrate playlist NAME` and `Migrate NAME playlist`; reject malformed migration requests before AI inference or authentication.
