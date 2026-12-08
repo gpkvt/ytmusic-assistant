@@ -1788,6 +1788,30 @@ def import_playlist_tracks(yt, title, tracks, args, confirm, *, private=False, p
         verify_write(yt, new_id, ids, created=True)
 
 
+def is_playlist_listing(command):
+    """Recognize unambiguous library listing commands without AI."""
+    return bool(re.fullmatch(
+        r'\s*(?:please\s+)?(?:list|show|display)\s+(?:me\s+)?'
+        r'(?:(?:all|my|the|of)\s+)*(?:youtube\s+music\s+)?playlists'
+        r'\s*[.!?]?\s*', command, re.I))
+
+
+def list_library_playlists(yt):
+    try:
+        playlists = yt.get_library_playlists(limit=None)
+    except Exception as exc:
+        raise AssistantError(f'Could not list playlists ({type(exc).__name__}); check authentication and connection.') from None
+    if not isinstance(playlists, list) or any(
+        not isinstance(p, dict) or not isinstance(p.get('title'), str)
+        or not p['title'].strip() for p in playlists
+    ):
+        raise AssistantError('Unexpected playlist library response; could not verify the full list.')
+    for playlist in playlists:
+        title = ''.join(ch if ch.isprintable() else ' ' for ch in playlist['title'])
+        print(title)
+    print(f'Total playlists: {len(playlists)}')
+
+
 @dynamic_music_scope
 def execute(yt, model, command, args, confirm=input):
     export = gdpr_plan(command)
@@ -1797,6 +1821,8 @@ def execute(yt, model, command, args, confirm=input):
     if conversion:
         source, title, spotify_named, private = conversion
         return convert_playlist(yt, source, title, args, confirm, spotify_named=spotify_named, private=private)
+    if is_playlist_listing(command):
+        return list_library_playlists(yt)
     liked = liked_creation_plan(command)
     if liked:
         return create_playlist(yt, model, command, liked, args, confirm, liked=True)
@@ -1818,10 +1844,9 @@ def execute(yt, model, command, args, confirm=input):
     plan = validate_plan(raw)
     if plan['action']=='unsupported':
         raise AssistantError('Supported: adding, recommending, listing, creating, and importing playlists.')
-    playlists = yt.get_library_playlists(limit=None)
     if plan['action']=='list':
-        for p in playlists: print(p.get('title','?'))
-        return
+        return list_library_playlists(yt)
+    playlists = yt.get_library_playlists(limit=None)
     p = flexible_destination(playlists, plan['playlist'], args, confirm)
     pid = p['playlistId']
     detail = yt.get_playlist(pid, limit=None)
