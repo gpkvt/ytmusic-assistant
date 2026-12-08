@@ -17,8 +17,9 @@ The assistant uses a locally hosted language model through llama.cpp. No externa
 - Prefer liked songs when building playlists.
 - Find similar artists and songs.
 - Create genre-, theme- and decade-based playlists.
-- Import external playlists, including M3U and Spotify playlists.
-- Persist musical preferences between sessions.
+- Import M3U, M3U8 and CSV playlists, or Spotify playlists using read-only authorization.
+- Curate playlists using liked songs and catalogue results.
+- Interpret musical eras using local AI and cache catalogue release years.
 - Preview changes before applying them.
 
 ### Downloads
@@ -26,6 +27,7 @@ The assistant uses a locally hosted language model through llama.cpp. No externa
 - Download individual songs, albums and playlists.
 - Download complete artist discographies.
 - Interactively select multiple albums from an artist's catalogue.
+- Select a requested number of releases by year or local AI ranking (e.g. most successful albums).
 - Include singles, EPs and different album editions.
 - Up to eight simultaneous downloads.
 - Prefer native M4A audio when requested.
@@ -38,6 +40,7 @@ The assistant uses a locally hosted language model through llama.cpp. No externa
 - Preserve intact audio when a replacement is unavailable.
 - Authenticate age-restricted downloads when necessary.
 - Automatically update yt-dlp within the application's virtual environment.
+- Compact progress by default, with optional full downloader output.
 
 ### Music library management
 
@@ -49,7 +52,7 @@ The assistant uses a locally hosted language model through llama.cpp. No externa
 - Enrich embedded audio metadata.
 - Look up genres through MusicBrainz.
 - Fall back to local AI-based genre classification.
-- Cache musical knowledge to avoid redundant lookups.
+- Cache genre and release-year information to avoid redundant lookups.
 - No persistent download inventory.
 - No cross-album download deduplication.
 
@@ -61,7 +64,7 @@ Required software:
 
 | Component | Purpose |
 |-----------|---------|
-| Python 3 | Assistant runtime |
+| Python 3 | Assistant runtime; CI checks Python 3.11–3.14 |
 | Python venv | Isolated Python dependencies |
 | ytmusicapi | YouTube Music API access |
 | yt-dlp | Audio downloads |
@@ -95,7 +98,7 @@ llama server --help
 llama cli --help
 ```
 
-Some distributions instead provide `llama-server` and `llama-cli` as separate executables. These installations may require adapting the assistant's model launcher.
+Some distributions instead provide `llama-server` and `llama-cli` as separate executables. The built-in launcher currently expects the combined `llama` executable; use an already running compatible local server or adapt the launcher if your installation differs.
 
 Use a sufficiently recent Node.js version supported by your installed yt-dlp release.
 
@@ -127,11 +130,11 @@ chmod 700 ~/.config/ytmusic-assistant
 python3 -m venv ~/.local/share/ytmusic-assistant/venv
 ```
 
-Install the Python dependencies:
+Install the Python dependencies from the repository root:
 
 ```bash
 ~/.local/share/ytmusic-assistant/venv/bin/python \
-    -m pip install ytmusicapi 'yt-dlp[default]'
+    -m pip install -r requirements.txt
 ```
 
 The virtual environment keeps application dependencies separate from system Python packages.
@@ -277,13 +280,19 @@ A permanently running inference server is not necessary.
 
 ### Select the backend
 
-The default server backend is recommended for repeated requests:
+The default backend is `auto`. It starts a local server when needed, or can reuse a healthy configured local endpoint. An automatically started server is stopped when the assistant exits.
 
 ```bash
-ytmusic-assistant --backend server
+ytmusic-assistant --backend auto
 ```
 
-The CLI backend can be used as an alternative:
+Use `server` to connect to an already running llama.cpp server (this mode does not start one):
+
+```bash
+ytmusic-assistant --backend server --server http://127.0.0.1:8080
+```
+
+The endpoint must be a local HTTP address (`localhost`, `127.0.0.1` or `::1`). The CLI backend can be used as an alternative:
 
 ```bash
 ytmusic-assistant --backend cli
@@ -298,6 +307,8 @@ ytmusic-assistant \
 ```
 
 Use `ytmusic-assistant --help` to verify which backend and model options are supported by the installed version.
+
+If no model path is supplied or saved, the assistant searches the home directory, standard model directories and `HF_HOME` (if set) for GGUF files, preferring Qwen and smaller files. It may prompt for a model in interactive terminals. Set `YTMUSIC_MODEL` or `--model PATH` to avoid discovery. The default model timeout is 180 seconds; use `--timeout SECONDS` if needed.
 
 ## YouTube Music authentication
 
@@ -403,7 +414,9 @@ Audio downloads normally use an unauthenticated yt-dlp connection first.
 
 If authentication is required, the assistant can reuse cookies from `browser.json` for an authenticated retry.
 
-Temporary cookie files are created with restricted permissions and removed after use.
+Temporary cookie files are created with restricted permissions and cleaned up on normal process exit.
+
+The downloader reads `browser.json` from the application configuration directory even if `--auth` points to a different file for playlist operations.
 
 There is no need to maintain a separate permanent Netscape-format cookie file.
 
@@ -460,14 +473,16 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--dry-run` | Preview planned actions |
 | `--yes` | Accept supported confirmation prompts |
 | `--model PATH` | Select a GGUF model |
-| `--backend BACKEND` | Select server or CLI inference |
-| `--show-taste` | Display stored musical preferences |
-| `--refresh-taste` | Refresh musical preference analysis |
+| `--backend {auto,server,cli}` | Select inference mode (default: `auto`) |
+| `--server URL` | Local HTTP inference endpoint (default: `http://127.0.0.1:8080` or `YTMUSIC_LLAMA_SERVER`) |
+| `--auth PATH` | YouTube Music authentication file (default: `browser.json` in the configuration directory) |
+| `--timeout SECONDS` | Model startup/request timeout (default: 180) |
 | `--select-albums` | Interactively select artist releases |
 | `--prefer-m4a` | Prefer native M4A over other audio formats |
 | `--convert-mp3` | Create MP3 versions of downloaded audio |
 | `--overwrite-tags` | Refresh existing supported metadata |
 | `--playlist-directory` | Store playlist tracks in a dedicated directory |
+| `--verbose-downloads` | Show complete yt-dlp output and active worker start/end messages |
 
 Options can be combined.
 
@@ -482,13 +497,21 @@ ytmusic-assistant \
     "Create a playlist with 25 alternative rock songs"
 ```
 
-New playlists are unlisted by default.
+New playlists are unlisted by default. For a conflicting playlist title, interactive creation can offer adding to the existing playlist, creating a separately named playlist or cancelling. With `--yes`, a conflicting creation request is rejected rather than silently choosing.
 
 ### Add songs to an existing playlist
 
 ```bash
 ytmusic-assistant \
     "Add up to 25 songs by First Aid Kit to my indie playlist"
+```
+
+For explicit songs, the assistant resolves titles and artists against the catalogue and aborts the addition if any requested song is missing or ambiguous. Quote song and playlist names where necessary.
+
+### List playlists
+
+```bash
+ytmusic-assistant "List my playlists"
 ```
 
 ### Discover similar music
@@ -521,9 +544,7 @@ ytmusic-assistant \
     "Create a playlist with music from the 1980s"
 ```
 
-The assistant interprets requested time periods and attempts to validate release years against available catalogue information.
-
-Uncertain release dates may be excluded or require further lookup.
+The local model interprets the requested musical era, including relative dates and musically relevant adjacent years when appropriate. For a strict date range, explicitly request the release years (for example, `Create a playlist with rock songs released only between 1980 and 1989`). The selected periods are displayed, and candidates are checked against available catalogue release years using a local cache. Uncertain dates may be excluded. If the era cannot be reliably interpreted, the request can fail without playlist changes.
 
 ### Import playlists
 
@@ -531,7 +552,7 @@ Import a local M3U playlist:
 
 ```bash
 ytmusic-assistant \
-    "Import the playlist from /home/user/Music/example.m3u"
+    'Import "/home/user/Music/example.m3u" as "Imported music"'
 ```
 
 Import a Spotify playlist:
@@ -541,9 +562,34 @@ ytmusic-assistant \
     "Import this Spotify playlist: https://open.spotify.com/playlist/PLAYLIST_ID"
 ```
 
-The source playlist must be accessible.
+M3U8 and CSV imports are also supported:
 
-Tracks are matched against the YouTube Music catalogue. Unavailable or ambiguous matches may require manual resolution.
+```bash
+ytmusic-assistant 'Import "/home/user/Music/example.m3u8" as "Imported music"'
+ytmusic-assistant 'Import "/home/user/Music/example.csv" as "Imported CSV"'
+```
+
+CSV files need a track title and artist column, for example:
+
+```csv
+Track Name,Artist Name(s)
+Sunburn,Muse
+```
+
+CSV imports accept comma, semicolon or tab delimiters. M3U/M3U8 imports use extended playlist metadata or local audio tags when available; HLS streaming manifests are not supported.
+
+The importer matches catalogue track titles and artist credits, filters duplicates, reports unmatched entries and previews the new unlisted playlist before creation. It rejects an existing destination title. `--dry-run` previews matches without creating a playlist. Imports do not require AI inference.
+
+#### Spotify setup
+
+Direct Spotify imports require a Spotify developer app and access to the source playlist. Register the redirect URI `http://127.0.0.1:8765/callback` in the app settings, then save its client ID (no client secret is needed):
+
+```bash
+printf '%s\n' 'YOUR_SPOTIFY_CLIENT_ID' > ~/.config/ytmusic-assistant/spotify-client-id
+chmod 600 ~/.config/ytmusic-assistant/spotify-client-id
+```
+
+The assistant opens a browser for read-only OAuth authorization using PKCE and a loopback callback. Spotify account/app permissions and API restrictions may prevent direct imports; a local CSV export is an alternative and requires no Spotify login.
 
 ## Audio downloads
 
@@ -578,6 +624,16 @@ ytmusic-assistant \
 ```
 
 The assistant retrieves available releases from the artist catalogue, including different editions where available.
+
+### Select albums by ranking or release year
+
+```bash
+ytmusic-assistant "Download the 3 most successful albums by Muse"
+ytmusic-assistant "Download the 2 latest albums by Muse"
+ytmusic-assistant "Download the 2 oldest albums by Muse"
+```
+
+The assistant discovers real releases from the artist catalogue. Latest/oldest selection sorts releases with known years; other criteria use local AI to rank catalogue entries. AI rankings are estimates, not verified sales or chart statistics. Use `--dry-run` to preview and `--select-albums` to choose from the ranked shortlist. If ranking is invalid, select albums manually instead.
 
 ### Interactively select albums
 
@@ -662,6 +718,14 @@ ytmusic-assistant "Download Showbiz by Muse"
 ```
 
 This commonly produces WebM files containing Opus audio.
+
+Set a persistent default (`original`, `mp3` or `m4a`) in the configuration directory:
+
+```bash
+printf '%s\n' 'original' > ~/.config/ytmusic-assistant/download-format
+```
+
+A request ending in `as mp3`, `as m4a` or `as original` (also `in ...`) overrides the configured format. Unlike `--prefer-m4a`, `as m4a` requests yt-dlp audio extraction/conversion to M4A. `--convert-mp3` instead downloads/reuses original audio and creates an additional MP3.
 
 ### Prefer native M4A
 
@@ -799,7 +863,13 @@ Repeat the original download command to continue recovery.
 
 The downloader uses up to eight simultaneous workers.
 
-Example:
+Enable detailed yt-dlp output and active worker messages with:
+
+```bash
+ytmusic-assistant --verbose-downloads "Download Showbiz by Muse"
+```
+
+Example verbose output:
 
 ```text
 [ACTIVE 1/8] START: Sunburn — Muse
@@ -937,35 +1007,13 @@ Album and playlist manifests are regenerated to reference the resulting filename
 
 Existing incorrectly encoded artist or album directory names may require manual correction.
 
-## Persistent musical taste
+## Musical preferences and local caches
 
-The assistant remembers musical knowledge between sessions using local SQLite databases.
+Liked-song curation reads the authenticated YouTube Music liked-songs playlist and uses local AI to select tracks for the requested theme. Catalogue results can supplement liked tracks unless the request explicitly restricts the selection to likes.
 
-Stored information may include:
+The current implementation stores genre and release-year information in local SQLite caches (`genres.sqlite3` and `release-years.sqlite3`). It does not expose `--show-taste` or `--refresh-taste`, and does not currently maintain a separate persistent taste database.
 
-- Preferred artists.
-- Preferred musical genres.
-- Liked-track analysis.
-- Musical themes.
-- Genre classifications.
-- Cached artist and album information.
-- Release-year information where supported.
-
-Display the currently stored preferences:
-
-```bash
-ytmusic-assistant --show-taste
-```
-
-Refresh the preference analysis:
-
-```bash
-ytmusic-assistant --refresh-taste
-```
-
-The stored knowledge is used to improve future music recommendations and playlist generation.
-
-Audio download history and filesystem inventories are not stored in these databases.
+Audio download history and filesystem inventories are not stored in SQLite.
 
 ## Configuration files
 
@@ -986,9 +1034,11 @@ Audio download history and filesystem inventories are not stored in these databa
 ├── browser.json
 ├── model-path
 ├── musicbrainz-contact
-├── taste.sqlite3
+├── spotify-client-id        # Optional
+├── download-format          # Optional
 ├── genres.sqlite3
-├── release-years.sqlite3     # Where supported
+├── release-years.sqlite3
+├── llama-server.log         # Auto-started model server log
 └── yt-dlp-venv-last-update   # Update timestamp
 ```
 
@@ -1001,12 +1051,16 @@ Not every optional file is necessarily present.
 | `browser.json` | Authenticated YouTube Music request headers |
 | `model-path` | Absolute GGUF model path |
 | `musicbrainz-contact` | MusicBrainz API contact information |
-| `taste.sqlite3` | Persistent musical preferences |
+| `spotify-client-id` | Spotify developer app client ID for optional direct imports |
+| `download-format` | Default audio format: `original`, `mp3` or `m4a` |
 | `genres.sqlite3` | Cached genre information |
-| `release-years.sqlite3` | Release-year cache, where supported |
+| `release-years.sqlite3` | Cached catalogue release years |
+| `llama-server.log` | Log from automatically started local inference server |
 | `yt-dlp-venv-last-update` | Dependency update timestamp |
 
-The obsolete `download-index.sqlite3` is not required.
+The obsolete `download-index.sqlite3` is not required. The main application honors `XDG_CONFIG_HOME` for its configuration directory; some downloader helpers still use `~/.config/ytmusic-assistant/` directly (genre database, MusicBrainz contact and dependency update timestamp).
+
+Environment variables: `YTMUSIC_MODEL` selects the GGUF model, `YTMUSIC_LLAMA_SERVER` selects the local inference endpoint and `HF_HOME` adds a model discovery directory.
 
 ## Dry runs and confirmation
 
@@ -1037,7 +1091,7 @@ Dry runs are intended to prevent playlist modifications, audio downloads and con
 
 Catalogue lookups and local model inference may still take place.
 
-Depending on the installed implementation, local cache writes or filename maintenance may also occur during planning. Do not treat dry runs as a strict filesystem sandbox.
+Dry runs return before downloader dependency updates, audio transfers, tagging and conversion. Catalogue lookups, Spotify authorization for direct imports, model discovery, model logs and local release-year cache writes may still take place. Do not treat dry runs as a strict filesystem sandbox.
 
 ## Dependency updates
 
@@ -1235,7 +1289,7 @@ External network requests are nevertheless made to services required for music m
 - Python package repositories during dependency updates.
 - External playlist sources when importing playlists.
 
-Musical preferences and cached classifications are stored locally.
+Genre and release-year caches are stored locally. Liked-song data is read from the authenticated account for curation; direct Spotify imports use read-only authorization.
 
 Authentication headers and cookies remain sensitive even though they are stored locally.
 
@@ -1330,7 +1384,36 @@ The music library under `~/Music/` is not removed by these commands.
 - Identical filenames within a single album directory may require manual handling.
 - Existing malformed directory names are not automatically migrated.
 - Embedded cover artwork is not currently supported.
-- Some external playlist imports may require manual track matching.
+- Some external playlist imports may leave unmatched tracks that require manual resolution.
+- AI-ranked albums are catalogue-based estimates, not verified chart or sales rankings.
+- Playlist creation and themed append currently call a missing `verify_write` helper after attempting a write; the operation may succeed remotely but report an error locally. Inspect the destination playlist before retrying. This is a known implementation issue, not a feature of the import path.
+
+## Updating the application
+
+From an existing checkout, review local changes and update the source, then reinstall both application files into the directory used by the launcher:
+
+```bash
+git pull --ff-only
+install -m 755 ytmusic-assistant ~/.local/share/ytmusic-assistant/ytmusic-assistant
+install -m 644 ytmusic_download.py ~/.local/share/ytmusic-assistant/ytmusic_download.py
+~/.local/share/ytmusic-assistant/venv/bin/python -m pip install -r requirements.txt
+ytmusic-assistant --help
+```
+
+This leaves the existing configuration and downloaded music in place. See [CHANGELOG.md](CHANGELOG.md) for recorded changes.
+
+## Development and validation
+
+From the repository root (use a development virtual environment):
+
+```bash
+python -m pip install -r requirements.txt pytest
+python -m py_compile ytmusic-assistant ytmusic_download.py
+# Run when a tests/ directory is present:
+python -m pytest -q
+```
+
+GitHub Actions validates syntax and runs tests when present on Python 3.11–3.14. Automated tests must mock external services, not use real authenticated accounts. See [AGENTS.md](AGENTS.md) for development rules.
 
 ## Related projects
 
