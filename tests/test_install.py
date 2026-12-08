@@ -101,3 +101,60 @@ exec "$TEST_REAL_PYTHON" "$@"
         assert (config.stat().st_mode & 0o777) == 0o700
         launcher = Path(env["HOME"]) / ".local/bin/ytmusic-assistant"
         assert os.access(launcher, os.X_OK)
+
+
+
+@pytest.mark.parametrize("browser, relative", [
+    ("Chrome", ".config/google-chrome/Default/Network/Cookies"),
+    ("Chromium", ".config/chromium/Profile 2/Cookies"),
+    ("Firefox", ".mozilla/firefox/test.default-release/cookies.sqlite"),
+    ("Vivaldi", ".config/vivaldi/Default/Network/Cookies"),
+    ("Mullvad Browser", ".mullvad/mullvadbrowser/test.default-release/cookies.sqlite"),
+    ("Mullvad Browser", "Downloads/mullvad-browser/Browser/TorBrowser/Data/Browser/profile.default/cookies.sqlite"),
+    ("Firefox", "snap/firefox/common/.mozilla/firefox/test.default/cookies.sqlite"),
+    ("Chromium", ".var/app/org.chromium.Chromium/config/chromium/Default/Network/Cookies"),
+])
+def test_find_browser_profiles(env, browser, relative):
+    home = Path(env["HOME"])
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
+    env.pop("CHROME_CONFIG_HOME", None)
+    env.pop("CHROME_USER_DATA_DIR", None)
+    store = home / relative
+    store.parent.mkdir(parents=True)
+    store.write_bytes(b"mock-only-not-a-real-cookie-database")
+    result = run_install(INSTALLER, env, "--find-browsers")
+    assert result.returncode == 0, result.stderr
+    assert browser + ":" in result.stdout
+    assert "sign-in not verified" in result.stdout
+    assert "mock-only" not in result.stdout + result.stderr
+    assert store.read_bytes() == b"mock-only-not-a-real-cookie-database"
+    assert not (home / ".local/share/ytmusic-assistant").exists()
+    assert not (home / ".config/ytmusic-assistant").exists()
+
+
+def test_find_browser_profiles_skips_external_symlinks(tmp_path, env):
+    home = Path(env["HOME"])
+    external = tmp_path / "other-profile"
+    external.mkdir()
+    (external / "cookies.sqlite").touch()
+    root = home / ".mozilla/firefox"
+    root.mkdir(parents=True)
+    (root / "external.default").symlink_to(external, target_is_directory=True)
+    result = run_install(INSTALLER, env, "--find-browsers")
+    assert result.returncode == 0, result.stderr
+    assert "None found" in result.stdout
+    assert str(external) not in result.stdout
+
+
+def test_find_browser_profiles_without_home(env):
+    result = run_install(INSTALLER, env, "--find-browsers")
+    assert result.returncode == 0, result.stderr
+    assert "None found" in result.stdout
+    assert not Path(env["HOME"]).exists()
+
+
+def test_skip_browser_setup_preview(env):
+    result = run_install(INSTALLER, env, "--dry-run", "--skip-browser-setup")
+    assert result.returncode == 0
+    assert "Browser setup: skipped" in result.stdout
+    assert not Path(env["HOME"]).exists()
