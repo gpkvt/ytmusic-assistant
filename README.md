@@ -17,7 +17,7 @@ The assistant uses a locally hosted language model through llama.cpp. No externa
 - Prefer liked songs when building playlists.
 - Find similar artists and songs.
 - Create genre-, theme- and decade-based playlists.
-- Import M3U, M3U8 and CSV playlists, or Spotify playlists using read-only authorization.
+- Import M3U, M3U8 and CSV playlists, or authorized public, private and collaborative Spotify playlists by URL, URI or exact library name.
 - Curate playlists using liked songs and catalogue results.
 - Interpret musical eras using local AI and cache catalogue release years.
 - Preview changes before applying them.
@@ -557,12 +557,22 @@ ytmusic-assistant \
     'Import "/home/user/Music/example.m3u" as "Imported music"'
 ```
 
-Import a Spotify playlist:
+Import a Spotify playlist by its link or URI (replace `PLAYLIST_ID` with the actual ID):
 
 ```bash
 ytmusic-assistant \
-    "Import this Spotify playlist: https://open.spotify.com/playlist/PLAYLIST_ID"
+    'Import Spotify playlist https://open.spotify.com/playlist/PLAYLIST_ID'
+ytmusic-assistant 'Import Spotify playlist spotify:playlist:PLAYLIST_ID'
 ```
+
+Import an authorized private playlist by exact name, without sharing it or changing its Spotify visibility:
+
+```bash
+ytmusic-assistant --dry-run 'Import private Spotify playlist "My Mix"'
+ytmusic-assistant 'Import private Spotify playlist "My Mix" as "My Mix on YouTube Music"'
+```
+
+The name must be quoted. The assistant looks up the signed-in user's library, including private and collaborative playlists; duplicate names require a URL or URI. The same syntax works with an explicit playlist link instead of a name.
 
 M3U8 and CSV imports are also supported:
 
@@ -580,7 +590,7 @@ Sunburn,Muse
 
 CSV imports accept comma, semicolon or tab delimiters. M3U/M3U8 imports use extended playlist metadata or local audio tags when available; HLS streaming manifests are not supported.
 
-The importer matches catalogue track titles and artist credits, filters duplicates, reports unmatched entries and previews the new unlisted playlist before creation. It rejects an existing destination title. `--dry-run` previews matches without creating a playlist. Imports do not require AI inference.
+The importer matches catalogue track titles and artist credits, filters duplicates, reports unmatched entries and previews the new playlist and its visibility before creation. Spotify imports preserve privacy: private, collaborative and unknown-visibility sources produce private YouTube Music playlists; public non-collaborative sources and local file imports remain unlisted by default. `Import private Spotify playlist ...` explicitly requests a private destination even for a public source. It rejects an existing destination title. `--dry-run` previews matches without creating a playlist. Imports do not require AI inference.
 
 #### Spotify setup
 
@@ -591,7 +601,11 @@ printf '%s\n' 'YOUR_SPOTIFY_CLIENT_ID' > ~/.config/ytmusic-assistant/spotify-cli
 chmod 600 ~/.config/ytmusic-assistant/spotify-client-id
 ```
 
-The assistant opens a browser for read-only OAuth authorization using PKCE and a loopback callback. Spotify account/app permissions and API restrictions may prevent direct imports; a local CSV export is an alternative and requires no Spotify login.
+The assistant opens a browser for read-only OAuth authorization using PKCE and a loopback callback. It requests `playlist-read-private` and `playlist-read-collaborative`. Sign in with the account that owns or collaborates on the source playlist and approve access. The access token is kept in memory, not saved to disk. The source Spotify playlist is never modified.
+
+Spotify development-mode apps require the app owner to have Premium, and the importing user must be authorized in the developer dashboard's Users Management allowlist when applicable. Under Spotify's current API restrictions, merely following or viewing someone else's playlist may not grant access to its tracks. If a request returns HTTP 401, 403 or 404, check the signed-in account, granted scopes, app access and playlist ownership/collaboration. Do not make a playlist public to work around an API denial. A local CSV export obtained through authorized means is an alternative and requires no Spotify login.
+
+Official references: [OAuth scopes](https://developer.spotify.com/documentation/web-api/concepts/scopes), [development-mode requirements](https://developer.spotify.com/documentation/web-api/concepts/quota-modes), and [playlist endpoint changes](https://developer.spotify.com/documentation/web-api/tutorials/february-2026-migration-guide).
 
 ## Audio downloads
 
