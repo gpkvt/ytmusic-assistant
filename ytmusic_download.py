@@ -3326,7 +3326,10 @@ RETRY_FLAGS = ("convert_mp3", "prefer_m4a", "playlist_directory", "overwrite_tag
 def read_retry_file(path, args):
     import json
     try:
-        with Path(path).expanduser().open("rb") as stream:
+        source = Path(path).expanduser()
+        if not source.is_file():
+            raise ValueError
+        with source.open("rb") as stream:
             raw = stream.read(8 * 1024 * 1024 + 1)
         if len(raw) > 8 * 1024 * 1024:
             raise ValueError
@@ -3389,20 +3392,23 @@ def summary_text(value):
 def print_download_summary(jobs, unavailable, interrupted=False):
     from collections import Counter
     counts = Counter(job.status for job in jobs.values())
-    partial = sum(any(partial_download_present(path, job.filename)
-                      for path in job.partial_dirs | {job.folder}) for job in jobs.values())
+    partial_keys = {key for key, job in jobs.items()
+                    if any(partial_download_present(path, job.filename)
+                           for path in job.partial_dirs | {job.folder})}
     retried = sum(job.attempts > 1 or job.retry_events > 0 for job in jobs.values())
     resumed = sum(job.resumed for job in jobs.values())
     mismatches = sum(job.mismatch for job in jobs.values())
     post_failed = sum(bool(job.post_errors) for job in jobs.values())
     print("\nDownload summary" + (" (interrupted)" if interrupted else ""))
     print(f"  Files: {counts['downloaded']} downloaded | {counts['skipped']} skipped | {counts['failed']} failed | {counts['pending']} not completed")
-    print(f"  Recovery: {partial} with partial data retained | {resumed} resume candidates | {retried} retried | {mismatches} duration warnings")
+    print(f"  Recovery: {len(partial_keys)} with partial data retained | {resumed} resume candidates | {retried} retried | {mismatches} duration warnings | {counts['recovered']} recovered from staging")
     print(f"  Other: {len(unavailable)} unavailable catalogue entries | {post_failed} post-processing failures")
-    for job in jobs.values():
+    for key, job in jobs.items():
         reasons = []
         if job.status in ("failed", "pending"):
             reasons.append(job.reason or ("not completed" if job.status == "pending" else "download failed"))
+            if key in partial_keys:
+                reasons.append("partial data retained")
         reasons.extend(sorted(job.post_errors))
         if reasons:
             print(f"  - {summary_text(label(job.row))} [{summary_text(job.folder.name)}]: {summary_text('; '.join(reasons))}")
@@ -3486,6 +3492,8 @@ def download(yt, model, command, args, confirm, config):
             except Exception as exc:
                 job.status = 'failed'
                 job.reason = f'worker error ({type(exc).__name__})'
+            if job.status == 'downloaded' and job.attempts == 0:
+                job.status = 'recovered'
             if job.status == 'failed' and not job.reason:
                 job.reason = 'downloaded audio missing or failed validation'
             return job
