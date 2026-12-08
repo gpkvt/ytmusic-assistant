@@ -47,10 +47,11 @@ From the repository root, preferably in a development virtual environment:
 
 ```bash
 make docs-deps
-make docs-serve
+make docs-build
+xdg-open site/index.html
 ```
 
-Open http://127.0.0.1:8000/. For a strict static build, run `make docs-build`; output is in `site/`. MkDocs is optional and is not installed with the music assistant. No public deployment is configured.
+The generated `site/` directory is self-contained, including full-text search. Open `site/index.html` directly in your browser without a server or internet connection; keep the entire directory together if copying it elsewhere. For live editing, use `make docs-serve` and open http://127.0.0.1:8000/. Installing the optional documentation dependencies initially requires an internet connection or locally cached packages. No public deployment is configured.
 
 See [CHANGELOG.md](CHANGELOG.md) for recent changes and [AGENTS.md](AGENTS.md) for development conventions.
 
