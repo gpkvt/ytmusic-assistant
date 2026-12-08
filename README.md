@@ -71,7 +71,7 @@ Required software:
 | FFmpeg | Validation, conversion and metadata |
 | ffprobe | Audio metadata inspection |
 | llama.cpp | Local language model inference |
-| Node.js | YouTube JavaScript challenge support |
+| Node.js 22+ or Deno 2.3+ | YouTube JavaScript challenge support |
 | GGUF model | Natural-language processing |
 
 A Google account with access to YouTube Music is required for authenticated playlist management.
@@ -79,6 +79,43 @@ A Google account with access to YouTube Music is required for authenticated play
 YouTube Music Premium is not required for basic functionality. Some audio formats and catalogue content may require an eligible Premium account.
 
 ## Installation
+
+### Automated installation (recommended)
+
+From a complete repository checkout, run as your normal user:
+
+```bash
+bash install.sh
+```
+
+The installer targets APT-based Linux distributions with Python 3.11 or newer (for example Debian 12+, Ubuntu 24.04+ and corresponding Pop!_OS releases). It uses sudo only for system packages, installs or upgrades Python requirements in the existing virtual environment, checks FFmpeg and ffprobe, reuses a compatible Node.js/Deno runtime or downloads Node.js 22 into the application directory, and reuses a compatible llama.cpp installation or builds the pinned v1.1.1 release for CPU inference. A local compatibility wrapper supports separate llama-cli and llama-server binaries. Automatic Node.js downloads support x86-64 and ARM64; other architectures need an existing supported JavaScript runtime.
+
+The installer downloads one official Qwen2.5 Instruct GGUF model when no model is configured. The default is the 3B Q4_K_M model (2.1 GB); the 1.5B Q4_K_M model (1.12 GB) is available for lower-memory machines. Downloaded models are verified against the publisher's SHA-256 digest; Node.js archives are checked against the official release checksum manifest. Existing configured models are reused, with a GGUF header check. Allow additional disk space for the Python environment, system packages and a possible llama.cpp source build, as well as RAM for model inference and compilation. GPU-specific builds are not installed automatically; existing compatible GPU-enabled llama.cpp installations can be reused.
+
+```bash
+# Preview without installing packages, downloading or writing files
+bash install.sh --dry-run
+
+# Smaller model
+bash install.sh --model small
+
+# Reuse an existing model (explicitly select a different model if configured)
+bash install.sh --model /absolute/path/to/model.gguf
+
+# Use existing system packages, on APT or other Linux distributions
+bash install.sh --skip-system
+
+# Use a different installed Python or limit compilation parallelism
+PYTHON=python3.12 BUILD_JOBS=2 bash install.sh
+```
+
+When using a custom Python executable, its virtual-environment support must already be installed. If the existing configured model is missing or invalid, use --model to select a replacement. Re-running the installer preserves authentication, configuration, cached knowledge and downloaded music; it updates the application and Python dependencies. It does not modify shell startup files. Add ~/.local/bin to your PATH if necessary.
+
+The installer performs dependency, syntax and CLI help checks. It does not log in to YouTube Music or Spotify on your behalf. Complete the authentication section below before running authenticated commands; Spotify app setup and MusicBrainz contact configuration are optional.
+
+### Manual installation
+
+The steps below remain available if you prefer to set up components manually.
 
 ### 1. Install system dependencies
 
@@ -100,7 +137,7 @@ llama cli --help
 
 Some distributions instead provide `llama-server` and `llama-cli` as separate executables. The built-in launcher currently expects the combined `llama` executable; use an already running compatible local server or adapt the launcher if your installation differs.
 
-Use a sufficiently recent Node.js version supported by your installed yt-dlp release.
+Install Node.js 22 or newer, or Deno 2.3 or newer, as required by the current downloader. The distribution's nodejs package may be too old; use the automated installer above or install a supported runtime separately.
 
 Check the available runtime:
 
@@ -161,6 +198,7 @@ Install any additional Python modules supplied with the application into the sam
 cat > ~/.local/bin/ytmusic-assistant <<'EOF'
 #!/bin/sh
 
+export PATH="$HOME/.local/share/ytmusic-assistant/bin:$HOME/.local/bin:$PATH"
 exec "$HOME/.local/share/ytmusic-assistant/venv/bin/python" \
     "$HOME/.local/share/ytmusic-assistant/ytmusic-assistant" "$@"
 EOF
@@ -1405,7 +1443,14 @@ The music library under `~/Music/` is not removed by these commands.
 
 ## Updating the application
 
-From an existing checkout, review local changes and update the source, then reinstall both application files into the directory used by the launcher:
+From an existing checkout, review local changes, pull updates and rerun the installer:
+
+```bash
+git pull --ff-only
+bash install.sh
+```
+
+For a manual application-only update:
 
 ```bash
 git pull --ff-only
@@ -1423,6 +1468,7 @@ From the repository root (use a development virtual environment):
 
 ```bash
 python -m pip install -r requirements.txt pytest
+bash -n install.sh
 python -m py_compile ytmusic-assistant ytmusic_download.py
 # Run when a tests/ directory is present:
 python -m pytest -q
