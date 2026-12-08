@@ -8,11 +8,14 @@
 ~/.local/share/ytmusic-assistant/
 ├── ytmusic-assistant
 ├── ytmusic_download.py
+├── VERSION                 # Installed source version
 ├── venv/
 ├── bin/                     # Installer-managed runtime/llama wrapper, if needed
 ├── llama.cpp-v1.1.1/        # Optional CPU source build
 └── models/                  # Downloaded GGUF models, if needed
 ```
+
+Debian installations keep application code and `VERSION` under `/usr/share/ytmusic-assistant/` instead, with documentation sources under `/usr/share/doc/ytmusic-assistant/`. They reuse the same user-owned runtime directories and configuration.
 
 ### Configuration directory
 
