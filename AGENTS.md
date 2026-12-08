@@ -19,6 +19,7 @@
 - `README.md`: installation, configuration, usage and features.
 - `CHANGELOG.md`: relevant changes.
 - `requirements.txt`: Python dependencies.
+- `install.sh`: per-user Linux installer for system dependencies, the virtual environment, local inference runtime and GGUF models. Keep installation instructions synchronized with the runtime requirements; verify downloaded components, preserve user configuration and use sudo only for system packages.
 - `.github/workflows/ci.yml`: continuous integration.
 - Linux is the primary target platform. Maintain compatibility with supported Python versions; the current CI matrix covers Python 3.11–3.14.
 - Existing runtime components include ytmusicapi, yt-dlp, FFmpeg, ffprobe, Node.js and local llama.cpp inference with GGUF models.
