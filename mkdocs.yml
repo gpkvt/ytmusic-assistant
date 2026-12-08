@@ -1,11 +1,17 @@
 site_name: YouTube Music Assistant
 site_description: Local AI-powered YouTube Music assistant documentation
-repo_url: https://github.com/gpkvt/ytmusic-assistant
-repo_name: gpkvt/ytmusic-assistant
+site_url: ""
+use_directory_urls: false
 strict: true
 theme:
-  name: mkdocs
+  name: material
+  font: false
+  features:
+    - navigation.sections
+    - search.suggest
+    - search.highlight
 plugins:
+  - offline
   - search
 nav:
   - Home: index.md
