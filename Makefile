@@ -18,7 +18,7 @@ help:
 	  'make test             Run the regression suite' \
 	  'make check            Run syntax checks and tests' \
 	  'make clean            Remove local Python and pytest caches' \
-	  'make docs-deps        Install optional MkDocs dependency' \
+	  'make docs-deps        Install MkDocs in .venv-docs' \
 	  'make docs-build       Build documentation with strict checks' \
 	  'make docs-serve       Preview documentation on loopback' \
 	  'make docs-clean       Remove generated documentation site' \
@@ -49,13 +49,16 @@ test:
 check: syntax test
 
 docs-deps:
-	"$$PYTHON" -m pip install -r requirements-docs.txt
+	"$PYTHON" -m venv .venv-docs
+	.venv-docs/bin/python -m pip install -r requirements-docs.txt
 
 docs-build:
-	"$$PYTHON" -m mkdocs build --strict
+	@test -x .venv-docs/bin/python || { echo "Documentation environment missing; run make docs-deps first." >&2; exit 1; }
+	.venv-docs/bin/python -m mkdocs build --strict
 
 docs-serve:
-	"$$PYTHON" -m mkdocs serve --dev-addr 127.0.0.1:8000
+	@test -x .venv-docs/bin/python || { echo "Documentation environment missing; run make docs-deps first." >&2; exit 1; }
+	.venv-docs/bin/python -m mkdocs serve --dev-addr 127.0.0.1:8000
 
 docs-clean:
 	rm -rf -- site/
