@@ -105,37 +105,79 @@ exit
 
 ### Playlist creation, discovery and additions
 
+#### List the authenticated library; these are equivalent
+
 ```bash
-# List the authenticated library; these are equivalent
 ytmusic-assistant 'List all playlists'
 ytmusic-assistant 'Show my playlists'
 ytmusic-assistant 'Display all YouTube Music playlists'
+```
 
-# Create a named, themed playlist (default 20 songs)
+#### Create a named, themed playlist (default 20 songs)
+
+```bash
 ytmusic-assistant --dry-run 'Create an Indie Rock playlist'
-# Explicit count with the deterministic Top N creation syntax
+```
+
+#### Explicit count with the deterministic Top N creation syntax
+
+```bash
 ytmusic-assistant --dry-run 'Create a Top 25 Alternative Rock playlist'
-# AI-interpreted free-form creation and release-era requests
+```
+
+#### AI-interpreted free-form creation and release-era requests
+
+```bash
 ytmusic-assistant --dry-run 'Create a playlist with 25 alternative rock songs'
 ytmusic-assistant --dry-run 'Create a playlist with rock songs released only between 1980 and 1989'
+```
 
-# Create using liked songs as a starting point
+#### Create using liked songs as a starting point
+
+```bash
 ytmusic-assistant --dry-run 'Create a Top 50 Rock playlist based on my liked songs'
-# Restrict the source to liked songs
-ytmusic-assistant --dry-run 'Create an 80s playlist using only my liked songs'
-# Enrich an existing playlist from liked songs (AI-interpreted)
-ytmusic-assistant --dry-run 'Add 10 indie rock songs from my liked songs to my Indie playlist'
+```
 
-# Ordinary artist additions
+#### Restrict the source to liked songs
+
+```bash
+ytmusic-assistant --dry-run 'Create an 80s playlist using only my liked songs'
+```
+
+#### Enrich an existing playlist from liked songs (AI-interpreted)
+
+```bash
+ytmusic-assistant --dry-run 'Add 10 indie rock songs from my liked songs to my Indie playlist'
+```
+
+#### Ordinary artist additions
+
+```bash
 ytmusic-assistant --dry-run 'Add up to 25 songs by First Aid Kit to my Indie playlist'
-# Exact named songs, using the quoted command grammar
+```
+
+#### Exact named songs, using the quoted command grammar
+
+```bash
 ytmusic-assistant --dry-run 'Add 2 songs by "Muse" including "Sunburn" and "Muscle Museum" to my "Indie" playlist'
-# Include named songs and fill remaining slots with other suitable tracks
+```
+
+#### Include named songs and fill remaining slots with other suitable tracks
+
+```bash
 ytmusic-assistant --dry-run 'Add 5 songs by "Muse" like "Sunburn" and "Muscle Museum" to my "Indie" playlist'
-# Match the existing playlist's style
+```
+
+#### Match the existing playlist's style
+
+```bash
 ytmusic-assistant --dry-run 'Add 10 songs that match my Indie playlist'
 ytmusic-assistant --dry-run 'Add songs similar to First Aid Kit to my Indie playlist'
-# Recommendations only: no playlist modification
+```
+
+#### Recommendations only: no playlist modification
+
+```bash
 ytmusic-assistant 'Recommend 5 songs for my Indie playlist'
 ```
 
@@ -143,31 +185,54 @@ Remove, delete and replacement requests are not supported. New playlist creation
 
 ### Playlist imports and conversions
 
+#### Local playlists (use real file paths)
+
 ```bash
-# Local playlists (use real file paths)
 ytmusic-assistant --dry-run 'Import "~/Music/Playlists/My Mix.m3u" as "Imported Mix"'
 ytmusic-assistant --dry-run 'Import "~/Music/Playlists/My Mix.m3u8" as "Imported Mix"'
 ytmusic-assistant --dry-run 'Import "~/Downloads/tracks.csv" as "Imported CSV"'
-# Convert is an alias; to/into are alternatives to as
-ytmusic-assistant --dry-run 'Convert local playlist "~/Music/Playlists/My Mix.m3u" to "Imported Mix"'
-# Omit a destination to use the source's default title
-ytmusic-assistant --dry-run 'Import "~/Downloads/tracks.csv"'
+```
 
-# Live Spotify by URL, URI, or exact quoted library name
+#### Convert is an alias; to/into are alternatives to as
+
+```bash
+ytmusic-assistant --dry-run 'Convert local playlist "~/Music/Playlists/My Mix.m3u" to "Imported Mix"'
+```
+
+#### Omit a destination to use the source's default title
+
+```bash
+ytmusic-assistant --dry-run 'Import "~/Downloads/tracks.csv"'
+```
+
+#### Live Spotify by URL, URI, or exact quoted library name
+
+```bash
 ytmusic-assistant --dry-run 'Import Spotify playlist https://open.spotify.com/playlist/PLAYLIST_ID'
 ytmusic-assistant --dry-run 'Import Spotify playlist spotify:playlist:PLAYLIST_ID'
 ytmusic-assistant --dry-run 'Import Spotify playlist "My Mix" as "Imported Mix"'
 ytmusic-assistant --dry-run 'Import private Spotify playlist "My Mix"'
 ytmusic-assistant --dry-run 'Import private Spotify playlist https://open.spotify.com/playlist/PLAYLIST_ID'
+```
 
-# Offline Spotify Account data listing: ZIP, extracted directory, JSON
+#### Offline Spotify Account data listing: ZIP, extracted directory, JSON
+
+```bash
 ytmusic-assistant 'List playlists from "~/Downloads/spotify.zip"'
 ytmusic-assistant 'List playlists from "~/Downloads/Spotify Account Data"'
 ytmusic-assistant 'List playlists from "~/Downloads/Playlist1.json"'
-# Import one, optionally specifying a destination
+```
+
+#### Import one, optionally specifying a destination
+
+```bash
 ytmusic-assistant --dry-run 'Import "My Mix" from "~/Downloads/spotify.zip"'
 ytmusic-assistant --dry-run 'Import "My Mix" from "~/Downloads/spotify.zip" as "Imported Mix"'
-# Import all playlists
+```
+
+#### Import all playlists
+
+```bash
 ytmusic-assistant --dry-run 'Import all playlists from "~/Downloads/spotify.zip"'
 ```
 
@@ -175,44 +240,68 @@ Remove `--dry-run` to apply the verified import after confirmation. Imports merg
 
 ### Audio downloads and album discovery
 
+#### One song, one album, multiple explicitly named albums (AI-interpreted)
+
 ```bash
-# One song, one album, multiple explicitly named albums (AI-interpreted)
 ytmusic-assistant --dry-run 'Download song Sunburn by Muse'
 ytmusic-assistant --dry-run 'Download album Showbiz by Muse'
 ytmusic-assistant --dry-run 'Download albums Showbiz and Absolution by Muse'
+```
 
-# All albums, all releases, or a full discography including singles/EPs
+#### All albums, all releases, or a full discography including singles/EPs
+
+```bash
 ytmusic-assistant --dry-run 'Download all albums by Muse'
 ytmusic-assistant --dry-run 'Download all albums by Muse including singles and EPs'
 ytmusic-assistant --dry-run 'Download all releases by Muse'
 ytmusic-assistant --dry-run 'Download the complete discography of Muse'
 ytmusic-assistant --dry-run 'Download artist Muse'
+```
 
-# Ranked release selection
+#### Ranked release selection
+
+```bash
 ytmusic-assistant --dry-run 'Download the 3 most successful albums by Muse'
 ytmusic-assistant --dry-run 'Download the 3 most representative albums by Muse'
 ytmusic-assistant --dry-run 'Download the 2 latest albums by Muse'
 ytmusic-assistant --dry-run 'Download the 2 oldest albums by Muse'
-# Choose from the discovered releases, or from the ranked shortlist
+```
+
+#### Choose from the discovered releases, or from the ranked shortlist
+
+```bash
 ytmusic-assistant --select-albums --dry-run 'Download all albums by Muse'
 ytmusic-assistant --select-albums --dry-run 'Download the 5 most successful albums by Muse'
+```
 
-# Personal or public playlist by title; liked songs have a dedicated shortcut
+#### Personal or public playlist by title; liked songs have a dedicated shortcut
+
+```bash
 ytmusic-assistant --dry-run 'Download my Indie playlist'
 ytmusic-assistant --dry-run 'Download playlist Alternative Rock'
 ytmusic-assistant --dry-run 'Download all my liked songs'
 ytmusic-assistant --playlist-directory --dry-run 'Download my Indie playlist'
+```
 
-# Direct song links, short links, album browse links and playlist links
+#### Direct song links, short links, album browse links and playlist links
+
+```bash
 ytmusic-assistant --dry-run 'Download https://music.youtube.com/watch?v=VIDEO_ID'
 ytmusic-assistant --dry-run 'Download https://youtu.be/VIDEO_ID'
 ytmusic-assistant --dry-run 'Download https://music.youtube.com/browse/MPREb_ALBUM_ID'
 ytmusic-assistant --dry-run 'Download https://music.youtube.com/playlist?list=OLAK5uy_ALBUM_ID'
 ytmusic-assistant --dry-run 'Download https://music.youtube.com/playlist?list=PLAYLIST_ID'
-# Multiple explicit links in a single request
-ytmusic-assistant --dry-run 'Download https://youtu.be/VIDEO_ID_1 and https://youtu.be/VIDEO_ID_2'
+```
 
-# Retry only unfinished tracks from a saved retry recipe
+#### Multiple explicit links in a single request
+
+```bash
+ytmusic-assistant --dry-run 'Download https://youtu.be/VIDEO_ID_1 and https://youtu.be/VIDEO_ID_2'
+```
+
+#### Retry only unfinished tracks from a saved retry recipe
+
+```bash
 ytmusic-assistant --dry-run 'Download retry file "~/.config/ytmusic-assistant/download-retry-EXAMPLE.json"'
 ytmusic-assistant 'Download retry file "~/.config/ytmusic-assistant/download-retry-EXAMPLE.json"'
 ```
@@ -221,17 +310,30 @@ ytmusic-assistant 'Download retry file "~/.config/ytmusic-assistant/download-ret
 
 ### Audio format and metadata combinations
 
+#### Explicit command suffixes override the configured default format
+
 ```bash
-# Explicit command suffixes override the configured default format
 ytmusic-assistant --dry-run 'Download album Showbiz by Muse as original'
 ytmusic-assistant --dry-run 'Download album Showbiz by Muse as mp3'
 ytmusic-assistant --dry-run 'Download album Showbiz by Muse in m4a'
-# Prefer native M4A, or convert to MP3 after downloading
+```
+
+#### Prefer native M4A, or convert to MP3 after downloading
+
+```bash
 ytmusic-assistant --prefer-m4a --dry-run 'Download album Showbiz by Muse'
 ytmusic-assistant --convert-mp3 --dry-run 'Download album Showbiz by Muse'
-# Refresh supported tags on existing files during download processing
+```
+
+#### Refresh supported tags on existing files during download processing
+
+```bash
 ytmusic-assistant --overwrite-tags 'Download album Showbiz by Muse'
-# Combine compatible download options
+```
+
+#### Combine compatible download options
+
+```bash
 ytmusic-assistant --playlist-directory --prefer-m4a --verbose-downloads --dry-run 'Download my Indie playlist'
 ```
 
@@ -239,31 +341,44 @@ ytmusic-assistant --playlist-directory --prefer-m4a --verbose-downloads --dry-ru
 
 ### Local music-library maintenance
 
+#### Complete every qualifying album (threshold = distinct matching songs)
+
 ```bash
-# Complete every qualifying album (threshold = distinct matching songs)
 ytmusic-assistant --complete-albums 3 --dry-run
 ytmusic-assistant --complete-albums 3 --select-albums
 ytmusic-assistant --complete-albums 3
 ytmusic-assistant --dry-run 'Download every album that has at least 3 songs in ~/Music'
+```
 
-# Migrate a central playlist, either latest or named
+#### Migrate a central playlist, either latest or named
+
+```bash
 ytmusic-assistant --dry-run 'Migrate latest playlist'
 ytmusic-assistant --dry-run 'Migrate playlist "My Mix"'
 ytmusic-assistant --dry-run 'Migrate "My Mix" playlist'
 ytmusic-assistant 'Migrate playlist "My Mix.m3u8"'
+```
 
-# Reclassify genres without deliberately changing other tags
+#### Reclassify genres without deliberately changing other tags
+
+```bash
 ytmusic-assistant --refresh-genres --dry-run
 ytmusic-assistant --refresh-genres
 ytmusic-assistant --dry-run 'Refresh genres'
 ytmusic-assistant --dry-run 'Overhaul all genres in my library'
+```
 
-# Refresh the derived metadata cache without changing music
+#### Refresh the derived metadata cache without changing music
+
+```bash
 ytmusic-assistant --refresh-tag-cache
 ytmusic-assistant --refresh-tag-cache --dry-run
 ytmusic-assistant 'Refresh audio tag cache'
+```
 
-# Deduplicate byte-identical complete regular files using hardlinks
+#### Deduplicate byte-identical complete regular files using hardlinks
+
+```bash
 ytmusic-assistant --hardlink-identical --dry-run
 ytmusic-assistant --hardlink
 ytmusic-assistant --dry-run 'Hardlink all identical files in ~/Music'
@@ -315,14 +430,27 @@ make check PYTHON=python3.12
 
 ### Application environment variables
 
+#### Select a model for this invocation
+
 ```bash
-# Select a model for this invocation
 YTMUSIC_MODEL="$HOME/models/model.gguf" ytmusic-assistant --dry-run 'Create a Top 20 Rock playlist'
-# Connect to an already-running local server
+```
+
+#### Connect to an already-running local server
+
+```bash
 YTMUSIC_LLAMA_SERVER=http://127.0.0.1:8080 ytmusic-assistant --backend server --dry-run 'Create a Top 20 Rock playlist'
-# Add a model discovery location (when no explicit/configured model takes precedence)
+```
+
+#### Add a model discovery location (when no explicit/configured model takes precedence)
+
+```bash
 HF_HOME="$HOME/.cache/huggingface" ytmusic-assistant --dry-run 'Create a Top 20 Rock playlist'
-# Use an alternative config directory containing a prepared browser.json
+```
+
+#### Use an alternative config directory containing a prepared browser.json
+
+```bash
 XDG_CONFIG_HOME="$HOME/.config" ytmusic-assistant 'List all playlists'
 ```
 
