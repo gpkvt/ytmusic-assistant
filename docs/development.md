@@ -82,7 +82,17 @@ MkDocs is an optional development dependency, separate from the application's ru
 ```bash
 make docs-deps
 make docs-build
+xdg-open site/index.html
+```
+
+The strict build generates a self-contained `site/` directory. Open `index.html` directly from the filesystem (`file://`), even without network connectivity. Material for MkDocs includes the offline and search plugins: the search index and search scripts are shipped with the site, and page links use explicit HTML filenames. System fonts avoid Google Fonts requests; the theme does not load repository statistics, analytics or instant navigation. Ordinary external reference links still require internet access if followed. The initial dependency installation requires connectivity or locally available packages; subsequent builds need no external assets.
+
+To distribute the documentation privately, copy or archive the **entire** `site/` directory, not just `index.html`. Verify offline operation by disconnecting from the internet, opening `site/index.html`, searching for `complete-albums` and `refresh-tag-cache`, and following a search result. Browser JavaScript must be enabled.
+
+For live editing:
+
+```bash
 make docs-serve
 ```
 
-Open http://127.0.0.1:8000/ while the preview server is running. The strict build generates `site/`; `make docs-clean` removes only that generated directory. Override `PYTHON` to select the environment. No GitHub Pages deployment or public hosting is configured. Keep the documentation private unless publication is explicitly approved. Update the relevant page and the command reference whenever adding or changing a CLI option or operation.
+Open http://127.0.0.1:8000/ while the preview server is running. `make docs-clean` removes only the generated directory. Override `PYTHON` to select the environment. No GitHub Pages deployment or public hosting is configured. Keep the documentation private unless publication is explicitly approved. Update the relevant page and the command reference whenever adding or changing a CLI option or operation.
