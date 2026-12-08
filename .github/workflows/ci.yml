@@ -28,7 +28,9 @@ jobs:
           python -m pip install pytest
 
       - name: Validate installer syntax
-        run: bash -n install.sh
+        run: |
+          bash -n install.sh
+          bash -n scripts/build-release.sh
 
       - name: Validate Python syntax
         run: |
