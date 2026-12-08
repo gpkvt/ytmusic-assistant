@@ -568,6 +568,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--help` | Display available options |
 | `--dry-run` | Preview planned actions |
 | `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, without downloads or other tag edits |
+| `--hardlink-identical`, `--hardlink` | Explicitly hardlink byte-identical local files under `~/Music/` |
 | `--yes` | Accept supported confirmation prompts, including local migrations |
 | `--model PATH` | Select a GGUF model for local inference; defaults to `YTMUSIC_MODEL`, saved `model-path` or discovery. With an existing server, the value is its model identifier |
 | `--backend {auto,server,cli}` | `auto`: launch a local server as needed (default); `server`: use an existing local server; `cli`: run llama CLI per request |
@@ -983,7 +984,7 @@ The same song can exist independently on:
 - Remastered releases.
 - Dedicated playlist directories.
 
-Different albums are not deduplicated against each other, even when YouTube Music references the same video ID.
+Different albums are not automatically deduplicated against each other, even when YouTube Music references the same video ID. The explicit local hardlink maintenance command below compares complete file bytes, not catalogue identity.
 
 This preserves the structure and contents of individual releases.
 
@@ -1115,6 +1116,28 @@ Existing files are reused where possible.
 Unsupported or unavailable metadata fields are not deliberately cleared.
 
 Embedded cover artwork is not currently managed.
+
+## Hardlink identical local files
+
+```bash
+# Preview the complete plan without modifying files
+ytmusic-assistant --hardlink-identical --dry-run
+
+# Apply after confirmation
+ytmusic-assistant --hardlink-identical
+
+# Apply without confirmation
+ytmusic-assistant --hardlink-identical --yes
+
+# Natural-language equivalent
+ytmusic-assistant 'Hardlink all identical files'
+```
+
+This explicit offline operation recursively scans visible, nonempty regular files owned by the current user in `~/Music/`, including audio, artwork and playlist files. Hidden directories/files, symbolic links, special files and recognizable partial/temporary downloads are excluded. Candidates must be on the same filesystem and match in size, SHA-256, full byte comparison, file mode, ownership and extended attributes (including ACLs). Existing links are reused when possible; different recordings or tags are never considered identical merely because the song title or audio matches. No YouTube Music authentication, AI, FFmpeg or additional packages are needed.
+
+Every filename, directory and playlist reference remains in place. Before replacing a duplicate directory entry, the tool creates a temporary hardlink and revalidates the original files. Failures leave the affected file unchanged. Reports include planned or completed links, existing links and logical duplicate bytes potentially freed; actual allocated disk-space savings depend on the filesystem, existing links, snapshots and compression. No persistent inventory is created. Dry-run reads files but does not create links or write a cache.
+
+**Important:** Hardlinked paths share one inode, including timestamps and metadata; in-place writes through any name modify all linked names. The selected source's timestamps are shared by all new links. Existing linked files outside the library may share this inode as well. Finish other library maintenance, especially `--refresh-genres`, before hardlinking: genre-only refresh deliberately skips multiply linked files, and atomic replacement by other tag editors may split links again. Back up the library, avoid concurrent downloads or edits, and rerun after changes if desired. This option is separate from ordinary downloads, whose layout and deduplication policy are unchanged.
 
 ## Genre detection
 
