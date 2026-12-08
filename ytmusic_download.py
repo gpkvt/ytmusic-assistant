@@ -14,6 +14,13 @@ class DownloadError(Exception):
     pass
 
 
+def application_version():
+    try:
+        return Path(__file__).resolve().with_name("VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return "unknown"  # Legacy manual installation without VERSION.
+
+
 from contextlib import contextmanager
 import threading
 
@@ -2358,7 +2365,7 @@ class MusicGenreResolver:
         request = urllib.request.Request(
             url,
             headers={
-                "User-Agent": f"YTMusicAssistant/1.2 ({contact})",
+                "User-Agent": f"YTMusicAssistant/{application_version()} ({contact})",
                 "Accept": "application/json"
             }
         )
