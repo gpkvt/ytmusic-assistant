@@ -3198,6 +3198,214 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
         raise DownloadError("Genre refresh incomplete; failed files were left unchanged.")
 
 
+def hardlink_request(command):
+    return bool(re.fullmatch(
+        r"\s*hard[- ]?link\s+(?:all\s+)?(?:identical|duplicate)\s+files(?:\s+in\s+(?:my\s+)?(?:music|library|~/Music/?))?\s*[.!]?\s*",
+        command, re.I))
+
+
+def hardlink_snapshot(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_mode, info.st_uid, info.st_gid, info.st_nlink)
+
+
+def hardlink_open(path):
+    import stat
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise DownloadError("Not a regular file owned by the current user.")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def hardlink_attributes(stream):
+    info = os.fstat(stream.fileno())
+    # Sharing an inode also shares permissions, ownership, ACLs and xattrs.
+    attrs = tuple((name, os.getxattr(stream.fileno(), name))
+                  for name in sorted(os.listxattr(stream.fileno())))
+    return info.st_mode, info.st_uid, info.st_gid, attrs
+
+
+def hardlink_safe_path(root, path):
+    import stat
+    current = root
+    if not stat.S_ISDIR(current.lstat().st_mode):
+        raise DownloadError("Music root is not a real directory.")
+    for part in path.relative_to(root).parts[:-1]:
+        current = current / part
+        if not stat.S_ISDIR(current.lstat().st_mode):
+            raise DownloadError("Directory changed or is a symbolic link.")
+
+
+def hardlink_compare(root, source, target, *, apply=False):
+    """Compare entire files and revalidate before atomically replacing one name."""
+    hardlink_safe_path(root, source)
+    hardlink_safe_path(root, target)
+    with hardlink_open(source) as first, hardlink_open(target) as second:
+        a, b = os.fstat(first.fileno()), os.fstat(second.fileno())
+        if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
+            return "already", 0
+        if a.st_dev != b.st_dev or a.st_size != b.st_size:
+            return "different", 0
+        if hardlink_attributes(first) != hardlink_attributes(second):
+            return "different", 0
+        while True:
+            left, right = first.read(1024 * 1024), second.read(1024 * 1024)
+            if left != right:
+                return "different", 0
+            if not left:
+                break
+        if any(hardlink_snapshot(info) != hardlink_snapshot(path.lstat())
+               or hardlink_snapshot(info) != hardlink_snapshot(os.fstat(stream.fileno()))
+               for info, path, stream in ((a, source, first), (b, target, second))):
+            raise DownloadError("File changed during comparison.")
+        if not apply:
+            return "match", b.st_size
+        with tempfile.TemporaryDirectory(prefix=".ytmusic-hardlink-", dir=target.parent) as work:
+            staged = Path(work) / "link"
+            os.link(source, staged, follow_symlinks=False)
+            # Creating the link changes the source inode's ctime and link count.
+            def after_link(info):
+                return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                        info.st_mode, info.st_uid, info.st_gid)
+            hardlink_safe_path(root, source)
+            hardlink_safe_path(root, target)
+            current = os.fstat(first.fileno())
+            if (after_link(current) != after_link(a)
+                    or current.st_nlink != a.st_nlink + 1
+                    or hardlink_snapshot(current) != hardlink_snapshot(source.lstat())
+                    or hardlink_snapshot(current) != hardlink_snapshot(staged.lstat())
+                    or hardlink_snapshot(b) != hardlink_snapshot(target.lstat())
+                    or hardlink_snapshot(b) != hardlink_snapshot(os.fstat(second.fileno()))
+                    or hardlink_attributes(first) != hardlink_attributes(second)):
+                raise DownloadError("File changed before hardlink replacement.")
+            os.replace(staged, target)
+        return "linked", b.st_size if b.st_nlink == 1 else 0
+
+
+def hardlink_library(args, confirm=input, *, root=None):
+    """Explicit, local, byte-identical file deduplication; no persistent index."""
+    import hashlib
+    import stat
+    from collections import defaultdict
+
+    root = Path(root if root is not None else Path.home() / "Music")
+    if not root.is_dir() or root.is_symlink():
+        raise DownloadError("Music directory missing or a symbolic link.")
+    sizes = defaultdict(list)
+    failures = []
+    skipped = 0
+    scanned = 0
+
+    def scan_error(exc):
+        failures.append((getattr(exc, "filename", root), type(exc).__name__))
+
+    for directory, dirs, names in os.walk(root, followlinks=False, onerror=scan_error):
+        base = Path(directory)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
+        for name in sorted(names):
+            if name.startswith(".") or name.casefold().endswith((".part", ".ytdl", ".tmp", ".temp", ".partial")):
+                skipped += 1
+                continue
+            path = base / name
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or not info.st_size:
+                    skipped += 1
+                    continue
+                scanned += 1
+                sizes[info.st_dev, info.st_size].append((path, info))
+            except OSError as exc:
+                failures.append((path, type(exc).__name__))
+    print(f"Hardlink scan: {scanned} files; {skipped} skipped. Comparing duplicate sizes.", flush=True)
+
+    plan = []
+    estimated = 0
+    already = 0
+    incompatible = 0
+    for entries in sizes.values():
+        if len(entries) < 2:
+            continue
+        groups = defaultdict(list)
+        hashes = {}
+        for path, info in entries:
+            try:
+                hardlink_safe_path(root, path)
+                with hardlink_open(path) as stream:
+                    before = os.fstat(stream.fileno())
+                    if hardlink_snapshot(before) != hardlink_snapshot(info):
+                        raise DownloadError("File changed since scan.")
+                    inode = (info.st_dev, info.st_ino)
+                    if inode not in hashes:
+                        hashes[inode] = hashlib.file_digest(stream, "sha256").digest()
+                    attributes = hardlink_attributes(stream)
+                    if hardlink_snapshot(before) != hardlink_snapshot(os.fstat(stream.fileno())):
+                        raise DownloadError("File changed while hashing.")
+                    groups[hashes[inode], attributes].append((path, info))
+            except (OSError, DownloadError) as exc:
+                failures.append((path, str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
+        # A digest alone is never sufficient: verify all bytes again for each planned pair.
+        for group in groups.values():
+            if len(group) < 2:
+                continue
+            group.sort(key=lambda item: (-item[1].st_nlink, str(item[0])))
+            source, source_info = group[0]
+            remaining = {}
+            for target, info in group[1:]:
+                try:
+                    status, _ = hardlink_compare(root, source, target)
+                    if status == "already":
+                        already += 1
+                        continue
+                    if status != "match":
+                        incompatible += 1
+                        continue
+                    plan.append((source, target))
+                    inode = (info.st_dev, info.st_ino)
+                    remaining[inode] = remaining.get(inode, info.st_nlink) - 1
+                    if remaining[inode] == 0:
+                        estimated += info.st_size
+                    print(f"{'Would hardlink' if args.dry_run else 'Plan'}: {summary_text(target.relative_to(root))} -> {summary_text(source.relative_to(root))}")
+                except (OSError, DownloadError) as exc:
+                    failures.append((target, str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
+
+    print(f"Hardlink plan: {len(plan)} paths; {already} already linked; "
+          f"{estimated / 1024**2:.2f} MiB logical duplicate bytes potentially freed.")
+    print("Hardlinks share content and inode metadata. In-place edits affect every linked name.")
+    linked = saved = 0
+    if plan and not args.dry_run:
+        if not args.yes and confirm("Hardlink these identical files? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Cancelled.")
+            return
+        try:
+            for source, target in plan:
+                try:
+                    status, released = hardlink_compare(root, source, target, apply=True)
+                    if status == "linked":
+                        linked += 1
+                        saved += released
+                    elif status == "already":
+                        already += 1
+                    else:
+                        raise DownloadError("Files no longer match; left unchanged.")
+                except (OSError, DownloadError) as exc:
+                    failures.append((target, str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
+        finally:
+            print(f"Hardlink summary: {linked} linked; {already} already linked; "
+                  f"{saved / 1024**2:.2f} MiB logical duplicate bytes removed; "
+                  f"{len(failures)} failures.")
+    if incompatible:
+        print(f"{incompatible} comparison mismatches left unchanged.")
+    for path, reason in failures:
+        print(f"  - {summary_text(path)}: {summary_text(reason)}")
+    if failures:
+        raise DownloadError("Hardlink scan or replacement incomplete; failed paths were left unchanged.")
+
+
 def playlist_directory(title):
     return Path.home() / "Music" / clean(title)
 
