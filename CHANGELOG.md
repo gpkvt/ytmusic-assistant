@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Accept both `Migrate playlist NAME` and `Migrate NAME playlist`; reject malformed migration requests before AI inference or authentication.
 - Save version-2 retry files with only failed or unfinished track IDs, not complete album/playlist contents. Replay only those tracks, inspect other existing audio for manifest reconstruction, preserve manifests if context is missing, and retain version-1 compatibility with a warning.
 - Add offline migration of the latest or named local M3U/M3U8 playlist into its dedicated directory. Preserve entry order and repeated references, retain audio shared by other local playlists, handle filename conflicts without overwriting, rewrite the manifest before removing unshared originals, and support dry-run and confirmation. Leave download layout defaults unchanged.
 - Warn before playlist downloads use the default artist/album layout and central M3U8 directory; remind users of `--playlist-directory` without changing the existing default. Include previews and non-interactive downloads.
