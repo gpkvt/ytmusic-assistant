@@ -94,6 +94,8 @@ The build and preview targets always use `.venv-docs/bin/python`; no activation 
 
 The strict build generates a self-contained `site/` directory. Open `index.html` directly from the filesystem (`file://`), even without network connectivity. Material for MkDocs includes the offline and search plugins: the search index and search scripts are shipped with the site, and page links use explicit HTML filenames. System fonts avoid Google Fonts requests; the theme does not load repository statistics, analytics or instant navigation. Ordinary external reference links still require internet access if followed. The initial dependency installation requires connectivity or locally available packages; subsequent builds need no external assets.
 
+The documentation follows the operating system's light/dark preference by default. Use the palette icon beside search to switch between system, light and dark modes. The bundled theme and icons work offline; no additional dependencies are required.
+
 To distribute the documentation privately, copy or archive the **entire** `site/` directory, not just `index.html`. Verify offline operation by disconnecting from the internet, opening `site/index.html`, searching for `complete-albums` and `refresh-tag-cache`, and following a search result. Browser JavaScript must be enabled.
 
 For live editing:
