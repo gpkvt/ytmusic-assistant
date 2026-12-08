@@ -3468,6 +3468,11 @@ def download(yt, model, command, args, confirm, config):
             print('    ' + str(folder / filename))
         if len(entries) > 20:
             print(f'  ... and {len(entries) - 20} more')
+    if any(kind == 'playlist' for kind, _, _, _, _ in plans) and not getattr(args, 'playlist_directory', False):
+        print('Warning: playlist tracks will be stored by artist/album, with M3U8 files in ~/Music/Playlists/.', flush=True)
+        print('Use --playlist-directory to keep each playlist and its audio together in ~/Music/<playlist>/.', flush=True)
+        if retry:
+            print('This retry uses the layout saved in the retry file.', flush=True)
     if args.dry_run:
         print('Dry run: no files written.')
         return
