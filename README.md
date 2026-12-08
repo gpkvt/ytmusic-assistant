@@ -628,7 +628,23 @@ Sunburn,Muse
 
 CSV imports accept comma, semicolon or tab delimiters. M3U/M3U8 imports use extended playlist metadata or local audio tags when available; HLS streaming manifests are not supported.
 
-The importer matches catalogue track titles and artist credits, filters duplicates, reports unmatched entries and previews the new playlist and its visibility before creation. Spotify imports preserve privacy: private, collaborative and unknown-visibility sources produce private YouTube Music playlists; public non-collaborative sources and local file imports remain unlisted by default. `Import private Spotify playlist ...` explicitly requests a private destination even for a public source. It rejects an existing destination title. `--dry-run` previews matches without creating a playlist. Imports do not require AI inference.
+The importer matches catalogue track titles and artist credits, filters duplicates, reports unmatched entries and previews the new playlist and its visibility before creation. Spotify imports preserve privacy: private, collaborative and unknown-visibility sources produce private YouTube Music playlists; public non-collaborative sources and local file imports remain unlisted by default. `Import private Spotify playlist ...` explicitly requests a private destination even for a public source. If a uniquely named editable destination already exists, imports merge into it instead of overwriting or renaming it. Existing tracks and visibility are preserved. Private-source imports can merge into private or unlisted destinations, but not public or unknown-visibility destinations. `--dry-run` previews matches without creating a playlist. Imports do not require AI inference.
+
+#### Import Spotify Account data (no Premium or Spotify OAuth required)
+
+Request **Account data** at https://www.spotify.com/account/privacy/ and save the supplied ZIP archive outside the repository. Extended streaming history is not required. The importer accepts the ZIP, an extracted directory containing Playlist*.json files, or a single playlist JSON file.
+
+```bash
+ytmusic-assistant 'List playlists from "~/Downloads/spotify.zip"'
+ytmusic-assistant --dry-run 'Import "My Mix" from "~/Downloads/spotify.zip"'
+ytmusic-assistant 'Import "My Mix" from "~/Downloads/spotify.zip"'
+ytmusic-assistant --dry-run 'Import all playlists from "~/Downloads/spotify.zip"'
+ytmusic-assistant 'Import all playlists from "~/Downloads/spotify.zip"'
+```
+
+Listing works offline without YouTube Music authentication. Imports use the existing YouTube Music authentication and catalogue, but never contact Spotify or require local AI. The parser reads playlist files only, without extracting archives. It supports the Account data `playlists` / `items` / `track` structure with `trackName`, `artistName` and `albumName`. Album metadata is used to prefer matching releases; unmatched tracks and non-music entries are reported. Export files are snapshots, and unsupported schemas are rejected. Keep the export private.
+
+New destinations from Account data are private. Existing uniquely named editable private or unlisted playlists are merged without altering visibility, deleting tracks or renaming. Existing occurrences are counted so repeated imports do not add extra copies of the same matched video ID; intentional source repeats are preserved. Existing destination order is left to YouTube Music's playlist settings; new tracks are submitted in source order. Ambiguous names, public destinations for private sources, and changes since preview are rejected. Bulk imports prompt for each playlist unless `--yes` is used; empty playlists are skipped. A failure can leave earlier imports completed, so inspect the library before retrying.
 
 #### Spotify setup
 
