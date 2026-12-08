@@ -133,6 +133,22 @@ class Model:
         self.log = None
         self.ready = False
         atexit.register(self.close)
+    @property
+    def genre_model_identity(self):
+        path = getattr(self, "_genre_model_path", None)
+        if path is None and self.args.backend != 'server':
+            try:
+                configured = self.args.model or ((CONFIG/'model-path').read_text().strip() if (CONFIG/'model-path').is_file() else "")
+                path = Path(configured).expanduser() if configured else None
+            except OSError:
+                return None
+        if path is not None:
+            try:
+                info = Path(path).stat()
+                return f"{Path(path).name}:{info.st_size}:{info.st_mtime_ns}"
+            except OSError:
+                return None
+        return None
     def close(self):
         if self.process is not None and self.process.poll() is None:
             self.process.terminate()
@@ -151,6 +167,7 @@ class Model:
             if not shutil.which('llama'):
                 raise AssistantError('The llama executable was not found on PATH.')
             a.model = str(model_path(a.model))
+            self._genre_model_path = Path(a.model)
         else:
             url = urlsplit(a.server)
             if url.scheme != 'http' or url.hostname not in ('127.0.0.1','localhost','::1') or url.username or url.password or url.query or url.fragment:
@@ -163,6 +180,7 @@ class Model:
             if not shutil.which('llama'):
                 raise AssistantError('The llama executable was not found on PATH.')
             path = model_path(a.model)
+            self._genre_model_path = path
             print(f'Starting local model: {path}', file=sys.stderr)
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1',0))
@@ -1948,6 +1966,7 @@ def main():
     parser.add_argument('--timeout', type=int, default=180,
                         help='Local AI startup and per-request timeout in seconds (default: %(default)s)')
     parser.add_argument('--dry-run',action='store_true')
+    parser.add_argument('--refresh-genres', action='store_true', help='Refresh genre tags only in ~/Music recursively; no downloads or playlist changes')
     parser.add_argument('--yes',action='store_true',help='Apply supported changes, downloads and migrations without confirmation')
     parser.add_argument(
         "--playlist-directory",
@@ -1981,6 +2000,11 @@ def main():
     )
     args=parser.parse_args()
     try:
+        if args.refresh_genres or (args.command and _genre_refresh_request(' '.join(args.command))):
+            if args.refresh_genres and args.command and not _genre_refresh_request(' '.join(args.command)):
+                raise AssistantError('--refresh-genres cannot be combined with another music request.')
+            _refresh_library_genres(Model(args), args, input)
+            return 0
         migration = _migration_request(' '.join(args.command)) if args.command else None
         if migration:
             _migrate_playlist(migration, args, input)
@@ -2022,12 +2046,16 @@ from ytmusic_download import is_download_request as _is_download_request
 from ytmusic_download import DownloadError as _DownloadError
 from ytmusic_download import playlist_migration_request as _migration_request
 from ytmusic_download import migrate_playlist as _migrate_playlist
+from ytmusic_download import genre_refresh_request as _genre_refresh_request
+from ytmusic_download import refresh_library_genres as _refresh_library_genres
 
 _execute_without_download = execute
 
 
 def execute(yt, model, command, args, confirm=input):
     try:
+        if _genre_refresh_request(command):
+            return _refresh_library_genres(model, args, confirm)
         migration = _migration_request(command)
         if migration:
             return _migrate_playlist(migration, args, confirm)
