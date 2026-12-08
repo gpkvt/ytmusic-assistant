@@ -18,7 +18,9 @@
 - `ytmusic_download.py`: downloads and music library management.
 - `README.md`: concise project overview, quick start and links to the documentation.
 - `docs/`, `mkdocs.yml`, `requirements-docs.txt`: structured MkDocs documentation, optional development dependency and local preview; do not publish private documentation without explicit authorization.
-- `CHANGELOG.md`: relevant changes.
+- `VERSION`: single application version source; use stable MAJOR.MINOR.PATCH semantic versions (initially 0.1.0). `ytmusic-assistant --version`, installed files, changelog release headings and Git tags `vVERSION` must agree.
+- `CHANGELOG.md`: relevant changes, collected under Unreleased and moved into a matching version heading before tagging.
+- `scripts/build-release.sh`, `.github/workflows/release.yml`: build versioned Debian and source tarball artifacts from committed tracked sources, with SHA-256 checksums. Validate before release; never create or push release tags without authorization. The Debian package installs system-managed source and prepares runtime dependencies per user, without root-time pip, model downloads or maintainer-script network calls. Preserve user configuration.
 - `requirements.txt`: Python dependencies.
 - `install.sh`: per-user Linux installer for system dependencies, the virtual environment, local inference runtime and GGUF models. Keep installation instructions synchronized with the runtime requirements; verify downloaded components, preserve user configuration and use sudo only for system packages.
 - `Makefile`: local installation, updates and validation shortcuts. Delegate installation to `install.sh`; keep `make check` synchronized with CI validation and restrict cleanup to repository-local caches.
@@ -146,7 +148,7 @@ Run pytest when tests are available. Clearly distinguish tests actually executed
 - Keep the concise README and MkDocs pages synchronized with implemented functionality. Include examples for each supported command family, CLI option, installer flag and Makefile target in `docs/commands.md`; update relevant guide pages and navigation. Use `make docs-build` for strict documentation validation when available. Keep MkDocs optional and separate from runtime dependencies. Install documentation dependencies into a dedicated ignored repository-local `.venv-docs/` virtual environment; use its interpreter for build and preview. Respect PEP 668 and do not require system pip overrides. Build and preview must not automatically download dependencies. Generated documentation must work from local file URLs with full-text search, local assets and system fonts; avoid automatic external requests, analytics, remote fonts and repository-statistics lookups. Preserve explicit HTML links and the offline/search plugin configuration. Verify offline browsing and search after documentation tooling changes where possible.
 - Update CHANGELOG.md for relevant changes.
 - Document new options, dependencies and configuration changes.
-- Provide practical, copyable Linux command examples.
+- Provide practical, copyable Linux command examples. Use descriptive Markdown subheadings and separate code blocks for distinct command examples instead of explanatory shell comments in large example blocks. Preserve comments inside actual scripts.
 - Do not document functionality that has not been implemented.
 - Preserve existing documentation unless it is incorrect or obsolete.
 
