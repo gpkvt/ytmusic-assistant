@@ -100,6 +100,7 @@
 - Never use real authenticated accounts in automated tests.
 - Sanitize untrusted input and filenames; avoid unsafe shell execution and path traversal.
 - Preserve restrictive permissions on authentication files.
+- Installer browser discovery must inspect only current-user profile and cookie-store file metadata, never open or decrypt browser cookie databases. Request explicit consent for supported request-header setup, hide credential input, and preserve existing authentication.
 - Do not publish private repository content externally or change repository visibility without authorization.
 
 ## Debugging
