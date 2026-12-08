@@ -43,6 +43,7 @@ To update an existing installation, run `git pull --ff-only` followed by `make u
 - Natural-language commands.
 - Create, modify and populate YouTube Music playlists.
 - List all playlists in the authenticated library without starting local AI.
+- Migrate the latest or a named local M3U/M3U8 playlist into its own folder, preserving shared audio and rewriting relative paths.
 - Create unlisted playlists by default; private-source Spotify imports create private destinations unless merging into an existing private or unlisted playlist.
 - Discover music based on personal preferences.
 - Prefer liked songs when building playlists.
@@ -566,7 +567,7 @@ Use quotation marks around requests containing spaces or shell-special character
 |--------|-------------|
 | `--help` | Display available options |
 | `--dry-run` | Preview planned actions |
-| `--yes` | Accept supported confirmation prompts |
+| `--yes` | Accept supported confirmation prompts, including local migrations |
 | `--model PATH` | Select a GGUF model for local inference; defaults to `YTMUSIC_MODEL`, saved `model-path` or discovery. With an existing server, the value is its model identifier |
 | `--backend {auto,server,cli}` | `auto`: launch a local server as needed (default); `server`: use an existing local server; `cli`: run llama CLI per request |
 | `--server URL` | Local HTTP inference endpoint (`YTMUSIC_LLAMA_SERVER` or `http://127.0.0.1:8080`) |
@@ -825,6 +826,30 @@ To store tracks and the M3U together in a dedicated playlist directory:
 ytmusic-assistant --playlist-directory \
     "Download my indie playlist"
 ```
+
+### Migrate an existing local playlist
+
+If you previously downloaded a playlist without `--playlist-directory`, you can relocate its audio and playlist file without downloading anything again. Select the most recently modified M3U/M3U8 file in `~/Music/Playlists/` (or `~/Music/playlists/`), or specify its name or exact filename.
+
+```bash
+# Preview the most recently modified playlist
+ytmusic-assistant --dry-run 'Migrate latest playlist'
+
+# Preview a specific playlist
+ytmusic-assistant --dry-run 'Migrate playlist "My Mix"'
+
+# Migrate after reviewing and confirming the plan
+ytmusic-assistant 'Migrate playlist "My Mix"'
+
+# Use the exact filename to distinguish M3U and M3U8 files
+ytmusic-assistant 'Migrate playlist "My Mix.m3u8"'
+```
+
+This works entirely offline, without YouTube Music authentication, local AI or new dependencies. It reads the selected local manifest, preserves its entry order, repeated entries and comments, and places the referenced audio under `~/Music/<playlist>/`. The original playlist filename and extension are retained, and its paths are rewritten relative to the new directory.
+
+Unshared audio is moved; audio referenced by another local M3U/M3U8 file is linked or copied instead, retaining the original to avoid breaking other playlists and album manifests. If other manifests cannot be inspected reliably, originals are retained conservatively. Different files with the same filename receive numbered suffixes; no existing different file or playlist is overwritten. Only empty directories on migrated source paths are removed. Missing tracks, remote entries and paths outside the music directory or through symbolic links cause preflight rejection. The destination playlist is published only after all referenced files are prepared and verified. An interrupted migration may leave extra copies rather than lose audio; if the old playlist remains, rerun the same migration. Avoid concurrent library changes while migrating. Playlists outside the music directory or in formats other than M3U/M3U8 are not checked for shared references.
+
+Migration does not change the default layout of subsequent downloads. Use `--playlist-directory` for new downloads that should use the dedicated layout. `--yes` skips the migration confirmation; `--dry-run` never writes or moves files.
 
 ### Download directly from a URL
 
