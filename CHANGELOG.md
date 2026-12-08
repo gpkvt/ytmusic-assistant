@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Describe the backend, server, model, authentication and timeout options in CLI help, without changing option behavior.
+- Discover current-user Chrome, Chromium, Firefox, Vivaldi and Mullvad Browser cookie-store locations during installation, without reading cookie contents. Offer optional interactive request-header setup, preserving existing authentication; add discovery-only and skip options and mocked tests.
 - Refresh README quick start and navigation, clarify offline Spotify Account data imports and merge behavior, document all Makefile targets, local runtime paths and quota-blocked CI validation.
 - Add a Makefile for installation, updates, installer previews, local syntax checks, regression tests and cache cleanup. Reuse the existing installer and support Python, model and build-job overrides.
 - Import Spotify Account data ZIP archives, directories and playlist JSON without Spotify API access. List playlists offline, preview or import one or all playlists, prefer matching album metadata and preserve intentional repeats. Merge into existing uniquely named editable playlists without overwriting, renaming or changing visibility; allow private-source merges into private or unlisted destinations.
