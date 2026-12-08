@@ -27,6 +27,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | Option | Description |
 |--------|-------------|
 | `-h`, `--help` | Display available options |
+| `--version` | Display the installed semantic version without authentication |
 | `--dry-run` | Preview planned actions |
 | `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, without downloads or other tag edits |
 | `--hardlink-identical`, `--hardlink` | Explicitly hardlink byte-identical local files under `~/Music/` |
@@ -59,6 +60,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 |---|---|
 | `-h` | `ytmusic-assistant -h` |
 | `--help` | `ytmusic-assistant --help` |
+| `--version` | `ytmusic-assistant --version` |
 | `--dry-run` | `ytmusic-assistant --dry-run 'Download album Showbiz by Muse'` |
 | `--yes` | `ytmusic-assistant --yes 'Download album Showbiz by Muse'` |
 | `--backend auto` | `ytmusic-assistant --backend auto --dry-run 'Create a Top 20 Indie Rock playlist'` |
@@ -486,6 +488,24 @@ Dry runs are intended to prevent playlist modifications, audio downloads and con
 Catalogue lookups and local model inference may still take place.
 
 Dry runs return before downloader dependency updates, audio transfers, tagging and conversion. Catalogue lookups, Spotify authorization for direct imports, model discovery, model logs and local release-year cache writes may still take place. Do not treat dry runs as a strict filesystem sandbox.
+
+### Prepare runtime only (for packaged installations)
+
+```bash
+bash install.sh --runtime-only --skip-system --dry-run
+```
+
+### Build release packages locally
+
+```bash
+make release-build
+```
+
+### Debian package setup
+
+```bash
+ytmusic-assistant-setup --help
+```
 
 ### Documentation Makefile targets
 
