@@ -74,6 +74,8 @@ To update an existing installation, run `git pull --ff-only` followed by `make u
 - Authenticate age-restricted downloads when necessary.
 - Automatically update yt-dlp within the application's virtual environment.
 - Compact progress by default, with optional full downloader output.
+- End-of-run download summary with unique-file counts, partial data, retries, recovery, unavailable entries and compact failure reasons.
+- Local retry files for incomplete runs, preserving affected catalogue targets and download settings.
 
 ### Music library management
 
@@ -1017,6 +1019,30 @@ Eight workers are a local configuration choice, not a guaranteed service limit.
 If YouTube reports rate limiting or bot verification, stop downloading and allow the restriction to clear.
 
 Do not circumvent service restrictions.
+
+## Download summary and retry files
+
+After a confirmed download run, the assistant prints a compact summary, including on handled errors or interruption. For example:
+
+```text
+Download summary
+  Files: 18 downloaded | 4 skipped | 2 failed | 0 not completed
+  Recovery: 1 with partial data retained | 1 resume candidates | 3 retried | 0 duration warnings | 0 recovered from staging
+  Other: 1 unavailable catalogue entries | 0 post-processing failures
+  - Example Song — Example Artist [Album]: network timeout; partial data retained
+  - Another Song — Example Artist [Album]: video unavailable
+  - Missing Song [Album]: unavailable in catalogue
+```
+
+File counts are unique download destinations within the run, not playlist occurrences. A recovered staged file is counted separately from a new download. A resume candidate means partial yt-dlp data existed when a transfer started; it does not prove that the server accepted a resume. Retried files are those with repeated transfer attempts, an authenticated retry or observed yt-dlp retry messages. Recovery and post-processing counts can overlap the file outcomes. Duration warnings are not classified as corrupt audio. Failure reasons are short categories rather than raw subprocess logs. An unsuccessful post-processing operation (including tagging or MP3 conversion) is reported separately; successful audio is retained, and the run reports incomplete.
+
+For incomplete or interrupted runs after planning and confirmation, a retry recipe is saved as `download-retry-*.json` under the application configuration directory (normally `~/.config/ytmusic-assistant/`), with permissions `0600`. The terminal prints the exact command to replay it. For example, replacing the filename with the actual reported path:
+
+```bash
+ytmusic-assistant 'Download retry file "~/.config/ytmusic-assistant/download-retry-EXAMPLE.json"'
+```
+
+Use `--dry-run` to preview a retry without writing audio or retry files. The retry file records affected resolved song, album or playlist IDs, the selected audio format, relevant download flags and any requested album artist. It re-resolves whole affected targets against the current catalogue; existing valid audio is skipped, partial data may be resumed, and album/playlist manifests can be rebuilt with successful entries included. It is not a frozen list of failed tracks or a persistent download inventory. Catalogue contents may change since the original run. Retry files are local, contain no credentials or raw subprocess errors, and are not automatically deleted. Remove old retry files when no longer needed; never commit them. No retry file is created for a successful run, preview or declined confirmation. If the original target could not be resolved before planning, correct the request and retry it directly.
 
 ## Metadata management
 
