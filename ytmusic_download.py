@@ -4220,6 +4220,7 @@ def local_album_tracks(root):
         raise DownloadError("Music directory missing or a symbolic link.")
     songs = defaultdict(set)
     albums = {}
+    loose = {}
     seen = set()
     skipped = 0
     unknown = {"", "unknown", "unknown artist", "unknown album", "untitled", "n/a", "none", "various artists", "various", "singles", "verschiedene interpreten"}
@@ -4254,6 +4255,8 @@ def local_album_tracks(root):
                 # Do not turn a compilation into a fictitious release by one performer.
                 explicit_album_artist = tags.get("album_artist", "").strip()
                 if norm(album) in unknown or (explicit_album_artist and not names(explicit_album_artist)):
+                    for artist in track_artists:
+                        loose.setdefault((norm(artist), norm(title)), (artist, title))
                     continue
                 for artist in album_artists:
                     albums.setdefault((norm(artist), norm(album)), (artist, album))
@@ -4261,7 +4264,7 @@ def local_album_tracks(root):
                 skipped += 1
     print(f"Local scan: {len(seen)} audio inodes; {len(songs)} distinct normalized titles; "
           f"{len(albums)} tagged album candidates; {skipped} unreadable or incomplete tags.", flush=True)
-    return songs, albums
+    return songs, albums, loose
 
 
 def local_album_overlap(data, songs):
@@ -4283,19 +4286,45 @@ def local_album_overlap(data, songs):
 def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
     """Discover exact tagged releases and verify against all local song tags."""
     root = Path(root if root is not None else Path.home() / "Music")
-    songs, seeds = local_album_tracks(root)
+    songs, seeds, loose = local_album_tracks(root)
     if len(songs) < minimum:
         print(f"No albums meet the minimum of {minimum} distinct local songs.")
         return []
     chosen = {}
     failures = []
     catalogue = {}
+    # Loose tracks may have no album tag. Discover release hints only from exact
+    # catalogue song matches, never from invented titles or IDs.
+    for (artist_key, title_key), (artist, title) in sorted(loose.items()):
+        try:
+            rows = api(yt.search, f"{artist} {title}", filter="songs", limit=20)
+            if not isinstance(rows, list):
+                raise DownloadError("Unexpected song search response.")
+            for row in rows:
+                if not isinstance(row, dict) or row.get("isAvailable") is False or norm(row.get("title")) != title_key or artist_key not in map(norm, credits(row)):
+                    continue
+                album = row.get("album")
+                if not isinstance(album, dict) or not valid_id(album.get("id"), "album") or not album["id"].startswith("MPRE"):
+                    continue
+                ident = album["id"]
+                if ident not in catalogue:
+                    catalogue[ident] = api(yt.get_album, ident)
+                data = catalogue[ident]
+                if not isinstance(data, dict) or not isinstance(data.get("title"), str) or artist_key not in map(norm, credits(data)):
+                    continue
+                seeds.setdefault((artist_key, norm(data["title"])), (artist, data["title"]))
+        except DownloadError as exc:
+            failures.append((artist, title, type(exc).__name__))
     for (artist_key, title_key), (artist, title) in sorted(seeds.items()):
         try:
             rows = api(yt.search, f"{artist} {title}", filter="albums", limit=30)
             if not isinstance(rows, list):
                 raise DownloadError("Unexpected album search response.")
             candidates = {}
+            # Include already verified album hints even when album search omits them.
+            rows = rows + [dict(data, browseId=ident) for ident, data in catalogue.items()
+                           if isinstance(data, dict) and norm(data.get("title")) == title_key
+                           and artist_key in map(norm, credits(data))]
             for row in rows:
                 if not isinstance(row, dict) or row.get("isAvailable") is False or norm(row.get("title")) != title_key:
                     continue
