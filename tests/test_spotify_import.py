@@ -128,3 +128,51 @@ def test_denied_spotify_access_never_writes(assistant, monkeypatch):
         assistant.convert_playlist(yt, URL, None, SimpleNamespace(dry_run=False, yes=True), Mock())
     yt.create_playlist.assert_not_called()
     yt.add_playlist_items.assert_not_called()
+
+
+@pytest.mark.parametrize("endpoint, operation", [
+    ("https://accounts.spotify.com/api/token", "OAuth token exchange"),
+    (BASE + "me/playlists?limit=50&offset=0", "library lookup"),
+    (BASE + "playlists/" + PID + "?fields=name", "playlist metadata"),
+    (BASE + "playlists/" + PID + "/items?limit=50&offset=0", "playlist contents"),
+])
+def test_spotify_http_error_identifies_operation(assistant, monkeypatch, endpoint, operation):
+    import io
+    from urllib.error import HTTPError
+
+    error = HTTPError(endpoint, 403, "Forbidden", {}, io.BytesIO(
+        b'{"error":{"status":403,"message":"User not on allowlist; secret-token@example.invalid"}}'
+    ))
+    opener = Mock()
+    opener.open.side_effect = error
+    monkeypatch.setattr(assistant, "build_opener", Mock(return_value=opener))
+    with pytest.raises(assistant.AssistantError) as exc:
+        assistant.spotify_json(endpoint, token="secret-token")
+    message = str(exc.value)
+    assert "HTTP 403 during " + operation in message
+    assert "Spotify reports an account allowlist restriction." in message
+    assert "secret-token" not in message
+    assert PID not in message
+    opener.open.assert_called_once()
+
+
+@pytest.mark.parametrize("code, body, expected", [
+    (403, b'{"error":{"message":"Premium required"}}', "Premium subscription requirement"),
+    (403, b'{"error":{"message":"Insufficient scope"}}', "insufficient permissions"),
+    (403, b"<html>Forbidden</html>", "library lookup"),
+    (403, b'{"error":{"message":"secret-token"}}', "library lookup"),
+    (429, b'{"error":{"reason":"QUOTA_EXCEEDED"}}', "Developer-account API quota exceeded"),
+])
+def test_spotify_error_details_are_safe(assistant, monkeypatch, code, body, expected):
+    import io
+    from urllib.error import HTTPError
+
+    endpoint = BASE + "me/playlists"
+    opener = Mock()
+    opener.open.side_effect = HTTPError(endpoint, code, "Error", {}, io.BytesIO(body))
+    monkeypatch.setattr(assistant, "build_opener", Mock(return_value=opener))
+    with pytest.raises(assistant.AssistantError) as exc:
+        assistant.spotify_json(endpoint, token="secret-token")
+    assert expected in str(exc.value)
+    assert "secret-token" not in str(exc.value)
+    opener.open.assert_called_once()
