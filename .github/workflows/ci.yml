@@ -27,6 +27,9 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install pytest
 
+      - name: Validate installer syntax
+        run: bash -n install.sh
+
       - name: Validate Python syntax
         run: |
           python -m py_compile ytmusic-assistant
