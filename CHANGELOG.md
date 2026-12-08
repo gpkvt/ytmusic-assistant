@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add a Makefile for installation, updates, installer previews, local syntax checks, regression tests and cache cleanup. Reuse the existing installer and support Python, model and build-job overrides.
 - Import Spotify Account data ZIP archives, directories and playlist JSON without Spotify API access. List playlists offline, preview or import one or all playlists, prefer matching album metadata and preserve intentional repeats. Merge into existing uniquely named editable playlists without overwriting, renaming or changing visibility; allow private-source merges into private or unlisted destinations.
 - Identify the Spotify API operation that failed and recognize safe authorization, permission and quota error categories without exposing credentials or raw responses; add mocked regression coverage.
 - Add an automated per-user Linux installer for system packages, Python dependencies, a compatible JavaScript runtime, llama.cpp and verified Qwen GGUF models. Include a dry-run, existing-model reuse and configuration preservation.
