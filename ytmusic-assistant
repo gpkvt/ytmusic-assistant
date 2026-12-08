@@ -1931,6 +1931,12 @@ def execute(yt, model, command, args, confirm=input):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    version_file = Path(__file__).resolve().with_name("VERSION")
+    try:
+        version = version_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        version = "unknown"  # Legacy manual installation without VERSION.
+    parser.add_argument("--version", action="version", version=f"ytmusic-assistant {version}")
     parser.add_argument('command', nargs='*', help='Music request, or offline migration: Migrate latest playlist / Migrate playlist NAME')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
