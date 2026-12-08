@@ -40,6 +40,8 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--select-albums` | Interactively select artist releases or competing album-completion candidates |
 | `--complete-albums N` | Download verified albums with at least N distinct matching local songs |
 | `--refresh-tag-cache` | Update the local SQLite audio metadata cache |
+| `--db-limit N` | Rows per database browse/search page (1–200, default 25) |
+| `--db-offset N` | Skip matching database rows (0–10000000, default 0) |
 | `--prefer-m4a` | Prefer native M4A over other audio formats |
 | `--convert-mp3` | Create MP3 versions of downloaded audio |
 | `--overwrite-tags` | Refresh existing supported metadata |
@@ -82,6 +84,8 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--hardlink` | `ytmusic-assistant --hardlink --dry-run` |
 | `--complete-albums N` | `ytmusic-assistant --complete-albums 3 --dry-run` |
 | `--refresh-tag-cache` | `ytmusic-assistant --refresh-tag-cache --dry-run` |
+| `--db-limit N` | `ytmusic-assistant --db-limit 10 'Browse database audio_tags'` |
+| `--db-offset N` | `ytmusic-assistant --db-offset 25 'Browse database audio_tags'` |
 
 `--refresh-genres`, `--hardlink-identical` (including `--hardlink`), `--complete-albums` and `--refresh-tag-cache` are mutually exclusive. Maintenance flags do not need a positional music request. `--yes` skips supported confirmations, not ambiguity or safety checks. Explicit album selection can still prompt. Model/server options matter only when a command actually uses local AI. The server backend requires an already running local inference server. Examples containing `--dry-run` do not download audio or apply playlist/library changes.
 
@@ -387,6 +391,62 @@ ytmusic-assistant --dry-run 'Hardlink all identical files in ~/Music'
 ```
 
 Run genre maintenance before hardlinking: the genre refresher skips multiply linked files. Review each plan separately; avoid concurrent library edits. Album completion requires catalogue authentication, while migration, hardlinking and genre-only refresh work without YouTube Music authentication when invoked directly. Genre inference may use the local model and optional MusicBrainz lookups.
+
+### SQLite cache inspection and search
+
+#### List cache tables, row counts and columns
+
+```bash
+ytmusic-assistant 'Inspect databases'
+ytmusic-assistant 'Inspect database audio_tags'
+```
+
+#### Browse cached audio metadata
+
+```bash
+ytmusic-assistant 'Browse database audio_tags'
+```
+
+#### Search all supported columns in an audio tag row
+
+```bash
+ytmusic-assistant 'Search database audio_tags Muse'
+```
+
+#### Search a specific metadata field
+
+```bash
+ytmusic-assistant 'Search database audio_tags artist:Muse'
+ytmusic-assistant 'Search database audio_tags album:Absolution'
+ytmusic-assistant 'Search database audio_tags genre:Alternative Rock'
+ytmusic-assistant 'Search database audio_tags title:Sunburn'
+ytmusic-assistant 'Search database audio_tags date:2003'
+```
+
+#### Browse genre classifications and classification evidence
+
+```bash
+ytmusic-assistant 'Browse database genres'
+ytmusic-assistant 'Search database genres genre:Rock'
+ytmusic-assistant 'Browse database genre_evidence'
+ytmusic-assistant 'Search database genre_evidence confidence:catalogue'
+```
+
+#### Browse cached release years
+
+```bash
+ytmusic-assistant 'Browse database release_years'
+ytmusic-assistant 'Search database release_years year:1999'
+```
+
+#### Page through results
+
+```bash
+ytmusic-assistant --db-limit 10 'Search database audio_tags artist:Muse'
+ytmusic-assistant --db-limit 10 --db-offset 10 'Search database audio_tags artist:Muse'
+```
+
+These deterministic commands open existing caches read-only, with no authentication, local inference or filesystem rescan. The optional pagination flags require a standalone database command. Queries are literal case-insensitive Unicode substring matches, not SQL or regular expressions. See [SQLite cache inspector](library.md#sqlite-cache-inspector) for table names, output format and limitations.
 
 ### Installer options
 
