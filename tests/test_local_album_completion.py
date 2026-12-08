@@ -67,7 +67,7 @@ def test_overlap_requires_matching_artist_and_unique_title():
 def test_rank_competing_releases_and_keep_independent_albums(monkeypatch, tmp_path):
     songs = {name: {"artist"} for name in ("one", "two", "three", "four")}
     seeds = {("artist", "album"): ("Artist", "Album"), ("artist", "other"): ("Artist", "Other")}
-    monkeypatch.setattr(dl, "local_album_tracks", lambda _: (songs, seeds, {}))
+    monkeypatch.setattr(dl, "local_album_tracks", lambda _, **kwargs: (songs, seeds, {}))
     yt = Mock()
     yt.search.side_effect = lambda query, **kw: (
         [searchrow("Album", "MPREa"), searchrow("Album", "MPREb"), searchrow("Album", "MPREwrong")]
@@ -88,7 +88,7 @@ def test_rank_competing_releases_and_keep_independent_albums(monkeypatch, tmp_pa
 def test_loose_song_discovery_and_threshold(monkeypatch, tmp_path):
     songs = {"one": {"artist"}, "two": {"artist"}}
     loose = {("artist", "one"): ("Artist", "One"), ("artist", "two"): ("Artist", "Two")}
-    monkeypatch.setattr(dl, "local_album_tracks", lambda _: (songs, {}, loose))
+    monkeypatch.setattr(dl, "local_album_tracks", lambda _, **kwargs: (songs, {}, loose))
     yt = Mock()
     yt.search.side_effect = lambda query, filter, **kw: (
         [dict(track(query.split()[-1]), album={"id": "MPREa", "name": "Album"})]
