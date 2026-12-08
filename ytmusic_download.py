@@ -4198,6 +4198,155 @@ def print_download_summary(jobs, unavailable, interrupted=False):
     return bool(counts["failed"] or counts["pending"] or unavailable or post_failed)
 
 
+def local_album_request(command):
+    """Recognize the deterministic library-completion command before AI parsing."""
+    prefix = r"\s*download\s+(?:all\s+|every\s+)?albums?\s+(?:that\s+has\s+|that\s+have\s+|with\s+)?at\s+least\b"
+    if not re.match(prefix, command, re.I):
+        return None
+    match = re.fullmatch(prefix + r"\s+([0-9]{1,6})\s+(?:local\s+)?(?:songs?|tracks?)(?:\s+in\s+(?:~/Music/?|(?:my\s+)?(?:music|library)))?\s*[.!]?\s*", command, re.I)
+    if not match or int(match[1]) < 1:
+        raise DownloadError("Use: Download albums with at least N local songs (positive integer).")
+    return int(match[1])
+
+
+def local_album_tracks(root):
+    """Collect tagged, distinct local songs without a persistent inventory."""
+    from collections import defaultdict
+
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise DownloadError("Album completion requires ffprobe.")
+    if not root.is_dir() or root.is_symlink():
+        raise DownloadError("Music directory missing or a symbolic link.")
+    songs = defaultdict(set)
+    albums = {}
+    seen = set()
+    skipped = 0
+    unknown = {"", "unknown", "unknown artist", "unknown album", "untitled", "n/a", "none", "various artists", "various", "singles", "verschiedene interpreten"}
+    def names(value):
+        return [v.strip() for v in value.split(";") if norm(v) not in unknown]
+
+    print("Scanning existing local audio tags...", flush=True)
+    for directory, dirs, filenames in os.walk(root, followlinks=False):
+        base = Path(directory)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
+        for filename in sorted(filenames):
+            path = base / filename
+            if filename.startswith(".") or path.suffix.lower() not in GENRE_AUDIO_SUFFIXES or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                info = path.stat()
+                key = info.st_dev, info.st_ino
+                if key in seen:
+                    continue
+                seen.add(key)
+                if info.st_size <= 0:
+                    raise ValueError("Empty file")
+                tags = genre_probe_tags(genre_probe(path, ffprobe))
+                title = tags.get("title", "").strip()
+                track_artists = names(tags.get("artist", "")) or names(tags.get("album_artist", ""))
+                if norm(title) in unknown or not track_artists:
+                    skipped += 1
+                    continue
+                songs[norm(title)].update(map(norm, track_artists))
+                album = tags.get("album", "").strip()
+                album_artists = names(tags.get("album_artist", "")) or track_artists
+                # Do not turn a compilation into a fictitious release by one performer.
+                explicit_album_artist = tags.get("album_artist", "").strip()
+                if norm(album) in unknown or (explicit_album_artist and not names(explicit_album_artist)):
+                    continue
+                for artist in album_artists:
+                    albums.setdefault((norm(artist), norm(album)), (artist, album))
+            except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+                skipped += 1
+    print(f"Local scan: {len(seen)} audio inodes; {len(songs)} distinct normalized titles; "
+          f"{len(albums)} tagged album candidates; {skipped} unreadable or incomplete tags.", flush=True)
+    return songs, albums
+
+
+def local_album_overlap(data, songs):
+    """Count distinct matched titles, not duplicate paths or catalogue rows."""
+    rows = data.get("tracks")
+    if not isinstance(rows, list):
+        return frozenset()
+    matched = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("isAvailable") is False or not valid_id(row.get("videoId"), "song"):
+            continue
+        title = norm(row.get("title"))
+        performers = set(map(norm, credits(row) or credits(data)))
+        if title and performers.intersection(songs.get(title, ())):
+            matched.add(title)
+    return frozenset(matched)
+
+
+def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
+    """Discover exact tagged releases and verify against all local song tags."""
+    root = Path(root if root is not None else Path.home() / "Music")
+    songs, seeds = local_album_tracks(root)
+    if len(songs) < minimum:
+        print(f"No albums meet the minimum of {minimum} distinct local songs.")
+        return []
+    chosen = {}
+    failures = []
+    catalogue = {}
+    for (artist_key, title_key), (artist, title) in sorted(seeds.items()):
+        try:
+            rows = api(yt.search, f"{artist} {title}", filter="albums", limit=30)
+            if not isinstance(rows, list):
+                raise DownloadError("Unexpected album search response.")
+            candidates = {}
+            for row in rows:
+                if not isinstance(row, dict) or row.get("isAvailable") is False or norm(row.get("title")) != title_key:
+                    continue
+                ident = row_id(row, "album")
+                if not valid_id(ident, "album") or not ident.startswith("MPRE"):
+                    continue
+                if credits(row) and artist_key not in map(norm, credits(row)):
+                    continue
+                if ident not in catalogue:
+                    catalogue[ident] = api(yt.get_album, ident)
+                data = catalogue[ident]
+                if not isinstance(data, dict) or norm(data.get("title")) != title_key or artist_key not in map(norm, credits(data)):
+                    continue
+                overlap = local_album_overlap(data, songs)
+                if len(overlap) < minimum:
+                    continue
+                candidates[ident] = {"kind": "album", "id": ident,
+                                     "title": title, "year": data.get("year") or row.get("year"),
+                                     "type": data.get("type") or row.get("type"),
+                                     "_local_matches": len(overlap)}
+            if not candidates:
+                print(f"No verified qualifying release: {summary_text(artist)} — {summary_text(title)}")
+                continue
+            options = list(candidates.values())
+            if len(options) > 1:
+                print(f"{summary_text(artist)} — {summary_text(title)}: {len(options)} qualifying catalogue editions; ranking estimated commercial success.")
+                if getattr(args, "select_albums", False):
+                    # The normal selector permits multiple choices; this mode requires one edition.
+                    for index, option in enumerate(options, 1):
+                        print(f"  {index}. {summary_text(option['title'])} ({option.get('year') or '?'}) | {option['_local_matches']} local songs | {option['id']}")
+                    answer = confirm("Select one edition (Enter skips): ").strip()
+                    if not answer.isdecimal() or not 1 <= int(answer) <= len(options):
+                        continue
+                    target = options[int(answer) - 1]
+                else:
+                    target = rank_artist_albums(model, options, 1, "most commercially successful", artist)[0]
+            else:
+                target = options[0]
+            chosen[target["id"]] = {"kind": "album", "id": target["id"]}
+            print(f"Qualifying album: {summary_text(artist)} — {summary_text(title)} "
+                  f"({target['_local_matches']} distinct local songs; {target['id']})", flush=True)
+        except DownloadError as exc:
+            failures.append((artist, title, type(exc).__name__))
+    for artist, title, reason in failures:
+        print(f"Skipped unresolved album: {summary_text(artist)} — {summary_text(title)} ({reason})")
+    if failures:
+        print(f"Warning: {len(failures)} album searches or rankings could not be completed.")
+    print(f"Selected {len(chosen)} albums with at least {minimum} distinct local songs.")
+    return list(chosen.values())
+
+
 def download(yt, model, command, args, confirm, config):
     global VERBOSE_DOWNLOADS
     VERBOSE_DOWNLOADS = getattr(args, "verbose_downloads", False)
@@ -4230,8 +4379,13 @@ def download(yt, model, command, args, confirm, config):
     if getattr(args, 'convert_mp3', False):
         fmt = 'original'
         print('MP3 conversion enabled.')
+    minimum = None if retry else local_album_request(command)
+    if minimum is not None:
+        selected_targets = local_album_targets(yt, model, minimum, args, confirm)
+        if not selected_targets:
+            return
     plans = []
-    for target in (selected_targets if retry else download_targets(yt, model, command, args, confirm)):
+    for target in (selected_targets if selected_targets is not None else download_targets(yt, model, command, args, confirm)):
         kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
         entries = []
         for row in tracks:
