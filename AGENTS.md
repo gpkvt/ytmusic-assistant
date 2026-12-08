@@ -63,6 +63,7 @@
 ## Metadata
 
 - Cache actual local audio tags in `audio-tags.sqlite3` for faster reuse. Revalidate device, inode, size, mtime and ctime before reuse; share cache entries across hardlinks, never trust cached tags for stream verification, and prune stale rows only after a successful explicit refresh. Cache only eligible local files; dry-run must not persist audio tag cache changes. Preserve direct-probe fallback.
+- Local SQLite inspection and search must be deterministic and read-only, without authentication, inference, cache creation, or acquisition of the writer lock. Restrict database/table/column names to known application caches, bind literal search parameters, limit page sizes, sanitize output, and distinguish cached snapshots from live filesystem state. Never execute arbitrary user-supplied SQL.
 - Serialize all persistent SQLite schema creation and write transactions through the shared configuration-directory `sqlite-write.lock` using Linux advisory flock; hold it through commit/rollback, release on exceptions and process exit, retain the lock inode, support same-thread nesting and bounded waiting. Do not hold the lock during inference, network requests or downloads.
 - Preserve valid existing metadata by default.
 - Support explicit metadata replacement. Replace metadata only when explicitly requested or when necessary to correct invalid information.
