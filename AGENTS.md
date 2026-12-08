@@ -44,7 +44,7 @@
 
 - Preserve separate album editions and recordings, including legitimate singles, EPs and remasters.
 - Never deduplicate downloads across album directories.
-- Do not maintain a persistent download inventory. Explicit per-run retry recipes for incomplete confirmed downloads are allowed; store only affected resolved targets and relevant settings, never credentials, raw errors or a history of successful files. Revalidate against the filesystem on replay.
+- Do not maintain a persistent download inventory. Explicit per-run retry recipes for incomplete confirmed downloads are allowed; store only failed or unfinished track IDs, unresolved entries, parent target IDs for collection context, manifest repair requirements and relevant settings, never credentials, raw errors or a history of successful files. Revalidate against the filesystem on replay. Version-2 retries must not transfer, tag or convert unlisted tracks; inspect existing audio only to rebuild manifests, and retain the old manifest if unrelated required audio is missing. Preserve version-1 retry compatibility with an explicit whole-target warning.
 - Use the filesystem as the source of truth.
 - Resume interrupted downloads where possible.
 - Do not classify duration mismatches alone as corruption.
