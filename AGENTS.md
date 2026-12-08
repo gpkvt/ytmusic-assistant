@@ -63,7 +63,8 @@
 - Prefer verified catalogue information over AI-generated assumptions.
 - Resolve genres primarily per album, then artist.
 - Use MusicBrainz where appropriate without blocking retries.
-- Use local AI as a fallback for genre classification where appropriate.
+- Use local AI as a fallback for genre classification where appropriate. Constrain output to a curated vocabulary plus catalogue evidence; treat artist genres as hints for album-level classification, retain source/provenance and model/version-aware cache records, and respect explicit local corrections. Abstain rather than invent genres.
+- Explicit genre-only library refresh may replace existing genre tags but must not download, rename, reorganize, or change unrelated tags or media streams. Stage and verify output, preserve originals when verification fails, skip symbolic links and unsafe hard-linked files, and keep previews non-destructive.
 - Preserve legitimate Unicode characters in filenames and metadata.
 - Never invent catalogue identifiers, release dates or recording information.
 - Preserve valid M3U playlists and consistent directory structures.
