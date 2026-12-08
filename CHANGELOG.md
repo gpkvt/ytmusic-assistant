@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Configure Material for MkDocs with offline and search plugins, explicit HTML page links and system fonts. The generated site is intended for direct local-file browsing and search without a server or external assets; fix Makefile documentation interpreter expansion.
 - Move the detailed README into ten navigable MkDocs pages, preserving command examples and guides; keep a short README landing page. Add optional documentation dependencies, strict build, local preview and cleanup targets. No public deployment configured.
 - Cache actual local audio tags in SQLite with filesystem freshness checks, reuse for album completion, genre refresh, tagging and playlist imports, and add offline `--refresh-tag-cache` maintenance with a read-only preview.
 - Serialize persistent genre, release-year and audio-tag cache writes with a shared private advisory `sqlite-write.lock`; use bounded waits and release on rollback, interruption or process exit.
