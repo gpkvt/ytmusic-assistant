@@ -77,13 +77,20 @@ The GitHub Actions workflow is configured to validate syntax and run tests on Py
 
 ## Build and preview the documentation
 
-MkDocs is an optional development dependency, separate from the application's runtime requirements. From the repository root in a development virtual environment:
+MkDocs is an optional development dependency, separate from the application's runtime requirements. `make docs-deps` creates or reuses the repository-local `.venv-docs/` virtual environment, installing the documentation dependencies there instead of modifying system Python. From the repository root:
 
 ```bash
-make docs-deps
-make docs-build
-xdg-open site/index.html
+make docs-deps && make docs-build && xdg-open site/index.html
 ```
+
+If virtual environment creation fails on Debian/Ubuntu, install `python3-venv` (or the matching package for the selected interpreter, such as `python3.12-venv`):
+
+```bash
+sudo apt install python3-venv
+make docs-deps
+```
+
+The build and preview targets always use `.venv-docs/bin/python`; no activation is required. They do not install dependencies or access package indexes, so they can be run offline after setup. Do not bypass PEP 668 with `--break-system-packages`.
 
 The strict build generates a self-contained `site/` directory. Open `index.html` directly from the filesystem (`file://`), even without network connectivity. Material for MkDocs includes the offline and search plugins: the search index and search scripts are shipped with the site, and page links use explicit HTML filenames. System fonts avoid Google Fonts requests; the theme does not load repository statistics, analytics or instant navigation. Ordinary external reference links still require internet access if followed. The initial dependency installation requires connectivity or locally available packages; subsequent builds need no external assets.
 
@@ -95,4 +102,4 @@ For live editing:
 make docs-serve
 ```
 
-Open http://127.0.0.1:8000/ while the preview server is running. `make docs-clean` removes only the generated directory. Override `PYTHON` to select the environment. No GitHub Pages deployment or public hosting is configured. Keep the documentation private unless publication is explicitly approved. Update the relevant page and the command reference whenever adding or changing a CLI option or operation.
+Open http://127.0.0.1:8000/ while the preview server is running. `make docs-clean` removes only the generated directory. Override `PYTHON` when creating the documentation environment (for example, `make docs-deps PYTHON=python3.12`). `make docs-clean` preserves `.venv-docs/`. No GitHub Pages deployment or public hosting is configured. Keep the documentation private unless publication is explicitly approved. Update the relevant page and the command reference whenever adding or changing a CLI option or operation.
