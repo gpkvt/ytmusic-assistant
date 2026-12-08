@@ -43,7 +43,7 @@
 ## Downloads
 
 - Preserve separate album editions and recordings, including legitimate singles, EPs and remasters.
-- Never deduplicate downloads across album directories.
+- Never deduplicate downloads across album directories automatically. Explicit user-requested local hardlink deduplication is allowed for byte-identical complete regular files, preserving every path and rejecting different permissions, ownership or extended attributes. Compare bytes, stage a same-filesystem link and revalidate before atomic replacement; skip hidden/staging, incomplete, empty, non-owned and symbolic-link files. Do not equate catalogue identity or audio similarity with file equality. Warn about shared inode metadata and in-place edits; preserve dry-run and confirmation.
 - Do not maintain a persistent download inventory. Explicit per-run retry recipes for incomplete confirmed downloads are allowed; store only failed or unfinished track IDs, unresolved entries, parent target IDs for collection context, manifest repair requirements and relevant settings, never credentials, raw errors or a history of successful files. Revalidate against the filesystem on replay. Version-2 retries must not transfer, tag or convert unlisted tracks; inspect existing audio only to rebuild manifests, and retain the old manifest if unrelated required audio is missing. Preserve version-1 retry compatibility with an explicit whole-target warning.
 - Use the filesystem as the source of truth.
 - Resume interrupted downloads where possible.
