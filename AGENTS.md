@@ -44,14 +44,14 @@
 
 - Preserve separate album editions and recordings, including legitimate singles, EPs and remasters.
 - Never deduplicate downloads across album directories.
-- Do not maintain a persistent download inventory.
+- Do not maintain a persistent download inventory. Explicit per-run retry recipes for incomplete confirmed downloads are allowed; store only affected resolved targets and relevant settings, never credentials, raw errors or a history of successful files. Revalidate against the filesystem on replay.
 - Use the filesystem as the source of truth.
 - Resume interrupted downloads where possible.
 - Do not classify duration mismatches alone as corruption.
 - Preserve existing files until replacements are validated.
 - Do not delete valid files merely because an alternative recording exists.
 - Respect service restrictions and rate limits.
-- Keep download output compact by default.
+- Keep download output compact by default. End confirmed download runs with unique-destination outcome counts, separate recovery/post-processing metrics, and concise sanitized failure reasons. Do not equate observed resume candidates with confirmed resumed bytes or duration warnings with failures. Preserve dry-run safety.
 - Preserve native audio formats when requested; avoid unnecessary transcoding.
 - Ensure parallel downloads remain thread-safe and support graceful cancellation and recovery.
 - Preserve existing directory organization and playlist generation behavior.
