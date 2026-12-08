@@ -2,20 +2,33 @@
 
 ## Complete albums from your local music library
 
+### Preview albums with at least three distinct songs in ~/Music/
+
 ```bash
-# Preview albums with at least three distinct songs in ~/Music/
 ytmusic-assistant --complete-albums 3 --dry-run
+```
 
-# Download qualifying albums after confirmation
+### Download qualifying albums after confirmation
+
+```bash
 ytmusic-assistant --complete-albums 3
+```
 
-# Choose between competing releases manually
+### Choose between competing releases manually
+
+```bash
 ytmusic-assistant --complete-albums 3 --select-albums
+```
 
-# Apply without confirmation
+### Apply without confirmation
+
+```bash
 ytmusic-assistant --complete-albums 3 --yes
+```
 
-# Natural-language equivalent
+### Natural-language equivalent
+
+```bash
 ytmusic-assistant 'Download every album that has at least 3 songs in ~/Music'
 ```
 
@@ -27,17 +40,27 @@ The existing download pipeline is reused, including authentication, format optio
 
 ## Hardlink identical local files
 
+### Preview the complete plan without modifying files
+
 ```bash
-# Preview the complete plan without modifying files
 ytmusic-assistant --hardlink-identical --dry-run
+```
 
-# Apply after confirmation
+### Apply after confirmation
+
+```bash
 ytmusic-assistant --hardlink-identical
+```
 
-# Apply without confirmation
+### Apply without confirmation
+
+```bash
 ytmusic-assistant --hardlink-identical --yes
+```
 
-# Natural-language equivalent
+### Natural-language equivalent
+
+```bash
 ytmusic-assistant 'Hardlink all identical files'
 ```
 
@@ -99,17 +122,27 @@ The local classifier chooses up to three labels from a compact built-in genre ta
 
 ### Refresh genres throughout the local library
 
+#### Preview proposed genre changes throughout ~/Music/
+
 ```bash
-# Preview proposed genre changes throughout ~/Music/
 ytmusic-assistant --refresh-genres --dry-run
+```
 
-# Apply after confirming
+#### Apply after confirming
+
+```bash
 ytmusic-assistant --refresh-genres
+```
 
-# Explicitly skip confirmation
+#### Explicitly skip confirmation
+
+```bash
 ytmusic-assistant --refresh-genres --yes
+```
 
-# Natural-language equivalent
+#### Natural-language equivalent
+
+```bash
 ytmusic-assistant 'Refresh genres'
 ```
 
