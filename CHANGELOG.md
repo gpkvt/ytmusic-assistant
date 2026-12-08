@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Import authorized Spotify playlists by exact library name, including private and collaborative playlists; keep private or unknown-visibility sources private on YouTube Music. Improve read-only authorization diagnostics and add mocked regression coverage.
 - Fix missing playlist write verification after creation and themed append. Read back the playlist, check ordered contents for new playlists and requested track presence for additions, and report uncertain writes without retrying. Add mocked regression tests for successful, partial, malformed and cancelled operations.
 - Synchronize README with the current command-line options, local model backends, playlist imports (M3U/M3U8/CSV/Spotify), ranked album selection, audio format settings, local caches, download progress and installation/update procedures. Document the existing playlist-write verification limitation.
 - Initial repository import of the existing YouTube Music Assistant.
