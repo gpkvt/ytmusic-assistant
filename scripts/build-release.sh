@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build release artifacts from a committed, clean checkout.
 set -euo pipefail
+umask 022
 cd "$(dirname -- "$0")/.."
 version=$(cat VERSION)
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "VERSION must be MAJOR.MINOR.PATCH" >&2; exit 1; }
@@ -61,6 +62,8 @@ Description: Local natural-language YouTube Music assistant
  a compatible JavaScript runtime and local AI model.
 CONTROL
 dpkg-deb --root-owner-group --build "$work/deb" "$work/out/$deb_name"
+[[ "$(dpkg-deb -f "$work/out/$deb_name" Version)" == "$version" ]]
+[[ "$(dpkg-deb -f "$work/out/$deb_name" Architecture)" == all ]]
 # Export the matching version's release notes.
 awk -v heading="## $version" '$0 == heading {active=1; next} active && /^## / {exit} active {print}' CHANGELOG.md > "$work/out/release-notes.md"
 (cd "$work/out"; sha256sum -- "$name.tar.gz" "$deb_name" > SHA256SUMS)
