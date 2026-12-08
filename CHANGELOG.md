@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Improve local genre classification with a curated vocabulary, aliases, richer album context, MusicBrainz artist evidence, local corrections and version/model-aware cache provenance. Add `--refresh-genres` for recursively refreshing genre tags only under `~/Music/`, with dry-run, staged stream-copy verification and per-file failure reporting. No new mandatory dependencies.
 - Accept both `Migrate playlist NAME` and `Migrate NAME playlist`; reject malformed migration requests before AI inference or authentication.
 - Save version-2 retry files with only failed or unfinished track IDs, not complete album/playlist contents. Replay only those tracks, inspect other existing audio for manifest reconstruction, preserve manifests if context is missing, and retain version-1 compatibility with a warning.
 - Add offline migration of the latest or named local M3U/M3U8 playlist into its dedicated directory. Preserve entry order and repeated references, retain audio shared by other local playlists, handle filename conflicts without overwriting, rewrite the manifest before removing unshared originals, and support dry-run and confirmation. Leave download layout defaults unchanged.
