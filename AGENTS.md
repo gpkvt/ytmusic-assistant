@@ -16,7 +16,8 @@
 
 - `ytmusic-assistant`: main application and command-line interface.
 - `ytmusic_download.py`: downloads and music library management.
-- `README.md`: installation, configuration, usage and features.
+- `README.md`: concise project overview, quick start and links to the documentation.
+- `docs/`, `mkdocs.yml`, `requirements-docs.txt`: structured MkDocs documentation, optional development dependency and local preview; do not publish private documentation without explicit authorization.
 - `CHANGELOG.md`: relevant changes.
 - `requirements.txt`: Python dependencies.
 - `install.sh`: per-user Linux installer for system dependencies, the virtual environment, local inference runtime and GGUF models. Keep installation instructions synchronized with the runtime requirements; verify downloaded components, preserve user configuration and use sudo only for system packages.
@@ -44,7 +45,7 @@
 
 - Preserve separate album editions and recordings, including legitimate singles, EPs and remasters.
 - Never deduplicate downloads across album directories automatically. Explicit user-requested local hardlink deduplication is allowed for byte-identical complete regular files, preserving every path and rejecting different permissions, ownership or extended attributes. Compare bytes, stage a same-filesystem link and revalidate before atomic replacement; skip hidden/staging, incomplete, empty, non-owned and symbolic-link files. Do not equate catalogue identity or audio similarity with file equality. Warn about shared inode metadata and in-place edits; preserve dry-run and confirmation.
-- Do not maintain a persistent download inventory. Explicit per-run retry recipes for incomplete confirmed downloads are allowed; store only failed or unfinished track IDs, unresolved entries, parent target IDs for collection context, manifest repair requirements and relevant settings, never credentials, raw errors or a history of successful files. Revalidate against the filesystem on replay. Version-2 retries must not transfer, tag or convert unlisted tracks; inspect existing audio only to rebuild manifests, and retain the old manifest if unrelated required audio is missing. Preserve version-1 retry compatibility with an explicit whole-target warning.
+- Do not maintain a persistent download inventory; a derived cache of actual local audio tags with filesystem freshness attributes is allowed, but must never decide whether a download is complete or valid. Explicit per-run retry recipes for incomplete confirmed downloads are allowed; store only failed or unfinished track IDs, unresolved entries, parent target IDs for collection context, manifest repair requirements and relevant settings, never credentials, raw errors or a history of successful files. Revalidate against the filesystem on replay. Version-2 retries must not transfer, tag or convert unlisted tracks; inspect existing audio only to rebuild manifests, and retain the old manifest if unrelated required audio is missing. Preserve version-1 retry compatibility with an explicit whole-target warning.
 - Use the filesystem as the source of truth.
 - Explicit local album completion may discover catalogue releases from existing audio tags and exact song searches for loose tracks. Count distinct matching song titles with verified artist credits rather than files or hardlinks; require a positive threshold and real catalogue album IDs. Group competing editions or same-artist releases backed by the same matched songs, select one using estimated commercial success or explicit selection, and preserve the ordinary download layout, preview, confirmation, existing-file validation and retry behavior. Do not claim exhaustive catalogue discovery or verified commercial rankings.
 - Resume interrupted downloads where possible.
@@ -59,6 +60,8 @@
 
 ## Metadata
 
+- Cache actual local audio tags in `audio-tags.sqlite3` for faster reuse. Revalidate device, inode, size, mtime and ctime before reuse; share cache entries across hardlinks, never trust cached tags for stream verification, and prune stale rows only after a successful explicit refresh. Cache only eligible local files; dry-run must not persist audio tag cache changes. Preserve direct-probe fallback.
+- Serialize all persistent SQLite schema creation and write transactions through the shared configuration-directory `sqlite-write.lock` using Linux advisory flock; hold it through commit/rollback, release on exceptions and process exit, retain the lock inode, support same-thread nesting and bounded waiting. Do not hold the lock during inference, network requests or downloads.
 - Preserve valid existing metadata by default.
 - Support explicit metadata replacement. Replace metadata only when explicitly requested or when necessary to correct invalid information.
 - Prefer verified catalogue information over AI-generated assumptions.
@@ -78,7 +81,7 @@
 - Handle malformed or incomplete model responses gracefully.
 - Never invent catalogue identifiers.
 - Treat model-generated catalogue information as unverified.
-- Use SQLite only for musical knowledge and preferences, never for download tracking or a persistent download inventory.
+- Use SQLite for musical knowledge, preferences and revalidated derived local audio metadata, never for download tracking or a persistent download inventory.
 - Minimize unnecessary inference requests.
 - Preserve musical preferences between sessions.
 
@@ -125,7 +128,7 @@ Distinguish confirmed facts from assumptions. Never claim that a bug has been fi
 - Cover relevant malformed metadata, unavailable catalogue entries, network failures and interrupted operations.
 - Maintain compatibility with supported Python versions.
 - Do not weaken tests merely to make them pass.
-- Update README.md and CHANGELOG.md for relevant changes.
+- Update relevant MkDocs pages, README.md as appropriate and CHANGELOG.md for relevant changes.
 
 Prefer `make check` from the repository root (use `PYTHON` to select the development interpreter). It runs Bash syntax validation and the existing Python CI validation commands:
 
@@ -140,7 +143,7 @@ Run pytest when tests are available. Clearly distinguish tests actually executed
 
 ## Documentation
 
-- Keep README.md synchronized with implemented functionality.
+- Keep the concise README and MkDocs pages synchronized with implemented functionality. Include examples for each supported command family, CLI option, installer flag and Makefile target in `docs/commands.md`; update relevant guide pages and navigation. Use `make docs-build` for strict documentation validation when available. Keep MkDocs optional and separate from runtime dependencies.
 - Update CHANGELOG.md for relevant changes.
 - Document new options, dependencies and configuration changes.
 - Provide practical, copyable Linux command examples.
