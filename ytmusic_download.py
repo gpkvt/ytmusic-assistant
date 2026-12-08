@@ -4263,7 +4263,8 @@ def local_album_tracks(root):
             except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
                 skipped += 1
     print(f"Local scan: {len(seen)} audio inodes; {len(songs)} distinct normalized titles; "
-          f"{len(albums)} tagged album candidates; {skipped} unreadable or incomplete tags.", flush=True)
+          f"{len(albums)} tagged album candidates; {len(loose)} loose song lookups; "
+          f"{skipped} unreadable or incomplete tags.", flush=True)
     return songs, albums, loose
 
 
@@ -4293,6 +4294,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
     chosen = {}
     failures = []
     catalogue = {}
+    qualified = {}
     # Loose tracks may have no album tag. Discover release hints only from exact
     # catalogue song matches, never from invented titles or IDs.
     for (artist_key, title_key), (artist, title) in sorted(loose.items()):
@@ -4338,24 +4340,53 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
                 data = catalogue[ident]
                 if not isinstance(data, dict) or norm(data.get("title")) != title_key or artist_key not in map(norm, credits(data)):
                     continue
+                release_type = data.get("type") or row.get("type")
+                if norm(release_type) in {"single", "ep"}:
+                    continue
                 overlap = local_album_overlap(data, songs)
                 if len(overlap) < minimum:
                     continue
                 candidates[ident] = {"kind": "album", "id": ident,
                                      "title": title, "year": data.get("year") or row.get("year"),
-                                     "type": data.get("type") or row.get("type"),
-                                     "_local_matches": len(overlap)}
+                                     "type": release_type,
+                                     "_local_matches": len(overlap), "_local_titles": overlap,
+                                     "_local_artist": artist}
             if not candidates:
                 print(f"No verified qualifying release: {summary_text(artist)} — {summary_text(title)}")
                 continue
-            options = list(candidates.values())
+            # Keep separately named releases with different matching songs, but
+            # collapse catalogue editions or alternate albums backed by exactly
+            # the same local songs for the same artist.
+            for ident, candidate in candidates.items():
+                qualified.setdefault(ident, candidate)
+        except DownloadError as exc:
+            failures.append((artist, title, type(exc).__name__))
+
+    groups = []
+    for option in qualified.values():
+        artist_key = norm(option["_local_artist"])
+        title_key = norm(option["title"])
+        related = [group for group in groups if any(
+            norm(other["_local_artist"]) == artist_key and
+            (norm(other["title"]) == title_key or other["_local_titles"] == option["_local_titles"])
+            for other in group)]
+        if related:
+            combined = [option]
+            for group in related:
+                combined.extend(group)
+                groups.remove(group)
+            groups.append(combined)
+        else:
+            groups.append([option])
+    for options in groups:
+        artist = options[0]["_local_artist"]
+        try:
             if len(options) > 1:
-                print(f"{summary_text(artist)} — {summary_text(title)}: {len(options)} qualifying catalogue editions; ranking estimated commercial success.")
+                print(f"{summary_text(artist)}: {len(options)} competing qualifying releases; ranking estimated commercial success.")
                 if getattr(args, "select_albums", False):
-                    # The normal selector permits multiple choices; this mode requires one edition.
                     for index, option in enumerate(options, 1):
                         print(f"  {index}. {summary_text(option['title'])} ({option.get('year') or '?'}) | {option['_local_matches']} local songs | {option['id']}")
-                    answer = confirm("Select one edition (Enter skips): ").strip()
+                    answer = confirm("Select one release (Enter skips): ").strip()
                     if not answer.isdecimal() or not 1 <= int(answer) <= len(options):
                         continue
                     target = options[int(answer) - 1]
@@ -4364,10 +4395,10 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
             else:
                 target = options[0]
             chosen[target["id"]] = {"kind": "album", "id": target["id"]}
-            print(f"Qualifying album: {summary_text(artist)} — {summary_text(title)} "
+            print(f"Qualifying album: {summary_text(artist)} — {summary_text(target['title'])} "
                   f"({target['_local_matches']} distinct local songs; {target['id']})", flush=True)
         except DownloadError as exc:
-            failures.append((artist, title, type(exc).__name__))
+            failures.append((artist, options[0]["title"], type(exc).__name__))
     for artist, title, reason in failures:
         print(f"Skipped unresolved album: {summary_text(artist)} — {summary_text(title)} ({reason})")
     if failures:
