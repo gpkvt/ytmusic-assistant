@@ -6,7 +6,7 @@ BUILD_JOBS ?= 2
 MODEL ?=
 export PYTHON BUILD_JOBS MODEL
 
-.PHONY: help install install-dry-run update dev-deps syntax test check clean docs-deps docs-build docs-serve docs-clean
+.PHONY: help install install-dry-run update dev-deps syntax test check clean docs-deps docs-build docs-serve docs-clean release-build
 
 help:
 	@printf '%s\n' \
@@ -22,6 +22,7 @@ help:
 	  'make docs-build       Build documentation with strict checks' \
 	  'make docs-serve       Preview documentation on loopback' \
 	  'make docs-clean       Remove generated documentation site' \
+	  'make release-build    Build versioned Debian and source tarball artifacts' \
 	  '' \
 	  'Overrides: PYTHON=python3.12 BUILD_JOBS=2 MODEL=small|balanced|/path/to/model.gguf' \
 	  'Run git pull --ff-only yourself before make update if desired.'
@@ -59,6 +60,9 @@ docs-build:
 docs-serve:
 	@test -x .venv-docs/bin/python || { echo "Documentation environment missing; run make docs-deps first." >&2; exit 1; }
 	.venv-docs/bin/python -m mkdocs serve --dev-addr 127.0.0.1:8000
+
+release-build:
+	bash scripts/build-release.sh
 
 docs-clean:
 	rm -rf -- site/
