@@ -3310,6 +3310,142 @@ class AudioTagCache:
             return 0
 
 
+# Explicit allowlist of the application's own caches and supported tables.
+INSPECT_TABLES = {
+    "audio_tags": ("audio-tags.sqlite3", (
+        "title", "artist", "album_artist", "album", "genre", "date", "track", "disc",
+        "path", "root", "tags_json", "device", "inode", "size", "mtime_ns", "ctime_ns", "checked",
+    ), ("artist", "album", "title", "root", "device", "inode")),
+    "genres": ("genres.sqlite3", ("key", "genre", "source", "checked"), ("key",)),
+    "genre_evidence": ("genres.sqlite3", ("key", "model", "classifier", "confidence", "evidence"), ("key",)),
+    "release_years": ("release-years.sqlite3", ("id", "year", "checked"), ("id",)),
+}
+
+
+def database_request(command):
+    """Recognize local database operations without calling the language model."""
+    command = command.strip()
+    if re.fullmatch(r"inspect\s+databases?", command, re.I):
+        return "inspect", "all", None, None
+    match = re.fullmatch(r"(inspect|browse|search)\s+database\s+(.+)", command, re.I)
+    if not match:
+        if re.match(r"(inspect|browse|search)\s+databases?\b", command, re.I):
+            raise DownloadError("Use: Inspect databases; Inspect database TABLE; Browse database TABLE; Search database TABLE [FIELD:]TEXT.")
+        return None
+    action, rest = match[1].lower(), match[2].strip()
+    parts = rest.split(maxsplit=1)
+    table = parts[0].lower().replace("-", "_")
+    if table not in INSPECT_TABLES and not (table == "all" and action == "inspect"):
+        raise DownloadError("Database table must be audio_tags, genres, genre_evidence or release_years.")
+    if action != "search":
+        if len(parts) != 1:
+            raise DownloadError("Inspect and Browse database take only a table name.")
+        return action, table, None, None
+    if len(parts) != 2 or not parts[1].strip():
+        raise DownloadError("Search database requires nonempty search text.")
+    query = parts[1].strip()
+    field = None
+    if ":" in query:
+        candidate, value = query.split(":", 1)
+        if re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", candidate):
+            field = candidate.lower()
+            if field not in INSPECT_TABLES[table][1]:
+                raise DownloadError("Unknown search field. Inspect the table to list its columns.")
+            query = value.strip()
+    if not query or len(query) > 1024:
+        raise DownloadError("Search text must contain 1–1024 characters.")
+    return action, table, field, query
+
+
+@contextmanager
+def inspect_connection(config, filename):
+    """Never create a cache or follow a cache-file symlink."""
+    import sqlite3
+    import stat
+
+    path = Path(config) / filename
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        yield None
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise DownloadError("Unsafe database file: " + filename)
+    db = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.row_factory = sqlite3.Row
+        db.create_function("cache_casefold", 1, lambda value: ("" if value is None else str(value)).casefold(), deterministic=True)
+        yield db
+    finally:
+        db.close()
+
+
+def inspect_database(request, config, *, limit=25, offset=0):
+    """Inspect cached snapshots, not the current filesystem or a live catalogue."""
+    import json
+    import sqlite3
+
+    if not 1 <= limit <= 200 or not 0 <= offset <= 10000000:
+        raise DownloadError("Database limit must be 1–200 and offset 0–10000000.")
+    action, selected, field, query = request
+    tables = INSPECT_TABLES if selected == "all" else (selected,)
+    print("Local SQLite cache (read-only; rows may be stale).")
+    for table in tables:
+        filename, columns, ordering = INSPECT_TABLES[table]
+        try:
+            with inspect_connection(config, filename) as db:
+                if db is None:
+                    print(f"{table}: database not created ({filename}).")
+                    continue
+                actual = db.execute(
+                    "SELECT type FROM sqlite_schema WHERE name=?", (table,)).fetchone()
+                if actual is None:
+                    print(f"{table}: table not available ({filename}).")
+                    continue
+                if actual["type"] != "table":
+                    raise DownloadError("Expected an ordinary cache table.")
+                # Only names from INSPECT_TABLES are interpolated into SQL.
+                available = tuple(row["name"] for row in db.execute(f'PRAGMA table_info("{table}")'))
+                if not set(columns).issubset(available):
+                    raise DownloadError("Unsupported cache schema; expected columns missing.")
+                if action == "inspect":
+                    count = db.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+                    print(f"{table} ({filename}): {count} rows")
+                    print("  Columns: " + ", ".join(columns))
+                    continue
+                where = ""
+                params = []
+                if action == "search":
+                    fields = (field,) if field else columns
+                    where = " WHERE " + " OR ".join(
+                        f'instr(cache_casefold("{name}"), ?) > 0' for name in fields)
+                    params = [query.casefold()] * len(fields)
+                select = ", ".join(f'"{name}"' for name in columns)
+                order = ", ".join(f'"{name}"' for name in ordering)
+                # One extra row indicates another page without counting all matches.
+                rows = db.execute(
+                    f'SELECT {select} FROM "{table}"{where} ORDER BY {order} LIMIT ? OFFSET ?',
+                    (*params, limit + 1, offset)).fetchall()
+                print(f"{table} ({filename}):")
+                for row in rows[:limit]:
+                    record = dict(row)
+                    for name in ("tags_json", "evidence"):
+                        if name in record:
+                            try:
+                                record[name] = json.loads(record[name])
+                            except (ValueError, TypeError):
+                                pass
+                    # JSON escaping prevents terminal control sequences from cached tags.
+                    print(json.dumps(record, ensure_ascii=True, default=str))
+                print(f"Displayed {min(len(rows), limit)} rows (offset {offset}).")
+                if len(rows) > limit:
+                    print(f"More results: repeat with --db-offset {offset + limit}.")
+        except (OSError, sqlite3.Error) as exc:
+            raise DownloadError(f"Cannot inspect {filename} ({type(exc).__name__}); check the local cache.") from exc
+
+
 def tag_cache_request(command):
     return bool(re.fullmatch(r"\s*(?:refresh|update|scan)\s+(?:the\s+)?(?:audio\s+)?tag\s+cache\s*[.!]?\s*", command, re.I))
 
