@@ -143,7 +143,7 @@ Run pytest when tests are available. Clearly distinguish tests actually executed
 
 ## Documentation
 
-- Keep the concise README and MkDocs pages synchronized with implemented functionality. Include examples for each supported command family, CLI option, installer flag and Makefile target in `docs/commands.md`; update relevant guide pages and navigation. Use `make docs-build` for strict documentation validation when available. Keep MkDocs optional and separate from runtime dependencies.
+- Keep the concise README and MkDocs pages synchronized with implemented functionality. Include examples for each supported command family, CLI option, installer flag and Makefile target in `docs/commands.md`; update relevant guide pages and navigation. Use `make docs-build` for strict documentation validation when available. Keep MkDocs optional and separate from runtime dependencies. Generated documentation must work from local file URLs with full-text search, local assets and system fonts; avoid automatic external requests, analytics, remote fonts and repository-statistics lookups. Preserve explicit HTML links and the offline/search plugin configuration. Verify offline browsing and search after documentation tooling changes where possible.
 - Update CHANGELOG.md for relevant changes.
 - Document new options, dependencies and configuration changes.
 - Provide practical, copyable Linux command examples.
