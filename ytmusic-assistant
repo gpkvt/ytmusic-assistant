@@ -1283,20 +1283,23 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
 
 # Playlist conversion deliberately bypasses the language model.
 def import_plan(command):
-    m = re.match(r'^\s*(?:import|convert)\s+(?:local\s+)?(?:(?:spotify|m3u8?|csv)\s+)?(?:playlist\s+)?', command, re.I)
+    spotify = re.match(r'^\s*(?:import|convert)\s+(?:this\s+)?(?:(private)\s+)?spotify\s+playlist(?:\s*:\s*|\s+)', command, re.I)
+    m = spotify or re.match(r'^\s*(?:import|convert)\s+(?:local\s+)?(?:(?:spotify|m3u8?|csv)\s+)?(?:playlist\s+)?', command, re.I)
     if not m:
         return None
     rest = command[m.end():].strip()
-    # Match the entire quoted path (including any "as" or "to" within it).
     source_match = re.fullmatch(r"(\"[^\"]+\"|'[^']+'|.+?\.(?:m3u8?|csv)|https://open\.spotify\.com/\S+|spotify:playlist:[A-Za-z0-9]+)(?:\s+(?:as|to|into)\s+(.+))?", rest, re.I)
     if not source_match:
-        raise AssistantError('Import syntax: import "file.m3u" as "Playlist name", or import Spotify playlist URL.')
+        raise AssistantError('Import syntax: import "file.m3u" as "Playlist name", or import Spotify playlist "Name" or URL.')
     clean = lambda v: v.strip().strip('"\'')
     title = clean(source_match[2]) if source_match[2] else None
     if title and norm(title) in ('youtube music','yt music','ytmusic'):
         title = None
-    return clean(source_match[1]), title
-
+    source = clean(source_match[1])
+    named = bool(spotify and not spotify_id(source))
+    if named and (source_match[1][0] not in ('"', "'") or source.startswith(('https://', 'http://', 'spotify:'))):
+        raise AssistantError('Use a valid Spotify playlist URL or URI, or quote the exact playlist name.')
+    return source, title, named, bool(spotify and spotify[1])
 
 def split_track(text):
     parts = re.split(r'\s+[-–—]\s+', text.strip(), maxsplit=1)
@@ -1373,7 +1376,7 @@ def spotify_json(url, token=None, data=None):
         with build_opener(NoRedirect()).open(Request(url,data=data,headers=headers),timeout=30) as response:
             return json.load(response)
     except HTTPError as e:
-        hint = ' Check Spotify app permissions and playlist ownership/collaboration; alternatively import a CSV export.' if e.code in (401,403) else ''
+        hint = ' Sign in with the account that owns or collaborates on the playlist; check the app allowlist, Premium requirement and granted permissions. If access is unavailable, import a CSV export.' if e.code in (401,403,404) else ''
         raise AssistantError(f'Spotify API returned HTTP {e.code}.{hint}') from None
     except (OSError,ValueError):
         raise AssistantError('Spotify API connection or response failed.') from None
@@ -1410,7 +1413,7 @@ def spotify_authorize():
     except OSError:
         raise AssistantError('Cannot bind Spotify callback port 8765; close the conflicting application.') from None
     with server:
-        url = 'https://accounts.spotify.com/authorize?'+urlencode({'client_id':client,'response_type':'code','redirect_uri':redirect,'scope':'playlist-read-private playlist-read-collaborative','state':state,'code_challenge_method':'S256','code_challenge':challenge})
+        url = 'https://accounts.spotify.com/authorize?'+urlencode({'client_id':client,'response_type':'code','redirect_uri':redirect,'scope':'playlist-read-private playlist-read-collaborative','show_dialog':'true','state':state,'code_challenge_method':'S256','code_challenge':challenge})
         print('Authorize read-only Spotify access in your browser: '+url, file=sys.stderr)
         webbrowser.open(url)
         deadline = time.monotonic()+180
@@ -1418,35 +1421,87 @@ def spotify_authorize():
         while not result and time.monotonic()<deadline: server.handle_request()
     if not result.get('code'): raise AssistantError('Spotify authorization denied or timed out.')
     payload = urlencode({'grant_type':'authorization_code','code':result['code'],'redirect_uri':redirect,'client_id':client,'code_verifier':verifier}).encode()
-    token = spotify_json('https://accounts.spotify.com/api/token',data=payload).get('access_token')
-    if not token: raise AssistantError('Spotify returned no access token.')
+    response = spotify_json('https://accounts.spotify.com/api/token',data=payload)
+    token = response.get('access_token') if isinstance(response, dict) else None
+    if not isinstance(token, str) or not token:
+        raise AssistantError('Spotify returned no access token.')
+    granted = response.get('scope')
+    if granted is not None and (not isinstance(granted, str) or 'playlist-read-private' not in granted.split()):
+        raise AssistantError('Spotify private-playlist permission was not granted; authorize access again.')
     return token
 
 
-def read_spotify(pid):
-    token = spotify_authorize()
-    base = 'https://api.spotify.com/v1/playlists/'+pid
-    meta = spotify_json(base+'?fields=name',token)
-    tracks = []; offset = 0
+def spotify_pages(endpoint, token, *, maximum=10000):
+    """Page through a known Spotify endpoint without following arbitrary URLs."""
+    offset = 0
     while True:
-        page = spotify_json(base+f'/items?limit=50&offset={offset}',token)
-        items = page.get('items')
-        if not isinstance(items,list): raise AssistantError('Spotify playlist items unavailable.')
-        for entry in items:
-            t = entry.get('item') or entry.get('track') or {}
-            if t.get('type') not in ('track',None):
-                tracks.append((t.get('name') or '(non-music item)', [])); continue
-            tracks.append((t.get('name') or '(unavailable Spotify track)', [a['name'] for a in t.get('artists',[]) if a.get('name')]))
-        if not page.get('next'): break
-        if not items: raise AssistantError('Spotify returned an empty continuation page.')
+        page = spotify_json(endpoint + f'?limit=50&offset={offset}', token)
+        items = page.get('items') if isinstance(page, dict) else None
+        if not isinstance(items, list):
+            raise AssistantError('Spotify playlist data unavailable.')
         offset += len(items)
-        if offset > 10000: raise AssistantError('Spotify playlist exceeds 10,000 items.')
-    return meta.get('name') or 'Imported Spotify playlist', tracks
+        if offset > maximum:
+            raise AssistantError('Spotify playlist pagination limit exceeded.')
+        yield from items
+        if not page.get('next'):
+            break
+        if not items:
+            raise AssistantError('Spotify returned an empty continuation page.')
+        if offset >= maximum:
+            raise AssistantError('Spotify playlist pagination limit exceeded.')
 
 
-def convert_playlist(yt, source, title, args, confirm):
+def spotify_playlist_by_name(name, token):
+    matches = {}
+    for playlist in spotify_pages('https://api.spotify.com/v1/me/playlists', token, maximum=100000):
+        if not isinstance(playlist, dict):
+            continue
+        pid, title = playlist.get('id'), playlist.get('name')
+        if isinstance(pid, str) and re.fullmatch(r'[A-Za-z0-9]{22}', pid) and isinstance(title, str) and norm(title) == norm(name):
+            matches[pid] = playlist
+    if not matches:
+        raise AssistantError('Spotify playlist not found in your authorized library; check the account and exact name, or use its URL.')
+    if len(matches) != 1:
+        raise AssistantError('Multiple Spotify playlists have that name; use the exact playlist URL or URI.')
+    return next(iter(matches))
+
+
+def read_spotify(pid, *, by_name=False):
+    token = spotify_authorize()
+    if by_name:
+        pid = spotify_playlist_by_name(pid, token)
+    if not isinstance(pid, str) or not re.fullmatch(r'[A-Za-z0-9]{22}', pid):
+        raise AssistantError('Invalid Spotify playlist ID.')
+    base = 'https://api.spotify.com/v1/playlists/' + pid
+    meta = spotify_json(base + '?fields=name,public,collaborative', token)
+    if not isinstance(meta, dict):
+        raise AssistantError('Spotify playlist metadata unavailable.')
+    # Never make a private, collaborative or unknown-visibility source unlisted.
+    private = meta.get('public') is not True or meta.get('collaborative') is not False
+    tracks = []
+    for entry in spotify_pages(base + '/items', token):
+        t = (entry.get('item') or entry.get('track')) if isinstance(entry, dict) else None
+        if not isinstance(t, dict):
+            tracks.append(('(unavailable Spotify track)', []))
+            continue
+        name = t.get('name')
+        name = name if isinstance(name, str) and name else '(unavailable Spotify track)'
+        if t.get('type') not in ('track', None):
+            tracks.append((name, []))
+            continue
+        credits = t.get('artists')
+        artists = [artist['name'] for artist in credits
+                   if isinstance(artist, dict) and isinstance(artist.get('name'), str) and artist['name']] if isinstance(credits, list) else []
+        tracks.append((name, artists))
+    title = meta.get('name')
+    return (title if isinstance(title, str) and title else 'Imported Spotify playlist'), tracks, private
+
+def convert_playlist(yt, source, title, args, confirm, *, spotify_named=False, private=False):
     pid = spotify_id(source)
-    if pid: default_title, tracks = read_spotify(pid)
+    spotify_source = bool(pid or spotify_named)
+    if spotify_source:
+        default_title, tracks, source_private = read_spotify(source if spotify_named else pid, by_name=spotify_named)
+        private = private or source_private
     else:
         path = Path(source).expanduser()
         if not path.is_file(): raise AssistantError('Import source not found; supply a local M3U/M3U8/CSV file or Spotify playlist URL.')
@@ -1463,8 +1518,9 @@ def convert_playlist(yt, source, title, args, confirm):
     selected=[]; missing=[]; duplicates=0; seen=set()
     if not tracks:
         raise AssistantError('Source playlist is empty; nothing created.')
-    if pid:
-        print(f'Spotify source: https://open.spotify.com/playlist/{pid}')
+    if spotify_source:
+        print('Spotify source: authorized playlist')
+    visibility = 'private' if private else 'unlisted'
     for number, (name, credit) in enumerate(tracks, 1):
         if number == 1 or number % 25 == 0:
             print(f'Matching source track {number}/{len(tracks)}…', file=sys.stderr)
@@ -1480,17 +1536,17 @@ def convert_playlist(yt, source, title, args, confirm):
         t = matches[0]
         if not available([t],selected): duplicates+=1; continue
         selected.append(t)
-    print(f'New unlisted playlist: {title}')
+    print(f'New {visibility} playlist: {title}')
     print(f'Matched {len(selected)} of {len(tracks)} source entries; {duplicates} duplicates; {len(missing)} unmatched.')
     for t in selected: print('  '+label(t))
     for m in missing: print('  Unmatched: '+m)
     if not selected or args.dry_run:
         print('No changes made.'); return
-    if not args.yes and confirm('Create this unlisted playlist with matched tracks only? [y/N] ').strip().lower() not in ('y','yes'):
+    if not args.yes and confirm(f'Create this {visibility} playlist with matched tracks only? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.'); return
     ensure_new()
     ids=[t['videoId'] for t in selected]
-    new_id=yt.create_playlist(title,'',privacy_status='UNLISTED',video_ids=ids[:100])
+    new_id=yt.create_playlist(title,'',privacy_status=visibility.upper(),video_ids=ids[:100])
     if not isinstance(new_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]+',new_id):
         raise AssistantError('Playlist creation not confirmed; inspect library before retrying.')
     print(f'Created playlist: https://music.youtube.com/playlist?list={new_id}')
@@ -1507,7 +1563,8 @@ def convert_playlist(yt, source, title, args, confirm):
 def execute(yt, model, command, args, confirm=input):
     conversion = import_plan(command)
     if conversion:
-        return convert_playlist(yt, *conversion, args, confirm)
+        source, title, spotify_named, private = conversion
+        return convert_playlist(yt, source, title, args, confirm, spotify_named=spotify_named, private=private)
     liked = liked_creation_plan(command)
     if liked:
         return create_playlist(yt, model, command, liked, args, confirm, liked=True)
