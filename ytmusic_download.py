@@ -14,6 +14,92 @@ class DownloadError(Exception):
     pass
 
 
+from contextlib import contextmanager
+import threading
+
+_sqlite_locks = threading.local()
+
+
+@contextmanager
+def sqlite_write_lock(config, *, timeout=15):
+    """Serialize persistent SQLite writes across threads and processes.
+
+    Keep the lock inode in place; the kernel releases flock on close/exit.
+    Reentrant for the current thread and configuration directory.
+    """
+    import fcntl
+    import stat
+    import time
+
+    config = Path(config).resolve()
+    held = getattr(_sqlite_locks, "held", None)
+    if held is None:
+        held = _sqlite_locks.held = set()
+    if config in held:
+        yield
+        return
+    config.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = config / "sqlite-write.lock"
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise DownloadError("Unsafe SQLite lockfile.")
+        os.fchmod(fd, 0o600)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise DownloadError("SQLite write lock busy; retry when the other assistant finishes its transaction.")
+                time.sleep(0.1)
+        held.add(config)
+        try:
+            yield
+        finally:
+            held.remove(config)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def sqlite_write(db, config):
+    """Hold the advisory lock through commit or rollback, not network work."""
+    if config is None:  # Private in-memory preview.
+        with db:
+            yield
+    else:
+        with sqlite_write_lock(config), db:
+            yield
+
+
+def open_sqlite_cache(path, statements):
+    import sqlite3
+    import stat
+
+    path = Path(path)
+    with sqlite_write_lock(path.parent):
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise DownloadError("Unsafe SQLite cache file.")
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        db = sqlite3.connect(path, timeout=15)
+        try:
+            with db:
+                for statement in statements:
+                    db.execute(statement)
+            return db
+        except BaseException:
+            db.close()
+            raise
+
+
 def is_download_request(command):
     return bool(re.match(
         r"^\s*(?:(?:please|could you|can you|would you|i want to)\s+)*"
@@ -3034,7 +3120,7 @@ def genre_refresh_request(command):
 
 def genre_probe(path, ffprobe):
     import json
-    result = subprocess.run([ffprobe, "-v", "error", "-show_format", "-show_streams",
+    result = subprocess.run([ffprobe, "-v", "error", "-protocol_whitelist", "file", "-show_format", "-show_streams",
                              "-show_chapters", "-show_data_hash", "sha256", "-of", "json", str(path)],
                             capture_output=True, text=True, timeout=60, check=False)
     if result.returncode:
@@ -3051,10 +3137,208 @@ def genre_probe_tags(data):
         if stream.get("codec_type") == "audio":
             tags.update({k.casefold(): str(v) for k, v in stream.get("tags", {}).items()})
     tags.update({k.casefold(): str(v) for k, v in data.get("format", {}).get("tags", {}).items()})
-    for old, new in (("albumartist", "album_artist"), ("year", "date"), ("date_released", "date")):
+    for old, new in (("albumartist", "album_artist"), ("tracknumber", "track"), ("part_number", "track"),
+                     ("discnumber", "disc"), ("disc_number", "disc"), ("year", "date"), ("date_released", "date")):
         if old in tags and new not in tags:
             tags[new] = tags[old]
     return tags
+
+
+# Cache metadata, never download status or an authoritative file inventory.
+AUDIO_TAG_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS audio_tags ("
+    "root TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, "
+    "size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, "
+    "path TEXT NOT NULL, tags_json TEXT NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL, "
+    "album_artist TEXT NOT NULL, album TEXT NOT NULL, genre TEXT NOT NULL, date TEXT NOT NULL, "
+    "track TEXT NOT NULL, disc TEXT NOT NULL, checked REAL NOT NULL, "
+    "PRIMARY KEY(root, device, inode))",
+    "CREATE INDEX IF NOT EXISTS audio_tags_artist_album ON audio_tags(artist, album)",
+    "CREATE INDEX IF NOT EXISTS audio_tags_title ON audio_tags(title)",
+    "CREATE INDEX IF NOT EXISTS audio_tags_genre ON audio_tags(genre)",
+)
+
+
+class AudioTagCache:
+    def __init__(self, *, root=None, config=None, preview=False):
+        self.root = Path(root if root is not None else Path.home() / "Music").absolute()
+        self.config = Path(config) if config is not None else (
+            Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant"
+            if self.root == Path.home() / "Music" else None)
+        self.preview = preview
+        self.db = None
+        self.session = {}
+        self.hits = self.misses = 0
+        self.unavailable = False
+
+    def warn(self):
+        if not self.unavailable:
+            print("Audio tag cache unavailable; reading audio directly.", flush=True)
+        self.unavailable = True
+
+    def __enter__(self):
+        import sqlite3
+        if self.config is None:
+            return self
+        path = self.config / "audio-tags.sqlite3"
+        try:
+            if self.preview:
+                if path.is_file() and not path.is_symlink():
+                    self.db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)
+                    self.db.execute("SELECT tags_json FROM audio_tags LIMIT 0")
+            else:
+                self.db = open_sqlite_cache(path, AUDIO_TAG_SCHEMA)
+        except (OSError, sqlite3.Error, DownloadError):
+            if self.db is not None:
+                self.db.close()
+                self.db = None
+            self.warn()
+        return self
+
+    def __exit__(self, *_):
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+
+    def eligible(self, path):
+        # Only complete visible local music files, no symlinks or outside paths.
+        path = Path(path).absolute()
+        try:
+            relative = path.relative_to(self.root)
+            return (not any(part.startswith(".") for part in relative.parts)
+                    and path.suffix.lower() in GENRE_AUDIO_SUFFIXES
+                    and not self.root.is_symlink()
+                    and path.resolve(strict=True) == self.root.resolve(strict=True) / relative
+                    and path.is_file())
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    @staticmethod
+    def stamp(path):
+        import stat
+        info = Path(path).lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+            raise DownloadError("Not a complete regular audio file.")
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def tags(self, path, probe):
+        """Return a copy of verified cached tags or probe the existing file.
+
+        The callback must read the actual audio, not catalogue/model metadata.
+        """
+        import json
+        import sqlite3
+        import time
+
+        path = Path(path).absolute()
+        if not self.eligible(path):
+            return probe()
+        stamp = self.stamp(path)
+        # One inode entry also serves all its hardlinked names.
+        key = (str(self.root), *stamp[:2])
+        tags = self.session.get(stamp)
+        if tags is None and self.db is not None and not self.unavailable:
+            try:
+                row = self.db.execute(
+                    "SELECT tags_json FROM audio_tags WHERE root=? AND device=? AND inode=? "
+                    "AND size=? AND mtime_ns=? AND ctime_ns=?",
+                    (str(self.root), *stamp)).fetchone()
+                if row is not None:
+                    candidate = json.loads(row[0])
+                    if isinstance(candidate, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in candidate.items()):
+                        tags = candidate
+            except (sqlite3.Error, ValueError, UnicodeError):
+                self.warn()
+        if tags is not None:
+            if self.stamp(path) != stamp:
+                raise DownloadError("Audio changed while reading cached tags.")
+            self.hits += 1
+            self.session[stamp] = tags
+            return dict(tags)
+        self.misses += 1
+        tags = probe()
+        if not isinstance(tags, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in tags.items()):
+            raise DownloadError("Invalid audio tags.")
+        if self.stamp(path) != stamp:
+            raise DownloadError("Audio changed while reading tags.")
+        self.session[stamp] = dict(tags)
+        if self.db is not None and not self.preview and not self.unavailable:
+            try:
+                with sqlite_write(self.db, self.config):
+                    if self.stamp(path) != stamp:
+                        raise DownloadError("Audio changed before caching tags.")
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO audio_tags VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (str(self.root), *stamp, str(path.relative_to(self.root)),
+                         json.dumps(tags, ensure_ascii=False),
+                         *(tags.get(name, "") for name in ("title", "artist", "album_artist", "album", "genre", "date", "track", "disc")),
+                         time.time()))
+            except (OSError, sqlite3.Error, UnicodeError, DownloadError):
+                self.warn()
+        return dict(tags)
+
+    def prune(self, seen, started):
+        """Remove stale inode records after a complete explicit scan only."""
+        import sqlite3
+        if self.db is None or self.preview or self.unavailable:
+            return 0
+        try:
+            with sqlite_write(self.db, self.config):
+                old = self.db.execute("SELECT device, inode FROM audio_tags WHERE root=? AND checked<=?",
+                                      (str(self.root), started)).fetchall()
+                stale = [(str(self.root), *key, started) for key in old if key not in seen]
+                self.db.executemany("DELETE FROM audio_tags WHERE root=? AND device=? AND inode=? AND checked<=?", stale)
+                return len(stale)
+        except (OSError, sqlite3.Error, DownloadError):
+            self.warn()
+            return 0
+
+
+def tag_cache_request(command):
+    return bool(re.fullmatch(r"\s*(?:refresh|update|scan)\s+(?:the\s+)?(?:audio\s+)?tag\s+cache\s*[.!]?\s*", command, re.I))
+
+
+def refresh_tag_cache(args, *, root=None, config=None):
+    """Populate and prune the derived local audio metadata cache."""
+    import time
+    root = Path(root if root is not None else Path.home() / "Music")
+    if not root.is_dir() or root.is_symlink():
+        raise DownloadError("Music directory missing or a symbolic link.")
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise DownloadError("Tag cache refresh requires ffprobe.")
+    started = time.time()
+    seen = set()
+    failures = 0
+
+    def scan_error(_):
+        nonlocal failures
+        failures += 1
+
+    print("Scanning local audio metadata...", flush=True)
+    with AudioTagCache(root=root, config=config, preview=args.dry_run) as cache:
+        for directory, dirs, filenames in os.walk(root, followlinks=False, onerror=scan_error):
+            base = Path(directory)
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
+            for filename in sorted(filenames):
+                path = base / filename
+                if filename.startswith(".") or path.suffix.lower() not in GENRE_AUDIO_SUFFIXES or path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    key = cache.stamp(path)[:2]
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
+                except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+                    failures += 1
+                    print(f"Could not read tags: {summary_text(path.relative_to(root))}")
+        removed = cache.prune(seen, started) if not failures else 0
+        print(f"Audio tag cache: {cache.hits} hits; {cache.misses} probes; "
+              f"{removed} stale rows removed; {failures} failures."
+              + (" Preview: no cache changes." if args.dry_run else ""))
+        if failures or cache.unavailable:
+            raise DownloadError("Audio tag cache refresh incomplete; audio files were not changed.")
 
 
 def genre_preservation_signature(data):
