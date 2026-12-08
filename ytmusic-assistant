@@ -1936,7 +1936,7 @@ def execute(yt, model, command, args, confirm=input):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command',nargs='*')
+    parser.add_argument('command', nargs='*', help='Music request, or offline migration: Migrate latest playlist / Migrate playlist NAME')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
@@ -1948,7 +1948,7 @@ def main():
     parser.add_argument('--timeout', type=int, default=180,
                         help='Local AI startup and per-request timeout in seconds (default: %(default)s)')
     parser.add_argument('--dry-run',action='store_true')
-    parser.add_argument('--yes',action='store_true',help='Apply additions, imports or create playlists without confirmation')
+    parser.add_argument('--yes',action='store_true',help='Apply supported changes, downloads and migrations without confirmation')
     parser.add_argument(
         "--playlist-directory",
         action="store_true",
@@ -1981,6 +1981,10 @@ def main():
     )
     args=parser.parse_args()
     try:
+        migration = _migration_request(' '.join(args.command)) if args.command else None
+        if migration:
+            _migrate_playlist(migration, args, input)
+            return 0
         export = gdpr_plan(' '.join(args.command)) if args.command else None
         if export and export[0] == 'list':
             import_spotify_export(None, export, args, input)
@@ -2002,7 +2006,7 @@ def main():
         return 0
     except ImportError:
         print('Missing ytmusicapi. See README.',file=sys.stderr)
-    except AssistantError as e:
+    except (AssistantError, _DownloadError) as e:
         print(f'Error: {e}',file=sys.stderr)
     except KeyboardInterrupt:
         return 130
@@ -2016,16 +2020,19 @@ def main():
 from ytmusic_download import download as _download_audio
 from ytmusic_download import is_download_request as _is_download_request
 from ytmusic_download import DownloadError as _DownloadError
+from ytmusic_download import playlist_migration_request as _migration_request
+from ytmusic_download import migrate_playlist as _migrate_playlist
 
 _execute_without_download = execute
 
 
 def execute(yt, model, command, args, confirm=input):
-    if not _is_download_request(command):
-        return _execute_without_download(
-            yt, model, command, args, confirm
-        )
     try:
+        migration = _migration_request(command)
+        if migration:
+            return _migrate_playlist(migration, args, confirm)
+        if not _is_download_request(command):
+            return _execute_without_download(yt, model, command, args, confirm)
         return _download_audio(
             yt, model, command, args, confirm, CONFIG
         )
