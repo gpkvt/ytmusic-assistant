@@ -1649,10 +1649,9 @@ def import_spotify_export(yt, plan, args, confirm):
         raise AssistantError('Duplicate playlist names in export; select individual JSON files or rename the destination.')
     if any(not title.strip() or len(title) > 150 for title in titles):
         raise AssistantError('Invalid destination playlist title; import individually with a valid name.')
-    existing = {norm(p.get('title') or '') for p in yt.get_library_playlists(limit=None)}
+    # Validate all destinations before starting bulk imports.
     for title in titles:
-        if norm(title) in existing:
-            raise AssistantError('A destination playlist already exists; choose a different name or import individual playlists.')
+        import_destination(yt, title, private=True)
     for title, (_, tracks) in zip(titles, playlists):
         if not tracks and operation == 'all':
             print(f'Skipping empty playlist: {title}')
@@ -1679,12 +1678,32 @@ def convert_playlist(yt, source, title, args, confirm, *, spotify_named=False, p
     return import_playlist_tracks(yt, title or default_title, tracks, args, confirm, private=private)
 
 
+def import_destination(yt, title, *, private=False):
+    matches = [p for p in yt.get_library_playlists(limit=None) if norm(p.get('title') or '') == norm(title)]
+    if not matches:
+        return None, []
+    if len(matches) != 1:
+        raise AssistantError('Multiple destination playlists have the same name; nothing merged.')
+    pid = matches[0].get('playlistId')
+    if not isinstance(pid, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', pid) or pid in ('LM', 'SE'):
+        raise AssistantError('Invalid or system destination playlist; nothing merged.')
+    detail = yt.get_playlist(pid, limit=None)
+    if not isinstance(detail, dict) or detail.get('isEditable') is not True:
+        raise AssistantError('Destination playlist is not confirmed editable; nothing merged.')
+    if private and detail.get('privacy') not in ('PRIVATE', 'UNLISTED'):
+        raise AssistantError('Private import requires a private or unlisted destination; nothing changed.')
+    tracks = detail.get('tracks')
+    if not isinstance(tracks, list) or any(not isinstance(t, dict) or (t.get('videoId') is not None and not isinstance(t.get('videoId'), str)) for t in tracks):
+        raise AssistantError('Could not read existing playlist tracks; nothing merged.')
+    return pid, tracks
+
+
 def import_playlist_tracks(yt, title, tracks, args, confirm, *, private=False, preserve_repeats=False):
+    from collections import Counter
     if not title.strip() or len(title)>150: raise AssistantError('Invalid destination playlist title.')
-    def ensure_new():
-        if any(norm(p.get('title') or '') == norm(title) for p in yt.get_library_playlists(limit=None)):
-            raise AssistantError('A playlist with that title already exists; choose a different name.')
-    ensure_new()
+    pid, existing = import_destination(yt, title, private=private)
+    old_ids = [t.get('videoId') for t in existing]
+    remaining = Counter(old_ids)
     selected=[]; missing=[]; duplicates=0; seen=set()
     if not tracks:
         raise AssistantError('Source playlist is empty; nothing created.')
@@ -1715,27 +1734,58 @@ def import_playlist_tracks(yt, title, tracks, args, confirm, *, private=False, p
             missing.append(f'{name} — {", ".join(credit)}'); continue
         t = matches[0]
         if not preserve_repeats and not available([t],selected): duplicates+=1; continue
+        if pid:
+            vid = t['videoId']
+            if preserve_repeats:
+                if remaining[vid]:
+                    remaining[vid] -= 1
+                    duplicates += 1
+                    continue
+            elif not available([t], existing):
+                duplicates += 1
+                continue
         selected.append(t)
-    print(f'New {visibility} playlist: {title}')
-    print(f'Matched {len(selected)} of {len(tracks)} source entries; {duplicates} duplicates; {len(missing)} unmatched.')
+    print(f'Merge into existing playlist: {title}' if pid else f'New {visibility} playlist: {title}')
+    print(f'{len(selected)} tracks to add; {duplicates} duplicate or already present entries; {len(missing)} unmatched (source: {len(tracks)}).')
     for t in selected: print('  '+label(t))
     for m in missing: print('  Unmatched: '+m)
     if not selected or args.dry_run:
         print('No changes made.'); return
-    if not args.yes and confirm(f'Create this {visibility} playlist with matched tracks only? [y/N] ').strip().lower() not in ('y','yes'):
+    question = 'Merge these tracks into the existing playlist? [y/N] ' if pid else f'Create this {visibility} playlist with matched tracks only? [y/N] '
+    if not args.yes and confirm(question).strip().lower() not in ('y','yes'):
         print('Cancelled.'); return
-    ensure_new()
-    ids=[t['videoId'] for t in selected]
-    first_batch = [] if preserve_repeats else ids[:100]
-    new_id=yt.create_playlist(title,'',privacy_status=visibility.upper(),video_ids=first_batch)
-    if not isinstance(new_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]+',new_id):
-        raise AssistantError('Playlist creation not confirmed; inspect library before retrying.')
-    print(f'Created playlist: https://music.youtube.com/playlist?list={new_id}')
-    for start in range(len(first_batch),len(ids),100):
-        response=yt.add_playlist_items(new_id,ids[start:start+100],duplicates=preserve_repeats)
-        if (response.get('status') if isinstance(response,dict) else response)!='STATUS_SUCCEEDED':
-            raise AssistantError('Import partially completed; inspect the new playlist before retrying.')
-    verify_write(yt, new_id, ids, created=True)
+    current_pid, current_tracks = import_destination(yt, title, private=private)
+    if current_pid != pid or [t.get('videoId') for t in current_tracks] != old_ids:
+        raise AssistantError('Destination changed since preview; rerun the import. Nothing written.')
+    ids = [t['videoId'] for t in selected]
+    first_batch = [] if pid or preserve_repeats else ids[:100]
+    if not pid:
+        new_id = yt.create_playlist(title, '', privacy_status=visibility.upper(), video_ids=first_batch)
+        if not isinstance(new_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', new_id):
+            raise AssistantError('Playlist creation not confirmed; inspect library before retrying.')
+        print(f'Created playlist: https://music.youtube.com/playlist?list={new_id}')
+    else:
+        new_id = pid
+    for start in range(len(first_batch), len(ids), 100):
+        response = yt.add_playlist_items(new_id, ids[start:start+100], duplicates=preserve_repeats)
+        if (response.get('status') if isinstance(response, dict) else response) != 'STATUS_SUCCEEDED':
+            raise AssistantError('Import partially completed; inspect the destination playlist before retrying.')
+    if pid:
+        # Count occurrences, not only membership; existing ordering settings may
+        # place new entries at the top instead of at the end.
+        try:
+            actual = yt.get_playlist(pid, limit=None)['tracks']
+            if not isinstance(actual, list):
+                raise ValueError
+            actual_counts = Counter(t.get('videoId') for t in actual)
+        except Exception:
+            raise AssistantError('Merge could not be verified; inspect the destination before retrying.') from None
+        expected = Counter(v for v in old_ids + ids if v is not None)
+        if expected - actual_counts:
+            raise AssistantError('Merge contents could not be verified; inspect the destination before retrying.')
+        print(f'Verified merge of {len(ids)} tracks into {title}.')
+    else:
+        verify_write(yt, new_id, ids, created=True)
 
 
 @dynamic_music_scope
