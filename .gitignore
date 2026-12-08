@@ -26,6 +26,7 @@ cookies-*.txt
 # Personal configuration
 model-path
 musicbrainz-contact
+spotify-client-id
 config.json
 .config/
 
