@@ -2962,6 +2962,249 @@ def playlist_directory(title):
     return Path.home() / "Music" / clean(title)
 
 
+def playlist_migration_request(command):
+    if re.fullmatch(r'\s*migrate\s+(?:the\s+)?latest\s+playlist\s*', command, re.I):
+        return ("latest", "")
+    match = re.fullmatch(r'\s*migrate\s+playlist\s+(.+?)\s*', command, re.I)
+    if not match:
+        return None
+    name = match[1]
+    if name.startswith(('"', "'")):
+        if len(name) < 2 or name[-1] != name[0]:
+            raise DownloadError("Unclosed playlist name.")
+        name = name[1:-1]
+    if not name.strip() or name in (".", "..") or "/" in name or "\\" in name:
+        raise DownloadError("Specify a playlist name or M3U/M3U8 filename, not a path.")
+    return ("named", name)
+
+
+def migrate_playlist(request, args, confirm, *, root=None):
+    """Relocate a local playlist without network access or overwriting audio."""
+    import filecmp
+    import errno
+    from urllib.parse import unquote
+
+    root = Path(root if root is not None else Path.home() / "Music").resolve()
+    playlist_suffixes = {".m3u", ".m3u8"}
+    audio_suffixes = {".webm", ".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav", ".aac", ".mka", ".mp4"}
+
+    def local_path(path):
+        # Normalize relative components, reject symlinks below the music root.
+        path = Path(os.path.abspath(path))
+        if not path.is_relative_to(root):
+            raise DownloadError("Playlist references a path outside the music directory.")
+        for part in (path, *path.parents):
+            if part == root:
+                break
+            if part.is_symlink():
+                raise DownloadError("Migration does not follow symbolic links.")
+        return path
+
+    def track_path(manifest, line):
+        text = line.strip()
+        if re.match(r'^[A-Za-z][A-Za-z0-9+.-]*:', text):
+            uri = urlsplit(text)
+            if uri.scheme != "file" or uri.netloc not in ("", "localhost") or uri.query or uri.fragment:
+                raise DownloadError("Playlist contains a non-local entry.")
+            text = unquote(uri.path)
+        if not text or any(not ch.isprintable() for ch in text):
+            raise DownloadError("Invalid playlist path.")
+        return local_path(manifest.parent / text)
+
+    def read_lines(path):
+        if path.stat().st_size > 16 * 1024 * 1024:
+            raise DownloadError("Playlist exceeds the migration size limit.")
+        return path.read_text(encoding="utf-8-sig").splitlines()
+
+    def signature(path):
+        info = path.stat()
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+    def identical(a, b):
+        # Same inode or full byte comparison, never only size/mtime.
+        filecmp.clear_cache()
+        return a.samefile(b) or filecmp.cmp(a, b, shallow=False)
+
+    if not root.is_dir():
+        raise DownloadError("Music directory not found.")
+    try:
+        central = [p for p in root.iterdir()
+                   if p.name.casefold() == "playlists" and p.is_dir() and not p.is_symlink()]
+        choices = [p for folder in central for p in folder.iterdir()
+                   if p.suffix.lower() in playlist_suffixes and p.is_file() and not p.is_symlink()]
+        mode, name = request
+        if mode == "named":
+            exact = [p for p in choices if norm(p.name) == norm(name)]
+            choices = exact or [p for p in choices if norm(p.stem) == norm(name)]
+        if not choices:
+            raise DownloadError("No matching local playlist found in ~/Music/Playlists/.")
+        if mode == "latest":
+            latest = max(p.stat().st_mtime_ns for p in choices)
+            choices = [p for p in choices if p.stat().st_mtime_ns == latest]
+        if len(choices) != 1:
+            raise DownloadError("Ambiguous playlist selection; specify its exact filename.")
+        manifest = local_path(choices[0])
+        folder = local_path(root / clean(manifest.stem))
+        if folder.name.casefold() == "playlists" or (folder.exists() and not folder.is_dir()):
+            raise DownloadError("Invalid dedicated playlist directory.")
+        destination = local_path(folder / manifest.name)
+        original = signature(manifest)
+        lines = read_lines(manifest)
+        entries = {}
+        for i, line in enumerate(lines):
+            if line.strip() and not line.lstrip().startswith("#"):
+                source = track_path(manifest, line)
+                if source.suffix.lower() not in audio_suffixes or not source.is_file():
+                    raise DownloadError(f"Missing or unsupported audio entry at playlist line {i + 1}; nothing moved.")
+                entries[i] = source
+        if not entries:
+            raise DownloadError("Playlist contains no local audio entries.")
+        sources = list(dict.fromkeys(entries.values()))
+        snapshots = {p: signature(p) for p in sources}
+
+        def shared_sources():
+            shared = set()
+            uncertain = False
+            def inaccessible(_error):
+                nonlocal uncertain
+                uncertain = True
+            for directory, dirs, files in os.walk(root, followlinks=False, onerror=inaccessible):
+                base = Path(directory)
+                if any((base / d).is_symlink() for d in dirs):
+                    uncertain = True
+                for name in files:
+                    other = base / name
+                    if other in (manifest, destination) or other.suffix.lower() not in playlist_suffixes:
+                        continue
+                    try:
+                        local_path(other)
+                        for line in read_lines(other):
+                            if line.strip() and not line.lstrip().startswith("#"):
+                                try:
+                                    path = track_path(other, line)
+                                except DownloadError:
+                                    # Uninterpretable references mean deletion is unsafe.
+                                    uncertain = True
+                                    continue
+                                if path in snapshots:
+                                    shared.add(path)
+                    except (OSError, UnicodeError, DownloadError, ValueError):
+                        uncertain = True
+            return set(sources) if uncertain else shared
+
+        shared = shared_sources()
+        mapping = {}
+        reserved = set()
+        # Reserve tracks that already live in the destination first.
+        for source in sources:
+            if source.parent == folder:
+                mapping[source] = source
+                reserved.add(source)
+        for source in sources:
+            if source in mapping:
+                continue
+            stem = clean(source.stem)
+            number = 1
+            while True:
+                suffix = "" if number == 1 else f" ({number})"
+                target = local_path(folder / (stem + suffix + source.suffix))
+                if target not in reserved:
+                    if not target.exists() or (target.is_file() and identical(source, target)):
+                        break
+                number += 1
+            mapping[source] = target
+            reserved.add(target)
+
+        rewritten = list(lines)
+        for i, source in entries.items():
+            rewritten[i] = "./" + mapping[source].name
+        payload = ("\n".join(rewritten) + "\n").encode("utf-8")
+        if destination.exists() and (not destination.is_file() or destination.read_bytes() != payload):
+            raise DownloadError("A different destination playlist already exists; nothing moved.")
+        print(f"Migrate playlist: {manifest} -> {destination}")
+        for source, target in mapping.items():
+            action = "keep" if source == target else "copy (shared)" if source in shared else "move"
+            print(f"  {action}: {source.relative_to(root)} -> {target.relative_to(root)}")
+        print(f"{len(entries)} entries, {len(sources)} unique audio files; "
+              f"{sum(p in shared and mapping[p] != p for p in sources)} originals to retain.")
+        if args.dry_run:
+            print("Dry run: no files changed.")
+            return
+        if not args.yes and confirm("Migrate these files? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Cancelled.")
+            return
+        if signature(manifest) != original or any(signature(p) != snapshots[p] for p in sources):
+            raise DownloadError("Playlist or audio changed since preview; nothing moved.")
+        local_path(folder)
+        folder.mkdir(exist_ok=True)
+        for source, target in mapping.items():
+            local_path(source)
+            local_path(target)
+            if not target.exists():
+                try:
+                    os.link(source, target, follow_symlinks=False)
+                except OSError as exc:
+                    if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.EMLINK, errno.EACCES):
+                        raise
+                    fd, temporary = tempfile.mkstemp(prefix=".playlist-migrate-", dir=folder)
+                    os.close(fd)
+                    try:
+                        shutil.copy2(source, temporary)
+                        if not identical(source, Path(temporary)):
+                            raise DownloadError("Audio copy verification failed; originals retained.")
+                        os.link(temporary, target)
+                    finally:
+                        Path(temporary).unlink(missing_ok=True)
+            if not target.is_file() or not identical(source, target):
+                raise DownloadError("Destination audio differs; originals retained.")
+        if signature(manifest) != original or any(signature(p) != snapshots[p] for p in sources):
+            raise DownloadError("Playlist or audio changed during migration; originals retained.")
+        # Publish only after all referenced files exist; never replace an existing manifest.
+        if not destination.exists():
+            fd, temporary = tempfile.mkstemp(prefix=".playlist-migrate-", dir=folder)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.link(temporary, destination)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+        if destination.read_bytes() != payload:
+            raise DownloadError("Destination playlist verification failed; originals retained.")
+        shared |= shared_sources()
+        if signature(manifest) != original:
+            raise DownloadError("Original playlist changed; originals retained.")
+        # Remove the old manifest first so interruption cannot leave it pointing
+        # at missing audio. The verified new manifest is already usable.
+        manifest.unlink()
+        moved = retained = 0
+        parents = {manifest.parent}
+        for source, target in mapping.items():
+            if source == target:
+                continue
+            try:
+                if source in shared or signature(source) != snapshots[source] or not identical(source, target):
+                    retained += 1
+                    continue
+                source.unlink()
+                moved += 1
+                parents.add(source.parent)
+            except OSError:
+                retained += 1
+        for parent in sorted(parents, key=lambda p: len(p.parts), reverse=True):
+            while parent != root and parent != folder and parent.is_relative_to(root):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+        print(f"Migration complete: {moved} moved, {retained} originals retained, "
+              f"{len(entries)} playlist entries. Playlist: {destination}")
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise DownloadError(f"Migration stopped ({type(exc).__name__}); inspect the source and destination before retrying.") from None
+
+
 def materialize_playlist_track(audio, folder, filename):
     audio = Path(audio)
     folder.mkdir(parents=True, exist_ok=True)
