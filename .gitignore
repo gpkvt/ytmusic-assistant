@@ -69,7 +69,11 @@ models/
 .ytmusic-partial/
 .ytmusic-*/
 
+# Generated documentation
+/site/
+
 # Runtime state
+sqlite-write.lock
 download-retry-*.json
 yt-dlp-venv-last-update
 *.log
