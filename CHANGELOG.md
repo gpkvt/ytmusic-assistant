@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add offline migration of the latest or named local M3U/M3U8 playlist into its dedicated directory. Preserve entry order and repeated references, retain audio shared by other local playlists, handle filename conflicts without overwriting, rewrite the manifest before removing unshared originals, and support dry-run and confirmation. Leave download layout defaults unchanged.
 - Warn before playlist downloads use the default artist/album layout and central M3U8 directory; remind users of `--playlist-directory` without changing the existing default. Include previews and non-interactive downloads.
 - Recognize full-library playlist listing commands directly, without local AI; retrieve all pages, preserve same-name entries, display a total count and handle malformed responses safely. Add mocked regression tests.
 - Print a compact end-of-download summary with unique-file outcomes, partial data, observed retries, staged recovery, unavailable tracks and sanitized failure categories. Save private local retry recipes for incomplete or interrupted confirmed runs, replay affected catalogue targets with saved format/options, and reuse existing valid audio. Add mocked regression tests.
