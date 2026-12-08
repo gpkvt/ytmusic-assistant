@@ -2081,7 +2081,7 @@ GENRE_FAMILIES = {
 GENRE_ALIASES = {"hip-hop": "Hip Hop", "hiphop": "Hip Hop", "trip hop": "Trip-Hop",
                  "synth-pop": "Synthpop", "drum & bass": "Drum and Bass",
                  "dnb": "Drum and Bass", "r & b": "R&B", "post punk": "Post-Punk",
-                 "rock and roll": "Rock", "indie": "Indie Rock"}
+                 "rock and roll": "Rock"}
 GENRE_CLASSIFIER_VERSION = 3
 
 
@@ -2119,6 +2119,7 @@ class MusicGenreResolver:
         self.model = model
         self.last_request = 0
         self.requests = {}
+        self.artist_evidence = {}
         self.offline = False
 
         config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant"
@@ -2185,7 +2186,8 @@ class MusicGenreResolver:
         # Retry unsuccessful lookups and periodically
         # reconsider AI-inferred genres.
         if source == "unknown":
-            if time.time() - checked > 7 * 86400:
+            record = self.db.execute("SELECT model, classifier FROM genre_evidence WHERE key=?", (key,)).fetchone()
+            if time.time() - checked > 7 * 86400 or (record is not None and record != (self.model_identity, GENRE_CLASSIFIER_VERSION)):
                 return None
 
         elif source in ("qwen", "local-ai", "local-ai-assisted", "musicbrainz-artist-fallback"):
@@ -2213,6 +2215,8 @@ class MusicGenreResolver:
                 confidence = "catalogue" if source.startswith("musicbrainz") and source != "musicbrainz-artist-fallback" else "inferred-with-evidence" if source == "local-ai-assisted" else "unverified"
                 self.db.execute("INSERT OR REPLACE INTO genre_evidence VALUES (?,?,?,?,?)",
                                 (key, self.model_identity, GENRE_CLASSIFIER_VERSION, confidence, json.dumps(evidence, ensure_ascii=False)))
+            else:
+                self.db.execute("DELETE FROM genre_evidence WHERE key=?", (key,))
 
         return genre, source
 
@@ -2586,7 +2590,10 @@ class MusicGenreResolver:
         # Artist tags are evidence, not necessarily the album's style.
         evidence = []
         if artist:
-            artist_genre = self.entity_genre("artist", artist, [artist])
+            artist_name = norm(artist)
+            if artist_name not in self.artist_evidence:
+                self.artist_evidence[artist_name] = self.entity_genre("artist", artist, [artist])
+            artist_genre = self.artist_evidence[artist_name]
             evidence = [name.strip() for name in artist_genre.split(";") if name.strip()]
             if not album and artist_genre:
                 return finish(artist_genre, "musicbrainz-artist")
@@ -2713,7 +2720,7 @@ class MusicMetadataTagger:
         self.genre_context = {
             "tracks": [str(t["title"])[:160] for t in album_tracks[:20] if isinstance(t, dict) and t.get("title")],
             "description": self.text(data.get("description"))[:1000],
-            "known_release_genres": []
+            "known_release_genres": list(dict.fromkeys(self.text(t.get("genre")) for t in album_tracks[:20] if isinstance(t, dict) and self.text(t.get("genre"))))[:12]
         }
 
         track_number = None
@@ -3099,13 +3106,10 @@ def replace_genre_only(path, genre, original, ffmpeg, ffprobe):
             raise DownloadError("Non-genre metadata or stream properties would change.")
         if genre_stream_hash(path, ffmpeg) != genre_stream_hash(temporary, ffmpeg):
             raise DownloadError("Media stream hashes differ.")
-        if path.is_symlink() or path.stat() != before:
-            # stat equality includes atime, which reading may update; compare
-            # identity, size and mtime explicitly below instead.
-            now = path.stat()
-            if path.is_symlink() or (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns, now.st_nlink, now.st_uid, now.st_mode) != (
-                    before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_nlink, before.st_uid, before.st_mode):
-                raise DownloadError("Original changed during verification.")
+        now = path.stat()
+        if path.is_symlink() or (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns, now.st_ctime_ns, now.st_nlink, now.st_uid, now.st_gid, now.st_mode) != (
+                before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns, before.st_nlink, before.st_uid, before.st_gid, before.st_mode):
+            raise DownloadError("Original changed during verification.")
         shutil.copystat(path, temporary, follow_symlinks=False)
         os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))
         if temporary.stat().st_gid != before.st_gid:
@@ -3118,7 +3122,7 @@ def replace_genre_only(path, genre, original, ffmpeg, ffprobe):
 def refresh_library_genres(model, args, confirm=input, *, root=None):
     """Explicit genre-only overhaul of existing local files; no catalogue auth."""
     root = Path(root if root is not None else Path.home() / "Music")
-    if not root.is_dir():
+    if not root.is_dir() or root.is_symlink():
         raise DownloadError("Music directory not found.")
     ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if not ffmpeg or not ffprobe:
