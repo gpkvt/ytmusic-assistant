@@ -1,5 +1,11 @@
 # Development and maintenance
 
+## Pull-request-only development
+
+All changes must use a separate branch and a pull request targeting `main`, including documentation and release preparation. Never push changes directly to `main`. Review the changes and run `make check` where available before requesting a merge. The repository owner decides when to merge.
+
+GitHub currently rejects server-side branch rulesets for this private repository due to a plan restriction. This workflow is a project convention, not a server-enforced restriction. Do not make the repository public to enable protection. CI quota exhaustion does not waive the pull-request requirement.
+
 ## Makefile shortcuts
 
 With GNU Make installed (`sudo apt install make` on Debian/Ubuntu), run these commands from the repository root:

@@ -161,7 +161,8 @@ Run pytest when tests are available. Clearly distinguish tests actually executed
 - Never overwrite unrelated user modifications.
 - Do not commit or push unless requested.
 - Do not force-push, rewrite history, delete branches or merge pull requests without authorization.
-- Use pull requests for substantial changes where appropriate.
+- All repository changes, including documentation, configuration, CI, releases and small fixes, must be prepared on a separate branch and submitted as a pull request targeting `main`. Never commit or push directly to `main`, even if GitHub permits it. Leave merging to the repository owner unless explicitly authorized to merge a particular pull request.
+- GitHub rejected server-side ruleset enforcement for this private repository (HTTP 403, plan restriction). PR-only development is a mandatory project convention, not a substitute for server-enforced branch protection. Preserve repository privacy; do not change visibility or billing to enable protection without explicit authorization. Do not bypass this convention when CI is unavailable; disclose validation limitations.
 
 ## External dependencies
 
