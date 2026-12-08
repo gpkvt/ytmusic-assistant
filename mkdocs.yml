@@ -1,0 +1,20 @@
+site_name: YouTube Music Assistant
+site_description: Local AI-powered YouTube Music assistant documentation
+repo_url: https://github.com/gpkvt/ytmusic-assistant
+repo_name: gpkvt/ytmusic-assistant
+strict: true
+theme:
+  name: mkdocs
+plugins:
+  - search
+nav:
+  - Home: index.md
+  - Installation and setup: installation.md
+  - Command reference: commands.md
+  - Playlists and imports: playlists.md
+  - Audio downloads: downloads.md
+  - Local music library: library.md
+  - Configuration and privacy: configuration.md
+  - Troubleshooting: troubleshooting.md
+  - Development: development.md
+  - About: about.md
