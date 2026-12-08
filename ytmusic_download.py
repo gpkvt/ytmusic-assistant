@@ -2212,28 +2212,28 @@ class MusicGenreResolver:
         self.config = config
         self.corrections = self.read_corrections()
         database = config / "genres.sqlite3"
+        self.preview = preview
+        schema = (
+            "CREATE TABLE IF NOT EXISTS genres (key TEXT PRIMARY KEY, genre TEXT NOT NULL, source TEXT NOT NULL, checked REAL NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS genre_evidence (key TEXT PRIMARY KEY, model TEXT NOT NULL, classifier INTEGER NOT NULL, confidence TEXT NOT NULL, evidence TEXT NOT NULL)",
+        )
         if preview:
             self.db = sqlite3.connect(":memory:")
-            if database.is_file() and not database.is_symlink():
-                with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as existing:
-                    existing.backup(self.db)
-                existing.close()
+            try:
+                if database.is_file() and not database.is_symlink():
+                    existing = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+                    try:
+                        existing.backup(self.db)
+                    finally:
+                        existing.close()
+                with self.db:
+                    for statement in schema:
+                        self.db.execute(statement)
+            except BaseException:
+                self.db.close()
+                raise
         else:
-            config.mkdir(parents=True, exist_ok=True)
-            fd = os.open(database, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-            os.fchmod(fd, 0o600)
-            os.close(fd)
-            self.db = sqlite3.connect(database)
-
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS genres ("
-            "key TEXT PRIMARY KEY, "
-            "genre TEXT NOT NULL, "
-            "source TEXT NOT NULL, "
-            "checked REAL NOT NULL)"
-        )
-        self.db.execute("CREATE TABLE IF NOT EXISTS genre_evidence (key TEXT PRIMARY KEY, model TEXT NOT NULL, classifier INTEGER NOT NULL, confidence TEXT NOT NULL, evidence TEXT NOT NULL)")
-        self.db.commit()
+            self.db = open_sqlite_cache(database, schema)
 
     @property
     def model_identity(self):
@@ -2291,7 +2291,7 @@ class MusicGenreResolver:
         import time
         import json
 
-        with self.db:
+        with sqlite_write(self.db, None if self.preview else self.config):
             self.db.execute(
                 "INSERT OR REPLACE INTO genres "
                 "VALUES (?,?,?,?)",
@@ -3005,7 +3005,8 @@ class MusicMetadataTagger:
                 key: repair_music_text(value)
                 for key, value in expected.items()
             }
-            current = self.read_tags(path)
+            cache = getattr(self, "tag_cache", None)
+            current = cache.tags(path, lambda: self.read_tags(path)) if cache is not None else self.read_tags(path)
             if getattr(self, "overwrite_tags", False) or self.missing(current.get("genre")):
                 genre, genre_source = self.genre_resolver.resolve(row, expected, self.genre_context)
                 if genre:
@@ -3082,6 +3083,11 @@ class MusicMetadataTagger:
             os.replace(temporary, path)
 
             self.updated += 1
+            if cache is not None:
+                try:
+                    cache.tags(path, lambda: self.read_tags(path))
+                except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+                    cache.warn()
 
             print(
                 f"Metadata updated: {path.name} "
@@ -3430,7 +3436,9 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
     resolver.overwrite_tags = True
     counts = dict(updated=0, unchanged=0, unknown=0, failed=0, preview=0)
     failures = []
+    cache = AudioTagCache(root=root, preview=args.dry_run)
     try:
+        cache.__enter__()
         # Collect album context from existing metadata, not filenames or old genre guesses.
         groups = {}
         def group_key(tags):
@@ -3441,7 +3449,7 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
             return norm(album), norm(artist), tags.get("date", "")[:4]
         for path in files:
             try:
-                tags = genre_probe_tags(genre_probe(path, ffprobe))
+                tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
                 group = groups.setdefault(group_key(tags), [])
                 if tags.get("title") and len(group) < 20:
                     group.append(tags["title"][:160])
@@ -3449,8 +3457,8 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
                 pass
         for path in files:
             try:
-                original = genre_probe(path, ffprobe)
-                tags = genre_probe_tags(original)
+                tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
+                original_tags = dict(tags)
                 old = tags.pop("genre", "")
                 if not tags.get("artist") and not tags.get("album_artist"):
                     counts["unknown"] += 1
@@ -3468,12 +3476,21 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
                     if args.dry_run:
                         counts["preview"] += 1
                     else:
+                        # Verification must never rely on cached stream metadata.
+                        original = genre_probe(path, ffprobe)
+                        if genre_probe_tags(original) != original_tags:
+                            raise DownloadError("Audio tags changed since classification.")
                         replace_genre_only(path, genre, original, ffmpeg, ffprobe)
                         counts["updated"] += 1
+                        try:
+                            cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
+                        except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+                            cache.warn()
             except Exception as exc:
                 counts["failed"] += 1
                 failures.append((path.relative_to(root), str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
     finally:
+        cache.__exit__()
         resolver.close()
         print("Genre summary: " + " | ".join(f"{count} {key}" for key, count in counts.items()))
         for path, reason in failures:
@@ -4493,8 +4510,8 @@ def local_album_request(command):
     return int(match[1])
 
 
-def local_album_tracks(root):
-    """Collect tagged, distinct local songs without a persistent inventory."""
+def local_album_tracks(root, *, preview=False):
+    """Collect tagged, distinct local songs from revalidated audio metadata."""
     from collections import defaultdict
 
     ffprobe = shutil.which("ffprobe")
@@ -4512,40 +4529,41 @@ def local_album_tracks(root):
         return [v.strip() for v in value.split(";") if norm(v) not in unknown]
 
     print("Scanning existing local audio tags...", flush=True)
-    for directory, dirs, filenames in os.walk(root, followlinks=False):
-        base = Path(directory)
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
-        for filename in sorted(filenames):
-            path = base / filename
-            if filename.startswith(".") or path.suffix.lower() not in GENRE_AUDIO_SUFFIXES or path.is_symlink() or not path.is_file():
-                continue
-            try:
-                info = path.stat()
-                key = info.st_dev, info.st_ino
-                if key in seen:
+    with AudioTagCache(root=root, preview=preview) as cache:
+        for directory, dirs, filenames in os.walk(root, followlinks=False):
+            base = Path(directory)
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
+            for filename in sorted(filenames):
+                path = base / filename
+                if filename.startswith(".") or path.suffix.lower() not in GENRE_AUDIO_SUFFIXES or path.is_symlink() or not path.is_file():
                     continue
-                seen.add(key)
-                if info.st_size <= 0:
-                    raise ValueError("Empty file")
-                tags = genre_probe_tags(genre_probe(path, ffprobe))
-                title = tags.get("title", "").strip()
-                track_artists = names(tags.get("artist", "")) or names(tags.get("album_artist", ""))
-                if norm(title) in unknown or not track_artists:
+                try:
+                    info = path.stat()
+                    key = info.st_dev, info.st_ino
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    if info.st_size <= 0:
+                        raise ValueError("Empty file")
+                    tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
+                    title = tags.get("title", "").strip()
+                    track_artists = names(tags.get("artist", "")) or names(tags.get("album_artist", ""))
+                    if norm(title) in unknown or not track_artists:
+                        skipped += 1
+                        continue
+                    songs[norm(title)].update(map(norm, track_artists))
+                    album = tags.get("album", "").strip()
+                    album_artists = names(tags.get("album_artist", "")) or track_artists
+                    # Do not turn a compilation into a fictitious release by one performer.
+                    explicit_album_artist = tags.get("album_artist", "").strip()
+                    if norm(album) in unknown or (explicit_album_artist and not names(explicit_album_artist)):
+                        for artist in track_artists:
+                            loose.setdefault((norm(artist), norm(title)), (artist, title))
+                        continue
+                    for artist in album_artists:
+                        albums.setdefault((norm(artist), norm(album)), (artist, album))
+                except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
                     skipped += 1
-                    continue
-                songs[norm(title)].update(map(norm, track_artists))
-                album = tags.get("album", "").strip()
-                album_artists = names(tags.get("album_artist", "")) or track_artists
-                # Do not turn a compilation into a fictitious release by one performer.
-                explicit_album_artist = tags.get("album_artist", "").strip()
-                if norm(album) in unknown or (explicit_album_artist and not names(explicit_album_artist)):
-                    for artist in track_artists:
-                        loose.setdefault((norm(artist), norm(title)), (artist, title))
-                    continue
-                for artist in album_artists:
-                    albums.setdefault((norm(artist), norm(album)), (artist, album))
-            except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
-                skipped += 1
     print(f"Local scan: {len(seen)} audio inodes; {len(songs)} distinct normalized titles; "
           f"{len(albums)} tagged album candidates; {len(loose)} loose song lookups; "
           f"{skipped} unreadable or incomplete tags.", flush=True)
@@ -4571,7 +4589,7 @@ def local_album_overlap(data, songs):
 def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
     """Discover exact tagged releases and verify against all local song tags."""
     root = Path(root if root is not None else Path.home() / "Music")
-    songs, seeds, loose = local_album_tracks(root)
+    songs, seeds, loose = local_album_tracks(root, preview=getattr(args, "dry_run", False))
     if len(songs) < minimum:
         print(f"No albums meet the minimum of {minimum} distinct local songs.")
         return []
@@ -5052,6 +5070,7 @@ def download(yt, model, command, args, confirm, config):
             metadata_tagger.overwrite_tags = getattr(args, 'overwrite_tags', False)
             metadata_tagger.genre_resolver = MusicGenreResolver(model)
             metadata_tagger.genre_resolver.overwrite_tags = getattr(args, 'overwrite_tags', False)
+            metadata_tagger.tag_cache = AudioTagCache(config=config).__enter__()
 
         def tag(audio, row, job):
             before = metadata_tagger.failed
@@ -5117,6 +5136,10 @@ def download(yt, model, command, args, confirm, config):
         aborted = True
         raise
     finally:
+        if metadata_tagger is not None:
+            cache = getattr(metadata_tagger, "tag_cache", None)
+            if cache is not None:
+                cache.__exit__()
         incomplete = print_download_summary(jobs, unavailable_entries, interrupted)
         if aborted:
             print("  Run stopped before all processing completed; see the error below.")
