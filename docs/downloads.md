@@ -103,18 +103,28 @@ ytmusic-assistant --playlist-directory \
 
 If you previously downloaded a playlist without `--playlist-directory`, you can relocate its audio and playlist file without downloading anything again. Select the most recently modified M3U/M3U8 file in `~/Music/Playlists/` (or `~/Music/playlists/`), or specify its name or exact filename.
 
-```bash
-# Preview the most recently modified playlist
-ytmusic-assistant --dry-run 'Migrate latest playlist'
+#### Preview the most recently modified playlist
 
-# Preview a specific playlist (both word orders are supported)
+```bash
+ytmusic-assistant --dry-run 'Migrate latest playlist'
+```
+
+#### Preview a specific playlist (both word orders are supported)
+
+```bash
 ytmusic-assistant --dry-run 'Migrate playlist "My Mix"'
 ytmusic-assistant --dry-run 'Migrate "My Mix" playlist'
+```
 
-# Migrate after reviewing and confirming the plan
+#### Migrate after reviewing and confirming the plan
+
+```bash
 ytmusic-assistant 'Migrate playlist "My Mix"'
+```
 
-# Use the exact filename to distinguish M3U and M3U8 files
+#### Use the exact filename to distinguish M3U and M3U8 files
+
+```bash
 ytmusic-assistant 'Migrate playlist "My Mix.m3u8"'
 ```
 
