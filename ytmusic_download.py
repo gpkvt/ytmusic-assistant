@@ -2113,7 +2113,7 @@ def normalized_genres(values, evidence=()):
 
 
 class MusicGenreResolver:
-    def __init__(self, model):
+    def __init__(self, model, *, preview=False):
         import sqlite3
 
         self.model = model
@@ -2122,22 +2122,21 @@ class MusicGenreResolver:
         self.offline = False
 
         config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant"
-        config.mkdir(parents=True, exist_ok=True)
         self.config = config
         self.corrections = self.read_corrections()
-        self.model_identity = getattr(model, "genre_model_identity", None) or "local-model-unspecified"
-
         database = config / "genres.sqlite3"
-
-        fd = os.open(
-            database,
-            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
-            0o600
-        )
-        os.fchmod(fd, 0o600)
-        os.close(fd)
-
-        self.db = sqlite3.connect(database)
+        if preview:
+            self.db = sqlite3.connect(":memory:")
+            if database.is_file() and not database.is_symlink():
+                with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as existing:
+                    existing.backup(self.db)
+                existing.close()
+        else:
+            config.mkdir(parents=True, exist_ok=True)
+            fd = os.open(database, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            os.fchmod(fd, 0o600)
+            os.close(fd)
+            self.db = sqlite3.connect(database)
 
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS genres ("
@@ -2148,6 +2147,11 @@ class MusicGenreResolver:
         )
         self.db.execute("CREATE TABLE IF NOT EXISTS genre_evidence (key TEXT PRIMARY KEY, model TEXT NOT NULL, classifier INTEGER NOT NULL, confidence TEXT NOT NULL, evidence TEXT NOT NULL)")
         self.db.commit()
+
+    @property
+    def model_identity(self):
+        identity = getattr(self.model, 'genre_model_identity', None)
+        return identity if isinstance(identity, str) and identity else 'local-model-unspecified'
 
     def read_corrections(self):
         import json
@@ -2188,7 +2192,7 @@ class MusicGenreResolver:
             if source == "qwen":
                 return None
             record = self.db.execute("SELECT model, classifier FROM genre_evidence WHERE key=?", (key,)).fetchone()
-            if record != (self.model_identity, GENRE_CLASSIFIER_VERSION) or time.time() - checked > 30 * 86400:
+            if self.model_identity == "local-model-unspecified" or record != (self.model_identity, GENRE_CLASSIFIER_VERSION) or time.time() - checked > 30 * 86400:
                 return None
 
         if getattr(self, "overwrite_tags", False) and source in ("qwen", "unknown", "local-ai", "local-ai-assisted", "musicbrainz-artist-fallback"):
@@ -2538,7 +2542,8 @@ class MusicGenreResolver:
         album_key = json.dumps([
             "album-genre-v3",
             album_id or norm(album),
-            [] if album_id else sorted(map(norm, artists))
+            [] if album_id else sorted(map(norm, artists)),
+            "" if album_id else tags.get("date", "")[:4]
         ], ensure_ascii=False)
 
         artist_key = json.dumps([
@@ -3009,6 +3014,182 @@ class MusicMetadataTagger:
         )
         self.genre_resolver.close()
 
+
+
+GENRE_AUDIO_SUFFIXES = {".mp3", ".m4a", ".webm", ".opus", ".ogg", ".aac", ".flac", ".wav", ".mka", ".mp4", ".mkv"}
+
+
+def genre_refresh_request(command):
+    return bool(re.fullmatch(r'\s*(?:refresh|overhaul)\s+(?:all\s+)?genres?(?:\s+in\s+(?:my\s+)?(?:music|library))?\s*[.!]?\s*', command, re.I))
+
+
+def genre_probe(path, ffprobe):
+    import json
+    result = subprocess.run([ffprobe, "-v", "error", "-show_format", "-show_streams",
+                             "-show_chapters", "-show_data_hash", "sha256", "-of", "json", str(path)],
+                            capture_output=True, text=True, timeout=60, check=False)
+    if result.returncode:
+        raise DownloadError("Cannot inspect audio.")
+    data = json.loads(result.stdout)
+    if not any(s.get("codec_type") == "audio" for s in data.get("streams", [])):
+        raise DownloadError("No audio stream.")
+    return data
+
+
+def genre_probe_tags(data):
+    tags = {}
+    for stream in data.get("streams", []):
+        if stream.get("codec_type") == "audio":
+            tags.update({k.casefold(): str(v) for k, v in stream.get("tags", {}).items()})
+    tags.update({k.casefold(): str(v) for k, v in data.get("format", {}).get("tags", {}).items()})
+    for old, new in (("albumartist", "album_artist"), ("year", "date"), ("date_released", "date")):
+        if old in tags and new not in tags:
+            tags[new] = tags[old]
+    return tags
+
+
+def genre_preservation_signature(data):
+    # Compare visible non-genre tags, chapter metadata and stream properties.
+    # Duration tags in Matroska are muxer-generated and may be reformatted.
+    def tags(item, *, stream=False):
+        return {k.casefold(): v for k, v in item.get("tags", {}).items()
+                if k.casefold() != "genre" and not (stream and k.casefold() == "duration")}
+    streams = []
+    for s in data.get("streams", []):
+        streams.append(({key: s.get(key) for key in
+                         ("codec_type", "codec_name", "profile", "sample_rate", "channels",
+                          "channel_layout", "width", "height", "pix_fmt", "extradata_hash",
+                          "disposition")}, tags(s, stream=True)))
+    return tags(data.get("format", {})), streams, data.get("chapters", [])
+
+
+def genre_stream_hash(path, ffmpeg):
+    result = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-i", str(path),
+                             "-map", "0", "-c", "copy", "-f", "streamhash", "-hash", "sha256", "-"],
+                            capture_output=True, text=True, timeout=300, check=False)
+    if result.returncode or not result.stdout.strip():
+        raise DownloadError("Cannot verify media stream hashes.")
+    return result.stdout.strip()
+
+
+def replace_genre_only(path, genre, original, ffmpeg, ffprobe):
+    # No in-place edits: verify the staged replacement before publication.
+    path = Path(path)
+    before = path.stat()
+    if path.is_symlink() or before.st_nlink != 1 or before.st_uid != os.getuid():
+        raise DownloadError("Symbolic link, hard-linked file or non-owned file; left unchanged.")
+    fd, name = tempfile.mkstemp(prefix=".ytmusic-genre-", suffix=path.suffix, dir=path.parent)
+    os.close(fd)
+    temporary = Path(name)
+    try:
+        cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+               "-i", str(path), "-map", "0", "-map_metadata", "0", "-map_chapters", "0",
+               "-c", "copy", "-metadata", f"genre={genre}"]
+        # Remove stale stream genre tags so readers agree on the new global genre.
+        for index, stream in enumerate(original.get("streams", [])):
+            if any(k.casefold() == "genre" for k in stream.get("tags", {})):
+                cmd += [f"-metadata:s:{index}", "genre="]
+        result = subprocess.run(cmd + [str(temporary)], capture_output=True, text=True, timeout=300, check=False)
+        if result.returncode:
+            raise DownloadError("Container rejected genre update.")
+        verified = genre_probe(temporary, ffprobe)
+        if norm(genre_probe_tags(verified).get("genre")) != norm(genre):
+            raise DownloadError("Container did not preserve new genre.")
+        if genre_preservation_signature(original) != genre_preservation_signature(verified):
+            raise DownloadError("Non-genre metadata or stream properties would change.")
+        if genre_stream_hash(path, ffmpeg) != genre_stream_hash(temporary, ffmpeg):
+            raise DownloadError("Media stream hashes differ.")
+        if path.is_symlink() or path.stat() != before:
+            # stat equality includes atime, which reading may update; compare
+            # identity, size and mtime explicitly below instead.
+            now = path.stat()
+            if path.is_symlink() or (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns, now.st_nlink, now.st_uid, now.st_mode) != (
+                    before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_nlink, before.st_uid, before.st_mode):
+                raise DownloadError("Original changed during verification.")
+        shutil.copystat(path, temporary, follow_symlinks=False)
+        os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))
+        if temporary.stat().st_gid != before.st_gid:
+            os.chown(temporary, -1, before.st_gid)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def refresh_library_genres(model, args, confirm=input, *, root=None):
+    """Explicit genre-only overhaul of existing local files; no catalogue auth."""
+    root = Path(root if root is not None else Path.home() / "Music")
+    if not root.is_dir():
+        raise DownloadError("Music directory not found.")
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        raise DownloadError("Genre refresh requires ffmpeg and ffprobe.")
+    files = []
+    for directory, dirs, names in os.walk(root, followlinks=False):
+        base = Path(directory)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
+        files.extend(base / n for n in sorted(names)
+                     if not n.startswith(".") and Path(n).suffix.lower() in GENRE_AUDIO_SUFFIXES
+                     and not (base / n).is_symlink() and (base / n).is_file())
+    print(f"Genre refresh: {len(files)} audio files in {root}; no downloads or moves.")
+    if not files:
+        return
+    if not args.dry_run and not args.yes and confirm("Refresh genre tags only? [y/N] ").strip().lower() not in ("y", "yes"):
+        print("Cancelled.")
+        return
+    resolver = MusicGenreResolver(model, preview=args.dry_run)
+    resolver.overwrite_tags = True
+    counts = dict(updated=0, unchanged=0, unknown=0, failed=0, preview=0)
+    failures = []
+    try:
+        # Collect album context from existing metadata, not filenames or old genre guesses.
+        groups = {}
+        def group_key(tags):
+            album = tags.get("album", "")
+            artist = tags.get("album_artist") or tags.get("artist", "")
+            if norm(artist) in {"various artists", "various", "unknown", "unknown artist"}:
+                artist = tags.get("artist", "")
+            return norm(album), norm(artist), tags.get("date", "")[:4]
+        for path in files:
+            try:
+                tags = genre_probe_tags(genre_probe(path, ffprobe))
+                group = groups.setdefault(group_key(tags), [])
+                if tags.get("title") and len(group) < 20:
+                    group.append(tags["title"][:160])
+            except Exception:
+                pass
+        for path in files:
+            try:
+                original = genre_probe(path, ffprobe)
+                tags = genre_probe_tags(original)
+                old = tags.pop("genre", "")
+                if not tags.get("artist") and not tags.get("album_artist"):
+                    counts["unknown"] += 1
+                    continue
+                artist = tags.get("artist") or tags.get("album_artist", "")
+                row = {"artists": [{"name": n.strip()} for n in artist.split(";") if n.strip()]}
+                genre, source = resolver.resolve(row, tags, {"tracks": groups.get(group_key(tags), [])})
+                if not genre:
+                    counts["unknown"] += 1
+                elif norm(old) == norm(genre):
+                    counts["unchanged"] += 1
+                else:
+                    print(f"{'Would update' if args.dry_run else 'Genre'}: {summary_text(path.relative_to(root))}: "
+                          f"{summary_text(old or '(none)')} -> {genre} ({source})")
+                    if args.dry_run:
+                        counts["preview"] += 1
+                    else:
+                        replace_genre_only(path, genre, original, ffmpeg, ffprobe)
+                        counts["updated"] += 1
+            except Exception as exc:
+                counts["failed"] += 1
+                failures.append((path.relative_to(root), str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
+    finally:
+        resolver.close()
+        print("Genre summary: " + " | ".join(f"{count} {key}" for key, count in counts.items()))
+        for path, reason in failures:
+            print(f"  - {summary_text(path)}: {summary_text(reason)}")
+    if counts["failed"]:
+        raise DownloadError("Genre refresh incomplete; failed files were left unchanged.")
 
 
 def playlist_directory(title):
