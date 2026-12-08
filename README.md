@@ -42,6 +42,7 @@ To update an existing installation, run `git pull --ff-only` followed by `make u
 
 - Natural-language commands.
 - Create, modify and populate YouTube Music playlists.
+- List all playlists in the authenticated library without starting local AI.
 - Create unlisted playlists by default; private-source Spotify imports create private destinations unless merging into an existing private or unlisted playlist.
 - Discover music based on personal preferences.
 - Prefer liked songs when building playlists.
@@ -607,8 +608,12 @@ For explicit songs, the assistant resolves titles and artists against the catalo
 ### List playlists
 
 ```bash
+ytmusic-assistant "List all playlists"
 ytmusic-assistant "List my playlists"
+ytmusic-assistant "Show all my playlists"
 ```
+
+These commands retrieve the entire authenticated YouTube Music library playlist list (all pages via `get_library_playlists(limit=None)`), print one title per entry in the order returned by YouTube Music, and display the total playlist count. Same-name entries remain separate. No AI inference, confirmation or playlist writes are needed. The list is limited to playlists returned by the authenticated library API, not every public playlist on YouTube. For local Spotify exports, use `List playlists from "path/to/export.zip"` instead.
 
 ### Discover similar music
 
