@@ -1912,11 +1912,16 @@ def execute(yt, model, command, args, confirm=input):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command',nargs='*')
-    parser.add_argument('--backend',choices=['auto','server','cli'],default='auto')
-    parser.add_argument('--server',default=os.getenv('YTMUSIC_LLAMA_SERVER','http://127.0.0.1:8080'))
-    parser.add_argument('--model',default=os.getenv('YTMUSIC_MODEL'))
-    parser.add_argument('--auth',type=Path,default=CONFIG/'browser.json')
-    parser.add_argument('--timeout',type=int,default=180)
+    parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
+                        help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
+    parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
+                        help='Local HTTP inference endpoint (YTMUSIC_LLAMA_SERVER or http://127.0.0.1:8080)')
+    parser.add_argument('--model', default=os.getenv('YTMUSIC_MODEL'),
+                        help='GGUF model path for local inference (YTMUSIC_MODEL, saved model-path or automatic discovery); model identifier for an existing server')
+    parser.add_argument('--auth', type=Path, default=CONFIG/'browser.json',
+                        help='YouTube Music request-header JSON for API access (default: browser.json in XDG_CONFIG_HOME/ytmusic-assistant or ~/.config/ytmusic-assistant); chmod 600 required')
+    parser.add_argument('--timeout', type=int, default=180,
+                        help='Local AI startup and per-request timeout in seconds (default: %(default)s)')
     parser.add_argument('--dry-run',action='store_true')
     parser.add_argument('--yes',action='store_true',help='Apply additions, imports or create playlists without confirmation')
     parser.add_argument(
