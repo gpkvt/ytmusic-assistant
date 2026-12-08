@@ -830,9 +830,10 @@ def inspect_audio_stream(filename, size, modified, inode):
 
 
 
-def audio_candidates(folder, title, fmt):
+def audio_candidates(folder, title, fmt, *, repair=True):
     title = repair_music_text(title)
-    repair_existing_filename(folder, title)
+    if repair:
+        repair_existing_filename(folder, title)
 
     extensions = {
         ".mp3", ".m4a", ".webm", ".opus", ".ogg",
@@ -3377,8 +3378,8 @@ def validate_downloaded_audio(path, row):
     return valid
 
 
-def find_audio(folder, title, fmt, row=None):
-    for candidate in audio_candidates(folder, title, fmt):
+def find_audio(folder, title, fmt, row=None, *, repair=True):
+    for candidate in audio_candidates(folder, title, fmt, repair=repair):
         valid, duration = audio_integrity(candidate)
 
         if valid and duration_matches(duration, row or {}):
@@ -3387,8 +3388,8 @@ def find_audio(folder, title, fmt, row=None):
     return None
 
 
-def find_intact_audio(folder, title, fmt):
-    for candidate in audio_candidates(folder, title, fmt):
+def find_intact_audio(folder, title, fmt, *, repair=True):
+    for candidate in audio_candidates(folder, title, fmt, repair=repair):
         valid, duration = audio_integrity(candidate)
 
         if valid:
@@ -4121,10 +4122,10 @@ def download(yt, model, command, args, confirm, config):
                     # Other collection entries are only inspected to preserve
                     # the complete manifest; never download, tag or convert them.
                     context_format = "mp3" if getattr(args, "convert_mp3", False) else fmt
-                    audio = find_audio(folder, filename, context_format, row)
+                    audio = find_audio(folder, filename, context_format, row, repair=False)
                     if audio is None:
                         # Keep intact alternate-duration recordings as before.
-                        audio = find_intact_audio(folder, filename, context_format)
+                        audio = find_intact_audio(folder, filename, context_format, repair=False)
                     if audio is None:
                         missing_context = True
                     else:
