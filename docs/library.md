@@ -217,6 +217,40 @@ The explicit refresh scans visible, supported local audio under `~/Music/`, reus
 
 Album completion, genre refresh, metadata tagging during downloads and local playlist imports reuse this cache where eligible. The first scan still requires ffprobe. Each lookup checks device, inode, size, modification time and change time against the actual file; hard-linked names share an inode entry. File replacements or edits invalidate the old signature. Stale rows may remain until an explicit refresh, and recorded paths are representative rather than a complete list of aliases. Only existing audio files supply cached tags; the cache is not a download inventory or a substitute for checking file existence and integrity. Genre-only remux verification always reads actual stream properties, not cached values. If the optional cache cannot be accessed, ordinary metadata consumers fall back to probing audio directly; explicit refresh reports failures.
 
+### SQLite cache inspector
+
+Browse the existing cache contents without starting the local model, connecting to YouTube Music or changing the music library. These commands do not refresh, create or populate a missing database. Use `--refresh-tag-cache` separately when current local audio metadata is needed.
+
+| Table | Database | Contents |
+|---|---|---|
+| `audio_tags` | `audio-tags.sqlite3` | Cached metadata, representative path, file identity, freshness attributes and complete tag JSON |
+| `genres` | `genres.sqlite3` | Cached genres, source, key and check time |
+| `genre_evidence` | `genres.sqlite3` | Genre inference evidence, model identity, classifier version and confidence |
+| `release_years` | `release-years.sqlite3` | Catalogue identifiers, cached release years and check times |
+
+#### Inspect table structure and row counts
+
+```bash
+ytmusic-assistant 'Inspect databases'
+ytmusic-assistant 'Inspect database genres'
+```
+
+#### Browse and search cached rows
+
+```bash
+ytmusic-assistant 'Browse database audio_tags'
+ytmusic-assistant 'Search database audio_tags artist:Björk'
+ytmusic-assistant 'Search database genres genre:Shoegaze'
+```
+
+`Inspect databases` lists all supported tables, their row counts and supported column names. A missing database or table is reported without creating it. `Browse database TABLE` lists stored rows; `Search database TABLE TEXT` searches all supported columns in one table. Use `FIELD:TEXT` for a specific column (the field name must appear in the inspector output). Table names are case-insensitive and accept hyphens in place of underscores. Search uses Unicode case folding and literal substring matches, including `%` and `_`; it is not a full-text index, SQL prompt or AI search. It may scan the selected table, so broad searches of large caches can be slower. Quote the full command in the shell.
+
+Each result is a JSON object on one line, with escaped Unicode and control characters for safe terminal output. JSON-valued metadata and evidence are decoded where possible. Results are ordered by stable table keys. The default page size is 25 rows; use `--db-limit N` (1–200) and `--db-offset N` (0–10000000) to browse further. Pages reflect the database at the time of each invocation; concurrent refreshes can change subsequent pages. Commands also work in the existing authenticated interactive session with default pagination.
+
+The inspector opens only the three known cache files under the configured directory in SQLite read-only mode, rejects non-regular or non-user-owned cache files, and enables query-only mode. It does not acquire the writer lock or issue arbitrary SQL. Normal SQLite read locking still applies; a writer can temporarily delay reads. The existing caches are derived snapshots, not a live filesystem inventory: deleted or changed audio may still appear until refresh, and hardlinked names can share one representative row. Results can contain private music metadata and paths; avoid posting them publicly.
+
+See the [command reference](commands.md#sqlite-cache-inspection-and-search) for additional examples.
+
 ### Concurrent database writes
 
 All persistent writes by the assistant to the audio tag, genre and release-year SQLite caches use the same `sqlite-write.lock` file in the configuration directory. Linux advisory `flock` serializes schema creation and write transactions, including commits and rollbacks. The lock is reentrant within the same thread, released on exceptions or process exit, and retained as an empty file between invocations. Do not delete the lockfile while any assistant process may be using it. A busy lock times out after approximately 15 seconds. The lock is not held during network lookups, downloads or model inference; read-only lookups and in-memory preview writes do not acquire it. Other programs editing SQLite files directly must cooperate with the same lock if they need this additional serialization; SQLite's own transaction locking still applies.
