@@ -16,7 +16,9 @@ from pathlib import Path
 from urllib.request import Request, build_opener, ProxyHandler
 from urllib.parse import urlsplit
 
-CONFIG = Path(os.environ.get('XDG_CONFIG_HOME', Path.home()/'.config'))/'ytmusic-assistant'
+CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'ytmusic-assistant'
+
+from ytmusic_download import open_sqlite_cache, sqlite_write, AudioTagCache, GENRE_AUDIO_SUFFIXES, genre_probe, genre_probe_tags
 
 class AssistantError(Exception):
     pass
@@ -442,23 +444,9 @@ class CatalogueEraFilter:
         self.years = {}
 
         CONFIG.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = CONFIG / "release-years.sqlite3"
-
-        fd = os.open(
-            path,
-            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
-            0o600
-        )
-        os.fchmod(fd, 0o600)
-        os.close(fd)
-
-        self.db = sqlite3.connect(path, timeout=15)
-
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS release_years "
-            "(id TEXT PRIMARY KEY, year INTEGER, checked REAL)"
-        )
-        self.db.commit()
+        self.db = open_sqlite_cache(CONFIG / "release-years.sqlite3", (
+            "CREATE TABLE IF NOT EXISTS release_years (id TEXT PRIMARY KEY, year INTEGER, checked REAL)",
+        ))
 
     def close(self):
         self.db.close()
@@ -543,7 +531,7 @@ class CatalogueEraFilter:
 
         self.years[vid] = year
 
-        with self.db:
+        with sqlite_write(self.db, CONFIG):
             self.db.execute(
                 "INSERT OR REPLACE INTO release_years VALUES (?,?,?)",
                 (vid, year, time.time())
@@ -783,23 +771,9 @@ class DynamicReleaseCache:
         self.years = {}
 
         CONFIG.mkdir(mode=0o700, parents=True, exist_ok=True)
-        dbpath = CONFIG / "release-years.sqlite3"
-
-        fd = os.open(
-            dbpath,
-            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
-            0o600
-        )
-        os.fchmod(fd, 0o600)
-        os.close(fd)
-
-        self.db = sqlite3.connect(dbpath, timeout=15)
-
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS release_years "
-            "(id TEXT PRIMARY KEY, year INTEGER, checked REAL)"
-        )
-        self.db.commit()
+        self.db = open_sqlite_cache(CONFIG / "release-years.sqlite3", (
+            "CREATE TABLE IF NOT EXISTS release_years (id TEXT PRIMARY KEY, year INTEGER, checked REAL)",
+        ))
 
     @staticmethod
     def parse_year(value):
@@ -880,7 +854,7 @@ class DynamicReleaseCache:
 
         self.years[vid] = year
 
-        with self.db:
+        with sqlite_write(self.db, CONFIG):
             self.db.execute(
                 "INSERT OR REPLACE INTO release_years VALUES (?,?,?)",
                 (vid, year, time.time())
@@ -1324,7 +1298,7 @@ def split_track(text):
     return (parts[1].strip(), [parts[0].strip()]) if len(parts) == 2 and all(parts) else (text.strip(), [])
 
 
-def read_m3u(path):
+def read_m3u(path, *, cache=None):
     try:
         lines = path.read_text(encoding='utf-8-sig').splitlines()
     except UnicodeDecodeError:
@@ -1345,14 +1319,15 @@ def read_m3u(path):
             if not info or not split_track(info)[1]:
                 # Local file metadata is more reliable than an arbitrary filename.
                 local = path.parent / line
-                if not urlsplit(line).scheme and local.suffix.lower() in {'.mp3','.flac','.ogg','.opus','.m4a','.aac','.wav','.wma','.aiff','.alac','.mp4'} and local.is_file() and shutil.which('ffprobe'):
+                if not urlsplit(line).scheme and local.suffix.lower() in (GENRE_AUDIO_SUFFIXES | {'.wma', '.aiff', '.alac'}) and local.is_file() and shutil.which('ffprobe'):
                     try:
-                        result = subprocess.run(['ffprobe','-v','error','-protocol_whitelist','file','-show_entries','format_tags=artist,title','-of','json',str(local.resolve())], capture_output=True,text=True,timeout=10)
-                        tags = {k.lower():v for k,v in json.loads(result.stdout).get('format',{}).get('tags',{}).items()}
+                        def probe():
+                            return genre_probe_tags(genre_probe(local, shutil.which('ffprobe')))
+                        tags = cache.tags(local, probe) if cache is not None else probe()
                         if tags.get('title') and tags.get('artist'):
                             tracks.append((tags['title'], [tags['artist']]))
                             continue
-                    except (OSError,ValueError,subprocess.TimeoutExpired):
+                    except (OSError, ValueError, subprocess.SubprocessError, _DownloadError):
                         pass
                 if not info or not split_track(info)[1]:
                     info = Path(line.replace('\\','/')).stem if not urlsplit(line).scheme else (info or line)
@@ -1688,7 +1663,9 @@ def convert_playlist(yt, source, title, args, confirm, *, spotify_named=False, p
         path = Path(source).expanduser()
         if not path.is_file(): raise AssistantError('Import source not found; supply a local M3U/M3U8/CSV file or Spotify playlist URL.')
         suffix = path.suffix.lower()
-        if suffix in ('.m3u','.m3u8'): default_title, tracks = read_m3u(path)
+        if suffix in ('.m3u','.m3u8'):
+            with AudioTagCache(config=CONFIG, preview=args.dry_run) as cache:
+                default_title, tracks = read_m3u(path, cache=cache)
         elif suffix == '.csv': default_title, tracks = read_csv_playlist(path)
         else: raise AssistantError('Unsupported file type; use M3U, M3U8 or CSV.')
     if spotify_source:
@@ -1970,6 +1947,7 @@ def main():
     maintenance.add_argument('--refresh-genres', action='store_true', help='Refresh genre tags only in ~/Music recursively; no downloads or playlist changes')
     maintenance.add_argument('--hardlink-identical', '--hardlink', dest='hardlink_identical', action='store_true', help='Hardlink byte-identical local files under ~/Music, preserving names and directories')
     maintenance.add_argument('--complete-albums', type=int, metavar='N', help='Download verified albums with at least N distinct matching local songs in ~/Music')
+    maintenance.add_argument('--refresh-tag-cache', action='store_true', help='Refresh local SQLite audio tag cache without changing music files')
     parser.add_argument('--yes',action='store_true',help='Apply supported changes, downloads and migrations without confirmation')
     parser.add_argument(
         "--playlist-directory",
@@ -2010,6 +1988,11 @@ def main():
         args.command = ['Download albums with at least', str(args.complete_albums), 'local songs']
     try:
         command = ' '.join(args.command)
+        if args.refresh_tag_cache or _tag_cache_request(command):
+            if args.refresh_genres or args.hardlink_identical or args.complete_albums is not None or (args.refresh_tag_cache and command and not _tag_cache_request(command)):
+                raise AssistantError('--refresh-tag-cache cannot be combined with another music request.')
+            _refresh_tag_cache(args, config=CONFIG)
+            return 0
         if args.hardlink_identical or _hardlink_request(command):
             if args.refresh_genres or (args.hardlink_identical and command and not _hardlink_request(command)):
                 raise AssistantError('--hardlink-identical cannot be combined with another music request.')
@@ -2065,12 +2048,16 @@ from ytmusic_download import genre_refresh_request as _genre_refresh_request
 from ytmusic_download import refresh_library_genres as _refresh_library_genres
 from ytmusic_download import hardlink_request as _hardlink_request
 from ytmusic_download import hardlink_library as _hardlink_library
+from ytmusic_download import tag_cache_request as _tag_cache_request
+from ytmusic_download import refresh_tag_cache as _refresh_tag_cache
 
 _execute_without_download = execute
 
 
 def execute(yt, model, command, args, confirm=input):
     try:
+        if _tag_cache_request(command):
+            return _refresh_tag_cache(args, config=CONFIG)
         if _hardlink_request(command):
             return _hardlink_library(args, confirm)
         if _genre_refresh_request(command):
