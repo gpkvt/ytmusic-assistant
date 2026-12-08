@@ -1966,7 +1966,9 @@ def main():
     parser.add_argument('--timeout', type=int, default=180,
                         help='Local AI startup and per-request timeout in seconds (default: %(default)s)')
     parser.add_argument('--dry-run',action='store_true')
-    parser.add_argument('--refresh-genres', action='store_true', help='Refresh genre tags only in ~/Music recursively; no downloads or playlist changes')
+    maintenance = parser.add_mutually_exclusive_group()
+    maintenance.add_argument('--refresh-genres', action='store_true', help='Refresh genre tags only in ~/Music recursively; no downloads or playlist changes')
+    maintenance.add_argument('--hardlink-identical', '--hardlink', dest='hardlink_identical', action='store_true', help='Hardlink byte-identical local files under ~/Music, preserving names and directories')
     parser.add_argument('--yes',action='store_true',help='Apply supported changes, downloads and migrations without confirmation')
     parser.add_argument(
         "--playlist-directory",
@@ -2000,6 +2002,12 @@ def main():
     )
     args=parser.parse_args()
     try:
+        command = ' '.join(args.command)
+        if args.hardlink_identical or _hardlink_request(command):
+            if args.refresh_genres or (args.hardlink_identical and command and not _hardlink_request(command)):
+                raise AssistantError('--hardlink-identical cannot be combined with another music request.')
+            _hardlink_library(args, input)
+            return 0
         if args.refresh_genres or (args.command and _genre_refresh_request(' '.join(args.command))):
             if args.refresh_genres and args.command and not _genre_refresh_request(' '.join(args.command)):
                 raise AssistantError('--refresh-genres cannot be combined with another music request.')
@@ -2048,12 +2056,16 @@ from ytmusic_download import playlist_migration_request as _migration_request
 from ytmusic_download import migrate_playlist as _migrate_playlist
 from ytmusic_download import genre_refresh_request as _genre_refresh_request
 from ytmusic_download import refresh_library_genres as _refresh_library_genres
+from ytmusic_download import hardlink_request as _hardlink_request
+from ytmusic_download import hardlink_library as _hardlink_library
 
 _execute_without_download = execute
 
 
 def execute(yt, model, command, args, confirm=input):
     try:
+        if _hardlink_request(command):
+            return _hardlink_library(args, confirm)
         if _genre_refresh_request(command):
             return _refresh_library_genres(model, args, confirm)
         migration = _migration_request(command)
