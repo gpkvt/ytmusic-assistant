@@ -25,6 +25,39 @@ YouTube Music Premium is not required for basic functionality. Some audio format
 
 ## Installation
 
+### Debian package (versioned releases)
+
+Download the `.deb` and `SHA256SUMS` for the same version from the repository's [Releases](https://github.com/gpkvt/ytmusic-assistant/releases) page. Check the package hash against the published checksum. For the initial 0.1.0 release, from the download directory:
+
+```bash
+sha256sum ytmusic-assistant_0.1.0_all.deb
+grep 'ytmusic-assistant_0.1.0_all.deb' SHA256SUMS
+sudo apt install ./ytmusic-assistant_0.1.0_all.deb
+```
+
+Prepare or update your per-user Python dependencies, JavaScript runtime and local AI model as your normal user:
+
+```bash
+ytmusic-assistant-setup
+/usr/bin/ytmusic-assistant --version
+```
+
+The setup command accepts the installer options, including `--model small`, `--skip-browser-setup` and `--dry-run`; it always skips APT and leaves application files and launchers under package-manager control. The package requires Python 3.11+ and the listed system dependencies. It does not bundle a model, llama.cpp binaries, Python wheels or an installed JavaScript runtime. First-time setup may need internet access and compilation. Configuration, models and the per-user runtime are shared with the existing source installation. If `~/.local/bin/ytmusic-assistant` shadows the Debian launcher, use `/usr/bin/ytmusic-assistant` explicitly; no existing launcher is overwritten.
+
+### Source tarball
+
+Download the matching release archive and checksums, verify the archive's hash, then extract and run the existing installer:
+
+```bash
+sha256sum ytmusic-assistant-0.1.0.tar.gz
+grep 'ytmusic-assistant-0.1.0.tar.gz' SHA256SUMS
+tar -xzf ytmusic-assistant-0.1.0.tar.gz
+cd ytmusic-assistant-0.1.0
+bash install.sh
+```
+
+Compare both checksum outputs before installing or extracting. Replace the sample version with the actual release version. The tarball contains tracked project sources, including the MkDocs sources; it is not an offline dependency bundle.
+
 ### Automated installation (recommended)
 
 From a complete repository checkout, run as your normal user:
@@ -173,6 +206,7 @@ install -m 755 ytmusic-assistant \
 
 install -m 644 ytmusic_download.py \
     ~/.local/share/ytmusic-assistant/ytmusic_download.py
+install -m 644 VERSION ~/.local/share/ytmusic-assistant/VERSION
 ```
 
 Install any additional Python modules supplied with the application into the same directory.
@@ -469,6 +503,8 @@ To revoke access, review the corresponding Google account session and remove the
 
 ## Updating the application
 
+For a Debian installation, install the newer `.deb` using APT, then run `ytmusic-assistant-setup` as your normal user to refresh runtime dependencies if needed. For a source tarball, extract the new archive and run `bash install.sh --skip-system` from it. Neither method removes existing authentication, models or music.
+
 From an existing checkout, review local changes, pull updates and rerun the installer:
 
 ```bash
@@ -484,6 +520,7 @@ For a manual application-only update:
 git pull --ff-only
 install -m 755 ytmusic-assistant ~/.local/share/ytmusic-assistant/ytmusic-assistant
 install -m 644 ytmusic_download.py ~/.local/share/ytmusic-assistant/ytmusic_download.py
+install -m 644 VERSION ~/.local/share/ytmusic-assistant/VERSION
 ~/.local/share/ytmusic-assistant/venv/bin/python -m pip install -r requirements.txt
 ytmusic-assistant --help
 ```
@@ -491,6 +528,8 @@ ytmusic-assistant --help
 This leaves the existing configuration and downloaded music in place. See [CHANGELOG.md](https://github.com/gpkvt/ytmusic-assistant/blob/main/CHANGELOG.md) for recorded changes.
 
 ## Uninstallation
+
+For a Debian installation, remove the package with `sudo apt remove ytmusic-assistant`. Package removal does not delete your personal runtime, configuration or music. The following commands apply to a source installation or optional manual cleanup of per-user files.
 
 Remove the application launcher:
 
