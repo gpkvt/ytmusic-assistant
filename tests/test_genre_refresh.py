@@ -1,0 +1,132 @@
+"""Genre vocabulary, cache and genre-only refresh regression tests."""
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+import ytmusic_download as dl
+from test_playlist_verification import assistant
+
+
+@pytest.fixture
+def resolver(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    model = Mock()
+    model.genre_model_identity = "synthetic-model"
+    result = dl.MusicGenreResolver(model)
+    result.entity_genre = Mock(return_value="")
+    yield result
+    result.close()
+
+
+def test_vocabulary_rejects_invented_genres():
+    assert dl.normalized_genres(["Trip Hop", "Imaginary Moon Rock", "Trip-Hop", "Shoegaze"]) == "Trip-Hop; Shoegaze"
+    assert dl.normalized_genres(["New Style"], ["New Style"]) == "New Style"
+
+
+def test_album_classification_uses_artist_evidence_and_context(resolver):
+    resolver.entity_genre.side_effect = lambda entity, *args: "Rock; Alternative Rock" if entity == "artist" else ""
+    resolver.model.ask.return_value = {"genres": ["Electronic", "Ambient", "invented"]}
+    tags = {"album": "Synthetic Album", "album_artist": "Artist", "date": "2000"}
+    result = resolver.resolve({}, tags, {"tracks": ["One", "Two"]})
+    assert result == ("Electronic; Ambient", "local-ai-assisted")
+    data = resolver.model.ask.call_args.args[1]
+    assert data["tracks"] == ["One", "Two"]
+    assert data["release_year"] == "2000"
+    assert "Rock" in data["artist_genre_evidence"]
+    assert resolver.resolve({}, tags) == result
+    resolver.model.ask.assert_called_once()
+
+
+def test_catalogue_album_genre_takes_priority(resolver):
+    resolver.entity_genre.return_value = "Jazz"
+    assert resolver.resolve({}, {"album": "Album", "artist": "Artist"}) == ("Jazz", "musicbrainz-album")
+    resolver.model.ask.assert_not_called()
+
+
+def test_manual_correction_precedes_catalogue(resolver):
+    resolver.corrections = [{"artist": "Artist", "album": "Album", "genres": ["Shoegaze"]}]
+    assert resolver.resolve({}, {"album": "Album", "artist": "Artist", "genre": "Pop"}) == ("Shoegaze", "manual")
+    resolver.entity_genre.assert_not_called()
+
+
+def test_abstention_uses_artist_fallback(resolver):
+    resolver.entity_genre.side_effect = lambda entity, *args: "Rock" if entity == "artist" else ""
+    resolver.model.ask.return_value = {"genres": ["made up"]}
+    assert resolver.resolve({}, {"album": "Album", "artist": "Artist"}) == ("Rock", "musicbrainz-artist-fallback")
+
+
+def test_cache_respects_classifier_and_model_identity(resolver):
+    resolver.remember("key", "Rock", "local-ai", {})
+    assert resolver.cached("key") == ("Rock", "local-ai")
+    resolver.model.genre_model_identity = "another-model"
+    assert resolver.cached("key") is None
+
+
+def test_preview_does_not_create_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    result = dl.MusicGenreResolver(Mock(), preview=True)
+    result.remember("key", "Rock", "local-ai", {})
+    result.close()
+    assert not (tmp_path / "ytmusic-assistant").exists()
+
+
+def fake_probe():
+    return {"format": {"tags": {"artist": "Artist", "album": "Album", "title": "Track", "genre": "Old", "comment": "Keep me"}},
+            "streams": [{"codec_type": "audio", "codec_name": "opus"}]}
+
+
+def test_genre_signature_detects_non_genre_changes():
+    original = fake_probe()
+    updated = fake_probe()
+    updated["format"]["tags"]["genre"] = "Rock"
+    assert dl.genre_preservation_signature(original) == dl.genre_preservation_signature(updated)
+    updated["format"]["tags"]["comment"] = "Different"
+    assert dl.genre_preservation_signature(original) != dl.genre_preservation_signature(updated)
+
+
+def test_refresh_dry_run_and_unknown_preserve_files(tmp_path, monkeypatch):
+    root = tmp_path / "Music"
+    root.mkdir()
+    track = root / "Track.webm"
+    track.write_bytes(b"synthetic audio")
+    m3u = root / "Keep.m3u"
+    m3u.write_text("./Track.webm\n")
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    monkeypatch.setattr(dl, "genre_probe", Mock(return_value=fake_probe()))
+    resolver = Mock()
+    resolver.resolve.return_value = ("Rock", "manual")
+    monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=resolver))
+    writer = Mock()
+    monkeypatch.setattr(dl, "replace_genre_only", writer)
+    dl.refresh_library_genres(Mock(), SimpleNamespace(dry_run=True, yes=True), root=root)
+    writer.assert_not_called()
+    resolver.resolve.return_value = ("", "unknown")
+    dl.refresh_library_genres(Mock(), SimpleNamespace(dry_run=False, yes=True), root=root)
+    writer.assert_not_called()
+    assert track.read_bytes() == b"synthetic audio"
+    assert m3u.read_text() == "./Track.webm\n"
+
+
+def test_failed_verification_preserves_original(tmp_path, monkeypatch):
+    track = tmp_path / "Track.webm"
+    track.write_bytes(b"original")
+    changed = fake_probe()
+    changed["format"]["tags"]["genre"] = "Rock"
+    changed["format"]["tags"]["comment"] = "lost"
+    monkeypatch.setattr(dl, "genre_probe", Mock(return_value=changed))
+    monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
+    with pytest.raises(dl.DownloadError, match="Non-genre metadata"):
+        dl.replace_genre_only(track, "Rock", fake_probe(), "ffmpeg", "ffprobe")
+    assert track.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [track]
+
+
+def test_refresh_cli_without_auth(assistant, monkeypatch, tmp_path):
+    handler = Mock()
+    monkeypatch.setattr(assistant, "_refresh_library_genres", handler)
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--refresh-genres", "--dry-run",
+                                    "--auth", str(tmp_path / "missing.json")])
+    assert assistant.main() == 0
+    handler.assert_called_once()
