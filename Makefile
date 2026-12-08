@@ -49,13 +49,13 @@ test:
 check: syntax test
 
 docs-deps:
-	"$PYTHON" -m pip install -r requirements-docs.txt
+	"$$PYTHON" -m pip install -r requirements-docs.txt
 
 docs-build:
-	"$PYTHON" -m mkdocs build --strict
+	"$$PYTHON" -m mkdocs build --strict
 
 docs-serve:
-	"$PYTHON" -m mkdocs serve --dev-addr 127.0.0.1:8000
+	"$$PYTHON" -m mkdocs serve --dev-addr 127.0.0.1:8000
 
 docs-clean:
 	rm -rf -- site/
