@@ -136,6 +136,7 @@ Prefer `make check` from the repository root (use `PYTHON` to select the develop
 
 ```sh
 bash -n install.sh
+bash -n scripts/build-release.sh
 python3 -m py_compile ytmusic-assistant
 python3 -m py_compile ytmusic_download.py
 python3 -m pytest -q
