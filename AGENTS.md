@@ -81,8 +81,9 @@
 
 ## Playlist management
 
-- Create unlisted playlists by default, except Spotify imports with private, collaborative or unknown source visibility, or explicit private import requests, which must create private destinations.
-- Read private Spotify playlists only through authorized, read-only OAuth access. Never change Spotify source visibility to obtain access. Resolve quoted playlist names against the authorized user's library and reject ambiguous matches.
+- Create unlisted playlists by default, except new Spotify Account data imports, private, collaborative or unknown-visibility Spotify sources, and explicit private imports, which create private destinations. Allow private-source imports to merge into existing private or unlisted playlists, never public or unknown-visibility destinations. Preserve existing visibility.
+- Read live private Spotify playlists only through authorized, read-only OAuth access; also support user-provided local Account data exports without Spotify API requests. Never change Spotify source visibility to obtain access. Resolve quoted playlist names against the authorized user's library or local export and reject ambiguous matches.
+- Merge imports into uniquely named editable destination playlists instead of overwriting or renaming. Preserve existing entries and account settings; add only missing occurrences when preserving intentional repeats, and verify results. Reject ambiguous destinations and recheck before writing.
 - Preserve existing playlist contents unless modifications are requested.
 - Prefer liked songs where appropriate.
 - Preserve preview and dry-run functionality.
@@ -93,7 +94,7 @@
 ## Security and privacy
 
 - Never expose authentication credentials, cookies, OAuth tokens or personal configuration.
-- Never commit personal musical preferences or authenticated session data.
+- Never commit personal musical preferences, authenticated session data or Spotify Account data exports. Read only required playlist JSON from exports and never extract arbitrary ZIP members.
 - Keep sensitive files excluded through `.gitignore`.
 - Never use real authenticated accounts in automated tests.
 - Sanitize untrusted input and filenames; avoid unsafe shell execution and path traversal.
