@@ -567,6 +567,7 @@ Use quotation marks around requests containing spaces or shell-special character
 |--------|-------------|
 | `--help` | Display available options |
 | `--dry-run` | Preview planned actions |
+| `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, without downloads or other tag edits |
 | `--yes` | Accept supported confirmation prompts, including local migrations |
 | `--model PATH` | Select a GGUF model for local inference; defaults to `YTMUSIC_MODEL`, saved `model-path` or discovery. With an existing server, the value is its model identifier |
 | `--backend {auto,server,cli}` | `auto`: launch a local server as needed (default); `server`: use an existing local server; `cli`: run llama CLI per request |
@@ -1117,18 +1118,48 @@ Embedded cover artwork is not currently managed.
 
 ## Genre detection
 
-Genre information is resolved using the following priority:
+Genre lookup is primarily performed per album rather than per song. Existing nonempty valid genre tags are preserved during ordinary downloads unless `--overwrite-tags` is requested.
 
-1. Genre supplied by YouTube Music, where available.
-2. MusicBrainz release-group genre.
-3. MusicBrainz artist genre.
-4. Local language model classification.
+1. Explicit local genre corrections, when configured.
+2. Genre supplied by YouTube Music, where available.
+3. MusicBrainz release-group genre.
+4. Constrained local language model classification using album metadata, release year, available track titles, descriptions, catalogue genre evidence and MusicBrainz artist genres.
+5. MusicBrainz artist genre as fallback if the model abstains; otherwise leave unknown genres unchanged.
 
-Genre lookup is primarily performed per album rather than per song.
+The local classifier chooses up to three labels from a compact built-in genre taxonomy plus catalogue evidence. Aliases are normalized and invented labels rejected. The taxonomy is curated, not an exhaustive copy of the MusicBrainz genre database. AI-generated genres remain estimates. Cached inferred results are versioned and associated with the identifiable local model, evidence and a qualitative confidence category, not a model-reported probability. Inferred results are reconsidered after 30 days or on a model change; unidentified external local server models do not reuse persistent inferred results. Verified catalogue entity lookups remain cached, and failed lookups expire after seven days. The older cache is preserved; new classification keys avoid reusing obsolete AI results.
 
-Results are cached to avoid repeated API calls and unnecessary model inference.
+### Refresh genres throughout the local library
 
-AI-generated genres are estimates and may be inaccurate.
+```bash
+# Preview proposed genre changes throughout ~/Music/
+ytmusic-assistant --refresh-genres --dry-run
+
+# Apply after confirming
+ytmusic-assistant --refresh-genres
+
+# Explicitly skip confirmation
+ytmusic-assistant --refresh-genres --yes
+
+# Natural-language equivalent
+ytmusic-assistant 'Refresh genres'
+```
+
+This mode reads local audio tags, groups files by album and artist, and reclassifies existing genres including already-tagged files. It does not require YouTube Music authentication, download tracks, rename or move files, modify playlists, convert codecs or refresh other musical metadata. MusicBrainz is optional; the local model may start for inference. Dry-run does not change audio or playlists and uses an in-memory copy of the genre cache, but model setup may create its normal local logs or model-path setting. Uncertain genres remain as they were.
+
+The implementation stages genre-only stream-copy remuxes with FFmpeg, compares the non-genre tags exposed by ffprobe, stream properties, chapters and encoded stream hashes before replacing files. Files that cannot pass verification, are not owned by the user or have multiple hard links are left unchanged and reported. Hidden directories and symbolic links are not traversed. File mode and modification time are preserved; container layout and muxer-generated technical duration tags may change, and unexposed container metadata cannot be guaranteed. Back up the library before a bulk edit. A genre-source tag already stored in the file is deliberately left alone in this mode. This is not a bit-for-bit container edit. The command summarizes changes, unchanged/unknown files, and failures. Avoid concurrent library changes while refreshing.
+
+### Manual genre corrections
+
+Create a private `genre-corrections.json` in the configuration directory (normally `~/.config/ytmusic-assistant/`). Use exact artist and album names, with an empty album for an artist-wide default. Album-specific corrections take priority. For example:
+
+```json
+[
+  {"artist": "Example Artist", "album": "Example Album", "genres": ["Shoegaze", "Indie Rock"]},
+  {"artist": "Example Artist", "album": "", "genres": ["Alternative Rock"]}
+]
+```
+
+Corrections are read at resolver startup, do not expire and may supply genres outside the built-in vocabulary. They affect new or explicitly refreshed genre tags; ordinary downloads still preserve valid existing tags. Keep this personal file out of Git.
 
 ### MusicBrainz configuration
 
@@ -1248,7 +1279,7 @@ Not every optional file is necessarily present.
 | `llama-server.log` | Log from automatically started local inference server |
 | `yt-dlp-venv-last-update` | Dependency update timestamp |
 
-The obsolete `download-index.sqlite3` is not required. The main application honors `XDG_CONFIG_HOME` for its configuration directory; some downloader helpers still use `~/.config/ytmusic-assistant/` directly (genre database, MusicBrainz contact and dependency update timestamp).
+The obsolete `download-index.sqlite3` is not required. The main application and genre resolver honor `XDG_CONFIG_HOME` for their configuration directory; some downloader helpers still use `~/.config/ytmusic-assistant/` directly (including the dependency update timestamp). If you previously used a custom XDG directory, copy any old genre cache or MusicBrainz contact configuration there manually if needed.
 
 Environment variables: `YTMUSIC_MODEL` selects the GGUF model, `YTMUSIC_LLAMA_SERVER` selects the local inference endpoint and `HF_HOME` adds a model discovery directory.
 
