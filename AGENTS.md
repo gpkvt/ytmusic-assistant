@@ -80,7 +80,8 @@
 
 ## Playlist management
 
-- Create unlisted playlists by default.
+- Create unlisted playlists by default, except Spotify imports with private, collaborative or unknown source visibility, or explicit private import requests, which must create private destinations.
+- Read private Spotify playlists only through authorized, read-only OAuth access. Never change Spotify source visibility to obtain access. Resolve quoted playlist names against the authorized user's library and reject ambiguous matches.
 - Preserve existing playlist contents unless modifications are requested.
 - Prefer liked songs where appropriate.
 - Preserve preview and dry-run functionality.
