@@ -643,6 +643,8 @@ The assistant opens a browser for read-only OAuth authorization using PKCE and a
 
 Spotify development-mode apps require the app owner to have Premium, and the importing user must be authorized in the developer dashboard's Users Management allowlist when applicable. Under Spotify's current API restrictions, merely following or viewing someone else's playlist may not grant access to its tracks. If a request returns HTTP 401, 403 or 404, check the signed-in account, granted scopes, app access and playlist ownership/collaboration. Do not make a playlist public to work around an API denial. A local CSV export obtained through authorized means is an alternative and requires no Spotify login.
 
+For repeated 403 errors, check the operation named in the error. `OAuth token exchange` indicates the token request was rejected; `library lookup` means the authorized user's playlist list is inaccessible, independently of the requested playlist name. `Playlist metadata` or `playlist contents` indicates a later, playlist-specific request was refused. The assistant reports recognized Spotify error categories without printing raw responses, tokens, or playlist IDs. Try a direct playlist URL to distinguish a library lookup failure from a playlist-specific failure. No automatic retry is made for access or quota errors.
+
 Official references: [OAuth scopes](https://developer.spotify.com/documentation/web-api/concepts/scopes), [development-mode requirements](https://developer.spotify.com/documentation/web-api/concepts/quota-modes), and [playlist endpoint changes](https://developer.spotify.com/documentation/web-api/tutorials/february-2026-migration-guide).
 
 ## Audio downloads
