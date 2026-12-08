@@ -817,7 +817,9 @@ ytmusic-assistant \
     "Download my indie playlist"
 ```
 
-To store tracks in a dedicated playlist directory:
+By default, playlist tracks are stored by artist and album, and the M3U8 file is saved in `~/Music/Playlists/`. The download preview warns about this layout before confirmation, including in dry-run and `--yes` mode.
+
+To store tracks and the M3U together in a dedicated playlist directory:
 
 ```bash
 ytmusic-assistant --playlist-directory \
