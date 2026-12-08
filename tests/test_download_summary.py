@@ -153,3 +153,41 @@ def test_catalogue_unavailable_names_are_retained(fake_download, monkeypatch, ca
         dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
     assert "Unavailable song [Album]: unavailable in catalogue" in capsys.readouterr().out
     assert next(config.glob("download-retry-*.json")).is_file()
+
+
+@pytest.mark.parametrize("dedicated, warning", [(False, True), (True, False)])
+def test_playlist_layout_warning_in_preview(fake_download, capsys, monkeypatch, tmp_path, dedicated, warning):
+    _, config, target = fake_download
+    dl.resolve.return_value = ("playlist", "My Mix", target["id"],
+                               [{"title": "Good", "videoId": "a" * 11}], [])
+    monkeypatch.setattr(dl, "playlist_directory", lambda title: tmp_path / title)
+    dl.download(Mock(), Mock(), "Download my playlist",
+                options(dry_run=True, playlist_directory=dedicated), Mock(), config)
+    output = capsys.readouterr().out
+    assert ("Warning: playlist tracks will be stored by artist/album" in output) is warning
+    if warning:
+        assert "--playlist-directory" in output
+    dl.ensure_ytdlp_current.assert_not_called()
+
+
+def test_playlist_layout_warning_precedes_confirmation(fake_download, capsys):
+    _, config, target = fake_download
+    dl.resolve.return_value = ("playlist", "My Mix", target["id"],
+                               [{"title": "Good", "videoId": "a" * 11}], [])
+    def decline(prompt):
+        assert "Use --playlist-directory" in capsys.readouterr().out
+        return "n"
+    dl.download(Mock(), Mock(), "Download my playlist", options(yes=False), decline, config)
+    dl.ensure_ytdlp_current.assert_not_called()
+
+
+def test_playlist_layout_warning_with_yes(fake_download, capsys, monkeypatch):
+    _, config, target = fake_download
+    dl.resolve.return_value = ("playlist", "My Mix", target["id"],
+                               [{"title": "Good", "videoId": "a" * 11}], [])
+    def check_before_transfer():
+        assert "Use --playlist-directory" in capsys.readouterr().out
+        raise dl.DownloadError("stop before transfer")
+    monkeypatch.setattr(dl, "ensure_ytdlp_current", check_before_transfer)
+    with pytest.raises(dl.DownloadError, match="stop before transfer"):
+        dl.download(Mock(), Mock(), "Download my playlist", options(yes=True), Mock(), config)
