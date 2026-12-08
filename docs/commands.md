@@ -1,0 +1,371 @@
+# Command reference
+
+## Usage
+
+Run the assistant with a natural-language request:
+
+```bash
+ytmusic-assistant "Create a playlist with 80s rock music"
+```
+
+Start interactive mode:
+
+```bash
+ytmusic-assistant
+```
+
+Display available command-line options:
+
+```bash
+ytmusic-assistant --help
+```
+
+Use quotation marks around requests containing spaces or shell-special characters.
+
+## Command-line options
+
+| Option | Description |
+|--------|-------------|
+| `-h`, `--help` | Display available options |
+| `--dry-run` | Preview planned actions |
+| `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, without downloads or other tag edits |
+| `--hardlink-identical`, `--hardlink` | Explicitly hardlink byte-identical local files under `~/Music/` |
+| `--yes` | Accept supported confirmation prompts, including local migrations |
+| `--model PATH` | Select a GGUF model for local inference; defaults to `YTMUSIC_MODEL`, saved `model-path` or discovery. With an existing server, the value is its model identifier |
+| `--backend {auto,server,cli}` | `auto`: launch a local server as needed (default); `server`: use an existing local server; `cli`: run llama CLI per request |
+| `--server URL` | Local HTTP inference endpoint (`YTMUSIC_LLAMA_SERVER` or `http://127.0.0.1:8080`) |
+| `--auth PATH` | YouTube Music request-header JSON for API access; defaults to `browser.json` under `$XDG_CONFIG_HOME/ytmusic-assistant` or `~/.config/ytmusic-assistant`; restrict permissions with `chmod 600` |
+| `--timeout SECONDS` | Local AI startup and per-request timeout in seconds (default: 180) |
+| `--select-albums` | Interactively select artist releases or competing album-completion candidates |
+| `--complete-albums N` | Download verified albums with at least N distinct matching local songs |
+| `--refresh-tag-cache` | Update the local SQLite audio metadata cache |
+| `--prefer-m4a` | Prefer native M4A over other audio formats |
+| `--convert-mp3` | Create MP3 versions of downloaded audio |
+| `--overwrite-tags` | Refresh existing supported metadata |
+| `--playlist-directory` | Store playlist tracks in a dedicated directory |
+| `--verbose-downloads` | Show complete yt-dlp output and active worker start/end messages |
+
+Compatible options can be combined. The four maintenance flags (`--refresh-genres`, `--hardlink-identical`/`--hardlink`, `--complete-albums`, `--refresh-tag-cache`) are mutually exclusive.
+
+The installed application's `--help` output is authoritative if options differ between versions.
+
+## Complete command and option examples
+
+All examples are for Linux. Commands are shown individually, not as a script to execute in full. Replace sample playlist names, local paths, model identifiers and uppercase URL identifiers with your own values. Preview operations with `--dry-run` before applying them. Catalogue operations require configured YouTube Music authentication; direct Spotify imports also require authorized Spotify API access. Natural-language examples cover supported operation families, not every possible phrasing. Local AI interpretation, search results and ranking may vary.
+
+### Every command-line option
+
+| Option | Example |
+|---|---|
+| `-h` | `ytmusic-assistant -h` |
+| `--help` | `ytmusic-assistant --help` |
+| `--dry-run` | `ytmusic-assistant --dry-run 'Download album Showbiz by Muse'` |
+| `--yes` | `ytmusic-assistant --yes 'Download album Showbiz by Muse'` |
+| `--backend auto` | `ytmusic-assistant --backend auto --dry-run 'Create a Top 20 Indie Rock playlist'` |
+| `--backend server` | `ytmusic-assistant --backend server --dry-run 'Create a Top 20 Indie Rock playlist'` |
+| `--backend cli` | `ytmusic-assistant --backend cli --dry-run 'Create a Top 20 Indie Rock playlist'` |
+| `--server URL` | `ytmusic-assistant --backend server --server http://127.0.0.1:8080 --dry-run 'Create a Top 20 Indie Rock playlist'` |
+| `--model PATH` (local GGUF) | `ytmusic-assistant --model "$HOME/models/model.gguf" --dry-run 'Create a Top 20 Indie Rock playlist'` |
+| `--model NAME` (existing server) | `ytmusic-assistant --backend server --model 'MODEL_IDENTIFIER' --dry-run 'Create a Top 20 Indie Rock playlist'` |
+| `--auth PATH` | `ytmusic-assistant --auth "$HOME/.config/ytmusic-assistant/browser.json" 'List all playlists'` |
+| `--timeout SECONDS` | `ytmusic-assistant --timeout 300 --dry-run 'Create a Top 20 Indie Rock playlist'` |
+| `--playlist-directory` | `ytmusic-assistant --playlist-directory --dry-run 'Download my Indie playlist'` |
+| `--overwrite-tags` | `ytmusic-assistant --overwrite-tags --dry-run 'Download album Showbiz by Muse'` |
+| `--convert-mp3` | `ytmusic-assistant --convert-mp3 --dry-run 'Download album Showbiz by Muse'` |
+| `--prefer-m4a` | `ytmusic-assistant --prefer-m4a --dry-run 'Download album Showbiz by Muse'` |
+| `--select-albums` | `ytmusic-assistant --select-albums --dry-run 'Download all albums by Muse'` |
+| `--verbose-downloads` | `ytmusic-assistant --verbose-downloads 'Download album Showbiz by Muse'` |
+| `--refresh-genres` | `ytmusic-assistant --refresh-genres --dry-run` |
+| `--hardlink-identical` | `ytmusic-assistant --hardlink-identical --dry-run` |
+| `--hardlink` | `ytmusic-assistant --hardlink --dry-run` |
+| `--complete-albums N` | `ytmusic-assistant --complete-albums 3 --dry-run` |
+| `--refresh-tag-cache` | `ytmusic-assistant --refresh-tag-cache --dry-run` |
+
+`--refresh-genres`, `--hardlink-identical` (including `--hardlink`), `--complete-albums` and `--refresh-tag-cache` are mutually exclusive. Maintenance flags do not need a positional music request. `--yes` skips supported confirmations, not ambiguity or safety checks. Explicit album selection can still prompt. Model/server options matter only when a command actually uses local AI. The server backend requires an already running local inference server. Examples containing `--dry-run` do not download audio or apply playlist/library changes.
+
+### Interactive mode
+
+```bash
+ytmusic-assistant
+```
+
+At the `ytmusic>` prompt, enter music requests without shell quoting around the whole request:
+
+```text
+List all playlists
+Download album Showbiz by Muse
+Refresh genres
+Hardlink all identical files
+Download albums with at least 3 local songs
+Refresh audio tag cache
+exit
+```
+
+`quit` and Ctrl+D also exit the interactive session. Interactive mode requires YouTube Music authentication at startup; use standalone maintenance commands or standalone export listing for operations that do not require authentication.
+
+### Playlist creation, discovery and additions
+
+```bash
+# List the authenticated library; these are equivalent
+ytmusic-assistant 'List all playlists'
+ytmusic-assistant 'Show my playlists'
+ytmusic-assistant 'Display all YouTube Music playlists'
+
+# Create a named, themed playlist (default 20 songs)
+ytmusic-assistant --dry-run 'Create an Indie Rock playlist'
+# Explicit count with the deterministic Top N creation syntax
+ytmusic-assistant --dry-run 'Create a Top 25 Alternative Rock playlist'
+# AI-interpreted free-form creation and release-era requests
+ytmusic-assistant --dry-run 'Create a playlist with 25 alternative rock songs'
+ytmusic-assistant --dry-run 'Create a playlist with rock songs released only between 1980 and 1989'
+
+# Create using liked songs as a starting point
+ytmusic-assistant --dry-run 'Create a Top 50 Rock playlist based on my liked songs'
+# Restrict the source to liked songs
+ytmusic-assistant --dry-run 'Create an 80s playlist using only my liked songs'
+# Enrich an existing playlist from liked songs (AI-interpreted)
+ytmusic-assistant --dry-run 'Add 10 indie rock songs from my liked songs to my Indie playlist'
+
+# Ordinary artist additions
+ytmusic-assistant --dry-run 'Add up to 25 songs by First Aid Kit to my Indie playlist'
+# Exact named songs, using the quoted command grammar
+ytmusic-assistant --dry-run 'Add 2 songs by "Muse" including "Sunburn" and "Muscle Museum" to my "Indie" playlist'
+# Include named songs and fill remaining slots with other suitable tracks
+ytmusic-assistant --dry-run 'Add 5 songs by "Muse" like "Sunburn" and "Muscle Museum" to my "Indie" playlist'
+# Match the existing playlist's style
+ytmusic-assistant --dry-run 'Add 10 songs that match my Indie playlist'
+ytmusic-assistant --dry-run 'Add songs similar to First Aid Kit to my Indie playlist'
+# Recommendations only: no playlist modification
+ytmusic-assistant 'Recommend 5 songs for my Indie playlist'
+```
+
+Remove, delete and replacement requests are not supported. New playlist creation, additions and imports are previewed before confirmation unless `--yes` is used. Ordinary addition/recommendation counts are 1–30; themed creation and liked-song append plans support 1–100.
+
+### Playlist imports and conversions
+
+```bash
+# Local playlists (use real file paths)
+ytmusic-assistant --dry-run 'Import "~/Music/Playlists/My Mix.m3u" as "Imported Mix"'
+ytmusic-assistant --dry-run 'Import "~/Music/Playlists/My Mix.m3u8" as "Imported Mix"'
+ytmusic-assistant --dry-run 'Import "~/Downloads/tracks.csv" as "Imported CSV"'
+# Convert is an alias; to/into are alternatives to as
+ytmusic-assistant --dry-run 'Convert local playlist "~/Music/Playlists/My Mix.m3u" to "Imported Mix"'
+# Omit a destination to use the source's default title
+ytmusic-assistant --dry-run 'Import "~/Downloads/tracks.csv"'
+
+# Live Spotify by URL, URI, or exact quoted library name
+ytmusic-assistant --dry-run 'Import Spotify playlist https://open.spotify.com/playlist/PLAYLIST_ID'
+ytmusic-assistant --dry-run 'Import Spotify playlist spotify:playlist:PLAYLIST_ID'
+ytmusic-assistant --dry-run 'Import Spotify playlist "My Mix" as "Imported Mix"'
+ytmusic-assistant --dry-run 'Import private Spotify playlist "My Mix"'
+ytmusic-assistant --dry-run 'Import private Spotify playlist https://open.spotify.com/playlist/PLAYLIST_ID'
+
+# Offline Spotify Account data listing: ZIP, extracted directory, JSON
+ytmusic-assistant 'List playlists from "~/Downloads/spotify.zip"'
+ytmusic-assistant 'List playlists from "~/Downloads/Spotify Account Data"'
+ytmusic-assistant 'List playlists from "~/Downloads/Playlist1.json"'
+# Import one, optionally specifying a destination
+ytmusic-assistant --dry-run 'Import "My Mix" from "~/Downloads/spotify.zip"'
+ytmusic-assistant --dry-run 'Import "My Mix" from "~/Downloads/spotify.zip" as "Imported Mix"'
+# Import all playlists
+ytmusic-assistant --dry-run 'Import all playlists from "~/Downloads/spotify.zip"'
+```
+
+Remove `--dry-run` to apply the verified import after confirmation. Imports merge into uniquely named editable destinations; the existing visibility and privacy rules still apply. See [Import playlists](playlists.md#import-playlists) for setup and supported source formats.
+
+### Audio downloads and album discovery
+
+```bash
+# One song, one album, multiple explicitly named albums (AI-interpreted)
+ytmusic-assistant --dry-run 'Download song Sunburn by Muse'
+ytmusic-assistant --dry-run 'Download album Showbiz by Muse'
+ytmusic-assistant --dry-run 'Download albums Showbiz and Absolution by Muse'
+
+# All albums, all releases, or a full discography including singles/EPs
+ytmusic-assistant --dry-run 'Download all albums by Muse'
+ytmusic-assistant --dry-run 'Download all albums by Muse including singles and EPs'
+ytmusic-assistant --dry-run 'Download all releases by Muse'
+ytmusic-assistant --dry-run 'Download the complete discography of Muse'
+ytmusic-assistant --dry-run 'Download artist Muse'
+
+# Ranked release selection
+ytmusic-assistant --dry-run 'Download the 3 most successful albums by Muse'
+ytmusic-assistant --dry-run 'Download the 3 most representative albums by Muse'
+ytmusic-assistant --dry-run 'Download the 2 latest albums by Muse'
+ytmusic-assistant --dry-run 'Download the 2 oldest albums by Muse'
+# Choose from the discovered releases, or from the ranked shortlist
+ytmusic-assistant --select-albums --dry-run 'Download all albums by Muse'
+ytmusic-assistant --select-albums --dry-run 'Download the 5 most successful albums by Muse'
+
+# Personal or public playlist by title; liked songs have a dedicated shortcut
+ytmusic-assistant --dry-run 'Download my Indie playlist'
+ytmusic-assistant --dry-run 'Download playlist Alternative Rock'
+ytmusic-assistant --dry-run 'Download all my liked songs'
+ytmusic-assistant --playlist-directory --dry-run 'Download my Indie playlist'
+
+# Direct song links, short links, album browse links and playlist links
+ytmusic-assistant --dry-run 'Download https://music.youtube.com/watch?v=VIDEO_ID'
+ytmusic-assistant --dry-run 'Download https://youtu.be/VIDEO_ID'
+ytmusic-assistant --dry-run 'Download https://music.youtube.com/browse/MPREb_ALBUM_ID'
+ytmusic-assistant --dry-run 'Download https://music.youtube.com/playlist?list=OLAK5uy_ALBUM_ID'
+ytmusic-assistant --dry-run 'Download https://music.youtube.com/playlist?list=PLAYLIST_ID'
+# Multiple explicit links in a single request
+ytmusic-assistant --dry-run 'Download https://youtu.be/VIDEO_ID_1 and https://youtu.be/VIDEO_ID_2'
+
+# Retry only unfinished tracks from a saved retry recipe
+ytmusic-assistant --dry-run 'Download retry file "~/.config/ytmusic-assistant/download-retry-EXAMPLE.json"'
+ytmusic-assistant 'Download retry file "~/.config/ytmusic-assistant/download-retry-EXAMPLE.json"'
+```
+
+`VIDEO_ID` placeholders must be replaced with actual 11-character video IDs. Album and playlist identifiers likewise must come from real catalogue URLs. The local model estimates commercial success for ranked selections; it does not verify sales/chart figures. Retry files restore their saved download format and layout flags. Use the actual retry filename printed after an incomplete run.
+
+### Audio format and metadata combinations
+
+```bash
+# Explicit command suffixes override the configured default format
+ytmusic-assistant --dry-run 'Download album Showbiz by Muse as original'
+ytmusic-assistant --dry-run 'Download album Showbiz by Muse as mp3'
+ytmusic-assistant --dry-run 'Download album Showbiz by Muse in m4a'
+# Prefer native M4A, or convert to MP3 after downloading
+ytmusic-assistant --prefer-m4a --dry-run 'Download album Showbiz by Muse'
+ytmusic-assistant --convert-mp3 --dry-run 'Download album Showbiz by Muse'
+# Refresh supported tags on existing files during download processing
+ytmusic-assistant --overwrite-tags 'Download album Showbiz by Muse'
+# Combine compatible download options
+ytmusic-assistant --playlist-directory --prefer-m4a --verbose-downloads --dry-run 'Download my Indie playlist'
+```
+
+`--convert-mp3` takes precedence over a command format suffix; `--prefer-m4a` is a preference, not a guarantee of native M4A availability. Tag refresh during download processing is broader than the genre-only maintenance command.
+
+### Local music-library maintenance
+
+```bash
+# Complete every qualifying album (threshold = distinct matching songs)
+ytmusic-assistant --complete-albums 3 --dry-run
+ytmusic-assistant --complete-albums 3 --select-albums
+ytmusic-assistant --complete-albums 3
+ytmusic-assistant --dry-run 'Download every album that has at least 3 songs in ~/Music'
+
+# Migrate a central playlist, either latest or named
+ytmusic-assistant --dry-run 'Migrate latest playlist'
+ytmusic-assistant --dry-run 'Migrate playlist "My Mix"'
+ytmusic-assistant --dry-run 'Migrate "My Mix" playlist'
+ytmusic-assistant 'Migrate playlist "My Mix.m3u8"'
+
+# Reclassify genres without deliberately changing other tags
+ytmusic-assistant --refresh-genres --dry-run
+ytmusic-assistant --refresh-genres
+ytmusic-assistant --dry-run 'Refresh genres'
+ytmusic-assistant --dry-run 'Overhaul all genres in my library'
+
+# Refresh the derived metadata cache without changing music
+ytmusic-assistant --refresh-tag-cache
+ytmusic-assistant --refresh-tag-cache --dry-run
+ytmusic-assistant 'Refresh audio tag cache'
+
+# Deduplicate byte-identical complete regular files using hardlinks
+ytmusic-assistant --hardlink-identical --dry-run
+ytmusic-assistant --hardlink
+ytmusic-assistant --dry-run 'Hardlink all identical files in ~/Music'
+```
+
+Run genre maintenance before hardlinking: the genre refresher skips multiply linked files. Review each plan separately; avoid concurrent library edits. Album completion requires catalogue authentication, while migration, hardlinking and genre-only refresh work without YouTube Music authentication when invoked directly. Genre inference may use the local model and optional MusicBrainz lookups.
+
+### Installer options
+
+From the repository root:
+
+```bash
+bash install.sh -h
+bash install.sh --help
+bash install.sh
+bash install.sh --dry-run
+bash install.sh --model small
+bash install.sh --model balanced
+bash install.sh --model "$HOME/models/model.gguf"
+bash install.sh --skip-system
+bash install.sh --find-browsers
+bash install.sh --skip-browser-setup
+PYTHON=python3.12 BUILD_JOBS=4 bash install.sh --dry-run
+bash install.sh --skip-system --skip-browser-setup --dry-run
+```
+
+Use `--find-browsers` for discovery only; it checks cookie-store presence, not login validity or cookie contents. Model file paths must exist when selected. The normal installer preserves existing authentication and model configuration unless you explicitly select another model.
+
+### Makefile targets and overrides
+
+```bash
+make
+make help
+make install
+make install-dry-run
+make update
+make dev-deps
+make syntax
+make test
+make check
+make clean
+make install MODEL=small
+make install-dry-run MODEL=balanced BUILD_JOBS=4 PYTHON=python3.12
+make install MODEL="$HOME/models/model.gguf"
+make check PYTHON=python3.12
+```
+
+`make update` installs from the current checkout; run `git pull --ff-only` separately if desired. See [Makefile shortcuts](development.md#makefile-shortcuts) for descriptions.
+
+### Application environment variables
+
+```bash
+# Select a model for this invocation
+YTMUSIC_MODEL="$HOME/models/model.gguf" ytmusic-assistant --dry-run 'Create a Top 20 Rock playlist'
+# Connect to an already-running local server
+YTMUSIC_LLAMA_SERVER=http://127.0.0.1:8080 ytmusic-assistant --backend server --dry-run 'Create a Top 20 Rock playlist'
+# Add a model discovery location (when no explicit/configured model takes precedence)
+HF_HOME="$HOME/.cache/huggingface" ytmusic-assistant --dry-run 'Create a Top 20 Rock playlist'
+# Use an alternative config directory containing a prepared browser.json
+XDG_CONFIG_HOME="$HOME/.config" ytmusic-assistant 'List all playlists'
+```
+
+Use [Configuration files](configuration.md#configuration-files) for persistent settings. Some downloader helpers still use their documented fixed home-directory paths.
+
+## Dry runs and confirmation
+
+Preview planned operations:
+
+```bash
+ytmusic-assistant --dry-run \
+    "Download all albums from Metallica"
+```
+
+Preview interactive album selections:
+
+```bash
+ytmusic-assistant --dry-run --select-albums \
+    "Download albums from Metallica"
+```
+
+Skip supported confirmation prompts:
+
+```bash
+ytmusic-assistant --yes \
+    "Download album Showbiz by Muse"
+```
+
+Interactive album selection still requires a selection.
+
+Dry runs are intended to prevent playlist modifications, audio downloads and conversions.
+
+Catalogue lookups and local model inference may still take place.
+
+Dry runs return before downloader dependency updates, audio transfers, tagging and conversion. Catalogue lookups, Spotify authorization for direct imports, model discovery, model logs and local release-year cache writes may still take place. Do not treat dry runs as a strict filesystem sandbox.
+
+### Documentation Makefile targets
+
+```bash
+make docs-deps
+make docs-build
+make docs-serve
+make docs-clean
+```
+
+See [Build and preview the documentation](development.md#build-and-preview-the-documentation). These targets are optional and do not install or run the music assistant.
