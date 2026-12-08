@@ -5,7 +5,7 @@ umask 077
 
 usage() {
     cat <<'HELP'
-Usage: bash install.sh [--model small|balanced|PATH] [--skip-system] [--skip-browser-setup] [--dry-run]
+Usage: bash install.sh [--model small|balanced|PATH] [--skip-system] [--skip-browser-setup] [--runtime-only] [--dry-run]
        bash install.sh --find-browsers
   small       Qwen2.5 1.5B Instruct Q4_K_M (1.12 GB)
   balanced    Qwen2.5 3B Instruct Q4_K_M (2.1 GB; default)
@@ -14,11 +14,12 @@ Usage: bash install.sh [--model small|balanced|PATH] [--skip-system] [--skip-bro
   --dry-run      Print the installation plan without changing anything
   --find-browsers       List detected browser profiles with cookie stores; do not install
   --skip-browser-setup Skip browser discovery and authentication prompt
+  --runtime-only Prepare per-user dependencies and model without installing application files or launcher
 Environment: PYTHON (Python 3.11+ executable), BUILD_JOBS (default 2)
 HELP
 }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-model_choice=; skip_system=0; dry_run=0; find_only=0; skip_browser=0
+model_choice=; skip_system=0; dry_run=0; find_only=0; skip_browser=0; runtime_only=0
 while (($#)); do
     case "$1" in
         --model) (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || die '--model requires a value'; model_choice=$2; shift 2 ;;
@@ -26,6 +27,7 @@ while (($#)); do
         --dry-run) dry_run=1; shift ;;
         --find-browsers) find_only=1; shift ;;
         --skip-browser-setup) skip_browser=1; shift ;;
+        --runtime-only) runtime_only=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown option: $1" ;;
     esac
@@ -163,7 +165,7 @@ try:
 except FileExistsError:
     print("Existing YouTube Music authentication preserved.")
 except Exception:
-    print("Could not import request headers; follow README.md authentication instructions.", file=sys.stderr)
+    print("Could not import request headers; follow docs/installation.md authentication instructions.", file=sys.stderr)
     sys.exit(1)
 finally:
     Path(name).unlink(missing_ok=True)
@@ -174,6 +176,7 @@ if ((dry_run)); then
     printf 'Application: %s\nConfiguration: %s\nLauncher: %s\n' "$app" "$config" "$userbin/ytmusic-assistant"
     printf 'System packages: %s\n' "$( ((skip_system)) && echo skipped || echo APT )"
     printf 'Python: %s; reuse or create virtual environment\n' "$python"
+    printf 'Application files: %s\n' "$( ((runtime_only)) && echo unchanged || echo install )"
     printf 'Reuse compatible JavaScript runtime and llama.cpp, or install missing components\nModel: %s\n' "${model_choice:-reuse configured model or download balanced}"
     printf 'Browser setup: %s\n' "$( ((skip_browser)) && echo skipped || echo discover-and-offer-authentication )"
     exit 0
@@ -185,7 +188,7 @@ if ((find_only)); then
 fi
 [[ "$EUID" != 0 ]] || die 'Run as your normal user, not with sudo; APT alone uses sudo.'
 [[ "$(uname -s)" == Linux ]] || die 'Linux is required.'
-for f in ytmusic-assistant ytmusic_download.py requirements.txt; do
+for f in ytmusic-assistant ytmusic_download.py requirements.txt VERSION; do
     [[ -f "$root/$f" ]] || die "Missing repository file: $f (run from a complete checkout)."
 done
 if (( ! skip_system )); then
@@ -275,21 +278,27 @@ else
     mv -- "$setting" "$config/model-path"
 fi
 
-install -m 755 "$root/ytmusic-assistant" "$app/ytmusic-assistant"
-install -m 644 "$root/ytmusic_download.py" "$app/ytmusic_download.py"
-cat > "$work/launcher" <<'LAUNCHER'
+if (( ! runtime_only )); then
+    install -m 755 "$root/ytmusic-assistant" "$app/ytmusic-assistant"
+    install -m 644 "$root/ytmusic_download.py" "$app/ytmusic_download.py"
+    install -m 644 "$root/VERSION" "$app/VERSION"
+    cat > "$work/launcher" <<'LAUNCHER'
 #!/bin/sh
 app="$HOME/.local/share/ytmusic-assistant"
 export PATH="$app/bin:$HOME/.local/bin:$PATH"
 exec "$app/venv/bin/python" "$app/ytmusic-assistant" "$@"
 LAUNCHER
-install -m 755 "$work/launcher" "$userbin/ytmusic-assistant"
-"$venv" -m py_compile "$app/ytmusic-assistant" "$app/ytmusic_download.py"
+    install -m 755 "$work/launcher" "$userbin/ytmusic-assistant"
+    "$venv" -m py_compile "$app/ytmusic-assistant" "$app/ytmusic_download.py"
+    "$userbin/ytmusic-assistant" --help >/dev/null
+    printf '\nInstallation complete. Model: %s\n' "$model"
+    printf 'Launcher: %s\n' "$userbin/ytmusic-assistant"
+    printf 'If needed, add ~/.local/bin to your shell PATH.\n'
+else
+    "$venv" "$root/ytmusic-assistant" --help >/dev/null
+    printf '\nRuntime setup complete. Model: %s\n' "$model"
+fi
 "$venv" -m pip check
-"$userbin/ytmusic-assistant" --help >/dev/null
-printf '\nInstallation complete. Model: %s\n' "$model"
-printf 'Launcher: %s\n' "$userbin/ytmusic-assistant"
-printf 'If needed, add ~/.local/bin to your shell PATH.\n'
 if (( ! skip_browser )); then
     find_browser_profiles "$venv" || printf 'Browser profile discovery failed; use manual authentication setup.\n' >&2
     if [[ ! -e "$config/browser.json" && ! -L "$config/browser.json" && -t 0 && -t 1 ]]; then
@@ -300,6 +309,6 @@ if (( ! skip_browser )); then
     fi
 fi
 if [[ ! -f "$config/browser.json" ]]; then
-    printf 'YouTube Music login is still required: see README.md, YouTube Music authentication.\n'
+    printf 'YouTube Music login is still required: see docs/installation.md, YouTube Music authentication.\n'
 fi
-printf 'Optional Spotify app authorization and MusicBrainz contact: see README.md.\n'
+printf 'Optional Spotify app authorization and MusicBrainz contact: see docs/.\n'
