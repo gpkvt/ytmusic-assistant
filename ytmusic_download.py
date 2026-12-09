@@ -4106,20 +4106,10 @@ class AudioTagCache:
             raise DownloadError("Not a complete regular audio file.")
         return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
-    def tags(self, path, probe):
-        """Return a copy of verified cached tags or probe the existing file.
-
-        The callback must read the actual audio, not catalogue/model metadata.
-        """
+    def lookup_cached(self, stamp):
         import json
         import sqlite3
-        import time
 
-        path = Path(path).absolute()
-        if not self.eligible(path):
-            return probe()
-        path = Path(os.path.abspath(path))
-        stamp = self.stamp(path)
         # One inode entry also serves all its hardlinked names.
         tags = self.session.get(stamp)
         if tags is None and self.db is not None and not self.unavailable:
@@ -4134,6 +4124,23 @@ class AudioTagCache:
                         tags = candidate
             except (sqlite3.Error, ValueError, UnicodeError, OverflowError):
                 self.warn()
+        return tags
+
+    def tags(self, path, probe):
+        """Return a copy of verified cached tags or probe the existing file.
+
+        The callback must read the actual audio, not catalogue/model metadata.
+        """
+        import json
+        import sqlite3
+        import time
+
+        path = Path(path).absolute()
+        if not self.eligible(path):
+            return probe()
+        path = Path(os.path.abspath(path))
+        stamp = self.stamp(path)
+        tags = self.lookup_cached(stamp)
         if tags is not None:
             if self.stamp(path) != stamp:
                 raise DownloadError("Audio changed while reading cached tags.")
@@ -4177,6 +4184,82 @@ class AudioTagCache:
         except (OSError, sqlite3.Error, DownloadError):
             self.warn()
             return 0
+
+
+def iter_audio_tags(cache, paths, ffprobe, title, label=str):
+    """Prefetch independent ffprobe misses, never share the cache connection.
+
+    Yield (path, tags, error) in scan order. All cache lookups, freshness
+    checks, hit/miss accounting and writes stay on the owning thread.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from itertools import islice
+
+    def probe(path):
+        return genre_probe_tags(genre_probe(path, ffprobe))
+
+    if not isinstance(cache, AudioTagCache) or threading.current_thread() is not threading.main_thread():
+        for path in progress_iter(paths, title, label):
+            try:
+                tags = cache.tags(path, lambda: probe(path))
+            except Exception as exc:
+                yield path, None, exc
+            else:
+                yield path, tags, None
+        return
+
+    try:
+        total = len(paths)
+    except TypeError:
+        total = None
+    iterator = iter(paths)
+    with Progress(title, total) as progress, ThreadPoolExecutor(max_workers=4) as pool:
+        while True:
+            batch = list(islice(iterator, 8))
+            if not batch:
+                break
+            prepared, jobs = [], {}
+            try:
+                for path in batch:
+                    try:
+                        absolute = Path(path).absolute()
+                        stamp = cache.stamp(absolute) if cache.eligible(absolute) else None
+                        cached = cache.lookup_cached(stamp) if stamp is not None else None
+                        key = stamp if stamp is not None else absolute
+                        if cached is not None:
+                            future = None
+                        elif key in jobs:
+                            future = jobs[key]
+                        else:
+                            future = jobs[key] = progress.submit(pool, label(path), probe, path)
+                        prepared.append((path, stamp, cached, future, None))
+                    except Exception as exc:
+                        prepared.append((path, None, None, None, exc))
+
+                for path, stamp, cached, future, error in prepared:
+                    progress.note(label(path))
+                    tags = None
+                    if error is None:
+                        try:
+                            if stamp is not None and (not cache.eligible(path) or cache.stamp(path) != stamp):
+                                raise DownloadError("Audio changed while preparing tags.")
+                            # Wait before rechecking the original identity; tags()
+                            # also checks freshness before publishing its record.
+                            result = future.result() if future is not None else cached
+                            if stamp is not None and (not cache.eligible(path) or cache.stamp(path) != stamp):
+                                raise DownloadError("Audio changed while reading tags.")
+                            tags = cache.tags(path, lambda: result)
+                            if stamp is not None and cache.stamp(path) != stamp:
+                                raise DownloadError("Audio changed while reading tags.")
+                        except Exception as exc:
+                            error = exc
+                            tags = None
+                    progress.advance()
+                    yield path, tags, error
+            finally:
+                for future in jobs.values():
+                    future.cancel()
+                progress.note("")
 
 
 # Explicit allowlist of the application's own caches and supported tables.
@@ -4971,14 +5054,21 @@ def refresh_tag_cache(args, *, root=None, config=None):
 
     print("Scanning local audio metadata...", flush=True)
     with AudioTagCache(root=root, config=config, preview=args.dry_run) as cache:
-        for path in progress_iter(local_audio_paths(root, onerror=scan_error), "Refreshing audio tag cache", lambda p: p.relative_to(root)):
-            try:
-                key = cache.stamp(path)[:2]
-                if key in seen:
-                    continue
-                seen.add(key)
-                cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
-            except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+        def unique_paths():
+            nonlocal failures
+            for path in local_audio_paths(root, onerror=scan_error):
+                try:
+                    key = cache.stamp(path)[:2]
+                    if key not in seen:
+                        seen.add(key)
+                        yield path
+                except (OSError, ValueError, DownloadError):
+                    failures += 1
+                    print(f"Could not read tags: {summary_text(path.relative_to(root))}")
+
+        for path, tags, error in iter_audio_tags(cache, unique_paths(), ffprobe,
+                                                "Refreshing audio tag cache", lambda p: p.relative_to(root)):
+            if error is not None:
                 failures += 1
                 print(f"Could not read tags: {summary_text(path.relative_to(root))}")
         progress_note("Removing stale cache rows")
@@ -5098,9 +5188,10 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
             if norm(artist) in {"various artists", "various", "unknown", "unknown artist"}:
                 artist = tags.get("artist", "")
             return norm(album), norm(artist), tags.get("date", "")[:4]
-        for path in progress_iter(files, "Collecting album metadata", lambda p: p.relative_to(root)):
+        for path, tags, error in iter_audio_tags(cache, files, ffprobe, "Collecting album metadata", lambda p: p.relative_to(root)):
             try:
-                tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
+                if error is not None:
+                    raise error
                 group = groups.setdefault(group_key(tags), [])
                 if tags.get("title") and len(group) < 20:
                     group.append(tags["title"][:160])
@@ -5622,13 +5713,13 @@ def artwork_present(folder, scope):
 def artwork_targets(root, cache, ffprobe):
     """Only existing canonical artist/album folders with consistent audio tags."""
     folders, artists = {}, {}
-    for path in progress_iter(local_audio_paths(root), "Inspecting artwork destinations", lambda p: p.relative_to(root)):
+    paths = (path for path in local_audio_paths(root) if len(path.relative_to(root).parts) == 3)
+    for path, tags, error in iter_audio_tags(cache, paths, ffprobe, "Inspecting artwork destinations", lambda p: p.relative_to(root)):
         parts = path.relative_to(root).parts
-        if len(parts) != 3:
-            continue
         folder = path.parent
         try:
-            tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
+            if error is not None:
+                raise error
             artist = (tags.get("album_artist") or tags.get("artist") or "").strip()
             album = tags.get("album", "").strip()
             if (not artist or not album or norm(artist) in {"various artists", "various", "unknown", "unknown artist"}
@@ -5724,7 +5815,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
         print("Cancelled.")
         return
     from collections import Counter
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
     resolver = MusicGenreResolver(None, preview=True, config=config)
     identities, unavailable = {}, set()
@@ -5784,90 +5875,100 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                 batch, pending = pending, []
                 phase = "Fetching missing artwork" if pass_number == 0 else "Retrying deferred artwork"
                 with Progress(phase, len(batch)) as progress:
-                    # Only a small window of image payloads can be in memory. Resolve
-                    # identities on the owning thread while submitted images download.
-                    for offset in range(0, len(batch), workers):
-                        jobs = {}
-                        keys = {}
+                    jobs, keys = {}, {}
+
+                    def drain_one(future):
+                        nonlocal missing, saved, reused, shared, skipped, cache_warnings
+                        key, group = jobs.pop(future)
+                        keys.pop(key, None)
+                        progress.note(f"{group[0][3]} — {group[0][2]} — verifying artwork")
                         try:
-                            for target in batch[offset:offset + workers]:
-                                folder, scope, title, artist, ident = target
-                                progress.note(f"{artist} — {title} — resolving identity")
-                                queued = False
-                                try:
-                                    if artwork_present(folder, scope):
-                                        skipped += 1
-                                        continue
-                                    key = identity(target)
-                                    if not key[1]:
-                                        no_identity += 1
-                                        continue
-                                    if key in unavailable:
-                                        missing += 1
-                                        continue
-                                    future = keys.get(key)
-                                    if future is None:
-                                        future = keys[key] = progress.submit(
-                                            pool, f"{artist} — {title} — fetching {scope}", fetch, key)
-                                        jobs[future] = (key, [])
-                                    jobs[future][1].append(target)
-                                    queued = True
-                                except expected_errors as exc:
-                                    failed(target, exc, pass_number)
-                                finally:
-                                    if not queued:
-                                        progress.advance()
-                            for future in as_completed(jobs):
-                                key, group = jobs.pop(future)
-                                progress.note(f"{group[0][3]} — {group[0][2]} — verifying artwork")
-                                try:
-                                    payload, hit = future.result()
-                                except expected_errors as exc:
-                                    for target in group:
-                                        failed(target, exc, pass_number)
-                                        progress.advance()
+                            payload, hit = future.result()
+                        except expected_errors as exc:
+                            for target in group:
+                                failed(target, exc, pass_number)
+                                progress.advance()
+                            return
+                        if payload is None:
+                            unavailable.add(key)
+                            missing += len(group)
+                            progress.advance(len(group))
+                            return
+                        scope, mbid = key
+                        cache_attempted = False
+                        published = False
+                        # Publication and cache writes stay on the main thread.
+                        for target in group:
+                            folder = target[0]
+                            try:
+                                if publish_artwork(root, folder, scope, payload, ffmpeg):
+                                    saved += 1
+                                    source = "cache" if hit else "shared" if published else "provider"
+                                    if hit:
+                                        reused += 1
+                                    elif published:
+                                        shared += 1
+                                    if not hit and not cache_attempted:
+                                        cache_attempted = True
+                                        try:
+                                            cache_artwork(directory, scope, mbid, payload)
+                                        except (OSError, ValueError, DownloadError) as exc:
+                                            cache_warnings += 1
+                                            print(f"Artwork saved, cache write failed: {summary_text(folder.relative_to(root))}: "
+                                                  f"{summary_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__)}", file=sys.stderr)
+                                    published = True
+                                    print(f"Saved {scope} artwork ({source}): {summary_text(folder.relative_to(root))}")
+                                else:
+                                    skipped += 1
+                            except expected_errors as exc:
+                                failed(target, exc, pass_number)
+                            finally:
+                                progress.advance()
+
+                    try:
+                        for target in batch:
+                            folder, scope, title, artist, ident = target
+                            # Free completed slots immediately; identity lookups and
+                            # writes remain on this thread while image workers run.
+                            if len(jobs) >= workers:
+                                done, _ = wait(jobs, return_when=FIRST_COMPLETED)
+                                for future in done:
+                                    drain_one(future)
+                            progress.note(f"{artist} — {title} — resolving identity")
+                            queued = False
+                            try:
+                                if artwork_present(folder, scope):
+                                    skipped += 1
                                     continue
-                                if payload is None:
-                                    unavailable.add(key)
-                                    missing += len(group)
-                                    progress.advance(len(group))
+                                key = identity(target)
+                                if not key[1]:
+                                    no_identity += 1
                                     continue
-                                scope, mbid = key
-                                cache_attempted = False
-                                published = False
-                                # Publication and cache writes stay on the main thread.
-                                for target in group:
-                                    folder = target[0]
-                                    try:
-                                        if publish_artwork(root, folder, scope, payload, ffmpeg):
-                                            saved += 1
-                                            source = "cache" if hit else "shared" if published else "provider"
-                                            if hit:
-                                                reused += 1
-                                            elif published:
-                                                shared += 1
-                                            if not hit and not cache_attempted:
-                                                cache_attempted = True
-                                                try:
-                                                    cache_artwork(directory, scope, mbid, payload)
-                                                except (OSError, ValueError, DownloadError) as exc:
-                                                    cache_warnings += 1
-                                                    print(f"Artwork saved, cache write failed: {summary_text(folder.relative_to(root))}: "
-                                                          f"{summary_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__)}", file=sys.stderr)
-                                            published = True
-                                            print(f"Saved {scope} artwork ({source}): {summary_text(folder.relative_to(root))}")
-                                        else:
-                                            skipped += 1
-                                    except expected_errors as exc:
-                                        failed(target, exc, pass_number)
-                                    finally:
-                                        progress.advance()
-                        except BaseException:
-                            for future in jobs:
-                                future.cancel()
-                            raise
-                        finally:
-                            progress.note("")
+                                if key in unavailable:
+                                    missing += 1
+                                    continue
+                                future = keys.get(key)
+                                if future is None:
+                                    future = keys[key] = progress.submit(
+                                        pool, f"{artist} — {title} — fetching {scope}", fetch, key)
+                                    jobs[future] = (key, [])
+                                jobs[future][1].append(target)
+                                queued = True
+                            except expected_errors as exc:
+                                failed(target, exc, pass_number)
+                            finally:
+                                if not queued:
+                                    progress.advance()
+                        while jobs:
+                            done, _ = wait(jobs, return_when=FIRST_COMPLETED)
+                            for future in done:
+                                drain_one(future)
+                    except BaseException:
+                        for future in jobs:
+                            future.cancel()
+                        raise
+                    finally:
+                        progress.note("")
     finally:
         resolver.close()
         print(f"Artwork summary: {saved} saved ({reused} cache hits, {shared} shared images); {missing} no image; "
@@ -5936,10 +6037,10 @@ def benchmark_genres(model, args, *, root=None):
         raise DownloadError("Genre benchmark requires ffprobe.")
     groups = {}
     with AudioTagCache(root=root, preview=True) as cache:
-        for path in progress_iter(local_audio_paths(root), "Sampling album contexts", lambda p: p.relative_to(root)):
-            try:
-                tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
-            except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+        for path, tags, error in iter_audio_tags(cache, local_audio_paths(root), ffprobe, "Sampling album contexts", lambda p: p.relative_to(root)):
+            if error is not None:
+                if not isinstance(error, (OSError, ValueError, DownloadError, subprocess.SubprocessError)):
+                    raise error
                 continue
             artist = (tags.get("album_artist") or tags.get("artist") or "").strip()
             album = tags.get("album", "").strip()
@@ -7083,7 +7184,7 @@ def local_album_tracks(root, *, preview=False):
 
     print("Scanning existing local audio tags...", flush=True)
     with AudioTagCache(root=root, preview=preview) as cache:
-        for path in progress_iter(local_audio_paths(root), "Reading local audio tags", lambda p: p.relative_to(root)):
+        for path, tags, error in iter_audio_tags(cache, local_audio_paths(root), ffprobe, "Reading local audio tags", lambda p: p.relative_to(root)):
             try:
                 info = path.stat()
                 key = info.st_dev, info.st_ino
@@ -7092,7 +7193,8 @@ def local_album_tracks(root, *, preview=False):
                 seen.add(key)
                 if info.st_size <= 0:
                     raise ValueError("Empty file")
-                tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
+                if error is not None:
+                    raise error
                 title = tags.get("title", "").strip()
                 track_artists = names(tags.get("artist", "")) or names(tags.get("album_artist", ""))
                 if norm(title) in unknown or not track_artists:

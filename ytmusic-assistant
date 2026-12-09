@@ -28,13 +28,25 @@ from ytmusic_download import progress_print as print, progress_input as input
 class AssistantError(Exception):
     pass
 
-def configure_catalogue_reads(yt, auth_text, client_type):
-    """Opt in to isolated read-only sessions for existing browser authentication."""
+def browser_auth_snapshot(auth_text):
     try:
         headers = json.loads(auth_text)
     except (TypeError, ValueError):
-        return
-    if not isinstance(headers, dict) or not any(key.casefold() == "cookie" for key in headers):
+        return None
+    if not isinstance(headers, dict):
+        return None
+    lower = {key.casefold(): value for key, value in headers.items()}
+    if not isinstance(lower.get("cookie"), str) or not isinstance(lower.get("authorization"), str):
+        return None
+    if "SAPISIDHASH" not in lower["authorization"]:
+        return None
+    return json.dumps(headers)
+
+
+def configure_catalogue_reads(yt, auth_text, client_type):
+    """Opt in to isolated read-only sessions for existing browser authentication."""
+    auth_text = browser_auth_snapshot(auth_text)
+    if auth_text is None:
         return
 
     def factory():
@@ -1963,7 +1975,10 @@ def execute(yt, model, command, args, confirm=input):
     def lookup_requested(client, title):
         if any(exact_song(t, title, artist) for t in existing):
             return None
-        return client.search(' '.join(filter(None, [artist, title])), filter='songs', limit=30)
+        result = client.search(' '.join(filter(None, [artist, title])), filter='songs', limit=30)
+        if not isinstance(result, list):
+            raise AssistantError('Unexpected catalogue search response; nothing changed.')
+        return result
 
     for title, matches in catalogue_results(yt, titles, 'Matching requested songs',
                                             lookup_requested, lambda title: f'{artist} — {title}'):
@@ -2947,9 +2962,10 @@ def main():
         if not args.auth.is_file() or args.auth.stat().st_mode & 0o077:
             raise AssistantError('Auth file missing or accessible to other users. See README; chmod 600 the auth file.')
         with Progress("Connecting to YouTube Music"):
-            auth_text = args.auth.read_text(encoding="utf-8")
-            yt = YTMusic(auth_text)
-            configure_catalogue_reads(yt, auth_text, YTMusic)
+            auth_text = browser_auth_snapshot(args.auth.read_text(encoding="utf-8"))
+            yt = YTMusic(auth_text if auth_text is not None else str(args.auth))
+            if auth_text is not None:
+                configure_catalogue_reads(yt, auth_text, YTMusic)
         model=Model(args)
         if args.command:
             execute(yt,model,' '.join(args.command),args)

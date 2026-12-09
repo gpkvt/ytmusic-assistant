@@ -152,3 +152,51 @@ def test_cli_refresh_without_auth(assistant, monkeypatch, tmp_path):
                                     "--refresh-tag-cache", "--dry-run"])
     assert assistant.main() == 0
     handler.assert_called_once()
+
+
+def test_parallel_tag_probes_keep_cache_on_caller_thread(tmp_path, monkeypatch):
+    import threading
+    root, config = tmp_path / "Music", tmp_path / "config"
+    root.mkdir()
+    first, second = root / "One.webm", root / "Two.webm"
+    first.write_bytes(b"synthetic one")
+    second.write_bytes(b"synthetic two")
+    alias = root / "Alias.webm"
+    os.link(first, alias)
+    barrier = threading.Barrier(2)
+    calls = []
+
+    def probe(path, _):
+        calls.append(path)
+        barrier.wait(timeout=5)
+        return {"format": {"tags": {"title": path.stem}}, "streams": [{"codec_type": "audio"}]}
+
+    monkeypatch.setattr(dl, "genre_probe", probe)
+    with dl.AudioTagCache(root=root, config=config) as cache:
+        rows = list(dl.iter_audio_tags(cache, [first, second, alias], "ffprobe", "Probe"))
+        assert [path for path, _, _ in rows] == [first, second, alias]
+        assert all(error is None for _, _, error in rows)
+        assert cache.misses == 2 and cache.hits == 1
+    assert set(calls) == {first, second}
+    with sqlite3.connect(config / "audio-tags.sqlite3") as db:
+        assert db.execute("SELECT COUNT(*) FROM audio_tags").fetchone()[0] == 2
+    with dl.AudioTagCache(root=root, config=config, preview=True) as cache:
+        rows = list(dl.iter_audio_tags(cache, [first, second, alias], "ffprobe", "Probe"))
+        assert all(error is None for _, _, error in rows)
+        assert cache.hits == 3
+    assert len(calls) == 2
+
+
+def test_parallel_probe_rejects_changed_file(tmp_path, monkeypatch):
+    root, config = tmp_path / "Music", tmp_path / "config"
+    root.mkdir()
+    audio = root / "Track.webm"
+    audio.write_bytes(b"original")
+    def probe(path, _):
+        path.write_bytes(b"changed while reading")
+        return {"format": {"tags": {"title": "stale"}}, "streams": [{"codec_type": "audio"}]}
+    monkeypatch.setattr(dl, "genre_probe", probe)
+    with dl.AudioTagCache(root=root, config=config) as cache:
+        rows = list(dl.iter_audio_tags(cache, [audio], "ffprobe", "Probe"))
+        assert isinstance(rows[0][2], dl.DownloadError)
+        assert cache.db.execute("SELECT COUNT(*) FROM audio_tags").fetchone()[0] == 0
