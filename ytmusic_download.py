@@ -2477,6 +2477,7 @@ class MusicGenreResolver:
         self.config = config
         self.lastfm_key = None
         self.lastfm_offline = False
+        self.lastfm_incomplete = False
         self.lastfm_last_request = None
         self.lastfm_cooldown = 0
         self.lastfm_results = {}
@@ -2890,7 +2891,7 @@ class MusicGenreResolver:
             reason = f"HTTP {status}"
         except (OSError, ValueError) as exc:
             reason = type(exc).__name__
-        progress_status(f"Last.fm: {reason}; using genre fallback.", file=sys.stderr)
+        progress_print(f"Last.fm: {reason}; using genre fallback.", file=sys.stderr)
         self.lastfm_offline = True
         self.lastfm_cooldown = time.monotonic() + 300
         return None
@@ -2911,15 +2912,20 @@ class MusicGenreResolver:
         if not self.lastfm_key:
             return ""
         data = self.lastfm_request(scope, title, artist)
-        if not isinstance(data, dict):
+        if data is None:
+            self.lastfm_results[key] = ""
             return ""
-        payload = data.get("toptags")
-        if not isinstance(payload, dict):
+        payload = data.get("toptags") if isinstance(data, dict) else None
+        attrs = payload.get("@attr") if isinstance(payload, dict) else None
+        rows = payload.get("tag") if isinstance(payload, dict) else None
+        if not isinstance(attrs, dict) or not isinstance(rows, list):
+            self.lastfm_incomplete = True
+            self.lastfm_results[key] = ""
             return ""
-        attrs, rows = payload.get("@attr"), payload.get("tag")
-        if (not isinstance(attrs, dict) or not isinstance(rows, list)
-                or norm(attrs.get("artist")) != norm(artist)
+        if (norm(attrs.get("artist")) != norm(artist)
                 or (scope == "album" and norm(attrs.get("album")) != norm(title))):
+            self.lastfm_incomplete = True
+            self.lastfm_results[key] = ""
             return ""
         names = []
         for row in rows:
@@ -3038,24 +3044,33 @@ class MusicGenreResolver:
             self.session_genres[key] = result
 
             # Persist usable local inference, but not temporary negative network results.
-            if (genre or not (self.offline or self.lastfm_offline)) and not (
-                    self.lastfm_offline and source in ("local-ai", "local-ai-assisted", "lastfm-artist-fallback", "musicbrainz-artist-fallback")):
+            lastfm_failed = self.lastfm_offline or self.lastfm_incomplete
+            if (genre or not (self.offline or lastfm_failed)) and not (
+                    lastfm_failed and source in ("local-ai", "local-ai-assisted", "lastfm-artist-fallback", "musicbrainz-artist-fallback")):
                 self.remember(key, genre, source, evidence)
 
             return result
 
         cached = self.cached(key)
 
+        # A newly warmed Last.fm cache can supersede an older inferred classification.
+        if artist:
+            scope = "album" if album else "artist"
+            title = album or artist
+            genre = self.lastfm_genre(scope, title, artist)
+            if genre:
+                source = "lastfm-" + scope
+                if cached == (genre, source):
+                    self.session_genres[key] = cached
+                    return cached
+                return finish(genre, source, {"provider": "Last.fm", "scope": scope,
+                                               "artist": artist, "title": title, "genres": genre.split("; ")})
+
         if cached is not None:
             self.session_genres[key] = cached
             return cached
 
-        # Prefer Last.fm community album tags when configured or cached.
         if album and artists:
-            genre = self.lastfm_genre("album", album, artist)
-            if genre:
-                return finish(genre, "lastfm-album", {"provider": "Last.fm", "scope": "album",
-                                                       "artist": artist, "title": album, "genres": genre.split("; ")})
             genre = self.entity_genre(
                 "release-group", album, artists
             )

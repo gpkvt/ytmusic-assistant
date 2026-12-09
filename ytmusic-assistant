@@ -2121,7 +2121,7 @@ def execute_lastfm(yt, model, plan, args, confirm):
                     found += 1
             print(f"Last.fm genre cache: {found} of {len(targets)} entities with recognized genres"
                   + (" (preview; no persistent writes)." if args.dry_run else "."))
-            if resolver.lastfm_offline:
+            if resolver.lastfm_offline or resolver.lastfm_incomplete:
                 raise AssistantError("Last.fm genre caching incomplete; successful entries retained (except in dry-run).")
         finally:
             resolver.close()

@@ -41,6 +41,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--select-albums` | Interactively select artist releases or competing album-completion candidates |
 | `--complete-albums N` | Download verified albums with at least N distinct matching local songs |
 | `--refresh-tag-cache` | Update the local SQLite audio metadata cache |
+| `--lastfm-file PATH` | Read a local Last.fm CSV instead of live history; usable with list/create/download/cache commands |
 | `--db-limit N` | Rows per database browse/search page (1–200, default 25) |
 | `--db-offset N` | Skip matching database rows (0–10000000, default 0) |
 | `--prefer-m4a` | Prefer native M4A over other audio formats |
@@ -104,6 +105,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--hardlink` | `ytmusic-assistant --hardlink --dry-run` |
 | `--complete-albums N` | `ytmusic-assistant --complete-albums 3 --dry-run` |
 | `--refresh-tag-cache` | `ytmusic-assistant --refresh-tag-cache --dry-run` |
+| `--lastfm-file PATH` | `ytmusic-assistant --lastfm-file "$HOME/lastfm-recent.csv" 'List the last 25 Last.fm tracks'` |
 | `--db-limit N` | `ytmusic-assistant --db-limit 10 'Browse database audio_tags'` |
 | `--db-offset N` | `ytmusic-assistant --db-offset 25 'Browse database audio_tags'` |
 
@@ -263,6 +265,55 @@ ytmusic-assistant --dry-run 'Import all playlists from "~/Downloads/spotify.zip"
 ```
 
 Remove `--dry-run` to apply the verified import after confirmation. Imports merge into uniquely named editable destinations; the existing visibility and privacy rules still apply. See [Import playlists](playlists.md#import-playlists) for setup and supported source formats.
+
+### Last.fm history and genre cache
+
+#### List loved tracks or recent completed scrobbles
+
+```bash
+ytmusic-assistant 'List all my loved tracks on Last.fm'
+ytmusic-assistant 'List the last 25 Last.fm tracks'
+```
+
+#### Create a private playlist from listening history
+
+```bash
+ytmusic-assistant --dry-run 'Create a playlist based on the last 25 Last.fm tracks as "Recent listens"'
+ytmusic-assistant 'Create a playlist from my loved tracks on Last.fm'
+```
+
+#### Download verified matching tracks
+
+```bash
+ytmusic-assistant --dry-run 'Download all my liked songs on Last.fm'
+ytmusic-assistant 'Download the last 10 Last.fm tracks'
+```
+
+#### Use a local CSV instead of live history
+
+```bash
+ytmusic-assistant --lastfm-file "$HOME/lastfm-recent.csv" 'List the last 25 Last.fm tracks'
+```
+
+#### Preview or warm the local genre cache without changing music
+
+```bash
+ytmusic-assistant --dry-run 'Cache the last 100 Last.fm tracks'
+ytmusic-assistant 'Cache all my loved tracks on Last.fm'
+```
+
+```bash
+ytmusic-assistant --lastfm-file "$HOME/lastfm-recent.csv" 'Cache the last 100 Last.fm tracks'
+```
+
+#### Inspect Last.fm genre evidence as JSON
+
+```bash
+ytmusic-assistant 'Search database genres source:lastfm' | jq '.rows'
+ytmusic-assistant 'Search database genre_evidence confidence:community-tags'
+```
+
+History listing and cache warming do not require YouTube Music authentication or local AI. Cache warming always needs Last.fm metadata access, including when its history source is a CSV. The command writes only local genre evidence, not playlists, audio or raw history. See [setup](configuration.md#lastfm-setup) and [history format](playlists.md#lastfm-history).
 
 ### Audio downloads and album discovery
 

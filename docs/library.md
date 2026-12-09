@@ -114,9 +114,9 @@ Genre lookup is primarily performed per album rather than per song. Existing non
 
 1. Explicit local genre corrections, when configured.
 2. Genre supplied by YouTube Music, where available.
-3. MusicBrainz release-group genre.
-4. Constrained local language model classification using album metadata, release year, available track titles, descriptions, catalogue genre evidence and MusicBrainz artist genres.
-5. MusicBrainz artist genre as fallback if the model abstains; otherwise leave unknown genres unchanged.
+3. Recognized Last.fm community album tags when available, followed by MusicBrainz release-group genre.
+4. Constrained local language model classification using album metadata, release year, available track titles, descriptions, catalogue genre evidence and Last.fm or MusicBrainz artist genre hints.
+5. Artist genre as a labeled fallback if the model abstains; otherwise leave unknown genres unchanged.
 
 The local classifier chooses up to three labels from a compact built-in genre taxonomy plus catalogue evidence. Aliases are normalized and invented labels rejected. The taxonomy is curated, not an exhaustive copy of the MusicBrainz genre database. AI-generated genres remain estimates. Cached inferred results are versioned and associated with the identifiable local model, evidence and a qualitative confidence category, not a model-reported probability. Inferred results are reconsidered after 30 days or on a model change; unidentified external local server models do not reuse persistent inferred results. Verified catalogue entity lookups remain cached, and failed lookups expire after seven days. The older cache is preserved; new classification keys avoid reusing obsolete AI results.
 
@@ -162,6 +162,28 @@ Create a private `genre-corrections.json` in the configuration directory (normal
 ```
 
 Corrections are read at resolver startup, do not expire and may supply genres outside the built-in vocabulary. They affect new or explicitly refreshed genre tags; ordinary downloads still preserve valid existing tags. Keep this personal file out of Git.
+
+### Last.fm genre cache
+
+[Configure Last.fm](configuration.md#lastfm-setup) to automatically consult its read-only community tags when enriching genres. Album and artist names must match the returned entity. Only labels recognized by the built-in genre taxonomy are retained; personal tags, moods and arbitrary text are not accepted as genres. These are community-supplied hints, not verified recording identities, release dates or commercial rankings. Album tags are preferred; artist tags guide album classification rather than proving the album genre.
+
+Warm the existing `genres.sqlite3` cache from your listening history without touching audio or playlists:
+
+```bash
+ytmusic-assistant --dry-run 'Cache the last 100 Last.fm tracks'
+```
+
+```bash
+ytmusic-assistant 'Cache all my loved tracks on Last.fm'
+```
+
+The command deduplicates artist and album lookup targets, uses shared terminal progress and the existing SQLite writer lock, and persists normalized genre evidence with provenance. It needs no YouTube Music authentication or model. Positive Last.fm records expire after 30 days and successful empty tag results after seven days. Transient errors and mismatched responses are not persisted as negative results. On service failure, a five-minute cooldown avoids repeated requests; successful entries remain reusable. Dry runs use an in-memory cache and still perform authorized read-only lookups.
+
+```bash
+ytmusic-assistant 'Search database genres source:lastfm' | jq '.rows'
+```
+
+No raw scrobble history, credentials or download inventory is stored. To stop new metadata requests, set `metadata` to false in the private configuration; cached results may still be reused. Without live access, existing cache entries, MusicBrainz and local classification remain available.
 
 ### MusicBrainz configuration
 

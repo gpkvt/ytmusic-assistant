@@ -91,7 +91,11 @@ MusicBrainz may be temporarily unavailable or rejecting requests.
 
 The assistant should fall back immediately without blocking retries.
 
-The download operation can continue using cached genres or local classification.
+The download operation can continue using cached genres, configured Last.fm community tags or local classification. See [Last.fm genre cache](library.md#lastfm-genre-cache).
+
+### Last.fm access fails
+
+Check your API eligibility, username, key and private configuration permissions without printing credentials. Live history may require Pro access. If history is unavailable, supply a local CSV with `--lastfm-file`. Cache warming and fresh community tag lookups still require Last.fm API access; existing cached evidence is reusable. Avoid repeated requests while rate limited.
 
 ### MusicBrainz returns HTTP 429
 

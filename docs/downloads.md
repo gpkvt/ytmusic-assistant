@@ -358,3 +358,15 @@ ytmusic-assistant 'Download retry file "~/.config/ytmusic-assistant/download-ret
 ```
 
 Use `--dry-run` to preview a retry without writing audio or retry files. New retry files (version 2) record only failed or unfinished track video IDs, unavailable entries, parent song/album/playlist IDs, selected audio format, relevant download flags and any requested album artist. On replay, only listed track IDs are eligible for transfer or post-processing. Successful tracks are not listed in the retry recipe; the current collection metadata is consulted and existing audio is inspected only to rebuild the complete M3U in catalogue order. If other required audio is missing, the existing manifest is retained and a warning is printed rather than downloading unrelated tracks. Manifest-only failures can be retried without transferring audio. Entries without a usable video ID are reported for manual resolution. If a failed track no longer appears in the collection, it remains unresolved rather than being replaced with an unrelated track. Legacy version-1 retry files still work, but because they contain only whole-target IDs, they cannot recover the original failed-track list and check the whole collection as before. Retry files are not a persistent download inventory. Catalogue contents may change since the original run. Retry files are local, contain no credentials or raw subprocess errors, and are not automatically deleted. Remove old retry files when no longer needed; never commit them. No retry file is created for a successful run, preview or declined confirmation. If the original target could not be resolved before planning, correct the request and retry it directly.
+
+## Download Last.fm tracks
+
+```bash
+ytmusic-assistant --dry-run 'Download all my liked songs on Last.fm'
+```
+
+```bash
+ytmusic-assistant 'Download the last 25 Last.fm tracks'
+```
+
+See [Last.fm history](playlists.md#lastfm-history) for live and local CSV input. Exact normalized track and artist matches are required, and album names must match when provided. Unmatched tracks are reported. Repeated scrobbles resolving to the same catalogue ID are downloaded once; separate catalogue editions and ordinary download safety remain intact. No YouTube Music playlist is created by a download command.

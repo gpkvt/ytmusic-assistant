@@ -25,6 +25,7 @@ Debian installations keep application code and `VERSION` under `/usr/share/ytmus
 ├── model-path
 ├── musicbrainz-contact
 ├── spotify-client-id        # Optional
+├── lastfm.json              # Optional; private Last.fm credentials
 ├── download-format          # Optional
 ├── audio-tags.sqlite3       # Derived local audio metadata
 ├── sqlite-write.lock        # Shared advisory SQLite writer lock
@@ -44,6 +45,7 @@ Not every optional file is necessarily present.
 | `model-path` | Absolute GGUF model path |
 | `musicbrainz-contact` | MusicBrainz API contact information |
 | `spotify-client-id` | Spotify developer app client ID for optional direct imports |
+| `lastfm.json` | Last.fm username, API key and optional metadata lookup switch; mode 600 |
 | `download-format` | Default audio format: `original`, `mp3` or `m4a` |
 | `audio-tags.sqlite3` | Derived local audio tags, file identity and freshness attributes |
 | `sqlite-write.lock` | Shared advisory lock for SQLite writers; do not remove while the assistant runs |
@@ -55,6 +57,29 @@ Not every optional file is necessarily present.
 The obsolete `download-index.sqlite3` is not required. The main application and genre resolver honor `XDG_CONFIG_HOME` for their configuration directory; some downloader helpers still use `~/.config/ytmusic-assistant/` directly (including the dependency update timestamp). If you previously used a custom XDG directory, copy any old genre cache or MusicBrainz contact configuration there manually if needed.
 
 Environment variables: `YTMUSIC_MODEL` selects the GGUF model, `YTMUSIC_LLAMA_SERVER` selects the local inference endpoint and `HF_HOME` adds a model discovery directory.
+
+## Last.fm setup
+
+Live history and community genre lookups use the official read-only Last.fm API. Obtain an authorized key at https://www.last.fm/api/account/create and check current access requirements at https://www.last.fm/api. Availability can depend on account and API access. Never put your password or session cookie in this file.
+
+Create the configuration privately (respecting `XDG_CONFIG_HOME`):
+
+```bash
+config="${XDG_CONFIG_HOME:-$HOME/.config}/ytmusic-assistant"
+mkdir -p "$config"
+umask 077
+touch "$config/lastfm.json"
+chmod 600 "$config/lastfm.json"
+"${EDITOR:-nano}" "$config/lastfm.json"
+```
+
+Enter your username and your own 32-character API key using the following JSON structure. Replace the illustrative values; do not share the real file.
+
+```json
+{"username":"YOUR_USERNAME","api_key":"YOUR_32_CHARACTER_API_KEY","metadata":true}
+```
+
+The optional boolean `metadata` defaults to true. Set it to false to disable new Last.fm community genre requests while retaining live history access. Existing local genre cache entries can still be reused. No Last.fm credentials are needed to list a local CSV; explicitly warming the genre cache from a CSV still needs API access. Keep the CSV outside the repository. See [Last.fm history](playlists.md#lastfm-history) and [Last.fm genre cache](library.md#lastfm-genre-cache).
 
 ## Privacy
 
@@ -69,9 +94,10 @@ External network requests are nevertheless made to services required for music m
 - MusicBrainz, when configured.
 - Python package repositories during dependency updates.
 - Spotify, only when using live Spotify API imports.
+- Last.fm, when reading live history or when configured for genre enrichment; only the relevant artist/album names and API key are sent for community tags.
 - Official runtime/model download hosts during automated installation when components are missing.
 
-Genre and release-year caches are stored locally. Liked-song data is read from the authenticated account for curation; direct Spotify imports use read-only authorization.
+Genre and release-year caches are stored locally. Last.fm cache warming retains normalized community genre evidence and entity names, not the API key, username, raw listening history or play timestamps. Live history imports use the supplied account name and API key only for read-only requests. Liked-song data is read from the authenticated account for curation; direct Spotify imports use read-only authorization.
 
 Spotify Account data files are read locally; during import, track metadata is used for YouTube Music catalogue searches. Keep the entire export outside the repository and do not upload it to bug reports. Authentication headers and cookies remain sensitive even though they are stored locally.
 
@@ -99,6 +125,8 @@ cookies-*.txt
 model-path
 musicbrainz-contact
 spotify-client-id
+lastfm.json
+[Ll]ast[Ff][Mm]*.csv
 
 # Spotify personal data exports
 [Pp]laylist[0-9]*.json
