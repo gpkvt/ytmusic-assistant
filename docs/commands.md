@@ -446,6 +446,22 @@ ytmusic-assistant --db-limit 10 'Search database audio_tags artist:Muse'
 ytmusic-assistant --db-limit 10 --db-offset 10 'Search database audio_tags artist:Muse'
 ```
 
+#### Filter database results with jq
+
+```bash
+ytmusic-assistant 'Inspect databases' | jq '.tables[] | {table, status, row_count}'
+```
+
+```bash
+ytmusic-assistant 'Search database audio_tags artist:Muse' | jq -r '.rows[] | .title'
+```
+
+```bash
+ytmusic-assistant --db-limit 100 'Browse database audio_tags' | jq '{count, has_more, next_offset}'
+```
+
+Standalone database commands emit one JSON document only on stdout; diagnostics go to stderr. Missing caches have explicit status fields; empty searches return an empty `rows` array. Use `jq` optionally for filtering and formatting.
+
 These deterministic commands open existing caches read-only, with no authentication, local inference or filesystem rescan. The optional pagination flags require a standalone database command. Queries are literal case-insensitive Unicode substring matches, not SQL or regular expressions. See [SQLite cache inspector](library.md#sqlite-cache-inspector) for table names, output format and limitations.
 
 ### Installer options
