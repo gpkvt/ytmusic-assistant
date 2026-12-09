@@ -25,10 +25,11 @@ def test_lastfm_identity_ignores_images():
 
 
 def test_archive_uses_exact_id_and_fallback(monkeypatch):
-    fetch = Mock(side_effect=[(None, ""), (b"png", "image/png")])
+    png = b"\x89PNG\r\n\x1a\nsynthetic"
+    fetch = Mock(side_effect=[(None, ""), (png, "image/png")])
     monkeypatch.setattr(dl, "artwork_fetch", fetch)
     result = dl.archive_cover(MBID)
-    assert result[:2] == (b"png", "image/png")
+    assert result[:2] == (png, "image/png")
     assert result[2]["scope"] == "release-group"
     assert fetch.call_args_list[0].args[0] == f"https://coverartarchive.org/release/{MBID}/front-500"
     assert not dl.archive_cover("../invalid")
@@ -150,3 +151,94 @@ def test_artwork_cli_without_auth(assistant, tmp_path, monkeypatch):
                                     "--auth", str(tmp_path / "missing.json")])
     assert assistant.main() == 0
     handler.assert_called_once()
+
+
+def test_timeout_retries_without_blocking_next_target(monkeypatch):
+    from urllib.error import URLError
+    opener = Mock()
+    response = Mock()
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    response.geturl.return_value = "https://upload.wikimedia.org/image.jpg"
+    response.headers.get_content_type.return_value = "image/jpeg"
+    response.read.return_value = JPEG
+    opener.open.side_effect = [TimeoutError(), URLError("temporary"), response]
+    monkeypatch.setattr("urllib.request.build_opener", Mock(return_value=opener))
+    monkeypatch.setattr(dl.time, "sleep", Mock())
+    monkeypatch.setattr(dl, "_artwork_retry_after", {})
+    with pytest.raises(dl.ArtworkTransient):
+        dl.artwork_fetch("https://upload.wikimedia.org/image.jpg", {"upload.wikimedia.org"}, 100, accept="image/jpeg")
+    assert dl.artwork_fetch("https://upload.wikimedia.org/image.jpg", {"upload.wikimedia.org"}, 100, accept="image/jpeg") == (JPEG, "image/jpeg")
+    assert opener.open.call_count == 3
+
+
+def test_rate_limit_defers_only_affected_host(monkeypatch):
+    from urllib.error import HTTPError
+    from email.message import Message
+    headers = Message()
+    headers["Retry-After"] = "120"
+    opener = Mock()
+    opener.open.side_effect = HTTPError("https://query.wikidata.org/sparql", 429, "limited", headers, None)
+    monkeypatch.setattr("urllib.request.build_opener", Mock(return_value=opener))
+    monkeypatch.setattr(dl, "_artwork_retry_after", {})
+    with pytest.raises(dl.ArtworkDeferred):
+        dl.artwork_fetch("https://query.wikidata.org/sparql", {"query.wikidata.org"}, 100, accept="application/json")
+    with pytest.raises(dl.ArtworkDeferred):
+        dl.artwork_fetch("https://query.wikidata.org/sparql", {"query.wikidata.org"}, 100, accept="application/json")
+    assert opener.open.call_count == 1
+    assert "coverartarchive.org" not in dl._artwork_retry_after
+
+
+def test_archive_smaller_image_fallback(monkeypatch):
+    fetch = Mock(side_effect=[dl.ArtworkTransient("timeout"), (None, ""), (JPEG, "image/jpeg")])
+    monkeypatch.setattr(dl, "artwork_fetch", fetch)
+    result = dl.archive_cover(MBID)
+    assert result[0] == JPEG
+    assert result[2]["source"].endswith("front-250")
+
+
+def test_wikidata_action_api_fallback_validates_claim(monkeypatch):
+    claim = lambda value: {"rank": "normal", "mainsnak": {"datavalue": {"value": value}}}
+    responses = [dl.ArtworkTransient("timeout"), {"query": {"search": [{"title": "Q123"}]}},
+                 {"entities": {"Q123": {"claims": {"P434": [claim(MBID)], "P18": [claim("Photo.jpg")]}}}}]
+    monkeypatch.setattr(dl, "artwork_json", Mock(side_effect=responses))
+    assert dl.wikidata_artist_files(MBID) == ("https://www.wikidata.org/entity/Q123", ["Photo.jpg"])
+
+
+def test_multiple_photos_try_next_licensed_candidate(monkeypatch):
+    monkeypatch.setattr(dl, "wikidata_artist_files", Mock(return_value=("item", ["One.jpg", "Two.jpg"])))
+    fetch = Mock(side_effect=[None, (JPEG, "image/jpeg", {"provider": "Wikimedia Commons"})])
+    monkeypatch.setattr(dl, "commons_file_photo", fetch)
+    assert dl.commons_artist_photo(MBID)[0] == JPEG
+    assert fetch.call_count == 2
+
+
+def test_large_original_uses_smaller_commons_thumbnail(monkeypatch):
+    meta = {"LicenseShortName": {"value": "CC BY-SA 4.0"}, "Artist": {"value": "Example"}}
+    monkeypatch.setattr(dl, "artwork_json", Mock(return_value={"query": {"pages": [{"imageinfo": [{
+        "mime": "image/jpeg", "size": dl.ARTWORK_LIMIT + 1, "url": "https://upload.wikimedia.org/large.jpg",
+        "thumbmime": "image/jpeg", "thumburl": "https://upload.wikimedia.org/small.jpg", "extmetadata": meta}]}]}}))
+    fetch = Mock(return_value=(JPEG, "image/jpeg"))
+    monkeypatch.setattr(dl, "artwork_fetch", fetch)
+    payload = dl.commons_file_photo(MBID, "item", "Photo.jpg")
+    assert payload[2]["modifications"] == "Provider-generated thumbnail."
+    assert fetch.call_args.args[0].endswith("small.jpg")
+
+
+def test_one_failed_album_does_not_skip_next(tmp_path, monkeypatch, capsys):
+    root, config = tmp_path / "Music", tmp_path / "config"
+    first, second = root / "Artist" / "One", root / "Artist" / "Two"
+    first.mkdir(parents=True)
+    second.mkdir()
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    monkeypatch.setattr(dl, "artwork_targets", lambda *args: [
+        (first, "album", "One", "Artist", OTHER), (second, "album", "Two", "Artist", MBID)])
+    fetch = Mock(side_effect=[dl.ArtworkTransient("timeout"), PAYLOAD])
+    monkeypatch.setattr(dl, "archive_cover", fetch)
+    monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
+    monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=Mock(lastfm_key=None)))
+    with pytest.raises(dl.DownloadError, match="incomplete"):
+        dl.download_library_artwork(SimpleNamespace(dry_run=False, yes=True), root=root, config=config)
+    assert fetch.call_count == 2
+    assert (second / "cover.jpg").read_bytes() == JPEG
+    assert "1 saved" in capsys.readouterr().out
