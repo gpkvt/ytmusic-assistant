@@ -31,6 +31,7 @@ genre-corrections.json
 spotify-client-id
 lastfm.json
 steam.json
+sharedconfig.vdf
 [Ll]etterboxd*.zip
 [Ll]etterboxd*.csv
 [Ss]team*.csv

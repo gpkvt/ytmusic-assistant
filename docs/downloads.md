@@ -377,7 +377,7 @@ Soundtrack discovery uses your explicitly supplied film/game preferences. The as
 
 ### Letterboxd
 
-Download your account export at https://letterboxd.com/user/exportdata/. Supply the ZIP directly, an extracted directory, or the relevant UTF-8 CSV. The liked-film mode reads only `likes/films.csv`; the rated-film mode reads only `ratings.csv` and filters half-star ratings. No archive files are extracted. Favorite films are distinct from likes and ratings: provide a selected CSV with `Name,Year` headers (year may be blank); pinned profile favorites are not fetched automatically.
+Download your account export at https://letterboxd.com/user/exportdata/. Supply the ZIP directly, an extracted directory, or the relevant UTF-8 CSV. The liked-film mode reads only `likes/films.csv`; the rated-film mode reads only `ratings.csv` and filters half-star ratings. No archive files are extracted. Favorite films are distinct from likes and ratings. With a ZIP or directory, the favorites command reads the comma-separated `Favorite Films` URIs in `profile.csv` and joins them to `Letterboxd URI` in `watched.csv`, preserving profile order. Unresolved URIs are reported and skipped, without network resolution. Alternatively provide a selected CSV with `Name,Year` headers (year may be blank). Export snapshots can be stale. No live Letterboxd API or scraping is used.
 
 ```bash
 ytmusic-assistant --letterboxd-file "$HOME/letterboxd.zip" --dry-run 'Download soundtracks of my liked movies on Letterboxd'
@@ -393,7 +393,7 @@ ytmusic-assistant --letterboxd-file "$HOME/letterboxd-favorites.csv" 'Download s
 
 ### Steam
 
-Supply a selected UTF-8 CSV with `Name,AppID` headers for favorite games. For most-played selection include `playtime_forever` in minutes, or provide the unmodified JSON response from Steam's GetOwnedGames method (response.game_count and response.games with appid, name and playtime_forever). Owned and most-played modes can also use [authorized Steam API access](configuration.md#steam-setup). Owned or played does not mean favorite; favorites collections are not read automatically. No visibility changes or Steam purchases are performed.
+Supply a selected UTF-8 CSV with `Name,AppID` headers for favorite games. For most-played selection include `playtime_forever` in minutes, or provide the unmodified JSON response from Steam's GetOwnedGames method (response.game_count and response.games with appid, name and playtime_forever). Owned and most-played modes can also use [authorized Steam API access](configuration.md#steam-setup). Owned or played does not mean favorite. Supply an explicit local copy of `userdata/<SteamID3>/7/remote/sharedconfig.vdf` with `--steam-collections-file` to read legacy collection tags. The default tag is `favorite`; use `--steam-collection NAME` for an exact case-insensitive custom tag. AppIDs are joined against an owned-games JSON/CSV snapshot supplied with `--steam-file`, or against the authorized Steam API if no snapshot is provided. Unmatched AppIDs are reported. This legacy file is undocumented and may be absent, stale, or incompatible with newer Steam clients; use a curated CSV in that case. No automatic account discovery, cloud collection scraping, visibility changes or purchases are performed.
 
 ```bash
 ytmusic-assistant --steam-file "$HOME/steam-favorites.csv" 'Download soundtracks of my favourite Steam games'
@@ -403,8 +403,26 @@ ytmusic-assistant --steam-file "$HOME/steam-favorites.csv" 'Download soundtracks
 ytmusic-assistant --dry-run 'Download soundtracks of my 25 most played Steam games'
 ```
 
+### Pinned favorites and collections
+
+```bash
+ytmusic-assistant --letterboxd-file "$HOME/letterboxd.zip" 'Download soundtracks of my favorite movies on Letterboxd'
+```
+
+```bash
+ytmusic-assistant --steam-collections-file "$HOME/sharedconfig.vdf" --steam-file "$HOME/steam-owned.json" 'Download soundtracks of my favorite Steam games'
+```
+
+```bash
+ytmusic-assistant --steam-collections-file "$HOME/sharedconfig.vdf" --steam-collection Scores 'Download soundtracks of my favorite Steam games'
+```
+
+### Soundtrack playlists
+
+Use the same sources and explicit album selection to [create a private soundtrack playlist](playlists.md#soundtrack-playlists).
+
 ### Selection and limitations
 
-List commands show source titles without YouTube Music authentication or local AI. Local input makes no source-service requests. Live Steam reads require authorized access to game details. Download commands require YouTube Music access; dry-run shows bounded catalogue album candidates and performs no selection, writes or downloads. Candidates require a matching title prefix, a soundtrack/score marker, a valid catalogue ID, album credits and an available track. Common cover/tribute markers are excluded, but these checks cannot prove official status, correct composer or the identity of same-title films/games. Film years inform search and are displayed, not required to equal an album release year. Unconventionally titled soundtracks may be missed.
+List commands show source titles without YouTube Music authentication or local AI. Local input makes no source-service requests. Live Steam reads require authorized access to game details. Download and playlist creation commands require YouTube Music access; dry-run shows bounded catalogue album candidates and performs no selection, writes or downloads. Candidates require a matching title prefix, a soundtrack/score marker, a valid catalogue ID, album credits and an available track. Common cover/tribute markers are excluded, but these checks cannot prove official status, correct composer or the identity of same-title films/games. Film years inform search and are displayed, not required to equal an album release year. Unconventionally titled soundtracks may be missed.
 
-In a non-preview run, select one or several numbered candidates per title (comma-separated), press Enter to skip, or type q to cancel the entire selection. Even a single candidate or `--yes` requires explicit selection. The ordinary download preview and confirmation then apply, respecting `--yes` for the final confirmation only. Duplicate album IDs are collapsed; distinct editions remain selectable. There is no persistent source history or download inventory. Keep private exports outside the repository. Input limits: 16 MiB per CSV/JSON, 128 MiB per Letterboxd ZIP, 10000 distinct titles.
+In a non-preview run, select one or several numbered candidates per title (comma-separated), press Enter to skip, or type q to cancel the entire selection. Even a single candidate or `--yes` requires explicit selection. The ordinary download or playlist preview and confirmation then apply, respecting `--yes` for the final confirmation only. Duplicate album IDs are collapsed; distinct editions remain selectable. There is no persistent source history or download inventory. Keep private exports outside the repository. Input limits: 16 MiB per CSV/JSON/VDF, 128 MiB per Letterboxd ZIP, 10000 distinct titles.

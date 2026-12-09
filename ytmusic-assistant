@@ -2560,6 +2560,7 @@ def soundtrack_candidates(yt, title, year):
     from ytmusic_download import api, valid_id, credits
 
     results = {}
+    inspected = set()
     queries = [f"{title} original soundtrack", f"{title} original score"]
     if year:
         queries.insert(0, f"{title} {year} soundtrack")
@@ -2571,8 +2572,9 @@ def soundtrack_candidates(yt, title, year):
             if not isinstance(row, dict) or row.get("isAvailable") is False or not soundtrack_title_matches(title, row.get("title")):
                 continue
             ident = row.get("browseId")
-            if not valid_id(ident, "album") or not ident.startswith("MPRE") or ident in results:
+            if not valid_id(ident, "album") or not ident.startswith("MPRE") or ident in inspected:
                 continue
+            inspected.add(ident)
             data = api(yt.get_album, ident)
             if not isinstance(data, dict) or not soundtrack_title_matches(title, data.get("title")) or not credits(data):
                 continue
@@ -2616,15 +2618,15 @@ def execute_soundtracks(yt, model, plan, args, confirm):
             continue
         choice = confirm("Select soundtrack number(s), comma-separated; Enter skips, q cancels all: ").strip()
         if choice.lower() == "q":
-            print("Cancelled; nothing downloaded.")
+            print("Cancelled; nothing changed.")
             return
         if not choice:
             continue
         if not re.fullmatch(r"[0-9]+(?:\s*,\s*[0-9]+)*", choice):
-            raise AssistantError("Invalid soundtrack selection; nothing downloaded.")
+            raise AssistantError("Invalid soundtrack selection; nothing changed.")
         indices = [int(value) for value in choice.split(",")]
         if any(not 1 <= index <= len(candidates) for index in indices):
-            raise AssistantError("Invalid soundtrack selection; nothing downloaded.")
+            raise AssistantError("Invalid soundtrack selection; nothing changed.")
         for index in indices:
             item = candidates[index - 1]
             selected[item["id"]] = item

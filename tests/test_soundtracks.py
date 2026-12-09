@@ -29,7 +29,7 @@ def test_letterboxd_zip_only_reads_selected_member(assistant, tmp_path):
     assert assistant.letterboxd_films(source, "liked", None) == [("Film", "2020", "")]
     assert assistant.letterboxd_films(source, "rated", 4) == [("Film", "2020", "")]
     assert list(tmp_path.iterdir()) == [source]
-    with pytest.raises(assistant.AssistantError, match="selected"):
+    with pytest.raises(assistant.AssistantError, match="profile.csv"):
         assistant.letterboxd_films(source, "favorites", None)
 
 
@@ -126,3 +126,124 @@ def test_invalid_choice_never_downloads(assistant, monkeypatch):
         assistant.execute_soundtracks(Mock(), Mock(), ("download", "letterboxd", "liked", None),
                                       SimpleNamespace(dry_run=False, yes=True), lambda _: "2")
     handler.assert_not_called()
+
+
+def test_create_soundtrack_plan(assistant):
+    assert assistant.soundtrack_plan('Create a playlist from soundtracks of my favourite Steam games as "Scores"') == (
+        "create", "steam", "favorites", None, "Scores")
+    assert assistant.soundtrack_plan('Create a playlist from soundtracks of movies rated at least 4 stars on Letterboxd') == (
+        "create", "letterboxd", "rated", 4, "Letterboxd Soundtracks")
+    with pytest.raises(assistant.AssistantError, match="destination"):
+        assistant.soundtrack_plan('Download soundtracks of my favorite Steam games as "Scores"')
+
+
+def test_pinned_letterboxd_favorites_from_export(assistant, tmp_path, capsys):
+    source = tmp_path / "export.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("profile.csv", 'Username,Email Address,Favorite Films\nexample,private@example.invalid,"https://boxd.it/b, https://boxd.it/a, https://boxd.it/missing"\n')
+        archive.writestr("watched.csv", "Name,Year,Letterboxd URI\nFirst,2001,https://boxd.it/a\nSecond,2002,https://boxd.it/b\nNot a favorite,2000,https://boxd.it/c\n")
+        archive.writestr("likes/films.csv", "Name,Year,Letterboxd URI\nOther,2000,https://boxd.it/d\n")
+    assert assistant.letterboxd_films(source, "favorites", None) == [("Second", "2002", ""), ("First", "2001", "")]
+    captured = capsys.readouterr()
+    assert "1 pinned films" in captured.err
+    assert "private@example.invalid" not in captured.err + captured.out
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_empty_pinned_favorites(assistant, tmp_path):
+    (tmp_path / "profile.csv").write_text("Username,Favorite Films\nexample,\n")
+    assert assistant.letterboxd_films(tmp_path, "favorites", None) == []
+
+
+def test_steam_collection_tags(assistant, tmp_path, monkeypatch, capsys):
+    source = tmp_path / "sharedconfig.vdf"
+    source.write_text(r'''
+    "UserRoamingConfigStore" {
+      "Software" { "Valve" { "Steam" { "apps" {
+        "42" { "tags" { "0" "favorite" "0" "Scores" } }
+        "43" { "tags" { "0" "Scores" } }
+        "44" { "tags" { "0" "other" } }
+        "45" { "tags" { "0" "favorite" } }
+      } } } }
+    }
+    ''')
+    games = tmp_path / "owned.json"
+    games.write_text(json.dumps({"response": {"game_count": 3, "games": [
+        {"appid": 42, "name": "First"}, {"appid": 43, "name": "Second"}, {"appid": 44, "name": "Other"}
+    ]}}))
+    monkeypatch.setattr(assistant, "steam_owned_games", Mock(side_effect=AssertionError("local only")))
+    assert assistant.steam_games(games, "favorites", None, collections=source) == [("First", "", "42")]
+    assert "1 collection AppIDs" in capsys.readouterr().err
+    assert assistant.steam_games(games, "favorites", None, collections=source, collection="Scores") == [
+        ("First", "", "42"), ("Second", "", "43")]
+
+
+@pytest.mark.parametrize("data", ['"root" {', '#include "private.vdf"', '"root" { "tags" }'])
+def test_invalid_steam_collections(assistant, tmp_path, data):
+    source = tmp_path / "sharedconfig.vdf"
+    source.write_text(data)
+    with pytest.raises(assistant.AssistantError):
+        assistant.steam_collection_ids(source)
+
+
+def test_soundtrack_playlist_uses_exact_album_ids(assistant):
+    yt = Mock()
+    yt.get_library_playlists.return_value = []
+    yt.get_album.return_value = {
+        "title": "Film OST", "artists": [{"name": "Composer"}],
+        "tracks": [
+            {"videoId": "abcdefghijk", "title": "Theme"},
+            {"videoId": "abcdefghijl", "title": "Theme"},
+            {"videoId": "abcdefghijk", "title": "Theme"},
+            {"videoId": "abcdefghijm", "title": "Unavailable", "isAvailable": False},
+        ],
+    }
+    yt.create_playlist.return_value = "PLsynthetic"
+    yt.get_playlist.return_value = {"tracks": [{"videoId": "abcdefghijk"}, {"videoId": "abcdefghijl"}]}
+    assistant.import_soundtrack_albums(yt, "Scores", [{"id": "MPRE_one", "title": "Film OST", "artist": "Composer"}],
+                                      SimpleNamespace(dry_run=False, yes=True), Mock())
+    yt.search.assert_not_called()
+    yt.create_playlist.assert_called_once_with("Scores", "", privacy_status="PRIVATE",
+                                               video_ids=["abcdefghijk", "abcdefghijl"])
+    yt.get_playlist.assert_called_once_with("PLsynthetic", limit=None)
+
+
+def test_soundtrack_playlist_rejects_public_destination(assistant):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [{"title": "Scores", "playlistId": "PLsynthetic"}]
+    yt.get_playlist.return_value = {"isEditable": True, "privacy": "PUBLIC", "tracks": []}
+    with pytest.raises(assistant.AssistantError, match="private or unlisted"):
+        assistant.import_soundtrack_albums(yt, "Scores", [], SimpleNamespace(dry_run=False, yes=True), Mock())
+    yt.create_playlist.assert_not_called()
+    yt.add_playlist_items.assert_not_called()
+
+
+def test_soundtrack_playlist_cancel_and_dry_run(assistant, monkeypatch):
+    monkeypatch.setattr(assistant, "letterboxd_films", lambda *args: [("Film", "2020", "")])
+    monkeypatch.setattr(assistant, "soundtrack_candidates", lambda *args: [
+        {"id": "MPRE_one", "title": "Film OST", "artist": "Composer", "year": "2020", "track_count": 10}])
+    handler = Mock()
+    monkeypatch.setattr(assistant, "import_soundtrack_albums", handler)
+    plan = ("create", "letterboxd", "favorites", None, "Scores")
+    confirm = Mock(return_value="1")
+    assistant.execute_soundtracks(Mock(), Mock(), plan, SimpleNamespace(dry_run=True, yes=True), confirm)
+    handler.assert_not_called()
+    confirm.assert_not_called()
+    assistant.execute_soundtracks(Mock(), Mock(), plan, SimpleNamespace(dry_run=False, yes=True), lambda _: "q")
+    handler.assert_not_called()
+    yt = Mock()
+    args = SimpleNamespace(dry_run=False, yes=True)
+    assistant.execute_soundtracks(yt, Mock(), plan, args, confirm)
+    assert handler.call_args.args[0:2] == (yt, "Scores")
+    assert handler.call_args.args[2][0]["id"] == "MPRE_one"
+
+
+def test_soundtrack_playlist_rechecks_album(assistant):
+    yt = Mock()
+    yt.get_library_playlists.return_value = []
+    yt.get_album.return_value = {"title": "Wrong album", "artists": [{"name": "Composer"}], "tracks": []}
+    with pytest.raises(assistant.AssistantError, match="changed since discovery"):
+        assistant.import_soundtrack_albums(yt, "Scores", [{"id": "MPRE_one", "title": "Film OST", "artist": "Composer"}],
+                                          SimpleNamespace(dry_run=False, yes=True), Mock())
+    yt.create_playlist.assert_not_called()
+    yt.add_playlist_items.assert_not_called()

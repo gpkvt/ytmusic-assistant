@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Discover soundtrack album candidates from Letterboxd liked/rated films or selected favorites and Steam selected favorites, owned games or most-played games. Support local sources, authorized read-only Steam access, candidate-only previews and explicit release selection before the existing download pipeline.
+- Discover soundtrack album candidates from Letterboxd liked/rated films, exported pinned favorites or selected favorites and Steam selected favorites, local collection tags, owned games or most-played games. Support local sources, authorized read-only Steam access, candidate-only previews and explicit release selection before downloads or verified private playlist imports.
 
 - Add Last.fm loved-track and recent-history listing, private playlist imports and verified downloads; support local CSV input, progress, and explicit history-based warming of the SQLite community genre cache. Prefer recognized album tags, retain artist hints and provenance, and fall back safely to MusicBrainz or local AI. Protect credentials and preserve dry-run safety.
 

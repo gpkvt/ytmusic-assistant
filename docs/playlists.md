@@ -167,3 +167,17 @@ ytmusic-assistant --lastfm-file "$HOME/lastfm-recent.csv" 'List the last 25 Last
 ```
 
 Local listing makes no network requests. Creation and downloads still need YouTube Music access. [Genre cache warming](library.md#lastfm-genre-cache) requires Last.fm metadata access even with local history.
+
+## Soundtrack playlists
+
+Create a private YouTube Music playlist from selected film or game soundtrack albums. All sources described in [film and game soundtracks](downloads.md#film-and-game-soundtracks) are supported.
+
+```bash
+ytmusic-assistant --letterboxd-file "$HOME/letterboxd.zip" 'Create a playlist from soundtracks of my favorite movies on Letterboxd as "Film Scores"'
+```
+
+```bash
+ytmusic-assistant --steam-collections-file "$HOME/sharedconfig.vdf" --steam-file "$HOME/steam-owned.json" 'Create a playlist from soundtracks of my favorite Steam games as "Game Scores"'
+```
+
+Omit the quoted destination to use `Letterboxd Soundtracks` or `Steam Soundtracks`. Select albums explicitly even with `--yes`; dry runs display candidates without selecting or writing. Selected album details are rechecked and their actual available video IDs are used in catalogue order, without re-searching titles or substituting recordings. Duplicate video IDs are skipped; distinct recordings with the same title remain eligible. The existing verified import writer creates a private playlist or merges missing IDs into a uniquely named editable private/unlisted destination. Existing visibility and entries remain unchanged. No audio is downloaded by playlist creation. Unavailable tracks are reported, and a changed album aborts before playlist writes.

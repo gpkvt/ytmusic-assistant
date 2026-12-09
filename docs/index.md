@@ -53,7 +53,7 @@ To update an existing installation, run `git pull --ff-only` followed by `make u
 ### Downloads
 
 - Download individual songs, albums and playlists.
-- Discover soundtrack albums from Letterboxd film exports and Steam game sources, with explicit release selection.
+- Discover soundtrack albums from Letterboxd film exports (including pinned favorites) and Steam game sources (including local collection tags), with explicit release selection for downloads and private playlists.
 - Download complete artist discographies.
 - Interactively select multiple albums from an artist's catalogue.
 - Select a requested number of releases by year or local AI ranking (e.g. most successful albums).

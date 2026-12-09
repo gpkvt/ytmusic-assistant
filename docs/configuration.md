@@ -117,7 +117,7 @@ External network requests are nevertheless made to services required for music m
 - MusicBrainz, when configured.
 - Python package repositories during dependency updates.
 - Spotify, only when using live Spotify API imports.
-- Steam, only for explicitly requested live owned-game or most-played queries. Letterboxd exports and local Steam snapshots are read locally; titles are sent to YouTube Music only for soundtrack searches.
+- Steam, only for explicitly requested live owned-game or most-played queries, or local collection AppID resolution when no game snapshot is supplied. Letterboxd exports, explicit Steam collection files and local snapshots are read locally; titles are sent to YouTube Music only for soundtrack searches.
 - Last.fm, when reading live history or when configured for genre enrichment; only the relevant artist/album names and API key are sent for community tags.
 - Official runtime/model download hosts during automated installation when components are missing.
 
@@ -151,6 +151,7 @@ musicbrainz-contact
 spotify-client-id
 lastfm.json
 steam.json
+sharedconfig.vdf
 [Ll]etterboxd*.zip
 [Ll]etterboxd*.csv
 [Ss]team*.csv
