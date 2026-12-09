@@ -7,6 +7,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import calendar
 import csv
+import json
 import os
 import re
 import sqlite3
@@ -121,7 +122,24 @@ def dated_csv(path, since, until):
         raise DownloadError("Invalid timestamped Last.fm CSV; use Unix seconds or offset-aware ISO 8601 timestamps.") from None
 
 
-def limusic_events(path, since, until):
+def limusic_artist_credits(raw, fallback):
+    """Use linked artist identities or Limusic's lead-artist convention."""
+    song = json.loads(raw)
+    linked = [(run["text"].strip(), run["id"]) for run in (song.get("artist_runs") or [])
+              if isinstance(run, dict) and isinstance(run.get("id"), str) and run["id"]
+              and isinstance(run.get("text"), str) and run["text"].strip()]
+    if linked:
+        return [(name, ident if not ident.startswith("LOCALARTIST:") else "") for name, ident in linked]
+    name = re.split(r";| feat\.| feat | ft\.| ft | featuring ", fallback[0], maxsplit=1, flags=re.I)[0].strip()
+    if not name or norm(name) == "unknown artist":
+        return []
+    ident = song.get("artist_id")
+    if not isinstance(ident, str) or ident.startswith("LOCALARTIST:") or str(song.get("video_id", "")).startswith("LOCAL:"):
+        ident = ""
+    return [(name, ident)]
+
+
+def limusic_events(path, since, until, *, artist_identity=False):
     path = Path(path).expanduser() if path is not None else limusic_database_path()
     try:
         with inspect_connection(path.parent, path.name) as db:
@@ -144,7 +162,10 @@ def limusic_events(path, since, until):
                 if song is None:
                     yield stamp, "", [], "", seconds
                 else:
-                    yield stamp, *song, seconds
+                    if artist_identity:
+                        yield stamp, *song, seconds, limusic_artist_credits(row["song_json"], song[1])
+                    else:
+                        yield stamp, *song, seconds
     except (OSError, sqlite3.Error):
         raise DownloadError("Cannot read Limusic listening statistics.") from None
 
@@ -155,9 +176,11 @@ class PeriodStats:
         self.days, self.hours, self.weekdays = Counter(), Counter(), Counter()
         self.artists, self.albums, self.tracks, self.genres = Counter(), Counter(), Counter(), Counter()
         self.names = {}
+        self.artist_credit_groups = Counter()
+        self.artist_credit_names = {}
 
     def add(self, event, zone, lookup):
-        stamp, title, credits, album, seconds = event
+        stamp, title, credits, album, seconds = event[:5]
         self.events += 1
         self.seconds += seconds or 0
         if not norm(title) or not credits:
@@ -171,9 +194,17 @@ class PeriodStats:
         self.hours[local.hour] += 1
         self.weekdays[local.weekday()] += 1
         keys = tuple(sorted(names))
-        for key in keys:
-            self.artists[key] += 1
-            self.names.setdefault(("artist", key), names[key])
+        if len(event) == 6:
+            # Aggregate credit combinations, not events. Resolve identities
+            # after both periods have been read, then deduplicate per play.
+            pairs = {(norm(name), ident): name for name, ident in event[5] if norm(name)}
+            self.artist_credit_groups[tuple(sorted(pairs))] += 1
+            for pair, name in pairs.items():
+                self.artist_credit_names.setdefault(pair, name)
+        else:
+            for key in keys:
+                self.artists[key] += 1
+                self.names.setdefault(("artist", key), names[key])
         credit = " / ".join(names[key] for key in keys)
         for category, counter, name in (("track", self.tracks, title), ("album", self.albums, album)):
             if norm(name):
@@ -190,6 +221,26 @@ class PeriodStats:
                 for key, count in sorted(counter.items(), key=lambda item: (-item[1], item[0]))[:limit]]
 
 
+def reconcile_artists(previous, current):
+    """Use observed IDs across periods and unambiguous name fallback."""
+    by_name = {}
+    for stats in (previous, current):
+        for name, ident in stats.artist_credit_names:
+            if ident:
+                by_name.setdefault(name, set()).add(ident)
+    for stats in (previous, current):
+        for group, count in stats.artist_credit_groups.items():
+            resolved_group = {}
+            for name, ident in group:
+                candidates = by_name.get(name, set())
+                resolved = ident or (next(iter(candidates)) if len(candidates) == 1 else "")
+                key = "id:" + resolved if resolved else "name:" + name
+                resolved_group.setdefault(key, stats.artist_credit_names[name, ident])
+            for key, name in resolved_group.items():
+                stats.artists[key] += count
+                stats.names.setdefault(("artist", key), name)
+
+
 def summarize_periods(events, zone, start, lookup):
     previous, current = PeriodStats(), PeriodStats()
     with Progress("Aggregating listening statistics") as progress:
@@ -197,7 +248,21 @@ def summarize_periods(events, zone, start, lookup):
             progress.note(" — ".join([", ".join(event[2]), event[1]]))
             (current if event[0] >= start else previous).add(event, zone, lookup)
             progress.advance()
+    reconcile_artists(previous, current)
     return previous, current
+
+
+def period_overlap(current, previous):
+    """Jaccard overlap of observed normalized identities, not a taste rating."""
+    if not previous:
+        return "n/a", "No comparable previous-period entries"
+    if not current:
+        return "n/a", "No comparable current-period entries"
+    shared = len(current.keys() & previous.keys())
+    combined = len(current.keys() | previous.keys())
+    rate = 100 * shared / combined
+    percent = "<0.1%" if 0 < rate < 0.1 else f"{rate:.1f}%"
+    return percent, f"{shared:,} shared / {combined:,} combined; {len(current):,} current, {len(previous):,} previous"
 
 
 def render_report(kind, label, source, zone_name, previous_day, start, end, partial, previous, current):
@@ -208,6 +273,8 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
         return f"{value:,}"
 
     def delta(value, old):
+        if not previous.plays:
+            return "No previous-period music data"
         if partial:
             return "Previous: " + number(old) + " (full period)"
         change = value - old
@@ -222,7 +289,7 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
         maximum = max((value for _, value in rows), default=0) or 1
         content = "".join(f'<div class="barrow"><span>{safe(name)}</span><div class="rail"><i style="width:{100 * value / maximum:.2f}%"></i></div><b>{number(value)}</b></div>'
                           for name, value in rows)
-        return f'<section><h2>{safe(title)}</h2>{content or "<p>No data in this period.</p>"}</section>'
+        return f'<section><h2>{safe(title)}</h2><div class="barlist">{content}</div></section>' if content else f'<section><h2>{safe(title)}</h2><p>No data in this period.</p></section>'
 
     def columns(title, rows):
         maximum = max((value for _, value in rows), default=0) or 1
@@ -241,9 +308,6 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
     for offset in range(days):
         streak = streak + 1 if current.days[start + timedelta(days=offset)] else 0
         longest = max(longest, streak)
-    def overlap(a, b):
-        union = a.keys() | b.keys()
-        return f"{len(a.keys() & b.keys()) / len(union):.0%}" if union else "n/a"
     tiles = "".join([
         card("Artists", len(current.artists), len(previous.artists)),
         card("Albums", len(current.albums), len(previous.albums)),
@@ -266,10 +330,14 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
         bars("Top tracks", current.top("track", current.tracks)),
         bars("Top known genres", current.top("genre", current.genres)),
     ])
+    artist_overlap, artist_detail = period_overlap(current.artists, previous.artists)
+    track_overlap, track_detail = period_overlap(current.tracks, previous.tracks)
     taste = "".join([
-        card("Artists not heard last period", len(current.artists.keys() - previous.artists.keys()), detail="Not necessarily new discoveries"),
-        card("Artist overlap", overlap(current.artists, previous.artists), detail="Shared artists / combined distinct artists"),
-        card("Track overlap", overlap(current.tracks, previous.tracks), detail="Shared tracks / combined distinct tracks"),
+        card("Artists not heard last period",
+             len(current.artists.keys() - previous.artists.keys()) if previous.artists and current.artists else "n/a",
+             detail="Not necessarily new discoveries" if previous.artists and current.artists else artist_detail),
+        card("Artist overlap", artist_overlap, detail=artist_detail),
+        card("Track overlap", track_overlap, detail=track_detail),
         card("Known genre coverage", f"{current.known / current.plays:.1%}" if current.plays else "n/a", detail="Cached metadata only"),
     ])
     headline = "Scrobbles" if source != "Limusic" else "Music playback events"
@@ -285,8 +353,9 @@ p,small{color:#a5b7b2}small{display:block;font-size:13px}.eyebrow{letter-spacing
 .tile span{display:block;color:#a5b7b2;font-size:13px;text-transform:uppercase;letter-spacing:.04em}
 .tile strong{display:block;font-size:30px;font-weight:700;margin:7px 0;overflow-wrap:anywhere}
 .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:12px}
-.barrow{display:grid;grid-template-columns:minmax(0,2fr) minmax(36px,1fr) auto;gap:12px;align-items:center;margin:10px 0;font-size:13px}
-.barrow span{overflow-wrap:anywhere}.rail{background:#344448;height:7px;border-radius:6px;overflow:hidden}.rail i,.columns i{display:block;background:#74e0bd;border-radius:4px 4px 0 0}
+.barlist{display:grid;grid-template-columns:minmax(0,2fr) minmax(36px,1fr) max-content;gap:10px 12px;align-items:center;font-size:13px}
+.barrow{display:contents}.barrow b{text-align:right;font-variant-numeric:tabular-nums}
+.barrow span{overflow-wrap:anywhere}.rail{background:#344448;height:7px;border-radius:6px;overflow:hidden}.rail i,.columns i{display:block;background:#74e0bd;border-radius:4px 4px 0 0}.rail i{height:100%;border-radius:6px}
 .columns{height:136px;display:flex;align-items:stretch;gap:3px;border-bottom:1px solid #49635e;padding-bottom:3px}
 .columns div{flex:1;display:flex;align-items:flex-end;min-width:0}.columns i{width:100%;min-height:0}
 .ticks{display:flex;gap:3px;height:20px;margin-top:6px;color:#a5b7b2;font-size:10px}.ticks span{flex:1;min-width:0;white-space:nowrap}
@@ -300,14 +369,15 @@ details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-ch
 <header><div class="eyebrow">YTMusic Assistant · {safe(source)}</div><h1>Your {safe(kind)} in music</h1>
 <p>{start.isoformat()} — {(end-timedelta(days=1)).isoformat()} · {safe(zone_name)}{safe(note)}</p>
 <div class="hero">{number(current.plays)}</div><div>{headline} · {safe(delta(current.plays, previous.plays))}</div>
-<p>Previous period: {previous_day.isoformat()} — {(start-timedelta(days=1)).isoformat()}</p></header>
+<p>Previous period: {previous_day.isoformat()} — {(start-timedelta(days=1)).isoformat()} · {number(previous.plays)} recorded music plays</p>
+<p>{safe(f"Previous-period observed music dates: {min(previous.days).isoformat()} — {max(previous.days).isoformat()}" if previous.days else "No usable music records in the previous period. Comparisons are unavailable; missing data does not establish that you did not listen.")}</p><p>{number(previous.events)} previous-period source events · {number(previous.events - previous.plays)} excluded from music counts</p></header>
 <div class="grid">{tiles}</div><h3>Listening activity</h3><div class="charts">
 {columns("Daily activity" if kind != "yearly" else "Monthly activity", activity)}
 {columns("Listening clock · local hours", [(f"{hour:02d}:00", current.hours[hour]) for hour in range(24)])}
 {bars("Weekday activity", [(calendar.day_name[day], current.weekdays[day]) for day in range(7)])}</div>
 <h3>Your favourites this period</h3><div class="charts">{cards}</div>
 <h3>Taste across your own periods</h3><div class="grid">{taste}</div>
-<footer>Private local report. Counts use normalized names and credits, not verified recording IDs. Genre counts may overlap. Missing albums and genre evidence are not inferred. No comparisons with other accounts. {safe(f"Limusic: {current.events:,} recorded events, {current.events-current.plays:,} excluded from music rankings.") if source == "Limusic" else "Only completed scrobbles in the supplied history are counted; actual listening time is unavailable."} CSV or local database coverage may be incomplete.</footer>
+<footer>Private local report. Track and album counts use normalized names and credits, not verified recording IDs. Limusic artist counts use linked IDs when available and unambiguous name matching, with the lead artist for plain credits. Genre counts may overlap. Missing albums and genre evidence are not inferred. No comparisons with other accounts. {safe(f"Limusic: {current.events:,} recorded events, {current.events-current.plays:,} excluded from music rankings.") if source == "Limusic" else "Only completed scrobbles in the supplied history are counted; actual listening time is unavailable."} CSV or local database coverage may be incomplete.</footer>
 </main></body></html>"""
 
 
@@ -327,7 +397,7 @@ def export_report(config, plan, args, live_events):
     if output.exists() or output.is_symlink():
         raise DownloadError("Report already exists; choose a different --stats-output (no overwrite).")
     lookup = taste_genre_lookup(config)
-    events = (limusic_events(limusic_path, since, until) if source == "limusic" else
+    events = (limusic_events(limusic_path, since, until, artist_identity=True) if source == "limusic" else
               dated_csv(csv_path, since, until) if csv_path is not None else live_events(since, until))
     with closing(events):
         before, current = summarize_periods(events, zone, split, lookup)
