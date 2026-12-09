@@ -51,7 +51,7 @@ def progress_width(text, width):
 
 
 class Progress:
-    """One stderr status line; only the main thread owns progress scopes."""
+    """One shared stderr status block; only the main thread owns progress scopes."""
 
     enabled = True
     _lock = threading.RLock()
@@ -64,6 +64,8 @@ class Progress:
         self.total = total
         self.completed = 0
         self.item = ""
+        self.rows = ()
+        self.drawn_rows = 0
         self.started = 0.0
         self.parent = None
         self.stream = None
@@ -76,8 +78,10 @@ class Progress:
         if cls._visible and cls._current is not None:
             cls._visible = False
             try:
-                cls._current.stream.write("\r\x1b[2K")
-                cls._current.stream.flush()
+                current = cls._current
+                current.stream.write("\r\x1b[2K" + "\x1b[1A\r\x1b[2K" * max(0, current.drawn_rows - 1))
+                current.drawn_rows = 0
+                current.stream.flush()
             except (OSError, ValueError):
                 pass
 
@@ -102,7 +106,7 @@ class Progress:
                 self.stream = None
         return self
 
-    def line(self):
+    def prefix(self):
         elapsed = max(0, int(time.monotonic() - self.started))
         hours, remainder = divmod(elapsed, 3600)
         minutes, seconds = divmod(remainder, 60)
@@ -115,7 +119,39 @@ class Progress:
             filled = int(16 * ratio)
             bar = "#" * filled + "-" * (16 - filled)
             prefix = f"{self.title} [{bar}] {self.completed}/{self.total} {ratio:.0%} | {timer}"
-        return prefix + (f" | {self.item}" if self.item else "")
+        return prefix
+
+    def line(self):
+        return self.prefix() + (f" | {self.item}" if self.item else "")
+
+    def render_lines(self, width, height):
+        """Align active items after the elapsed time; stack below on narrow terminals."""
+        if not self.rows:
+            return [progress_width(self.line(), width)]
+        prefix = self.prefix()
+        cells = sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in prefix)
+        indent = cells + 2
+        inline = width - indent >= 32
+        if not inline:
+            indent = min(2, max(0, width - 1))
+        # Keep the whole live block on screen, even for large batches.
+        capacity = max(1, min(12, height - (1 if inline else 2)))
+        rows = list(self.rows[:capacity])
+        if len(self.rows) > capacity:
+            rows[-1] = f"... {len(self.rows) - capacity + 1} more active"
+        if inline:
+            return [progress_width(prefix + "  " + rows[0], width)] + [
+                progress_width(" " * indent + row, width) for row in rows[1:]]
+        if height <= 2:
+            return [progress_width(prefix + "  " + rows[0], width)]
+        return [progress_width(prefix, width)] + [
+            progress_width(" " * indent + row, width) for row in rows]
+
+    def terminal_height(self):
+        try:
+            return max(1, os.get_terminal_size(self.stream.fileno()).lines)
+        except (OSError, ValueError, AttributeError):
+            return max(1, shutil.get_terminal_size((80, 24)).lines)
 
     def terminal_width(self):
         try:
@@ -129,7 +165,10 @@ class Progress:
                 return
             try:
                 width = self.terminal_width()
-                self.stream.write("\r\x1b[2K" + progress_width(self.line(), width))
+                lines = self.render_lines(width, self.terminal_height())
+                Progress.clear()
+                self.stream.write("\r\x1b[2K" + "\n\r\x1b[2K".join(lines))
+                self.drawn_rows = len(lines)
                 self.stream.flush()
                 self.shown = Progress._visible = True
             except (OSError, ValueError):
@@ -143,6 +182,11 @@ class Progress:
         if self.stream is not None:
             with self._lock:
                 self.item = progress_text(item)
+
+    def note_rows(self, rows):
+        if self.stream is not None:
+            with self._lock:
+                self.rows = tuple(progress_text(row) for row in rows)
 
     def advance(self, count=1):
         if self.stream is not None:
@@ -203,6 +247,12 @@ def progress_note(item):
     with Progress._lock:
         if Progress._current is not None:
             Progress._current.note(item)
+
+
+def progress_note_rows(rows):
+    with Progress._lock:
+        if Progress._current is not None:
+            Progress._current.note_rows(rows)
 
 
 def timed_progress(title):
@@ -2463,6 +2513,15 @@ def read_lastfm_config(config):
         raise DownloadError("Invalid Last.fm configuration; check username, API key and metadata setting.") from None
 
 
+def genre_progress_row(facts, status):
+    artist = facts.get("artist", "")
+    title = facts.get("title", "")
+    tracks = facts.get("tracks") or []
+    song = tracks[0] if tracks else ""
+    subject = f"{song} ({title})" if song and song != title else title
+    return f"{artist} — {subject} — {status}"
+
+
 class MusicGenreResolver:
     def __init__(self, model, *, preview=False, config=None):
         import sqlite3
@@ -2997,16 +3056,30 @@ class MusicGenreResolver:
             return ""
 
     @timed_progress("Classifying genre batch")
-    def classify_batch(self, jobs):
-        """One local inference request for up to four independent release contexts."""
+    def classify_batch(self, jobs, *, stats=None):
+        """One local inference request for a bounded set of release contexts."""
+        import json
+        if not jobs:
+            return []
         if len(jobs) == 1:
-            return [self.classify(*jobs[0])]
+            progress_note_rows([genre_progress_row(jobs[0][0], "classifying")])
+            genre = self.classify(*jobs[0])
+            progress_note_rows([genre_progress_row(jobs[0][0], genre or "unknown")])
+            return [genre]
         common = set(genre_vocabulary().values())
         items = []
         for index, (facts, evidence) in enumerate(jobs, 1):
             items.append(dict(facts, id=index, artist_genre_evidence=list(evidence),
                               additional_candidates=sorted(set(genre_vocabulary(evidence).values()) - common)))
-        progress_note("Local AI: " + " | ".join(f"{item['artist']} — {item['title']}" for item in items))
+        # A conservative input-size guard is not a tokenizer; avoid needlessly
+        # overflowing the existing 8192-token local context for long releases.
+        payload = {"candidates": sorted(common), "releases": items}
+        if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 16000:
+            middle = len(jobs) // 2
+            if stats is not None:
+                stats["splits"] += 1
+            return self.classify_batch(jobs[:middle], stats=stats) + self.classify_batch(jobs[middle:], stats=stats)
+        progress_note_rows([genre_progress_row(item, "classifying") for item in items])
         answers = {}
         try:
             result = self.model.ask(
@@ -3018,7 +3091,7 @@ class MusicGenreResolver:
                 "Do not infer genre merely from a title, language, mood or release year. "
                 "If you do not recognize a release or lack reliable evidence, return an empty array for that id. "
                 "Prefer a broad supported genre over an invented or uncertain subgenre.",
-                {"candidates": sorted(common), "releases": items}
+                payload
             )
             rows = result.get("results") if isinstance(result, dict) else None
             if isinstance(rows, list):
@@ -3040,8 +3113,20 @@ class MusicGenreResolver:
             pass
         # A failed/missing/ambiguous row is retried in the established single-release
         # format. A valid empty array is an intentional abstention, not a failure.
-        return [answers[index] if index in answers else self.classify(*job)
-                for index, job in enumerate(jobs, 1)]
+        genres = []
+        for index, job in enumerate(jobs, 1):
+            if index not in answers:
+                if stats is not None:
+                    stats["fallbacks"] += 1
+                progress_note_rows([genre_progress_row(item, (genres[i] or "unknown") if i < len(genres)
+                                    else "retrying" if i == index - 1 else (answers[i + 1] or "unknown")
+                                    if i + 1 in answers else "waiting")
+                                    for i, item in enumerate(items)])
+                genres.append(self.classify(*job))
+            else:
+                genres.append(answers[index])
+        progress_note_rows([genre_progress_row(item, genre or "unknown") for item, genre in zip(items, genres)])
+        return genres
 
     def resolve(self, row, tags, context=None):
         """Keep the original single-release API for downloads and other callers."""
@@ -3055,20 +3140,27 @@ class MusicGenreResolver:
             steps.close()
         raise DownloadError("Unexpected genre resolution state.")
 
-    def resolve_many(self, entries):
-        """Yield (token, result or exception); batch four distinct pending AI jobs.
+    def resolve_many(self, entries, *, batch_size=4):
+        """Yield (token, result or exception); batch distinct pending AI jobs.
 
         Catalogue lookups and all SQLite operations stay on the calling thread.
         Already-resolved files are returned immediately; duplicate pending releases
         share one inference. Bound the number of waiting files for very large albums.
         """
+        if type(batch_size) is not int or not 1 <= batch_size <= 12:
+            raise DownloadError("Genre batch size must be between 1 and 12.")
         pending = {}
         waiting = 0
 
         def flush():
             jobs = list(pending.values())
             genres = self.classify_batch([job[1] for job in jobs])
-            for (steps, _, tokens), genre in zip(jobs, genres):
+            statuses = [genre or "unknown" for genre in genres]
+            def show_rows():
+                progress_note_rows([genre_progress_row(job[1][0], status)
+                                    for job, status in zip(jobs, statuses)])
+            show_rows()
+            for index, ((steps, _, tokens), genre) in enumerate(zip(jobs, genres)):
                 try:
                     steps.send(genre)
                     result = DownloadError("Unexpected genre resolution state.")
@@ -3078,9 +3170,12 @@ class MusicGenreResolver:
                     result = exc
                 finally:
                     steps.close()
+                statuses[index] = "failed" if isinstance(result, Exception) else result[0] or "unknown"
+                show_rows()
                 for token in tokens:
                     yield token, result
             pending.clear()
+            progress_note_rows([])
 
         try:
             for token, row, tags, context in entries:
@@ -3100,7 +3195,7 @@ class MusicGenreResolver:
                 else:
                     pending[key] = (steps, (facts, evidence), [token])
                 waiting += 1
-                if len(pending) >= 4 or waiting >= 1024:
+                if len(pending) >= batch_size or waiting >= 1024:
                     yield from flush()
                     waiting = 0
             if pending:
@@ -3108,6 +3203,7 @@ class MusicGenreResolver:
         finally:
             for steps, _, _ in pending.values():
                 steps.close()
+            progress_note_rows([])
 
     def _resolve_steps(self, row, tags, context=None):
         import json
@@ -4212,7 +4308,7 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
             # Close pending classification generators on interruption, before
             # closing their shared SQLite connection.
             from contextlib import closing
-            with closing(resolver.resolve_many(entries())) as results:
+            with closing(resolver.resolve_many(entries(), batch_size=getattr(args, "genre_batch_size", None) or 4)) as results:
                 for (path, original_tags, old), result in results:
                     progress.note(f"{original_tags.get('artist', '')} — {original_tags.get('album', '')} — {original_tags.get('title', path.name)}")
                     try:
@@ -4838,6 +4934,93 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
             print(f"  {cache_warnings} saved images could not be cached.", file=sys.stderr)
     if failures or deferred or cache_warnings:
         raise DownloadError("Artwork maintenance incomplete; existing artwork and audio were preserved.")
+
+
+@timed_progress("Benchmarking local genre inference")
+def benchmark_genres(model, args, *, root=None):
+    """Compare equal real-library inputs, without provider calls or persistent genre writes."""
+    root = Path(root if root is not None else Path.home() / "Music")
+    if not root.is_dir() or root.is_symlink():
+        raise DownloadError("Music directory missing or a symbolic link.")
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise DownloadError("Genre benchmark requires ffprobe.")
+    groups = {}
+    with AudioTagCache(root=root, preview=True) as cache:
+        for path in progress_iter(local_audio_paths(root), "Sampling album contexts", lambda p: p.relative_to(root)):
+            try:
+                tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
+            except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+                continue
+            artist = (tags.get("album_artist") or tags.get("artist") or "").strip()
+            album = tags.get("album", "").strip()
+            if not artist or not album:
+                continue
+            key = norm(artist), norm(album), tags.get("date", "")[:4]
+            if key not in groups:
+                if len(groups) >= 24:
+                    continue
+                groups[key] = {"title": album, "album": album, "artist": artist,
+                    "classification_scope": "album", "release_year": tags.get("date", "")[:10],
+                    "tracks": [], "description": "", "known_release_genres": []}
+            titles = groups[key]["tracks"]
+            title = tags.get("title", "")[:160]
+            if title and title not in titles and len(titles) < 20:
+                titles.append(title)
+    jobs = [(facts, []) for facts in groups.values()]
+    if len(jobs) < 12:
+        raise DownloadError("Benchmark requires at least 12 distinct tagged albums.")
+    print(f"Genre benchmark: {len(jobs)} distinct local albums; sizes 4, 6, 8, 12.")
+    print("Local AI only; no Last.fm/MusicBrainz requests, audio edits or persistent genre-cache writes.")
+    model.prepare()
+    class CountedModel:
+        def __init__(self):
+            self.calls = 0
+        def ask(self, instruction, data):
+            self.calls += 1
+            return model.ask(instruction, data)
+
+    counted = CountedModel()
+    resolver = MusicGenreResolver(counted, preview=True)
+    results = []
+    baseline = None
+    try:
+        # Warm the already-loaded model before starting timed runs.
+        resolver.classify(*jobs[0])
+        for size in (4, 6, 8, 12):
+            stats = {"fallbacks": 0, "splits": 0}
+            counted.calls = 0
+            started = time.monotonic()
+            genres = []
+            with Progress(f"Benchmark batch {size}", len(jobs)) as progress:
+                for offset in range(0, len(jobs), size):
+                    chunk = jobs[offset:offset + size]
+                    genres.extend(resolver.classify_batch(chunk, stats=stats))
+                    progress.advance(len(chunk))
+            seconds = max(0.000001, time.monotonic() - started)
+            progress_note_rows([])
+            if baseline is None:
+                baseline = list(genres)
+            nonempty = sum(bool(genre) for genre in genres)
+            agreement = sum(a == b for a, b in zip(genres, baseline))
+            results.append((size, seconds, nonempty, agreement, stats["fallbacks"], stats["splits"], counted.calls))
+    finally:
+        progress_note_rows([])
+        resolver.close()
+    print("Batch   Seconds   Albums/min   Classified   Match vs 4   Retries   Splits   Calls")
+    for size, seconds, nonempty, agreement, retries, splits, calls in results:
+        print(f"{size:5d}   {seconds:7.2f}   {60*len(jobs)/seconds:10.1f}   {nonempty:3}/{len(jobs):<3}"
+              f"       {agreement:3}/{len(jobs):<3}   {retries:7d}   {splits:6d}   {calls:5d}")
+    base = results[0]
+    eligible = [row for row in results if row[2] >= base[2] and row[3] == len(jobs)
+                and row[4] <= base[4] and row[2] > 0]
+    if eligible:
+        best = min(eligible, key=lambda row: row[1])
+        print(f"Fastest matching batch size: {best[0]} ({base[1]/best[1]:.2f}x baseline throughput).")
+        print(f"ytmusic-assistant --refresh-genres --genre-batch-size {best[0]}")
+    else:
+        print("No reliable faster size identified; retain the default of 4.")
+    print("One warmed run per size; agreement is not genre accuracy. Rerun to check variability.")
 
 
 def hardlink_request(command):
@@ -6136,14 +6319,16 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from threading import Lock
     worker_lock = Lock()
-    active_workers = 0
+    active_jobs = {}
 
     def run_tracked_download(job):
         row, folder, filename = job.row, job.folder, job.filename
-        nonlocal active_workers
         with worker_lock:
-            active_workers += 1
-            progress_note(f"{label(row)} ({active_workers} active)")
+            active_jobs[id(job)] = ("; ".join(credits(row)) or "Unknown artist") + " — " + (row.get("title") or filename)
+            if isinstance(row.get("genre"), str) and row["genre"]:
+                active_jobs[id(job)] += " — " + row["genre"]
+            active_workers = len(active_jobs)
+            progress_note_rows(active_jobs.values())
             if globals().get('VERBOSE_DOWNLOADS', False):
                 print(f'[ACTIVE {active_workers}/8] START: {label(row)}', flush=True)
         try:
@@ -6159,7 +6344,9 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             return job
         finally:
             with worker_lock:
-                active_workers -= 1
+                active_jobs.pop(id(job), None)
+                active_workers = len(active_jobs)
+                progress_note_rows(active_jobs.values())
                 if globals().get('VERBOSE_DOWNLOADS', False):
                     print(f'[ACTIVE {active_workers}/8] END: {label(row)}', flush=True)
 

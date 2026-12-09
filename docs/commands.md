@@ -29,8 +29,10 @@ Use quotation marks around requests containing spaces or shell-special character
 | `-h`, `--help` | Display available options |
 | `--version` | Display the installed semantic version without authentication |
 | `--dry-run` | Preview planned actions |
-| `--no-progress` | Disable the live terminal status line; retain ordinary logs |
-| `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, batching four distinct uncached releases per local AI request, without downloads or other tag edits |
+| `--no-progress` | Disable the live terminal status display; retain ordinary logs |
+| `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, batching distinct uncached releases per local AI request, without downloads or other tag edits |
+| `--genre-batch-size N` | Set genre refresh batch size to 1–12 (default 4) |
+| `--benchmark-genres` | Compare local inference batch sizes 4, 6, 8 and 12 using the same tagged albums |
 | `--hardlink-identical`, `--hardlink` | Explicitly hardlink byte-identical local files under `~/Music/` |
 | `--yes` | Accept supported confirmation prompts, including local migrations |
 | `--model PATH` | Select a GGUF model for local inference; defaults to `YTMUSIC_MODEL`, saved `model-path` or discovery. With an existing server, the value is its model identifier |
@@ -55,13 +57,13 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--playlist-directory` | Store playlist tracks in a dedicated directory |
 | `--verbose-downloads` | Show complete yt-dlp output and active worker start/end messages |
 
-Compatible options can be combined. The maintenance flags (`--refresh-genres`, `--hardlink-identical`/`--hardlink`, `--complete-albums`, `--refresh-tag-cache`, `--download-artwork`) are mutually exclusive.
+Compatible options can be combined. The maintenance flags (`--refresh-genres`, `--hardlink-identical`/`--hardlink`, `--complete-albums`, `--refresh-tag-cache`, `--download-artwork`, `--benchmark-genres`) are mutually exclusive.
 
 The installed application's `--help` output is authoritative if options differ between versions.
 
 ## Terminal progress
 
-Long-running operations show a single updating status line on an interactive stderr terminal. Where the number of items is known, the line includes a progress bar, completed/total count, percentage, elapsed time and the current track, album, artist or filename. Unknown-length scans and blocking calls use an elapsed timer instead of an invented percentage; streaming audio scans also count completed entries. Progress is phase-specific, not an estimate of overall download bytes or remaining time. Parallel download counts reflect finished jobs, including failures; the item label shows a recent worker event, not every active worker. Detailed previews, warnings, failures and final summaries remain ordinary output. Confirmation prompts pause the renderer.
+Long-running operations show one shared updating status block on an interactive stderr terminal. When several items are active, each has its own row aligned after the elapsed time, or below the header on narrow terminals. The display is clipped to the available width and height. Where the number of items is known, the line includes a progress bar, completed/total count, percentage, elapsed time and the current track, album, artist or filename. Unknown-length scans and blocking calls use an elapsed timer instead of an invented percentage; streaming audio scans also count completed entries. Progress is phase-specific, not an estimate of overall download bytes or remaining time. Parallel download counts reflect finished jobs, including failures; active rows show each worker's artist and track, with genre where available. Genre inference batches display each release and a representative track, then its classified genre or retry/unknown status. Detailed previews, warnings, failures and final summaries remain ordinary output. Confirmation prompts pause the renderer.
 
 ### Disable progress
 
@@ -106,6 +108,8 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--select-albums` | `ytmusic-assistant --select-albums --dry-run 'Download all albums by Muse'` |
 | `--verbose-downloads` | `ytmusic-assistant --verbose-downloads 'Download album Showbiz by Muse'` |
 | `--refresh-genres` | `ytmusic-assistant --refresh-genres --dry-run` |
+| `--genre-batch-size N` | `ytmusic-assistant --refresh-genres --genre-batch-size 8 --dry-run` |
+| `--benchmark-genres` | `ytmusic-assistant --benchmark-genres` |
 | `--hardlink-identical` | `ytmusic-assistant --hardlink-identical --dry-run` |
 | `--hardlink` | `ytmusic-assistant --hardlink --dry-run` |
 | `--complete-albums N` | `ytmusic-assistant --complete-albums 3 --dry-run` |
@@ -119,7 +123,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--db-limit N` | `ytmusic-assistant --db-limit 10 'Browse database audio_tags'` |
 | `--db-offset N` | `ytmusic-assistant --db-offset 25 'Browse database audio_tags'` |
 
-`--refresh-genres`, `--hardlink-identical` (including `--hardlink`), `--complete-albums`, `--refresh-tag-cache` and `--download-artwork` are mutually exclusive. Maintenance flags do not need a positional music request. `--yes` skips supported confirmations, not ambiguity or safety checks. Explicit album selection can still prompt. Model/server options matter only when a command actually uses local AI. The server backend requires an already running local inference server. Examples containing `--dry-run` do not download audio or apply playlist/library changes.
+`--refresh-genres`, `--hardlink-identical` (including `--hardlink`), `--complete-albums`, `--refresh-tag-cache`, `--download-artwork` and `--benchmark-genres` are mutually exclusive. Maintenance flags do not need a positional music request. `--yes` skips supported confirmations, not ambiguity or safety checks. Explicit album selection can still prompt. Model/server options matter only when a command actually uses local AI. The server backend requires an already running local inference server. Examples containing `--dry-run` do not download audio or apply playlist/library changes.
 
 ### Interactive mode
 

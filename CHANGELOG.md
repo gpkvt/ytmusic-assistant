@@ -4,6 +4,8 @@
 
 - Fix artwork timeout cascades by replacing category-wide cooldowns with bounded retries, host-specific rate-limit/repeated-outage deferral and a final recovery pass. Add smaller archive covers, Wikimedia thumbnails, verified Wikidata Action API fallback and optional MusicBrainz identity fallback; distinguish missing identities, unavailable images, deferred targets and actual failures.
 
+- Display concurrent download workers and genre batch entries on separate aligned terminal rows, with whole-block cleanup and narrow-terminal clipping. Add configurable genre batch sizes (1–12) and a local-only 4/6/8/12 benchmark measuring elapsed time, throughput, output agreement and retries; retain the default of four until measured.
+
 - Add standalone `--download-artwork` maintenance to fill missing album and artist images using existing MusicBrainz IDs or exact Last.fm identity lookups, Cover Art Archive and licensed Wikimedia Commons images. Persist validated image bytes and provenance by entity ID for reuse across tracks, folders and runs. Preserve audio, existing artwork, attribution, dry-run safety and provider restrictions; no Last.fm image scraping.
 
 - Batch up to four distinct pending release genre classifications per local AI request during `--refresh-genres`, sharing results across album tracks and retrying malformed or missing batch rows individually. Preserve provider rate limits, cache locking, dry-run and per-file audio verification.

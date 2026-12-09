@@ -2710,6 +2710,7 @@ def main():
                         help='Local AI startup and per-request timeout in seconds (default: %(default)s)')
     parser.add_argument('--dry-run',action='store_true')
     parser.add_argument('--no-progress',action='store_true',help='Disable live terminal progress and retain ordinary logs')
+    parser.add_argument('--genre-batch-size', type=int, choices=range(1, 13), default=None, metavar='N', help='Local AI release batch size for genre refresh (1–12; default 4)')
     parser.add_argument('--lastfm-file', type=Path, help='Use a local Last.fm CSV instead of the live history API')
     parser.add_argument('--letterboxd-file', type=Path, help='Letterboxd export ZIP, directory or selected film CSV')
     parser.add_argument('--steam-file', type=Path, help='Selected Steam game CSV or owned-games API JSON snapshot')
@@ -2719,6 +2720,7 @@ def main():
     parser.add_argument('--db-offset', type=int, default=None, metavar='N', help='Skip N matching database rows (default 0)')
     maintenance = parser.add_mutually_exclusive_group()
     maintenance.add_argument('--refresh-genres', action='store_true', help='Refresh genre tags only in ~/Music recursively; no downloads or playlist changes')
+    maintenance.add_argument('--benchmark-genres', action='store_true', help='Compare local genre inference batch sizes 4, 6, 8 and 12 without audio/cache changes')
     maintenance.add_argument('--hardlink-identical', '--hardlink', dest='hardlink_identical', action='store_true', help='Hardlink byte-identical local files under ~/Music, preserving names and directories')
     maintenance.add_argument('--complete-albums', type=int, metavar='N', help='Download verified albums with at least N distinct matching local songs in ~/Music')
     maintenance.add_argument('--refresh-tag-cache', action='store_true', help='Refresh local SQLite audio tag cache without changing music files')
@@ -2764,6 +2766,13 @@ def main():
         args.command = ['Download albums with at least', str(args.complete_albums), 'local songs']
     try:
         command = ' '.join(args.command)
+        if args.genre_batch_size is not None and not (args.refresh_genres or _genre_refresh_request(command)):
+            raise AssistantError("--genre-batch-size requires a genre refresh.")
+        if args.benchmark_genres:
+            if command or args.db_limit is not None or args.db_offset is not None or args.lastfm_file is not None or args.letterboxd_file is not None or args.steam_file is not None or args.steam_collections_file is not None or args.steam_collection is not None or args.overwrite_tags or args.playlist_directory or args.convert_mp3 or args.prefer_m4a or args.select_albums:
+                raise AssistantError("--benchmark-genres is a standalone read-only benchmark.")
+            _benchmark_genres(Model(args), args)
+            return 0
         if args.download_artwork:
             if command or args.db_limit is not None or args.db_offset is not None or args.lastfm_file is not None or args.letterboxd_file is not None or args.steam_file is not None or args.steam_collections_file is not None or args.steam_collection is not None or args.overwrite_tags or args.playlist_directory or args.convert_mp3 or args.prefer_m4a or args.select_albums:
                 raise AssistantError("--download-artwork is a standalone artwork-only maintenance action.")
@@ -2860,6 +2869,7 @@ from ytmusic_download import playlist_migration_request as _migration_request
 from ytmusic_download import migrate_playlist as _migrate_playlist
 from ytmusic_download import genre_refresh_request as _genre_refresh_request
 from ytmusic_download import refresh_library_genres as _refresh_library_genres
+from ytmusic_download import benchmark_genres as _benchmark_genres
 from ytmusic_download import download_library_artwork as _download_library_artwork
 from ytmusic_download import hardlink_request as _hardlink_request
 from ytmusic_download import hardlink_library as _hardlink_library
