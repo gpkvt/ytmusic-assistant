@@ -278,7 +278,7 @@ def test_human_status_missing(config, command, capsys):
     assert "Distinct artist names" in captured.out
     assert "Songs (title + credits)" in captured.out
     assert "Cache not created yet." in captured.out
-    assert "Personal listening preferences are not included" in captured.out
+    assert "Personal listening" in captured.out
     assert not captured.out.startswith("{")
     assert {p.name: p.read_bytes() for p in config.iterdir()} == before
 
@@ -316,3 +316,63 @@ def test_cli_human_status_pagination_rejected(assistant, monkeypatch, capsys):
     monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--db-offset", "0", "Show Music status"])
     assert assistant.main() == 1
     assert capsys.readouterr().out == ""
+
+
+def test_taste_refresh_and_read_only_status(config, capsys):
+    dl.refresh_lastfm_taste(config, [("Sunburn", ["Muse"], "Album"),
+                                    ("Sunburn", ["MUSE"], "Album"),
+                                    ("Jóga", ["Björk"], "Album")],
+                            local_csv=True, count=3)
+    capsys.readouterr()
+    result = run(config, "Taste status", capsys)
+    profile = result["tables"][0]["stats"]["profiles"][0]
+    assert profile["source"] == "lastfm-csv"
+    assert profile["summary"]["music_entries"] == 3
+    assert profile["summary"]["distinct_artists"] == 2
+    assert profile["summary"]["top_artists"][0]["count"] == 2
+    assert profile["summary"]["genre_coverage"]["present"] == 3
+    assert profile["summary"]["top_genres"][0] == {"name": "rock", "count": 2}
+    assert "taste_profiles" not in [row["table"] for row in run(config, "Technical status", capsys)["tables"]]
+    before = (config / "taste.sqlite3").read_bytes()
+    dl.inspect_database(dl.database_request("Show Music status"), config)
+    assert "Personal listening taste" in capsys.readouterr().out
+    assert (config / "taste.sqlite3").read_bytes() == before
+
+
+def test_limusic_direct_stats(config, tmp_path, capsys):
+    path = tmp_path / "limusic.sqlite"
+    now = int(dl.time.time())
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE listens (id INTEGER PRIMARY KEY, video_id TEXT, played_at INTEGER, secs INTEGER)")
+        db.execute("CREATE TABLE listen_songs (video_id TEXT PRIMARY KEY, song_json TEXT)")
+        db.executemany("INSERT INTO listen_songs VALUES (?, ?)", [
+            ("song", json.dumps({"title": "Sunburn", "artists": "Muse", "album": "Album"})),
+            ("podcast", json.dumps({"title": "Podcast", "artists": "Host", "is_episode": True})),
+        ])
+        db.executemany("INSERT INTO listens VALUES (?, ?, ?, ?)", [
+            (1, "song", now - 100, 120), (2, "song", now - 40 * 86400, 50),
+            (3, "podcast", now - 50, 900),
+        ])
+    before = path.read_bytes()
+    dl.refresh_limusic_taste(config, path, preview=True)
+    assert not (config / "taste.sqlite3").exists()
+    dl.refresh_limusic_taste(config, path)
+    assert path.read_bytes() == before
+    capsys.readouterr()
+    profiles = {p["scope"]: p["summary"] for p in run(config, "Taste status", capsys)["tables"][0]["stats"]["profiles"]}
+    assert profiles["all-time"]["playback_events"] == 3
+    assert profiles["all-time"]["listening_seconds"] == 1070
+    assert profiles["all-time"]["music_entries"] == 2
+    assert profiles["last-30-days"]["music_entries"] == 1
+    assert profiles["last-30-days"]["excluded_playback_events"] == 1
+
+
+def test_limusic_unknown_schema_not_modified(tmp_path):
+    path = tmp_path / "limusic.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE accounts (secret TEXT)")
+    before = path.read_bytes()
+    with pytest.raises(dl.DownloadError, match="Unsupported Limusic"):
+        dl.refresh_limusic_taste(tmp_path / "config", path)
+    assert path.read_bytes() == before
+    assert not (tmp_path / "config").exists()

@@ -33,6 +33,7 @@ Debian installations keep application code and `VERSION` under `/usr/share/ytmus
 ├── genres.sqlite3
 ├── release-years.sqlite3
 ├── request-metrics.sqlite3   # Aggregate request counts and timing, no payloads
+├── taste.sqlite3             # Private aggregate listening preferences
 ├── llama-server.log         # Auto-started model server log
 └── yt-dlp-venv-last-update   # Update timestamp
 ```
@@ -55,6 +56,7 @@ Not every optional file is necessarily present.
 | `genres.sqlite3` | Cached genre information |
 | `release-years.sqlite3` | Cached catalogue release years |
 | `request-metrics.sqlite3` | Local aggregate attempt counts and observation times; set `YTMUSIC_METRICS=0` to disable collection |
+| `taste.sqlite3` | Private aggregate Last.fm and Limusic taste snapshots; no raw events or credentials |
 | `llama-server.log` | Log from automatically started local inference server |
 | `yt-dlp-venv-last-update` | Dependency update timestamp |
 

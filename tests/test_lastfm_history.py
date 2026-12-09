@@ -112,3 +112,15 @@ def test_private_config_permissions(assistant, monkeypatch, tmp_path):
         assistant.lastfm_config()
     config.chmod(0o600)
     assert assistant.lastfm_config() == ("test", "a" * 32)
+
+
+def test_cli_refresh_taste_from_csv(assistant, monkeypatch, tmp_path, capsys):
+    source = tmp_path / "recent.csv"
+    source.write_text("artist,title,album\nArtist,Song,Album\nArtist,Song,Album\n")
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path / "config")
+    monkeypatch.setattr(assistant, "lastfm_live", Mock(side_effect=AssertionError("no live API")))
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--lastfm-file", str(source),
+                                    "Refresh taste from the last 2 Last.fm tracks"])
+    assert assistant.main() == 0
+    assert "Saved taste" in capsys.readouterr().out
+    assert (tmp_path / "config" / "taste.sqlite3").is_file()
