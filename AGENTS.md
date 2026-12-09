@@ -56,6 +56,7 @@
 - Preserve existing files until replacements are validated.
 - Do not delete valid files merely because an alternative recording exists.
 - Respect service restrictions and rate limits.
+- External film/game soundtrack discovery must read only explicit local sources or authorized read-only APIs, preserve source identities, distinguish curated favorites from liked/rated/owned/played entries, and use real catalogue album IDs. Soundtrack title matches are candidates, not proof of identity or official status: require explicit album selection even for a single candidate or `--yes`, support read-only candidate previews, skip unresolved entries and reuse the ordinary download or verified private playlist import pipeline. Resolve exported pinned film URIs locally against film-level export metadata, and read only explicitly selected Steam collection files, joining AppIDs to authorized game metadata. Preserve distinct selected track IDs; do not re-search them by title. Never scrape private accounts, extract arbitrary ZIP members, or persist source histories/credentials.
 - Keep download output compact by default. End confirmed download runs with unique-destination outcome counts, separate recovery/post-processing metrics, and concise sanitized failure reasons. Do not equate observed resume candidates with confirmed resumed bytes or duration warnings with failures. Preserve dry-run safety.
 - Preserve native audio formats when requested; avoid unnecessary transcoding.
 - Ensure parallel downloads remain thread-safe and support graceful cancellation and recovery.
@@ -146,6 +147,8 @@ python3 -m pytest -q
 ```
 
 Run pytest when tests are available. Clearly distinguish tests actually executed from tests merely recommended. Report any environmental limitations or skipped tests.
+
+For private repositories, GitHub Actions/CI is optional and its absence or lack of reported checks is not a completion or merge blocker. Do not wait for, poll repeatedly, or require private-repository CI. Run local validation when the execution environment permits, address known failures, and explicitly disclose checks that could not be run. Keep existing CI workflows intact for environments where they are available. This exception does not authorize direct commits to main or merging without the repository owner's authorization.
 
 ## Documentation
 

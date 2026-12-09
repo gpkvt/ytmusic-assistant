@@ -26,6 +26,7 @@ Debian installations keep application code and `VERSION` under `/usr/share/ytmus
 ├── musicbrainz-contact
 ├── spotify-client-id        # Optional
 ├── lastfm.json              # Optional; private Last.fm credentials
+├── steam.json               # Optional; private Steam API credentials
 ├── download-format          # Optional
 ├── audio-tags.sqlite3       # Derived local audio metadata
 ├── sqlite-write.lock        # Shared advisory SQLite writer lock
@@ -46,6 +47,7 @@ Not every optional file is necessarily present.
 | `musicbrainz-contact` | MusicBrainz API contact information |
 | `spotify-client-id` | Spotify developer app client ID for optional direct imports |
 | `lastfm.json` | Last.fm username, API key and optional metadata lookup switch; mode 600 |
+| `steam.json` | SteamID64 and authorized Steam Web API key for owned-game queries; mode 600 |
 | `download-format` | Default audio format: `original`, `mp3` or `m4a` |
 | `audio-tags.sqlite3` | Derived local audio tags, file identity and freshness attributes |
 | `sqlite-write.lock` | Shared advisory lock for SQLite writers; do not remove while the assistant runs |
@@ -81,6 +83,27 @@ Enter your username and your own 32-character API key using the following JSON s
 
 The optional boolean `metadata` defaults to true. Set it to false to disable new Last.fm community genre requests while retaining live history access. Existing local genre cache entries can still be reused. No Last.fm credentials are needed to list a local CSV; explicitly warming the genre cache from a CSV still needs API access. Keep the CSV outside the repository. See [Last.fm history](playlists.md#lastfm-history) and [Last.fm genre cache](library.md#lastfm-genre-cache).
 
+## Steam setup
+
+Optional live owned-games and most-played queries use the official Steam Web API GetOwnedGames method. Obtain an authorized user key at https://steamcommunity.com/dev/apikey and use your own 17-digit SteamID64. The game details must already be visible to the authorized key; do not make a private library public just to use this feature. Use a local CSV/JSON instead if access is unavailable.
+
+```bash
+config="${XDG_CONFIG_HOME:-$HOME/.config}/ytmusic-assistant"
+mkdir -p "$config"
+umask 077
+touch "$config/steam.json"
+chmod 600 "$config/steam.json"
+"${EDITOR:-nano}" "$config/steam.json"
+```
+
+Enter your own values (illustrative placeholders below):
+
+```json
+{"steamid":"YOUR_17_DIGIT_STEAMID64","api_key":"YOUR_32_CHARACTER_API_KEY"}
+```
+
+The configuration must be a private user-owned regular file; redirects are rejected and errors do not display the request URL. Letterboxd uses local exports only and requires no configuration. See [film and game soundtracks](downloads.md#film-and-game-soundtracks).
+
 ## Privacy
 
 The language model runs locally.
@@ -94,6 +117,7 @@ External network requests are nevertheless made to services required for music m
 - MusicBrainz, when configured.
 - Python package repositories during dependency updates.
 - Spotify, only when using live Spotify API imports.
+- Steam, only for explicitly requested live owned-game or most-played queries, or local collection AppID resolution when no game snapshot is supplied. Letterboxd exports, explicit Steam collection files and local snapshots are read locally; titles are sent to YouTube Music only for soundtrack searches.
 - Last.fm, when reading live history or when configured for genre enrichment; only the relevant artist/album names and API key are sent for community tags.
 - Official runtime/model download hosts during automated installation when components are missing.
 
@@ -126,6 +150,12 @@ model-path
 musicbrainz-contact
 spotify-client-id
 lastfm.json
+steam.json
+sharedconfig.vdf
+[Ll]etterboxd*.zip
+[Ll]etterboxd*.csv
+[Ss]team*.csv
+[Ss]team*.json
 [Ll]ast[Ff][Mm]*.csv
 
 # Spotify personal data exports

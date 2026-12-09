@@ -30,6 +30,12 @@ musicbrainz-contact
 genre-corrections.json
 spotify-client-id
 lastfm.json
+steam.json
+sharedconfig.vdf
+[Ll]etterboxd*.zip
+[Ll]etterboxd*.csv
+[Ss]team*.csv
+[Ss]team*.json
 [Ll]ast[Ff][Mm]*.csv
 config.json
 .config/

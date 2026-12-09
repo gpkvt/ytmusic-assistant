@@ -1722,7 +1722,6 @@ def import_playlist_tracks(yt, title, tracks, args, confirm, *, private=False, p
     selected=[]; missing=[]; duplicates=0; seen=set()
     if not tracks:
         raise AssistantError('Source playlist is empty; nothing created.')
-    visibility = 'private' if private else 'unlisted'
     for number, entry in enumerate(progress_iter(tracks, 'Matching playlist tracks', lambda entry: ' — '.join([', '.join(entry[1]), entry[0], *entry[2:3]])), 1):
         name, credit = entry[:2]
         album = entry[2] if len(entry) > 2 else ''
@@ -1760,10 +1759,20 @@ def import_playlist_tracks(yt, title, tracks, args, confirm, *, private=False, p
                 duplicates += 1
                 continue
         selected.append(t)
+    return write_import_tracks(yt, title, selected, args, confirm, pid=pid, old_ids=old_ids,
+                               private=private, preserve_repeats=preserve_repeats,
+                               duplicates=duplicates, missing=missing, source_count=len(tracks))
+
+
+def write_import_tracks(yt, title, selected, args, confirm, *, pid, old_ids, private,
+                        preserve_repeats, duplicates, missing, source_count):
+    from collections import Counter
+
+    visibility = 'private' if private else 'unlisted'
     print(f'Merge into existing playlist: {title}' if pid else f'New {visibility} playlist: {title}')
-    print(f'{len(selected)} tracks to add; {duplicates} duplicate or already present entries; {len(missing)} unmatched (source: {len(tracks)}).')
-    for t in selected: print('  '+label(t))
-    for m in missing: print('  Unmatched: '+m)
+    print(f'{len(selected)} tracks to add; {duplicates} duplicate or already present entries; {len(missing)} unmatched (source: {source_count}).')
+    for t in selected: print('  '+progress_text(label(t)))
+    for m in missing: print('  Unmatched: '+progress_text(m))
     if not selected or args.dry_run:
         print('No changes made.'); return
     question = 'Merge these tracks into the existing playlist? [y/N] ' if pid else f'Create this {visibility} playlist with matched tracks only? [y/N] '
@@ -2182,6 +2191,509 @@ def execute_lastfm(yt, model, plan, args, confirm):
     return _download_audio(yt, model, "Download Last.fm tracks", args, confirm, CONFIG, targets_override=targets)
 
 
+def soundtrack_plan(command):
+    match = re.fullmatch(
+        r"(list|download|create a playlist) (?:soundtracks? |from soundtracks? )"
+        r"(?:of|from|for) (?:my )?"
+        r"(?:(favorite|favourite|liked) (?:films|movies) on letterboxd|"
+        r"(?:films|movies) rated at least ([0-9]+(?:\.[0-9]+)?) stars? on letterboxd|"
+        r"(favorite|favourite|owned) steam games|(?:the )?([0-9]+) most played steam games)"
+        r'(?: as "([^"]+)")?', command.strip(), re.I)
+    if not match:
+        return None
+    action, films, rating, games, count, title = match.groups()
+    action = action.lower()
+    if action == "create a playlist":
+        action = "create"
+    if title is not None and (action != "create" or not title.strip() or len(title) > 150 or not title.isprintable()):
+        raise AssistantError("A valid destination title is only supported for soundtrack playlist creation.")
+    if films:
+        result = (action, "letterboxd", "liked" if films.lower() == "liked" else "favorites", None)
+    elif rating:
+        value = float(rating)
+        if value not in [n / 2 for n in range(1, 11)]:
+            raise AssistantError("Rating threshold must be 0.5–5 in half-star increments.")
+        result = (action, "letterboxd", "rated", value)
+    elif count:
+        value = int(count)
+        if not 1 <= value <= 10000:
+            raise AssistantError("Steam game count must be between 1 and 10000.")
+        result = (action, "steam", "most-played", value)
+    else:
+        result = (action, "steam", "owned" if games.lower() == "owned" else "favorites", None)
+    return result + (title or ("Letterboxd Soundtracks" if result[1] == "letterboxd" else "Steam Soundtracks"),) if action == "create" else result
+
+
+SOURCE_LIMIT = 16 * 1024 * 1024
+
+
+def soundtrack_read(path):
+    path = Path(path).expanduser()
+    if not path.is_file() or path.is_symlink():
+        raise AssistantError("Soundtrack source must be a regular file.")
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(SOURCE_LIMIT + 1)
+        if len(raw) > SOURCE_LIMIT:
+            raise AssistantError("Soundtrack source exceeds 16 MiB.")
+        return raw
+    except OSError:
+        raise AssistantError("Cannot read soundtrack source.") from None
+
+
+def soundtrack_csv(raw, required=("name",)):
+    import csv
+    import io
+
+    try:
+        reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+        headers = reader.fieldnames or []
+        names = [name.strip().casefold() for name in headers]
+        if len(set(names)) != len(names) or not set(required).issubset(names):
+            raise AssistantError("Soundtrack CSV requires unique columns: " + ", ".join(required) + ".")
+        for row in reader:
+            if None in row or any(value is None for value in row.values()):
+                raise AssistantError("Malformed soundtrack CSV row.")
+            yield {name: row[header].strip() for name, header in zip(names, headers)}
+    except (UnicodeError, csv.Error):
+        raise AssistantError("Invalid UTF-8 soundtrack CSV.") from None
+
+
+def source_title(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 400 or not value.isprintable():
+        raise AssistantError("Invalid source title.")
+    return value.strip()
+
+
+def letterboxd_export_member(path, member):
+    """Read only explicitly named export members, never extract or follow links."""
+    import zipfile
+    import stat
+
+    if path.is_symlink():
+        raise AssistantError("Letterboxd export must not be a symbolic link.")
+    try:
+        if path.is_dir():
+            target = path / member
+            if any(parent.is_symlink() for parent in target.parents if parent != path and path in parent.parents):
+                raise AssistantError("Unsafe Letterboxd export member.")
+            return soundtrack_read(target)
+        if not path.is_file() or path.suffix.casefold() != ".zip" or path.stat().st_size > 128 * 1024 * 1024:
+            raise AssistantError("Letterboxd export ZIP must be a regular file of at most 128 MiB.")
+        with zipfile.ZipFile(path) as archive:
+            matches = [info for info in archive.infolist() if info.filename == member]
+            if len(matches) != 1:
+                raise AssistantError("Required Letterboxd export CSV missing or ambiguous: " + member)
+            info = matches[0]
+            if info.file_size > SOURCE_LIMIT or stat.S_ISLNK(info.external_attr >> 16):
+                raise AssistantError("Unsafe Letterboxd export member.")
+            with archive.open(info) as stream:
+                raw = stream.read(SOURCE_LIMIT + 1)
+            if len(raw) > SOURCE_LIMIT:
+                raise AssistantError("Letterboxd export member exceeds 16 MiB.")
+            return raw
+    except (OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
+        raise AssistantError("Cannot read Letterboxd export.") from None
+
+
+def letterboxd_uri(value):
+    """Exact local URI match; no redirects, slug guessing or network resolution."""
+    try:
+        url = urlsplit(value)
+        if (url.scheme not in ("https", "http") or url.netloc.lower() not in ("boxd.it", "letterboxd.com", "www.letterboxd.com")
+                or not url.path.strip("/") or url.query or url.fragment):
+            return None
+        return ("letterboxd.com" if url.hostname == "www.letterboxd.com" else url.hostname, url.path.rstrip("/"))
+    except (ValueError, TypeError):
+        return None
+
+
+def letterboxd_profile_favorites(path):
+    profile = list(soundtrack_csv(letterboxd_export_member(path, "profile.csv"), ("favorite films",)))
+    if len(profile) != 1:
+        raise AssistantError("Expected one Letterboxd profile row.")
+    values = [value.strip() for value in profile[0]["favorite films"].split(",") if value.strip()]
+    favorites = [letterboxd_uri(value) for value in values]
+    if len(favorites) > 4 or any(value is None for value in favorites) or len(set(favorites)) != len(favorites):
+        raise AssistantError("Invalid pinned favorites in Letterboxd profile; supply a selected CSV instead.")
+    if not favorites:
+        return []
+    matches = {}
+    wanted = set(favorites)
+    for row in progress_iter(soundtrack_csv(letterboxd_export_member(path, "watched.csv"),
+                                            ("name", "letterboxd uri")), "Resolving pinned films", lambda row: row["name"]):
+        uri = letterboxd_uri(row["letterboxd uri"])
+        if uri not in wanted:
+            continue
+        title = source_title(row["name"])
+        year = row.get("year", "")
+        if year and not re.fullmatch(r"[0-9]{4}", year):
+            raise AssistantError("Invalid year in pinned film metadata.")
+        entry = (title, year, "")
+        if uri in matches and matches[uri] != entry:
+            raise AssistantError("Conflicting pinned film metadata; use a selected CSV.")
+        matches[uri] = entry
+    missing = len(favorites) - len(matches)
+    if missing:
+        print(f"Letterboxd: {missing} pinned films could not be matched in watched.csv; use a selected CSV for those films.", file=sys.stderr)
+    return [matches[uri] for uri in favorites if uri in matches]
+
+
+@timed_progress("Reading Letterboxd films")
+def letterboxd_films(path, mode, threshold):
+    if path is None:
+        raise AssistantError("Supply --letterboxd-file with your export ZIP, directory or selected CSV.")
+    path = Path(path).expanduser()
+    if path.is_dir() or path.suffix.casefold() == ".zip":
+        if mode == "favorites":
+            return letterboxd_profile_favorites(path)
+        raw = letterboxd_export_member(path, "likes/films.csv" if mode == "liked" else "ratings.csv")
+    else:
+        raw = soundtrack_read(path)
+    result = {}
+    for row in progress_iter(soundtrack_csv(raw), "Reading films", lambda row: row.get("name", "")):
+        title = source_title(row["name"])
+        year = row.get("year", "")
+        if year and not re.fullmatch(r"[0-9]{4}", year):
+            raise AssistantError("Invalid film year in Letterboxd source.")
+        if mode == "rated":
+            try:
+                rating = float(row.get("rating", ""))
+            except ValueError:
+                raise AssistantError("Rated film CSV requires valid Rating values.") from None
+            if rating not in [n / 2 for n in range(1, 11)]:
+                raise AssistantError("Invalid Letterboxd rating.")
+            if rating < threshold:
+                continue
+        result.setdefault((norm(title), year), (title, year, ""))
+        if len(result) > 10000:
+            raise AssistantError("Soundtrack source exceeds 10000 distinct titles.")
+    return list(result.values())
+
+
+@timed_progress("Fetching Steam owned games")
+def steam_owned_games():
+    from urllib.parse import urlencode
+    from urllib.request import HTTPRedirectHandler
+    import stat
+
+    try:
+        fd = os.open(CONFIG / "steam.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError
+            raw = stream.read(16385)
+        if len(raw) > 16384:
+            raise ValueError
+        data = json.loads(raw)
+        key, steamid = data["api_key"], data["steamid"]
+        if not isinstance(key, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", key) or not isinstance(steamid, str) or not re.fullmatch(r"[0-9]{17}", steamid):
+            raise ValueError
+    except (OSError, ValueError, TypeError, KeyError):
+        raise AssistantError("Configure a private steam.json (mode 600) with steamid and api_key, or use --steam-file.") from None
+
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    params = urlencode(dict(key=key, steamid=steamid, include_appinfo=1,
+                            include_played_free_games=1, format="json"))
+    request = Request("https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?" + params,
+                      headers={"Accept": "application/json", "User-Agent": f"YTMusicAssistant/{application_version()}"})
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=15) as stream:
+            raw = stream.read(SOURCE_LIMIT + 1)
+        if len(raw) > SOURCE_LIMIT:
+            raise ValueError
+        return json.loads(raw)
+    except HTTPError as exc:
+        status = exc.code
+        exc.close()
+        raise AssistantError(f"Steam HTTP {status}; check key, game visibility and rate limits.") from None
+    except (OSError, ValueError):
+        raise AssistantError("Steam owned-games request failed; use a local source or retry later.") from None
+
+
+def steam_game_rows(payload):
+    try:
+        response = payload["response"]
+        count = response["game_count"]
+        rows = response.get("games", [])
+        if type(count) is not int or count < 0 or not isinstance(rows, list) or count != len(rows):
+            raise ValueError
+        return rows
+    except (TypeError, KeyError, ValueError, AttributeError):
+        raise AssistantError("Malformed or inaccessible Steam owned-games response.") from None
+
+
+def steam_collection_ids(path, name="favorite"):
+    """Read the legacy Steam sharedconfig.vdf collection tags from a selected local file."""
+    raw = soundtrack_read(path)
+    try:
+        source = raw.decode("utf-8-sig")
+    except UnicodeError:
+        raise AssistantError("Invalid UTF-8 Steam collection file.") from None
+    # KeyValues text, including escaped quotes/backslashes and line comments.
+    # Preserve duplicate tag indices as Steam can emit them; reject ambiguous objects.
+    token = re.compile(r'\s+|//[^\r\n]*|"(?:\\.|[^"\\])*"|[{}]|[^\s{}"/]+')
+    pos = 0
+    tokens = []
+    while pos < len(source):
+        match = token.match(source, pos)
+        if not match:
+            raise AssistantError("Unsupported Steam KeyValues syntax.")
+        value = match[0]
+        pos = match.end()
+        if value.isspace() or value.startswith("//"):
+            continue
+        if value.startswith('"'):
+            value = re.sub(r'\\(["\\])', r'\1', value[1:-1])
+            tokens.append(("string", value))
+        else:
+            tokens.append((value if value in ("{", "}") else "string", value))
+        if len(tokens) > 500000:
+            raise AssistantError("Steam collection file has too many tokens.")
+    def parse(index, depth=0):
+        if depth > 32:
+            raise AssistantError("Steam collection file is nested too deeply.")
+        result = []
+        while index < len(tokens):
+            kind, key = tokens[index]
+            if kind == "}":
+                if depth == 0:
+                    raise AssistantError("Unexpected closing brace in Steam collection file.")
+                return result, index + 1
+            if kind != "string" or index + 1 >= len(tokens) or key.startswith("#"):
+                raise AssistantError("Invalid Steam collection key.")
+            kind, value = tokens[index + 1]
+            if kind == "{":
+                value, index = parse(index + 2, depth + 1)
+            elif kind == "string":
+                index += 2
+            else:
+                raise AssistantError("Invalid Steam collection value.")
+            result.append((key, value))
+        if depth:
+            raise AssistantError("Unclosed Steam collection object.")
+        return result, index
+
+    def child(rows, key, required=True):
+        matches = [value for label, value in rows if label.casefold() == key.casefold()]
+        if not matches and not required:
+            return []
+        if len(matches) != 1 or not isinstance(matches[0], list):
+            raise AssistantError("Missing or ambiguous Steam collection object: " + key)
+        return matches[0]
+
+    rows, _ = parse(0)
+    for key in ("UserRoamingConfigStore", "Software", "Valve", "Steam", "apps"):
+        rows = child(rows, key)
+    ids = set()
+    for appid, info in rows:
+        if not re.fullmatch(r"[0-9]{1,10}", appid) or not 1 <= int(appid) <= 4294967295 or not isinstance(info, list):
+            continue
+        tags = child(info, "tags", required=False)
+        if any(isinstance(value, str) and value.casefold() == name.casefold() for _, value in tags):
+            ids.add(str(int(appid)))
+    return ids
+
+
+@timed_progress("Reading Steam games")
+def steam_games(path, mode, count, *, collections=None, collection="favorite"):
+    collection_ids = None
+    if collections is not None:
+        if mode != "favorites":
+            raise AssistantError("Steam collection selection requires a favorites command.")
+        collection_ids = steam_collection_ids(collections, collection)
+        if not collection_ids:
+            return []
+    elif mode == "favorites" and (path is None or Path(path).suffix.casefold() != ".csv"):
+        raise AssistantError("Favorite Steam games require a selected Name,AppID CSV or --steam-collections-file.")
+    if path is None:
+        rows = steam_game_rows(steam_owned_games())
+    elif Path(path).suffix.casefold() == ".json":
+        try:
+            rows = steam_game_rows(json.loads(soundtrack_read(path)))
+        except ValueError:
+            raise AssistantError("Invalid Steam JSON snapshot.") from None
+    else:
+        rows = soundtrack_csv(soundtrack_read(path))
+    games = {}
+    for row in progress_iter(rows, "Reading games", lambda row: row.get("name", "") if isinstance(row, dict) else ""):
+        if not isinstance(row, dict):
+            raise AssistantError("Malformed Steam game row.")
+        title = source_title(row.get("name"))
+        appid = str(row.get("appid", ""))
+        if not re.fullmatch(r"[0-9]{1,10}", appid) or not 1 <= int(appid) <= 4294967295:
+            raise AssistantError("Steam game source requires a valid AppID.")
+        appid = str(int(appid))
+        minutes = row.get("playtime_forever", 0)
+        if mode == "most-played" and "playtime_forever" not in row:
+            raise AssistantError("Most-played source requires playtime_forever (minutes).")
+        if not re.fullmatch(r"[0-9]{1,12}", str(minutes)):
+            raise AssistantError("Invalid Steam playtime.")
+        entry = (title, "", appid, int(minutes))
+        if appid in games and games[appid] != entry:
+            raise AssistantError("Conflicting rows for a Steam AppID.")
+        games[appid] = entry
+        if len(games) > 10000:
+            raise AssistantError("Soundtrack source exceeds 10000 distinct titles.")
+    if collection_ids is not None:
+        missing = collection_ids - games.keys()
+        if missing:
+            print(f"Steam: {len(missing)} collection AppIDs lack owned-game metadata; skipped.", file=sys.stderr)
+        games = {appid: entry for appid, entry in games.items() if appid in collection_ids}
+    entries = list(games.values())
+    if mode == "most-played":
+        entries = sorted((entry for entry in entries if entry[3] > 0),
+                         key=lambda entry: (-entry[3], norm(entry[0]), int(entry[2])))[:count]
+    return [entry[:3] for entry in entries]
+
+
+def soundtrack_title_matches(title, album):
+    """Conservative title/marker match, not proof of film/game identity."""
+    if not isinstance(album, str):
+        return False
+    value, base = norm(album), norm(title)
+    if not value.startswith(base) or len(value) == len(base):
+        return False
+    suffix = value[len(base):]
+    if suffix[0] not in " ([:–—-":
+        return False
+    suffix = suffix.lstrip(" ([:–—-")
+    return bool(re.match(
+        r"(?:(?:the )?original (?:motion picture |film |game |video game )?(?:soundtrack|score|music)|"
+        r"(?:official |motion picture |film |game |video game )?(?:soundtrack|score)|ost|"
+        r"music from (?:the )?(?:motion picture|film|game))(?=$|[\s)\]:–—-])",
+        suffix)) and not re.search(r"\b(?:tribute|covers?|karaoke|inspired by|reimagined|remix(?:es)?)\b", suffix)
+
+
+@timed_progress("Searching soundtrack albums")
+def soundtrack_candidates(yt, title, year):
+    from ytmusic_download import api, valid_id, credits
+
+    results = {}
+    inspected = set()
+    queries = [f"{title} original soundtrack", f"{title} original score"]
+    if year:
+        queries.insert(0, f"{title} {year} soundtrack")
+    for query in queries:
+        rows = api(yt.search, query, filter="albums", limit=30)
+        if not isinstance(rows, list):
+            raise AssistantError("Malformed soundtrack catalogue search response.")
+        for row in rows:
+            if not isinstance(row, dict) or row.get("isAvailable") is False or not soundtrack_title_matches(title, row.get("title")):
+                continue
+            ident = row.get("browseId")
+            if not valid_id(ident, "album") or not ident.startswith("MPRE") or ident in inspected:
+                continue
+            inspected.add(ident)
+            data = api(yt.get_album, ident)
+            if not isinstance(data, dict) or not soundtrack_title_matches(title, data.get("title")) or not credits(data):
+                continue
+            tracks = data.get("tracks")
+            if not isinstance(tracks, list) or not any(isinstance(track, dict) and valid_id(track.get("videoId"), "song") and track.get("isAvailable") is not False for track in tracks):
+                continue
+            results[ident] = {"kind": "album", "id": ident, "title": data["title"],
+                              "artist": ", ".join(credits(data)), "year": str(data.get("year") or ""),
+                              "track_count": len(tracks)}
+    return list(results.values())
+
+
+@timed_progress("Processing soundtrack request")
+def execute_soundtracks(yt, model, plan, args, confirm):
+    action, service, mode, limit, *titles = plan
+    if service == "letterboxd":
+        entries = letterboxd_films(getattr(args, "letterboxd_file", None), mode, limit)
+    else:
+        entries = steam_games(getattr(args, "steam_file", None), mode, limit,
+                              collections=getattr(args, "steam_collections_file", None),
+                              collection=getattr(args, "steam_collection", None) or "favorite")
+    if not entries:
+        print("No selected films or games; nothing changed.")
+        return
+    selected = {}
+    missing = 0
+    for title, year, appid in progress_iter(entries, "Listing source titles" if action == "list" else "Resolving soundtracks", lambda entry: entry[0]):
+        source = progress_text(title + (f" ({year})" if year else "") + (f" [Steam AppID {appid}]" if appid else ""))
+        print(source)
+        if action == "list":
+            continue
+        candidates = soundtrack_candidates(yt, title, year)
+        if not candidates:
+            missing += 1
+            print("  No matching soundtrack album found.")
+            continue
+        for number, item in enumerate(candidates, 1):
+            print(f"  {number}. {progress_text(item['title'])} — {progress_text(item['artist'])}"
+                  f" ({progress_text(item['year'] or 'year unknown')}; {item['track_count']} tracks)")
+        if args.dry_run:
+            continue
+        choice = confirm("Select soundtrack number(s), comma-separated; Enter skips, q cancels all: ").strip()
+        if choice.lower() == "q":
+            print("Cancelled; nothing changed.")
+            return
+        if not choice:
+            continue
+        if not re.fullmatch(r"[0-9]+(?:\s*,\s*[0-9]+)*", choice):
+            raise AssistantError("Invalid soundtrack selection; nothing changed.")
+        indices = [int(value) for value in choice.split(",")]
+        if any(not 1 <= index <= len(candidates) for index in indices):
+            raise AssistantError("Invalid soundtrack selection; nothing changed.")
+        for index in indices:
+            item = candidates[index - 1]
+            selected[item["id"]] = item
+    if action == "list":
+        print(f"Total source titles: {len(entries)}")
+        return
+    print(f"Soundtrack discovery: {len(entries)} source titles; {missing} unmatched; {len(selected)} selected albums.")
+    if args.dry_run:
+        print("Preview only; candidate identities require selection in a non-preview run. No downloads or changes.")
+        return
+    if selected:
+        if action == "create":
+            return import_soundtrack_albums(yt, titles[0], list(selected.values()), args, confirm)
+        return _download_audio(yt, model, "Download selected soundtracks", args, confirm, CONFIG,
+                               targets_override=[{"kind": "album", "id": ident} for ident in selected])
+    print("No soundtrack albums selected; nothing changed.")
+
+
+@timed_progress("Preparing soundtrack playlist")
+def import_soundtrack_albums(yt, title, albums, args, confirm):
+    from ytmusic_download import api, valid_id, credits
+
+    pid, existing = import_destination(yt, title, private=True)
+    old_ids = [row.get("videoId") for row in existing]
+    seen = set(old_ids)
+    selected, missing = [], []
+    duplicates = 0
+    source_count = 0
+    for album in progress_iter(albums, "Reading selected soundtrack tracks", lambda row: row["title"]):
+        ident = album["id"]
+        data = api(yt.get_album, ident)
+        if (not isinstance(data, dict) or norm(data.get("title") or "") != norm(album["title"])
+                or norm(", ".join(credits(data))) != norm(album["artist"])
+                or not isinstance(data.get("tracks"), list)):
+            raise AssistantError("Selected soundtrack changed since discovery; nothing written.")
+        for row in data["tracks"]:
+            source_count += 1
+            if (not isinstance(row, dict) or not valid_id(row.get("videoId"), "song")
+                    or row.get("isAvailable") is False or not isinstance(row.get("title"), str) or not row["title"].strip()):
+                missing.append(album["title"] + " — unavailable or invalid track")
+                continue
+            vid = row["videoId"]
+            if vid in seen:
+                duplicates += 1
+                continue
+            seen.add(vid)
+            selected.append({"videoId": vid, "title": row["title"],
+                             "artists": [{"name": credit} for credit in credits(row) or credits(data)]})
+    return write_import_tracks(yt, title, selected, args, confirm, pid=pid, old_ids=old_ids,
+                               private=True, preserve_repeats=False, duplicates=duplicates,
+                               missing=missing, source_count=source_count)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
@@ -2199,6 +2711,10 @@ def main():
     parser.add_argument('--dry-run',action='store_true')
     parser.add_argument('--no-progress',action='store_true',help='Disable live terminal progress and retain ordinary logs')
     parser.add_argument('--lastfm-file', type=Path, help='Use a local Last.fm CSV instead of the live history API')
+    parser.add_argument('--letterboxd-file', type=Path, help='Letterboxd export ZIP, directory or selected film CSV')
+    parser.add_argument('--steam-file', type=Path, help='Selected Steam game CSV or owned-games API JSON snapshot')
+    parser.add_argument('--steam-collections-file', type=Path, help='Explicit local Steam sharedconfig.vdf for favorite collection tags')
+    parser.add_argument('--steam-collection', help='Exact Steam collection tag (default: favorite); requires --steam-collections-file')
     parser.add_argument('--db-limit', type=int, default=None, metavar='N', help='Rows per local database browse/search page (1–200; default 25)')
     parser.add_argument('--db-offset', type=int, default=None, metavar='N', help='Skip N matching database rows (default 0)')
     maintenance = parser.add_mutually_exclusive_group()
@@ -2247,6 +2763,20 @@ def main():
         args.command = ['Download albums with at least', str(args.complete_albums), 'local songs']
     try:
         command = ' '.join(args.command)
+        soundtrack = soundtrack_plan(command)
+        if args.letterboxd_file is not None and (not soundtrack or soundtrack[1] != "letterboxd"):
+            raise AssistantError("--letterboxd-file requires a Letterboxd soundtrack command.")
+        if args.steam_file is not None and (not soundtrack or soundtrack[1] != "steam"):
+            raise AssistantError("--steam-file requires a Steam soundtrack command.")
+        if args.steam_collections_file is not None and (not soundtrack or soundtrack[1:3] != ("steam", "favorites")):
+            raise AssistantError("--steam-collections-file requires a Steam favorites soundtrack command.")
+        if args.steam_collection is not None and (args.steam_collections_file is None or not args.steam_collection.strip() or len(args.steam_collection) > 150 or not args.steam_collection.isprintable()):
+            raise AssistantError("--steam-collection requires a valid tag and --steam-collections-file.")
+        if soundtrack and (args.refresh_tag_cache or args.refresh_genres or args.hardlink_identical or args.complete_albums is not None or args.db_limit is not None or args.db_offset is not None or args.lastfm_file is not None or args.playlist_directory):
+            raise AssistantError("Soundtrack commands cannot be combined with maintenance, database, Last.fm or playlist-directory flags.")
+        if soundtrack and soundtrack[0] == "list":
+            execute_soundtracks(None, None, soundtrack, args, input)
+            return 0
         lastfm = lastfm_plan(command)
         if args.lastfm_file is not None and not lastfm:
             raise AssistantError('--lastfm-file requires a Last.fm history command.')
@@ -2337,6 +2867,9 @@ _execute_without_download = execute
 @timed_progress("Processing music request")
 def execute(yt, model, command, args, confirm=input):
     try:
+        soundtrack = soundtrack_plan(command)
+        if soundtrack:
+            return execute_soundtracks(yt, model, soundtrack, args, confirm)
         lastfm = lastfm_plan(command)
         if lastfm:
             return execute_lastfm(yt, model, lastfm, args, confirm)

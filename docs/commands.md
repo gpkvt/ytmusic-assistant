@@ -41,6 +41,10 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--select-albums` | Interactively select artist releases or competing album-completion candidates |
 | `--complete-albums N` | Download verified albums with at least N distinct matching local songs |
 | `--refresh-tag-cache` | Update the local SQLite audio metadata cache |
+| `--letterboxd-file PATH` | Read a Letterboxd export ZIP, directory or selected film CSV |
+| `--steam-file PATH` | Read a selected game CSV or Steam owned-games JSON snapshot |
+| `--steam-collections-file PATH` | Read collection tags from an explicitly selected Steam sharedconfig.vdf |
+| `--steam-collection NAME` | Exact tag to select (default `favorite`); requires `--steam-collections-file` |
 | `--lastfm-file PATH` | Read a local Last.fm CSV instead of live history; usable with list/create/download/cache commands |
 | `--db-limit N` | Rows per database browse/search page (1–200, default 25) |
 | `--db-offset N` | Skip matching database rows (0–10000000, default 0) |
@@ -105,6 +109,10 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--hardlink` | `ytmusic-assistant --hardlink --dry-run` |
 | `--complete-albums N` | `ytmusic-assistant --complete-albums 3 --dry-run` |
 | `--refresh-tag-cache` | `ytmusic-assistant --refresh-tag-cache --dry-run` |
+| `--letterboxd-file PATH` | `ytmusic-assistant --letterboxd-file "$HOME/letterboxd.zip" 'List soundtracks of my liked films on Letterboxd'` |
+| `--steam-file PATH` | `ytmusic-assistant --steam-file "$HOME/steam-favorites.csv" 'List soundtracks of my favorite Steam games'` |
+| `--steam-collections-file PATH` | `ytmusic-assistant --steam-collections-file "$HOME/sharedconfig.vdf" 'List soundtracks of my favorite Steam games'` |
+| `--steam-collection NAME` | `ytmusic-assistant --steam-collections-file "$HOME/sharedconfig.vdf" --steam-collection Scores 'List soundtracks of my favorite Steam games'` |
 | `--lastfm-file PATH` | `ytmusic-assistant --lastfm-file "$HOME/lastfm-recent.csv" 'List the last 25 Last.fm tracks'` |
 | `--db-limit N` | `ytmusic-assistant --db-limit 10 'Browse database audio_tags'` |
 | `--db-offset N` | `ytmusic-assistant --db-offset 25 'Browse database audio_tags'` |
@@ -314,6 +322,76 @@ ytmusic-assistant 'Search database genre_evidence confidence:community-tags'
 ```
 
 History listing and cache warming do not require YouTube Music authentication or local AI. Cache warming always needs Last.fm metadata access, including when its history source is a CSV. The command writes only local genre evidence, not playlists, audio or raw history. Progress shows the most recently resolved artist or album and its genres or lookup outcome. The final summary distinguishes cached and new results, unavailable entities and lookup failures. Missing genres alone do not cause an error; failures retain successful entries outside dry-run. See [setup](configuration.md#lastfm-setup) and [history format](playlists.md#lastfm-history).
+
+### Film and game soundtracks
+
+#### List liked or highly rated Letterboxd films without catalogue access
+
+```bash
+ytmusic-assistant --letterboxd-file "$HOME/letterboxd.zip" 'List soundtracks of my liked films on Letterboxd'
+ytmusic-assistant --letterboxd-file "$HOME/letterboxd.zip" 'List soundtracks of movies rated at least 4 stars on Letterboxd'
+```
+
+#### Preview soundtracks of liked films
+
+```bash
+ytmusic-assistant --dry-run --letterboxd-file "$HOME/letterboxd.zip" 'Download soundtracks of my liked movies on Letterboxd'
+```
+
+#### Choose and download soundtrack albums from selected favorite films
+
+```bash
+ytmusic-assistant --letterboxd-file "$HOME/letterboxd-favorites.csv" 'Download soundtracks of my favourite movies on Letterboxd'
+```
+
+#### Choose soundtracks of selected favorite Steam games
+
+```bash
+ytmusic-assistant --steam-file "$HOME/steam-favorites.csv" 'Download soundtracks of my favourite Steam games'
+```
+
+#### Preview owned or most-played Steam games using authorized API access
+
+```bash
+ytmusic-assistant 'List soundtracks of my owned Steam games'
+ytmusic-assistant --dry-run 'Download soundtracks of my 25 most played Steam games'
+```
+
+#### Use an owned-games JSON snapshot instead of live Steam access
+
+```bash
+ytmusic-assistant --steam-file "$HOME/steam-owned.json" 'Download soundtracks of my 25 most played Steam games'
+```
+
+#### Read pinned Letterboxd favorites from an export
+
+```bash
+ytmusic-assistant --letterboxd-file "$HOME/letterboxd.zip" 'List soundtracks of my favorite films on Letterboxd'
+```
+
+#### Read Steam favorites from local collection tags
+
+```bash
+ytmusic-assistant --steam-collections-file "$HOME/sharedconfig.vdf" --steam-file "$HOME/steam-owned.json" 'List soundtracks of my favorite Steam games'
+```
+
+#### Select a named Steam collection and download soundtracks
+
+```bash
+ytmusic-assistant --steam-collections-file "$HOME/sharedconfig.vdf" --steam-collection Scores 'Download soundtracks of my favorite Steam games'
+```
+
+#### Create a private soundtrack playlist
+
+```bash
+ytmusic-assistant --letterboxd-file "$HOME/letterboxd.zip" 'Create a playlist from soundtracks of my favorite movies on Letterboxd as "Film Scores"'
+```
+
+```bash
+ytmusic-assistant --steam-file "$HOME/steam-favorites.csv" 'Create a playlist from soundtracks of my favorite Steam games as "Game Scores"'
+```
+
+See [film and game soundtracks](downloads.md#film-and-game-soundtracks) for source formats, explicit selection and limitations. List commands show source titles only; download and playlist dry runs perform read-only catalogue discovery, not a transfer or write plan.
 
 ### Audio downloads and album discovery
 
