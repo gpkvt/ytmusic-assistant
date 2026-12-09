@@ -233,7 +233,11 @@ def test_one_failed_album_does_not_skip_next(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(dl.shutil, "which", lambda n: n)
     monkeypatch.setattr(dl, "artwork_targets", lambda *args: [
         (first, "album", "One", "Artist", OTHER), (second, "album", "Two", "Artist", MBID)])
-    fetch = Mock(side_effect=[dl.ArtworkTransient("timeout"), PAYLOAD])
+    def response(ident):
+        if ident == OTHER:
+            raise dl.ArtworkTransient("timeout")
+        return PAYLOAD
+    fetch = Mock(side_effect=response)
     monkeypatch.setattr(dl, "archive_cover", fetch)
     monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
     monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=Mock(lastfm_key=None)))
@@ -270,12 +274,100 @@ def test_deferred_targets_retried_after_other_targets(tmp_path, monkeypatch, cap
     monkeypatch.setattr(dl.shutil, "which", lambda n: n)
     monkeypatch.setattr(dl, "artwork_targets", lambda *args: [
         (first, "album", "One", "Artist", MBID), (second, "album", "Two", "Artist", OTHER)])
-    fetch = Mock(side_effect=[dl.ArtworkDeferred("cooldown"), second_payload, PAYLOAD])
+    seen = set()
+    def response(ident):
+        if ident == MBID and ident not in seen:
+            seen.add(ident)
+            raise dl.ArtworkDeferred("cooldown")
+        return PAYLOAD if ident == MBID else second_payload
+    fetch = Mock(side_effect=response)
     monkeypatch.setattr(dl, "archive_cover", fetch)
     monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
     monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=Mock(lastfm_key=None)))
     dl.download_library_artwork(SimpleNamespace(dry_run=False, yes=True), root=root, config=config)
-    assert [call.args[0] for call in fetch.call_args_list] == [MBID, OTHER, MBID]
+    called = [call.args[0] for call in fetch.call_args_list]
+    assert set(called[:2]) == {MBID, OTHER} and called[2:] == [MBID]
     assert (first / "cover.jpg").exists()
     assert (second / "cover.jpg").exists()
     assert "2 saved" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("host", ["archive.org", "ia600502.us.archive.org", "dn710208.ca.archive.org",
+                                 "dn123456.archive.org", "s3.us.archive.org"])
+def test_archive_storage_hosts(host):
+    assert dl.artwork_url_allowed("https://" + host + "/items/cover.jpg",
+                                  {"coverartarchive.org", "archive.org"})
+
+
+@pytest.mark.parametrize("url", ["http://archive.org/cover.jpg", "https://archive.org.example/cover.jpg",
+                                "https://notarchive.org/cover.jpg", "https://127.0.0.1/cover.jpg",
+                                "https://user@archive.org/cover.jpg", "https://archive.org:444/cover.jpg",
+                                "https://archive.org/cover.jpg#fragment"])
+def test_archive_rejects_unrelated_or_unsafe_urls(url):
+    assert not dl.artwork_url_allowed(url, {"coverartarchive.org", "archive.org"})
+
+
+def test_archive_hosts_are_not_allowed_for_other_providers():
+    assert not dl.artwork_url_allowed("https://dn710208.ca.archive.org/cover.jpg",
+                                      {"upload.wikimedia.org"})
+
+
+def test_archive_accepts_canadian_redirect(monkeypatch):
+    from email.message import Message
+    from urllib.request import Request
+    target = "https://dn710208.ca.archive.org/0/items/mbid-example/cover.jpg"
+    response = Mock()
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    response.geturl.return_value = target
+    response.headers.get_content_type.return_value = "image/jpeg"
+    response.read.return_value = JPEG
+
+    def build(handler):
+        redirected = handler.redirect_request(Request("https://coverartarchive.org/release/example/front-500"),
+                                              None, 307, "Redirect", Message(), target)
+        assert redirected.full_url == target
+        return Mock(open=Mock(return_value=response))
+
+    monkeypatch.setattr("urllib.request.build_opener", build)
+    monkeypatch.setattr(dl, "_artwork_retry_after", {})
+    monkeypatch.setattr(dl, "_artwork_recovery_after", {})
+    assert dl.artwork_fetch("https://coverartarchive.org/release/example/front-500",
+                            {"coverartarchive.org", "archive.org"}, 100,
+                            accept="image/jpeg", redirects=True) == (JPEG, "image/jpeg")
+
+
+def test_artwork_fetches_in_parallel_and_coalesces_same_id(tmp_path, monkeypatch):
+    import threading
+    root, config = tmp_path / "Music", tmp_path / "config"
+    folders = [root / "Artist" / name for name in ("One", "Two", "Three")]
+    for folder in folders:
+        folder.mkdir(parents=True)
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    monkeypatch.setattr(dl, "artwork_targets", lambda *args: [
+        (folders[0], "album", "One", "Artist", MBID),
+        (folders[1], "album", "Two", "Artist", OTHER),
+        (folders[2], "album", "Three", "Artist", MBID),
+    ])
+    barrier = threading.Barrier(2)
+    def response(ident):
+        barrier.wait(timeout=5)
+        return (JPEG, "image/jpeg", {"provider": "Cover Art Archive", "mbid": ident})
+    fetch = Mock(side_effect=response)
+    monkeypatch.setattr(dl, "archive_cover", fetch)
+    monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
+    monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=Mock(lastfm_key=None)))
+    dl.download_library_artwork(SimpleNamespace(dry_run=False, yes=True), root=root, config=config)
+    assert fetch.call_count == 2
+    assert all((folder / "cover.jpg").read_bytes() == JPEG for folder in folders)
+
+
+def test_artwork_host_cooldown_blocks_new_attempts(monkeypatch):
+    monkeypatch.setattr(dl, "_artwork_retry_after", {"coverartarchive.org": dl.time.monotonic() + 60})
+    monkeypatch.setattr(dl, "_artwork_recovery_after", {})
+    opener = Mock()
+    monkeypatch.setattr("urllib.request.build_opener", opener)
+    with pytest.raises(dl.ArtworkDeferred):
+        dl.artwork_fetch("https://coverartarchive.org/release/example/front-500",
+                         {"coverartarchive.org"}, 100, accept="image/jpeg", redirects=True)
+    opener.assert_not_called()

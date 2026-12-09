@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Accept legitimate Internet Archive HTTPS storage subdomains for Cover Art Archive redirects, report blocked hostnames without full URLs, and fetch artwork through four bounded concurrent jobs with per-origin limits, shared cooldowns, in-flight identity deduplication and serialized publication.
+
+
 - Use cached Last.fm loved/recent and Limusic aggregate taste profiles during local playlist discovery and ranking. Prioritize explicit favorites, select the newest Last.fm snapshot per scope, keep overlapping listening sources separate, preserve explicit request constraints and avoid implicit history refreshes.
 
 - Add private aggregate taste profiles, direct read-only Limusic playback statistics and Last.fm recent/loved refresh commands. Include taste in Music status and dedicated Taste status views, without merging overlapping sources or storing raw events.
