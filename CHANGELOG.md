@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Accept independently matched TheAudioDB album IDs without a MusicBrainz ID when eligible artwork exists, retain namespaced validated image caches, and report provider-specific logical lookup and publication counts including structured JSON artwork summaries.
+
 - Try independent TheAudioDB artwork on missing, failed or deferred primary requests, prioritize it on deferred retries, and resolve missing album IDs through its exact-name lookup before MusicBrainz. Preserve identity checks, attribution, provider pacing and cached artwork.
 
 - Add global `--json` mode for single commands and maintenance actions, preserve native database JSON, provide structured results for common lists, taste refreshes, reports and download summaries, retain other output as message lines, and keep progress, confirmations and diagnostics on stderr.
