@@ -37,12 +37,21 @@ def progress_text(value, width=220):
     return " ".join("".join(ch if ch.isprintable() else " " for ch in str(value)).split())[:width]
 
 
+def terminal_char_width(char):
+    """Approximate terminal display cells without an extra dependency."""
+    return 0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def terminal_cells(text):
+    return sum(map(terminal_char_width, text))
+
+
 def progress_width(text, width):
     """Fit printable Unicode text without wrapping into another terminal line."""
     result = []
     used = 0
     for char in text:
-        cells = 0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        cells = terminal_char_width(char)
         if used + cells > width:
             break
         result.append(char)
@@ -140,7 +149,7 @@ class Progress:
         if not rows:
             return [progress_width(self.line(), width)]
         prefix = self.prefix()
-        cells = sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in prefix)
+        cells = terminal_cells(prefix)
         indent = cells + 2
         inline = width - indent >= 32
         if not inline:
@@ -4803,8 +4812,13 @@ def format_status_report(payload):
     def heading(title):
         lines.extend(("", title, "-" * len(title)))
 
-    def metric(label, value):
-        lines.append(f"  {progress_text(label, 48):<31} {value}")
+    def metric(label, value, *, indent=0):
+        # Store metric rows separately from headings/notes. Determine a single
+        # key width after every section has contributed its labels.
+        key = " " * indent + progress_text(label)
+        if terminal_cells(key) > 48:
+            key = progress_width(key, 47) + "…"
+        lines.append((key, value))
 
     def counts(stats, labels):
         for key, label in labels:
@@ -4815,16 +4829,16 @@ def format_status_report(payload):
         if not values:
             lines.append("    No records.")
         for label, count in sorted(values.items(), key=lambda pair: (-pair[1], pair[0])):
-            metric("  " + label, number(count))
+            metric(label, number(count), indent=2)
 
     def coverage(label, row):
         percent = row["percent"]
         rate = "n/a" if percent is None else f"{percent:.1f}%"
-        metric(label, f'{rate:>6}  {number(row["present"])}/{number(row["total"])}')
+        metric(label, f'{rate:<6}  {number(row["present"])}/{number(row["total"])}')
         if row.get("missing"):
-            metric("  Missing", number(row["missing"]))
+            metric("Missing", number(row["missing"]), indent=2)
         if row.get("unavailable_folders"):
-            metric("  Unavailable folders", number(row["unavailable_folders"]))
+            metric("Unavailable folders", number(row["unavailable_folders"]), indent=2)
 
     table_titles = {
         "audio_tags": "Local audio catalogue", "genres": "Genre knowledge",
@@ -4899,7 +4913,7 @@ def format_status_report(payload):
                     lines.append("  " + key.replace("_", " ").capitalize() + ":")
                     for item in data[key]:
                         label = (item.get("artist", "") + " - " if item.get("artist") else "") + item["name"]
-                        metric(label, number(item["count"]))
+                        metric(label, number(item["count"]), indent=2)
                     if not data[key]:
                         lines.append("    No known entries.")
             lines.append("  Separate snapshots; do not sum overlapping sources or windows.")
@@ -4908,15 +4922,15 @@ def format_status_report(payload):
                 lines.append("  No measured requests yet.")
             for row in stats["actions"]:
                 lines.append("  " + progress_text(row["action"].replace("_", " "), 48).title())
-                metric("  Attempts/minute", number(row["attempts_per_minute"], 2))
-                metric("  Attempts", number(row["attempts"]))
-                metric("  Observations", number(row["observations"]))
-                metric("  Observed seconds", number(row["elapsed_seconds"], 2))
+                metric("Attempts/minute", number(row["attempts_per_minute"], 2), indent=2)
+                metric("Attempts", number(row["attempts"]), indent=2)
+                metric("Observations", number(row["observations"]), indent=2)
+                metric("Observed seconds", number(row["elapsed_seconds"], 2), indent=2)
                 try:
                     stamp = datetime.fromtimestamp(row["last_checked"], timezone.utc)
-                    metric("  Last recorded (UTC)", stamp.strftime("%Y-%m-%d %H:%M"))
+                    metric("Last recorded (UTC)", stamp.strftime("%Y-%m-%d %H:%M"), indent=2)
                 except (TypeError, ValueError, OverflowError, OSError):
-                    metric("  Last recorded (UTC)", "n/a")
+                    metric("Last recorded (UTC)", "n/a", indent=2)
             lines.append("  Observed attempt rates include retries and failures, not provider quotas.")
     if "configured_minimum_spacing_seconds" in payload:
         heading("Configured request spacing")
@@ -4924,7 +4938,15 @@ def format_status_report(payload):
             metric(key.replace("_", " ").capitalize(), number(seconds, 1) + " s")
     if payload["section"] not in ("all", "taste"):
         lines.extend(("", "Personal listening preferences: use Show Taste status."))
-    return "\n".join(lines)
+    key_width = max((terminal_cells(line[0]) for line in lines if isinstance(line, tuple)), default=0)
+
+    def render(line):
+        if isinstance(line, str):
+            return line
+        key, value = line
+        return "  " + key + " " * (key_width - terminal_cells(key) + 2) + value
+
+    return "\n".join(map(render, lines))
 
 
 @timed_progress("Reading SQLite cache")
