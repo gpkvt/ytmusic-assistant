@@ -374,6 +374,92 @@ def test_lastfm_taste_count_basis_and_repeat_scrobbles(config, capsys):
     assert (config / "taste.sqlite3").read_bytes() == db_before
 
 
+def test_rank_all_loved_tracks_by_history_and_preserve_unmatched_hints(config, capsys):
+    # The most-played favorite is outside the former alphabetic top ten.
+    loved = [(f"Song {i:02}", ["Artist"], "Album") for i in range(13)]
+    loved.append(("Zulu", ["ZZZ"], "Album"))
+    history = [(f"Song {i:02}", ["Artist"], "Album") for i in range(11)]
+    history += [("ZULU", ["zzz"], "Different album")] * 5
+    history += [("Not loved", ["Other"], "Album")] * 8
+    dl.refresh_lastfm_loved_taste(config, iter(loved), iter(history), preview=True)
+    assert not (config / "taste.sqlite3").exists()
+    dl.refresh_lastfm_loved_taste(config, iter(loved), iter(history))
+    capsys.readouterr()
+    payload = run(config, "Taste status", capsys)
+    profiles = {p["scope"]: p["summary"] for p in payload["tables"][0]["stats"]["profiles"]}
+    favorites = profiles["loved"]
+    assert favorites["music_entries"] == 14
+    assert favorites["top_songs"][0] == {"name": "Zulu", "artist": "ZZZ", "count": 1, "scrobbles": 5}
+    assert favorites["top_artists"][0] == {"name": "Artist", "count": 13}
+    assert favorites["loved_history_entries"] == 24
+    assert favorites["loved_songs_with_observed_scrobbles"] == 12
+    assert favorites["loved_songs_without_observed_scrobbles"] == 2
+    assert len(favorites["top_songs"]) == 10
+    assert [item["name"] for item in favorites["unmatched_loved_songs"]] == ["Song 11", "Song 12"]
+    assert profiles["all-time"]["top_songs"][0]["name"] == "Not loved"
+    assert profiles["all-time"]["top_songs"][0]["count"] == 8
+    before = (config / "taste.sqlite3").read_bytes()
+    hints = dl.taste_context(config)["lastfm_loved"]["top_songs"]
+    assert hints[0] == {"name": "Zulu", "artist": "ZZZ"}
+    assert len(hints) == 10
+    assert [item["name"] for item in hints[-2:]] == ["Song 11", "Song 12"]
+    assert all(set(item) == {"name", "artist"} for item in hints)
+    report = dl.format_status_report(payload)
+    assert "Most-played loved songs (observed scrobbles)" in report
+    assert "Loved songs without observed plays" in report
+    assert (config / "taste.sqlite3").read_bytes() == before
+
+
+def test_loved_ranking_failed_history_preserves_both_profiles(config):
+    loved = [("Favorite", ["Artist"], "Album")]
+    dl.refresh_lastfm_loved_taste(config, loved, iter(loved))
+    before = (config / "taste.sqlite3").read_bytes()
+
+    def failed_history():
+        yield loved[0]
+        raise dl.DownloadError("History interrupted")
+
+    with pytest.raises(dl.DownloadError, match="History interrupted"):
+        dl.refresh_lastfm_loved_taste(config, loved, failed_history())
+    assert (config / "taste.sqlite3").read_bytes() == before
+
+
+def test_loved_ranking_without_history_keeps_preferences(config, capsys):
+    loved = [("Favorite", ["Artist"], "Album")]
+    dl.refresh_lastfm_taste(config, iter(loved), local_csv=False, count="all")
+    dl.refresh_lastfm_loved_taste(config, loved, iter(()))
+    captured = capsys.readouterr()
+    assert "previous all-time taste preserved" in captured.err
+    payload = run(config, "Taste status", capsys)
+    profiles = {p["scope"]: p["summary"] for p in payload["tables"][0]["stats"]["profiles"]}
+    assert profiles["all-time"]["music_entries"] == 1
+    assert profiles["loved"]["top_songs"][0]["scrobbles"] == 0
+    assert profiles["loved"]["loved_songs_without_observed_scrobbles"] == 1
+    assert dl.taste_context(config)["lastfm_loved"]["top_songs"] == [{"name": "Favorite", "artist": "Artist"}]
+
+
+def test_live_loved_refresh_dispatch(assistant, config, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    loved = [("Favorite", ["Artist"], "Album")]
+    monkeypatch.setattr(assistant, "CONFIG", config)
+    monkeypatch.setattr(assistant, "lastfm_live", Mock(return_value=loved))
+
+    def history(count):
+        assert count == "all"
+        yield loved[0]
+        yield loved[0]
+
+    monkeypatch.setattr(assistant, "iter_lastfm_live", history)
+    assistant.execute_lastfm(None, None, ("refresh", None, "Loved"),
+                             SimpleNamespace(lastfm_file=None, dry_run=False), None)
+    assistant.lastfm_live.assert_called_once_with(None)
+    capsys.readouterr()
+    profiles = {p["scope"]: p["summary"] for p in run(config, "Taste status", capsys)["tables"][0]["stats"]["profiles"]}
+    assert profiles["loved"]["top_songs"][0]["scrobbles"] == 2
+    assert profiles["all-time"]["music_entries"] == 2
+
+
 def test_limusic_direct_stats(config, tmp_path, capsys):
     path = tmp_path / "limusic.sqlite"
     now = int(dl.time.time())
