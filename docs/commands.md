@@ -30,7 +30,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--version` | Display the installed semantic version without authentication |
 | `--dry-run` | Preview planned actions |
 | `--no-progress` | Disable the live terminal status line; retain ordinary logs |
-| `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, without downloads or other tag edits |
+| `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, batching four distinct uncached releases per local AI request, without downloads or other tag edits |
 | `--hardlink-identical`, `--hardlink` | Explicitly hardlink byte-identical local files under `~/Music/` |
 | `--yes` | Accept supported confirmation prompts, including local migrations |
 | `--model PATH` | Select a GGUF model for local inference; defaults to `YTMUSIC_MODEL`, saved `model-path` or discovery. With an existing server, the value is its model identifier |

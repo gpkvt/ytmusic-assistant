@@ -97,6 +97,8 @@ def test_refresh_dry_run_and_unknown_preserve_files(tmp_path, monkeypatch):
     monkeypatch.setattr(dl, "genre_probe", Mock(return_value=fake_probe()))
     resolver = Mock()
     resolver.resolve.return_value = ("Rock", "manual")
+    resolver.resolve_many.side_effect = lambda entries: (
+        (token, resolver.resolve(row, tags, context)) for token, row, tags, context in entries)
     monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=resolver))
     writer = Mock()
     monkeypatch.setattr(dl, "replace_genre_only", writer)
@@ -130,3 +132,74 @@ def test_refresh_cli_without_auth(assistant, monkeypatch, tmp_path):
                                     "--auth", str(tmp_path / "missing.json")])
     assert assistant.main() == 0
     handler.assert_called_once()
+
+
+def genre_entries(albums):
+    return [(index, {}, {"artist": "Artist", "album": album, "date": "2000"},
+             {"tracks": [f"Track {index}"]}) for index, album in enumerate(albums)]
+
+
+def test_four_distinct_releases_one_query_with_pending_duplicates(resolver):
+    resolver.model.ask.return_value = {"results": [
+        {"id": 4, "genres": ["Jazz"]}, {"id": 2, "genres": ["Ambient"]},
+        {"id": 1, "genres": ["Rock"]}, {"id": 3, "genres": ["Shoegaze"]},
+    ]}
+    result = dict(resolver.resolve_many(genre_entries(["One", "One", "Two", "Three", "Four", "Two"])))
+    assert result == {0: ("Rock", "local-ai"), 1: ("Rock", "local-ai"),
+                      2: ("Ambient", "local-ai"), 3: ("Shoegaze", "local-ai"),
+                      4: ("Jazz", "local-ai"), 5: ("Ambient", "local-ai")}
+    resolver.model.ask.assert_called_once()
+    data = resolver.model.ask.call_args.args[1]
+    assert [row["title"] for row in data["releases"]] == ["One", "Two", "Three", "Four"]
+    assert data["releases"][0]["tracks"] == ["Track 0"]
+
+
+def test_partial_batch_retries_only_missing_or_duplicate_ids(resolver):
+    resolver.model.ask.side_effect = [
+        {"results": [{"id": 1, "genres": ["Rock"]}, {"id": 2, "genres": []},
+                     {"id": 3, "genres": ["Pop"]}, {"id": 3, "genres": ["Jazz"]}]},
+        {"genres": ["Ambient"]}, {"genres": ["Folk"]},
+    ]
+    result = dict(resolver.resolve_many(genre_entries(["One", "Two", "Three", "Four"])))
+    assert result == {0: ("Rock", "local-ai"), 1: ("", "unknown"),
+                      2: ("Ambient", "local-ai"), 3: ("Folk", "local-ai")}
+    assert resolver.model.ask.call_count == 3
+
+
+def test_batch_catalogue_hits_and_final_partial_batch(resolver):
+    resolver.entity_genre.side_effect = lambda entity, title, artists: "Jazz" if title == "Catalogue" else ""
+    resolver.model.ask.return_value = {"results": [{"id": 1, "genres": ["Rock"]}, {"id": 2, "genres": ["Pop"]}]}
+    result = dict(resolver.resolve_many(genre_entries(["One", "Catalogue", "Two"])))
+    assert result == {0: ("Rock", "local-ai"), 1: ("Jazz", "musicbrainz-album"), 2: ("Pop", "local-ai")}
+    resolver.model.ask.assert_called_once()
+
+
+def test_batch_evidence_is_isolated(resolver):
+    resolver.model.ask.return_value = {"results": [{"id": 1, "genres": ["Synthetic Genre"]},
+                                                  {"id": 2, "genres": ["Synthetic Genre"]}]}
+    assert resolver.classify_batch([({"artist": "A", "title": "One"}, ["Synthetic Genre"]),
+                                    ({"artist": "B", "title": "Two"}, [])]) == ["Synthetic Genre", ""]
+
+
+def test_refresh_batches_four_albums_without_writes_in_preview(tmp_path, monkeypatch):
+    root = tmp_path / "Music"
+    root.mkdir()
+    for index in range(5):
+        (root / f"{index}.webm").write_bytes(b"synthetic audio")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    def probe(path, _):
+        result = fake_probe()
+        result["format"]["tags"]["album"] = f"Album {min(int(path.stem), 3)}"
+        return result
+    monkeypatch.setattr(dl, "genre_probe", probe)
+    monkeypatch.setattr(dl.MusicGenreResolver, "entity_genre", lambda *args: "")
+    writer = Mock()
+    monkeypatch.setattr(dl, "replace_genre_only", writer)
+    model = Mock()
+    model.ask.return_value = {"results": [{"id": index, "genres": ["Rock"]} for index in range(1, 5)]}
+    dl.refresh_library_genres(model, SimpleNamespace(dry_run=True, yes=True), root=root)
+    model.ask.assert_called_once()
+    assert len(model.ask.call_args.args[1]["releases"]) == 4
+    writer.assert_not_called()
+    assert not (tmp_path / "config" / "ytmusic-assistant" / "genres.sqlite3").exists()

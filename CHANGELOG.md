@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Batch up to four distinct pending release genre classifications per local AI request during `--refresh-genres`, sharing results across album tracks and retrying malformed or missing batch rows individually. Preserve provider rate limits, cache locking, dry-run and per-file audio verification.
+
 - Discover soundtrack album candidates from Letterboxd liked/rated films, exported pinned favorites or selected favorites and Steam selected favorites, local collection tags, owned games or most-played games. Support local sources, authorized read-only Steam access, candidate-only previews and explicit release selection before downloads or verified private playlist imports.
 - Fix Last.fm genre-cache progress to show artist/album names and recognized genres instead of duplicate artist names. Report cached and new results, unavailable entities, invalid responses and service/cooldown failures separately, retaining strict identity checks and retryable failures.
 
