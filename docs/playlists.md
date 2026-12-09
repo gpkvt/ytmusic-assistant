@@ -146,7 +146,7 @@ Official references: [OAuth scopes](https://developer.spotify.com/documentation/
 
 ## Last.fm history
 
-With [Last.fm API setup](configuration.md#lastfm-setup), list loved tracks or recent completed scrobbles, create private playlists and download matching music. Recent history retains repeated plays and excludes the currently playing track. Loved tracks are retrieved with pagination. Access depends on Last.fm account/API eligibility; no session password is needed.
+With [Last.fm API setup](configuration.md#lastfm-setup), list loved tracks or recent completed scrobbles, create private playlists and download matching music. Recent history retains repeated plays and excludes the currently playing track. Loved tracks are retrieved with pagination. Since December 1, 2026, the API key owner needs Last.fm Pro for live history reads unless separately authorized; no session password is needed. Local CSV listing does not require Pro or a key.
 
 ```bash
 ytmusic-assistant 'List the last 25 Last.fm tracks'

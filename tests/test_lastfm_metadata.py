@@ -134,3 +134,17 @@ def test_cache_command_offline_history_deduplicates(assistant, tmp_path, monkeyp
     assert mock.lastfm_genre.call_count == 2
     assert factory.call_args.kwargs["preview"] is True
     mock.close.assert_called_once()
+
+
+def test_pro_required_error_disables_further_requests(resolver, monkeypatch, capsys):
+    import urllib.request
+    opener = Mock()
+    opener.open.return_value.__enter__ = Mock(return_value=Mock(read=Mock(return_value=b'{"error":33,"message":"private response"}')))
+    opener.open.return_value.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(urllib.request, "build_opener", Mock(return_value=opener))
+    assert not resolver.lastfm_genre("album", "Album", "Artist")
+    assert not resolver.lastfm_genre("artist", "Artist", "Artist")
+    opener.open.assert_called_once()
+    err = capsys.readouterr().err
+    assert "Pro access required" in err
+    assert "private response" not in err

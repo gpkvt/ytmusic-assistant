@@ -95,7 +95,7 @@ The download operation can continue using cached genres, configured Last.fm comm
 
 ### Last.fm access fails
 
-Check your API eligibility, username, key and private configuration permissions without printing credentials. Live history may require Pro access. If history is unavailable, supply a local CSV with `--lastfm-file`. Cache warming and fresh community tag lookups still require Last.fm API access; existing cached evidence is reusable. Avoid repeated requests while rate limited.
+Check your API eligibility, username, key and private configuration permissions without printing credentials. Since December 1, 2026, live history and genre reads require Pro for the API key owner unless separately authorized (API error 33). If history is unavailable, supply a local CSV with `--lastfm-file`. Cache warming and fresh community tag lookups still require Last.fm API access; existing cached evidence is reusable. Avoid repeated requests while rate limited.
 
 ### MusicBrainz returns HTTP 429
 

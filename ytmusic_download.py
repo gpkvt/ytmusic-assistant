@@ -2880,6 +2880,11 @@ class MusicGenreResolver:
                 raise ValueError
             if data.get("error") in (6, 7):
                 return None  # Unknown entity, not a service-wide failure.
+            if data.get("error") == 33:
+                progress_print("Last.fm: Pro access required for the API key owner; using genre fallback.", file=sys.stderr)
+                self.lastfm_offline = True
+                self.lastfm_cooldown = time.monotonic() + 300
+                return None
             if "error" in data:
                 raise ValueError
             return data

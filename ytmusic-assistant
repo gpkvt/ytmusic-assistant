@@ -2004,6 +2004,8 @@ def lastfm_page(method, user, key, page, cutoff=None):
         raise AssistantError(f"Last.fm HTTP {status}; live history may require Pro. Use --lastfm-file for local data.") from None
     except (OSError, ValueError):
         raise AssistantError("Last.fm request failed; use --lastfm-file for local data or retry later.") from None
+    if isinstance(data, dict) and data.get("error") == 33:
+        raise AssistantError("Last.fm history requires Pro access for the API key owner; use --lastfm-file for local history.")
     if not isinstance(data, dict) or "error" in data:
         raise AssistantError("Last.fm API rejected the request; check Pro access and API key, or use --lastfm-file.")
     return data

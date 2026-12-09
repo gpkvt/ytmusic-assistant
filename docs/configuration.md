@@ -60,7 +60,7 @@ Environment variables: `YTMUSIC_MODEL` selects the GGUF model, `YTMUSIC_LLAMA_SE
 
 ## Last.fm setup
 
-Live history and community genre lookups use the official read-only Last.fm API. Obtain an authorized key at https://www.last.fm/api/account/create and check current access requirements at https://www.last.fm/api. Availability can depend on account and API access. Never put your password or session cookie in this file.
+Live history and community genre lookups use the official read-only Last.fm API. Obtain an authorized key at https://www.last.fm/api/account/create and check current access requirements at https://www.last.fm/api. Since December 1, 2026, the account owning the API key must have Last.fm Pro for the read methods used here (unless separately authorized by Last.fm); the free scrobbling exceptions do not cover history or genre lookup. Never put your password or session cookie in this file.
 
 Create the configuration privately (respecting `XDG_CONFIG_HOME`):
 
