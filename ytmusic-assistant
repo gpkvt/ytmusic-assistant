@@ -23,6 +23,7 @@ from ytmusic_download import Progress, progress_iter, progress_note, progress_st
 from ytmusic_download import read_lastfm_config, MusicGenreResolver
 from ytmusic_download import begin_request_metrics, measured_request, finish_request_metrics
 from ytmusic_download import refresh_lastfm_taste, refresh_limusic_taste, taste_context
+from ytmusic_reports import report_plan, export_report
 from ytmusic_download import progress_print as print, progress_input as input
 
 class AssistantError(Exception):
@@ -2097,7 +2098,7 @@ def lastfm_config():
         raise AssistantError(str(exc)) from None
 
 
-def lastfm_page(method, user, key, page, cutoff=None, *, limit=50):
+def lastfm_page(method, user, key, page, cutoff=None, *, limit=50, since=None):
     """Read only documented history methods; never forward credentials on redirects."""
     from urllib.parse import urlencode
     from urllib.request import HTTPRedirectHandler
@@ -2107,6 +2108,8 @@ def lastfm_page(method, user, key, page, cutoff=None, *, limit=50):
     params = dict(method=method, user=user, api_key=key, page=page, limit=limit, format="json")
     if cutoff is not None:
         params["to"] = cutoff
+    if since is not None:
+        params["from"] = since
     request = Request("https://ws.audioscrobbler.com/2.0/?" + urlencode(params),
                       headers={"User-Agent": f"YTMusicAssistant/{application_version()}", "Accept": "application/json"})
     try:
@@ -2133,13 +2136,19 @@ def lastfm_live(count):
     return list(iter_lastfm_live(count))
 
 
-def iter_lastfm_live(count):
+def iter_lastfm_live(count, *, window=None):
     """Stream completed scrobbles or loved tracks with a fixed history cutoff."""
     user, key = lastfm_config()
     method = "user.getLovedTracks" if count is None else "user.getRecentTracks"
     container = "lovedtracks" if count is None else "recenttracks"
     cutoff = None if count is None else int(time.time())
     full = count == "all"
+    if window is not None:
+        if not full:
+            raise AssistantError("A dated history window requires full history mode.")
+        # The API describes exclusive bounds. Widen by one second at the
+        # start and filter locally, also tolerating inclusive provider bounds.
+        cutoff = window[1]
     collected = 0
     expected_pages = None
     page = 1
@@ -2150,8 +2159,11 @@ def iter_lastfm_live(count):
                 time.sleep(max(0, 1.2 - (time.monotonic() - last_request)))
             last_request = time.monotonic()
             # Full history uses the documented getRecentTracks maximum of 200.
-            data = (lastfm_page(method, user, key, page, cutoff, limit=200)
-                    if full else lastfm_page(method, user, key, page, cutoff))
+            if window is not None:
+                data = lastfm_page(method, user, key, page, cutoff, limit=200, since=window[0] - 1)
+            else:
+                data = (lastfm_page(method, user, key, page, cutoff, limit=200)
+                        if full else lastfm_page(method, user, key, page, cutoff))
             try:
                 payload = data[container]
                 rows = payload["track"]
@@ -2183,7 +2195,15 @@ def iter_lastfm_live(count):
                         raise AssistantError("Last.fm collection exceeds the 100000-track safety limit.")
                     progress.note(f"{artist} — {title}")
                     progress.advance()
-                    yield title, [artist], album
+                    if window is not None:
+                        stamp = int(row["date"]["uts"])
+                        if stamp < window[0] - 1 or stamp > window[1]:
+                            raise ValueError
+                        if not window[0] <= stamp < window[1]:
+                            continue
+                        yield stamp, title, [artist], album, None
+                    else:
+                        yield title, [artist], album
                     if isinstance(count, int) and collected == count:
                         return
             except (KeyError, TypeError, ValueError, AttributeError):
@@ -2857,7 +2877,9 @@ def main():
     parser.add_argument('--no-progress',action='store_true',help='Disable live terminal progress and retain ordinary logs')
     parser.add_argument('--genre-batch-size', type=int, choices=range(1, 129), default=None, metavar='N', help='Local AI release batch size for genre refresh (1–128; default 4)')
     parser.add_argument('--lastfm-file', type=Path, help='Use a local Last.fm CSV instead of the live history API')
-    parser.add_argument('--limusic-db', type=Path, help='Explicit Limusic SQLite path for Refresh Limusic taste')
+    parser.add_argument('--limusic-db', type=Path, help='Explicit Limusic SQLite path for taste or listening reports')
+    parser.add_argument('--stats-timezone', help='IANA timezone for listening reports (default: system timezone)')
+    parser.add_argument('--stats-output', type=Path, help='Explicit HTML report file (default: private config stats directory)')
     parser.add_argument('--letterboxd-file', type=Path, help='Letterboxd export ZIP, directory or selected film CSV')
     parser.add_argument('--steam-file', type=Path, help='Selected Steam game CSV or owned-games API JSON snapshot')
     parser.add_argument('--steam-collections-file', type=Path, help='Explicit local Steam sharedconfig.vdf for favorite collection tags')
@@ -2913,6 +2935,19 @@ def main():
     begin_request_metrics(not args.dry_run and not args.benchmark_genres)
     try:
         command = ' '.join(args.command)
+        report = report_plan(command)
+        if report:
+            if (args.refresh_tag_cache or args.refresh_genres or args.hardlink_identical or
+                    args.complete_albums is not None or args.benchmark_genres or args.download_artwork or
+                    args.db_limit is not None or args.db_offset is not None or args.letterboxd_file is not None or
+                    args.steam_file is not None or args.steam_collections_file is not None or args.steam_collection is not None or
+                    args.genre_batch_size is not None or args.overwrite_tags or args.playlist_directory or
+                    args.convert_mp3 or args.prefer_m4a or args.select_albums):
+                raise AssistantError("Listening reports are standalone read-only source operations.")
+            export_report(CONFIG, report, args, lambda start, end: iter_lastfm_live("all", window=(start, end)))
+            return 0
+        if args.stats_timezone is not None or args.stats_output is not None:
+            raise AssistantError("--stats-timezone and --stats-output require a listening report command.")
         limusic_taste = bool(re.fullmatch(r"refresh\s+limusic\s+taste", command.strip(), re.I))
         if args.limusic_db is not None and not limusic_taste:
             raise AssistantError("--limusic-db requires Refresh Limusic taste.")
@@ -3052,6 +3087,9 @@ _execute_without_download = execute
 @timed_progress("Processing music request")
 def execute(yt, model, command, args, confirm=input):
     try:
+        report = report_plan(command)
+        if report:
+            return export_report(CONFIG, report, args, lambda start, end: iter_lastfm_live("all", window=(start, end)))
         if re.fullmatch(r'refresh\s+limusic\s+taste', command.strip(), re.I):
             return refresh_limusic_taste(CONFIG, getattr(args, 'limusic_db', None), preview=args.dry_run)
         soundtrack = soundtrack_plan(command)

@@ -4683,6 +4683,33 @@ def limusic_database_path():
     return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "com.limusic.desktop" / "limusic.sqlite"
 
 
+def limusic_music_metadata(raw):
+    """Return verified name-based music metadata, or None for excluded media."""
+    import json
+    song = json.loads(raw)
+    title, credit = song["title"], song["artists"]
+    album = song.get("album") or ""
+    if not all(isinstance(value, str) for value in (title, credit, album)):
+        raise ValueError
+    # Exclude podcasts and long videos from music rankings. All recorded
+    # time and events remain in the separate overall totals.
+    duration = song.get("duration") or ""
+    parts = duration.split(":") if isinstance(duration, str) else []
+    length = 0
+    if parts and all(part.isdigit() for part in parts):
+        for part in parts:
+            length = length * 60 + int(part)
+    if song.get("is_episode") or (song.get("is_video") and length > 900):
+        return None
+    linked = [run["text"] for run in (song.get("artist_runs") or [])
+              if isinstance(run, dict) and run.get("id") and isinstance(run.get("text"), str)
+              and run["text"].strip()]
+    credits = linked or ([credit] if credit.strip() else [])
+    if not credits or not title.strip():
+        raise ValueError
+    return title, credits, album
+
+
 def limusic_taste_entries(db, since, now):
     """Read the upstream listens/listen_songs schema, not settings or accounts."""
     import json
@@ -4703,32 +4730,24 @@ def limusic_taste_entries(db, since, now):
         events += plays
         seconds += heard
         try:
-            song = json.loads(row["song_json"])
-            title, credit = song["title"], song["artists"]
-            album = song.get("album") or ""
-            if not all(isinstance(value, str) for value in (title, credit, album)):
-                raise ValueError
-            # Exclude podcasts and long videos from music rankings. All recorded
-            # time and events remain in the separate overall totals.
-            duration = song.get("duration") or ""
-            parts = duration.split(":") if isinstance(duration, str) else []
-            length = 0
-            if parts and all(part.isdigit() for part in parts):
-                for part in parts:
-                    length = length * 60 + int(part)
-            if song.get("is_episode") or (song.get("is_video") and length > 900):
+            song = limusic_music_metadata(row["song_json"])
+            if song is None:
                 skipped += plays
                 continue
-            linked = [run["text"] for run in (song.get("artist_runs") or [])
-                      if isinstance(run, dict) and run.get("id") and isinstance(run.get("text"), str)
-                      and run["text"].strip()]
-            credits = linked or ([credit] if credit.strip() else [])
-            if not credits or not title.strip():
-                raise ValueError
+            title, credits, album = song
             entries.append((title, credits, album, plays, heard))
         except (ValueError, KeyError, TypeError, AttributeError):
             skipped += plays
     return entries, events, seconds, skipped
+
+
+def validate_limusic_schema(db):
+    for table, columns in (("listens", {"video_id", "played_at", "secs"}),
+                           ("listen_songs", {"video_id", "song_json"})):
+        actual = db.execute("SELECT type FROM sqlite_schema WHERE name=?", (table,)).fetchone()
+        if actual is None or actual["type"] != "table" or not columns.issubset(
+                row["name"] for row in db.execute(f'PRAGMA table_info("{table}")')):
+            raise DownloadError("Unsupported Limusic listening schema; expected listens and listen_songs.")
 
 
 @timed_progress("Reading Limusic listening statistics")
@@ -4744,12 +4763,7 @@ def refresh_limusic_taste(config, path=None, *, preview=False):
             if db is None:
                 raise DownloadError("Limusic database not found; use --limusic-db PATH.")
             db.execute("BEGIN")
-            for table, columns in (("listens", {"video_id", "played_at", "secs"}),
-                                   ("listen_songs", {"video_id", "song_json"})):
-                actual = db.execute("SELECT type FROM sqlite_schema WHERE name=?", (table,)).fetchone()
-                if actual is None or actual["type"] != "table" or not columns.issubset(
-                        row["name"] for row in db.execute(f'PRAGMA table_info("{table}")')):
-                    raise DownloadError("Unsupported Limusic listening schema; expected listens and listen_songs.")
+            validate_limusic_schema(db)
             for scope, since in (("all-time", 0), ("last-30-days", now - 30 * 86400)):
                 entries, events, seconds, skipped = limusic_taste_entries(db, since, now)
                 summary = summarize_taste(entries, lookup, listening_seconds=seconds, playback_events=events)

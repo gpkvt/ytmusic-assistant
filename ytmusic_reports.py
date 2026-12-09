@@ -1,0 +1,351 @@
+"""Private, offline calendar-period listening reports. No raw history persisted."""
+from collections import Counter
+from contextlib import closing
+from datetime import date, datetime, time as midnight, timedelta, timezone
+from html import escape
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+import calendar
+import csv
+import os
+import re
+import sqlite3
+import tempfile
+
+from ytmusic_download import (DownloadError, Progress, progress_print as print,
+                              inspect_connection, limusic_database_path, limusic_music_metadata,
+                              validate_limusic_schema, norm, taste_genre_lookup, progress_text)
+
+
+def report_plan(command):
+    match = re.fullmatch(
+        r"(?:export|generate)\s+(weekly|monthly|yearly)\s+stats(?:\s+(?:website|html))?"
+        r"(?:\s+for\s+([0-9]{4}(?:-(?:W[0-9]{2}|[0-9]{2}))?))?\s+from\s+(last\.?fm|limusic)",
+        command.strip(), re.I)
+    if match:
+        kind, period, source = match.groups()
+        return kind.lower(), period, "limusic" if source.lower() == "limusic" else "lastfm"
+    if re.match(r"(?:export|generate)\s+(?:weekly|monthly|yearly)\s+stats\b", command.strip(), re.I):
+        raise DownloadError("Use Export monthly stats website for YYYY-MM from Last.fm (or Limusic); HTML is supported.")
+    return None
+
+
+def report_zone(name):
+    try:
+        if name:
+            return ZoneInfo(name), name
+        with open("/etc/localtime", "rb") as stream:
+            return ZoneInfo.from_file(stream), "System local timezone"
+    except (OSError, ValueError, ZoneInfoNotFoundError):
+        raise DownloadError("Unknown report timezone; use --stats-timezone with an IANA timezone.") from None
+
+
+def calendar_period(kind, label, zone, now=None):
+    """Return previous start, current start/end and canonical label; exclusive ends."""
+    now = datetime.now(zone) if now is None else now.astimezone(zone)
+    today = now.date()
+    try:
+        if kind == "weekly":
+            current = today - timedelta(days=today.weekday())
+            if label:
+                year, week = re.fullmatch(r"(\d{4})-[Ww](\d{2})", label).groups()
+                start = date.fromisocalendar(int(year), int(week), 1)
+            else:
+                start = current - timedelta(days=7)
+            previous, end = start - timedelta(days=7), start + timedelta(days=7)
+            year, week, _ = start.isocalendar()
+            label = f"{year:04d}-W{week:02d}"
+        elif kind == "monthly":
+            current = today.replace(day=1)
+            if label:
+                year, month = re.fullmatch(r"(\d{4})-(\d{2})", label).groups()
+                start = date(int(year), int(month), 1)
+            else:
+                start = (current - timedelta(days=1)).replace(day=1)
+            previous = (start - timedelta(days=1)).replace(day=1)
+            end = (start + timedelta(days=calendar.monthrange(start.year, start.month)[1]))
+            label = start.strftime("%Y-%m")
+        elif kind == "yearly":
+            start = date(int(label) if label else today.year - 1, 1, 1)
+            if label and not re.fullmatch(r"\d{4}", label):
+                raise ValueError
+            previous, end = date(start.year - 1, 1, 1), date(start.year + 1, 1, 1)
+            label = str(start.year)
+        else:
+            raise ValueError
+        if start > today:
+            raise ValueError
+    except (AttributeError, ValueError, OverflowError):
+        raise DownloadError("Invalid or future period; use YYYY-Www, YYYY-MM or YYYY as appropriate.") from None
+    stamps = [int(datetime.combine(day, midnight.min, zone).timestamp()) for day in (previous, start, end)]
+    cutoff = min(stamps[2], int(now.timestamp()) + 1)
+    return previous, start, end, label, stamps[0], stamps[1], cutoff, cutoff < stamps[2]
+
+
+def csv_timestamp(value):
+    value = value.strip()
+    if re.fullmatch(r"\d{1,12}", value):
+        stamp = int(value)
+    else:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError("Timezone required")
+        stamp = int(parsed.timestamp())
+    if not 0 <= stamp <= 253402300799:
+        raise ValueError("Timestamp out of range")
+    return stamp
+
+
+def dated_csv(path, since, until):
+    path = Path(path).expanduser()
+    try:
+        if not path.is_file() or path.stat().st_size > 64 * 1024 * 1024:
+            raise DownloadError("Timestamped Last.fm CSV must be a regular file of at most 64 MiB.")
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            fields = {name.strip().casefold(): name for name in reader.fieldnames or []}
+            artist = fields.get("artist") or fields.get("artist name")
+            title = fields.get("title") or fields.get("track") or fields.get("track name")
+            album = fields.get("album") or fields.get("album name")
+            timestamp = fields.get("timestamp") or fields.get("uts") or fields.get("played_at")
+            if not all((artist, title, timestamp)):
+                raise DownloadError("Report CSV requires artist, title/track and timestamp/uts/played_at headers.")
+            for row in reader:
+                stamp = csv_timestamp(row[timestamp] or "")
+                if since <= stamp < until:
+                    name, credit = (row[title] or "").strip(), (row[artist] or "").strip()
+                    if not name or not credit:
+                        raise ValueError
+                    yield stamp, name, [credit], (row.get(album) or "").strip(), None
+    except (OSError, UnicodeError, csv.Error, ValueError, TypeError, KeyError, OverflowError):
+        raise DownloadError("Invalid timestamped Last.fm CSV; use Unix seconds or offset-aware ISO 8601 timestamps.") from None
+
+
+def limusic_events(path, since, until):
+    path = Path(path).expanduser() if path is not None else limusic_database_path()
+    try:
+        with inspect_connection(path.parent, path.name) as db:
+            if db is None:
+                raise DownloadError("Limusic database not found; use --limusic-db PATH.")
+            db.execute("BEGIN")
+            validate_limusic_schema(db)
+            rows = db.execute(
+                "SELECT l.played_at, l.secs, s.song_json FROM listens l "
+                "LEFT JOIN listen_songs s ON s.video_id=l.video_id "
+                "WHERE l.played_at>=? AND l.played_at<?", (since, until))
+            for row in rows:
+                stamp, seconds = row["played_at"], row["secs"]
+                if not isinstance(stamp, int) or not isinstance(seconds, int) or seconds < 0:
+                    raise DownloadError("Invalid Limusic listening event.")
+                try:
+                    song = limusic_music_metadata(row["song_json"])
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    song = None
+                if song is None:
+                    yield stamp, "", [], "", seconds
+                else:
+                    yield stamp, *song, seconds
+    except (OSError, sqlite3.Error):
+        raise DownloadError("Cannot read Limusic listening statistics.") from None
+
+
+class PeriodStats:
+    def __init__(self):
+        self.plays = self.events = self.seconds = self.known = 0
+        self.days, self.hours, self.weekdays = Counter(), Counter(), Counter()
+        self.artists, self.albums, self.tracks, self.genres = Counter(), Counter(), Counter(), Counter()
+        self.names = {}
+
+    def add(self, event, zone, lookup):
+        stamp, title, credits, album, seconds = event
+        self.events += 1
+        self.seconds += seconds or 0
+        if not norm(title) or not credits:
+            return
+        names = {norm(credit): credit for credit in credits if norm(credit)}
+        if not names:
+            return
+        self.plays += 1
+        local = datetime.fromtimestamp(stamp, zone)
+        self.days[local.date()] += 1
+        self.hours[local.hour] += 1
+        self.weekdays[local.weekday()] += 1
+        keys = tuple(sorted(names))
+        for key in keys:
+            self.artists[key] += 1
+            self.names.setdefault(("artist", key), names[key])
+        credit = " / ".join(names[key] for key in keys)
+        for category, counter, name in (("track", self.tracks, title), ("album", self.albums, album)):
+            if norm(name):
+                key = (keys, norm(name))
+                counter[key] += 1
+                self.names.setdefault((category, key), f"{credit} — {name}")
+        tags = lookup(credits, album)
+        if tags:
+            self.known += 1
+            self.genres.update(set(tags))
+
+    def top(self, category, counter, limit=10):
+        return [(self.names.get((category, key), key), count)
+                for key, count in sorted(counter.items(), key=lambda item: (-item[1], item[0]))[:limit]]
+
+
+def summarize_periods(events, zone, start, lookup):
+    previous, current = PeriodStats(), PeriodStats()
+    with Progress("Aggregating listening statistics") as progress:
+        for event in events:
+            progress.note(" — ".join([", ".join(event[2]), event[1]]))
+            (current if event[0] >= start else previous).add(event, zone, lookup)
+            progress.advance()
+    return previous, current
+
+
+def render_report(kind, label, source, zone_name, previous_day, start, end, partial, previous, current):
+    def safe(value):
+        return escape(progress_text(value, 220), quote=True)
+
+    def number(value):
+        return f"{value:,}"
+
+    def delta(value, old):
+        if partial:
+            return "Previous: " + number(old) + " (full period)"
+        change = value - old
+        rate = f" · {change / old:+.0%}" if old else ""
+        return f"{change:+,} vs previous{rate}"
+
+    def card(title, value, old=None, detail=None):
+        subtitle = detail if detail is not None else delta(value, old)
+        return f'<div class="tile"><span>{safe(title)}</span><strong>{safe(number(value) if isinstance(value, int) else value)}</strong><small>{safe(subtitle)}</small></div>'
+
+    def bars(title, rows):
+        maximum = max((value for _, value in rows), default=0) or 1
+        content = "".join(f'<div class="barrow"><span>{safe(name)}</span><div class="rail"><i style="width:{100 * value / maximum:.2f}%"></i></div><b>{number(value)}</b></div>'
+                          for name, value in rows)
+        return f'<section><h2>{safe(title)}</h2>{content or "<p>No data in this period.</p>"}</section>'
+
+    def columns(title, rows):
+        maximum = max((value for _, value in rows), default=0) or 1
+        # Labels live in an accessible table as well as native browser tooltips.
+        cells = "".join(f'<div title="{safe(name)}: {number(value)}"><i style="height:{100 * value / maximum:.2f}%"></i></div>' for name, value in rows)
+        step = max(1, (len(rows) + 7) // 8)
+        ticks = "".join(f'<span>{safe(name) if index % step == 0 else ""}</span>' for index, (name, _) in enumerate(rows))
+        table = "".join(f"<tr><td>{safe(name)}</td><td>{number(value)}</td></tr>" for name, value in rows)
+        return f'<section><h2>{safe(title)}</h2><div class="columns" role="img" aria-label="{safe(title)}">{cells}</div><div class="ticks" aria-hidden="true">{ticks}</div><details><summary>View values</summary><table>{table}</table></details></section>'
+
+    days = (end - start).days
+    active = len(current.days)
+    peak_day = max(current.days, key=lambda day: (current.days[day], -day.toordinal()), default=None)
+    peak_hour = max(current.hours, key=lambda hour: (current.hours[hour], -hour), default=None)
+    streak = longest = 0
+    for offset in range(days):
+        streak = streak + 1 if current.days[start + timedelta(days=offset)] else 0
+        longest = max(longest, streak)
+    def overlap(a, b):
+        union = a.keys() | b.keys()
+        return f"{len(a.keys() & b.keys()) / len(union):.0%}" if union else "n/a"
+    tiles = "".join([
+        card("Artists", len(current.artists), len(previous.artists)),
+        card("Albums", len(current.albums), len(previous.albums)),
+        card("Tracks", len(current.tracks), len(previous.tracks)),
+        card("Active days", active, len(previous.days)),
+        card("Plays per active day", f"{current.plays / active:.1f}" if active else "n/a", detail="Music plays / active days"),
+        card("Longest listening streak", f"{longest} days", detail="Consecutive active days"),
+        card("Busiest day", peak_day.isoformat() if peak_day else "n/a", detail=f"{current.days[peak_day]} music plays" if peak_day else "No plays"),
+        card("Peak listening hour", f"{peak_hour:02d}:00" if peak_hour is not None else "n/a", detail=f"{current.hours[peak_hour]} music plays" if peak_hour is not None else "No plays"),
+        card("Listening time", f"{current.seconds / 3600:,.1f} h" if source == "Limusic" else "n/a",
+             detail="Recorded time, all playback" if source == "Limusic" else "Not provided by scrobbles"),
+    ])
+    if kind == "yearly":
+        activity = [(calendar.month_abbr[month], sum(value for day, value in current.days.items() if day.month == month)) for month in range(1, 13)]
+    else:
+        activity = [((start + timedelta(days=offset)).strftime("%d %b"), current.days[start + timedelta(days=offset)]) for offset in range(days)]
+    cards = "".join([
+        bars("Top artists", current.top("artist", current.artists)),
+        bars("Top albums", current.top("album", current.albums)),
+        bars("Top tracks", current.top("track", current.tracks)),
+        bars("Top known genres", current.top("genre", current.genres)),
+    ])
+    taste = "".join([
+        card("Artists not heard last period", len(current.artists.keys() - previous.artists.keys()), detail="Not necessarily new discoveries"),
+        card("Artist overlap", overlap(current.artists, previous.artists), detail="Shared artists / combined distinct artists"),
+        card("Track overlap", overlap(current.tracks, previous.tracks), detail="Shared tracks / combined distinct tracks"),
+        card("Known genre coverage", f"{current.known / current.plays:.1%}" if current.plays else "n/a", detail="Cached metadata only"),
+    ])
+    headline = "Scrobbles" if source != "Limusic" else "Music playback events"
+    note = (" · Partial current period; previous-period counts are not duration-matched." if partial else "")
+    css = """*{box-sizing:border-box}body{margin:0;background:#111719;color:#edf4f1;font:16px/1.5 system-ui,sans-serif}
+main{max-width:1120px;margin:auto;padding:32px 24px 60px}header{border-top:5px solid #63d8b8;padding:26px 0 18px}
+h1{font-size:clamp(34px,6vw,72px);line-height:1.04;margin:12px 0}h2{font-size:19px;margin:0 0 20px}
+h3{font-size:14px;letter-spacing:.13em;text-transform:uppercase;color:#92c6b8;margin:34px 0 12px}
+p,small{color:#a5b7b2}small{display:block;font-size:13px}.eyebrow{letter-spacing:.16em;color:#74e0bd;font-size:13px;font-weight:700}
+.hero{font-size:clamp(46px,8vw,96px);font-weight:750;color:#74e0bd;line-height:1.1;font-variant-numeric:tabular-nums}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
+.tile,section{background:#1c2528;border:1px solid #334346;border-radius:12px;padding:20px;min-width:0}
+.tile span{display:block;color:#a5b7b2;font-size:13px;text-transform:uppercase;letter-spacing:.04em}
+.tile strong{display:block;font-size:30px;font-weight:700;margin:7px 0;overflow-wrap:anywhere}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:12px}
+.barrow{display:grid;grid-template-columns:minmax(0,2fr) minmax(36px,1fr) auto;gap:12px;align-items:center;margin:10px 0;font-size:13px}
+.barrow span{overflow-wrap:anywhere}.rail{background:#344448;height:7px;border-radius:6px;overflow:hidden}.rail i,.columns i{display:block;background:#74e0bd;border-radius:4px 4px 0 0}
+.columns{height:136px;display:flex;align-items:stretch;gap:3px;border-bottom:1px solid #49635e;padding-bottom:3px}
+.columns div{flex:1;display:flex;align-items:flex-end;min-width:0}.columns i{width:100%;min-height:0}
+.ticks{display:flex;gap:3px;height:20px;margin-top:6px;color:#a5b7b2;font-size:10px}.ticks span{flex:1;min-width:0;white-space:nowrap}
+details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-child{text-align:right}footer{margin-top:24px;color:#a5b7b2;font-size:13px}
+@media print{body{background:#fff;color:#111}.tile,section{background:#f4f4f4;border-color:#ccc;break-inside:avoid}p,small,footer,.tile span{color:#444}.hero,.eyebrow,h3{color:#17634f}}
+"""
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>{safe(label)} · Listening report</title><style>{css}</style></head><body><main>
+<header><div class="eyebrow">YTMusic Assistant · {safe(source)}</div><h1>Your {safe(kind)} in music</h1>
+<p>{start.isoformat()} — {(end-timedelta(days=1)).isoformat()} · {safe(zone_name)}{safe(note)}</p>
+<div class="hero">{number(current.plays)}</div><div>{headline} · {safe(delta(current.plays, previous.plays))}</div>
+<p>Previous period: {previous_day.isoformat()} — {(start-timedelta(days=1)).isoformat()}</p></header>
+<div class="grid">{tiles}</div><h3>Listening activity</h3><div class="charts">
+{columns("Daily activity" if kind != "yearly" else "Monthly activity", activity)}
+{columns("Listening clock · local hours", [(f"{hour:02d}:00", current.hours[hour]) for hour in range(24)])}
+{bars("Weekday activity", [(calendar.day_name[day], current.weekdays[day]) for day in range(7)])}</div>
+<h3>Your favourites this period</h3><div class="charts">{cards}</div>
+<h3>Taste across your own periods</h3><div class="grid">{taste}</div>
+<footer>Private local report. Counts use normalized names and credits, not verified recording IDs. Genre counts may overlap. Missing albums and genre evidence are not inferred. No comparisons with other accounts. {safe(f"Limusic: {current.events:,} recorded events, {current.events-current.plays:,} excluded from music rankings.") if source == "Limusic" else "Only completed scrobbles in the supplied history are counted; actual listening time is unavailable."} CSV or local database coverage may be incomplete.</footer>
+</main></body></html>"""
+
+
+def export_report(config, plan, args, live_events):
+    kind, period, source = plan
+    zone, zone_name = report_zone(getattr(args, "stats_timezone", None))
+    previous, start, end, label, since, split, until, partial = calendar_period(kind, period, zone)
+    csv_path = getattr(args, "lastfm_file", None)
+    limusic_path = getattr(args, "limusic_db", None)
+    if (source == "limusic" and csv_path is not None) or (source == "lastfm" and limusic_path is not None):
+        raise DownloadError("Select the source matching the report command.")
+    source_name = "Limusic" if source == "limusic" else "Last.fm CSV" if csv_path is not None else "Last.fm"
+    requested = getattr(args, "stats_output", None)
+    output = Path(requested).expanduser() if requested else Path(config) / "stats" / f"{source_name.lower().replace('.', '').replace(' ', '-')}-{kind}-{label}.html"
+    if output.suffix.lower() not in (".html", ".htm"):
+        raise DownloadError("--stats-output must be an HTML filename.")
+    if output.exists() or output.is_symlink():
+        raise DownloadError("Report already exists; choose a different --stats-output (no overwrite).")
+    lookup = taste_genre_lookup(config)
+    events = (limusic_events(limusic_path, since, until) if source == "limusic" else
+              dated_csv(csv_path, since, until) if csv_path is not None else live_events(since, until))
+    with closing(events):
+        before, current = summarize_periods(events, zone, split, lookup)
+    html = render_report(kind, label, source_name, zone_name, previous, start, end, partial, before, current)
+    if args.dry_run:
+        print(f"Preview: {current.plays:,} music plays in {label}; would export {progress_text(output)}.")
+        return
+    temporary = None
+    try:
+        output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(html)
+        # Atomic no-overwrite publication, including a concurrently created target.
+        os.link(temporary, output)
+    except OSError:
+        raise DownloadError("Cannot publish private HTML report; check output directory or choose a new filename.") from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    print(f"Saved listening report: {progress_text(output)}")

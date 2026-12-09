@@ -26,6 +26,7 @@ ytmusic-assistant --refresh-tag-cache
 ytmusic-assistant 'Show Music status'
 ytmusic-assistant 'Refresh Limusic taste'
 ytmusic-assistant 'Show Taste status'
+ytmusic-assistant 'Export monthly stats website from Limusic'
 ```
 
 Update an existing installation with `git pull --ff-only` followed by `make update`. Use `make check` for development validation.

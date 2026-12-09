@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add private offline weekly, monthly and yearly listening HTML dashboards from timestamped Last.fm live/CSV history or direct read-only Limusic data, with calendar timezone boundaries, activity charts, rankings and prior-period comparisons. No raw history persisted.
+
 - Align human-readable status values in one adaptive column across all sections and nested detail rows, including coverage, timestamps and Unicode music labels. Indicate truncated long keys with an ellipsis; preserve JSON unchanged.
 
 - Recognize full Last.fm history taste refresh directly, stream all available scrobbles with 200 rows per API page, and preserve distinct all-time, recent and loved snapshots. Reject unrecognized Last.fm taste requests before inference and keep previous snapshots on failed refreshes.
