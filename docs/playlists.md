@@ -166,7 +166,7 @@ Supply a user-provided UTF-8 CSV with headers `artist,title,album` (album is opt
 ytmusic-assistant --lastfm-file "$HOME/lastfm-recent.csv" 'List the last 25 Last.fm tracks'
 ```
 
-Local listing makes no network requests. Explicit `Refresh taste from the last N Last.fm tracks` and `Refresh taste from all my loved tracks on Last.fm` also support CSV input and save separate aggregate [taste profiles](library.md#musical-preferences-and-local-caches). Creation and downloads still need YouTube Music access. [Genre cache warming](library.md#lastfm-genre-cache) requires Last.fm metadata access even with local history.
+Local listing makes no network requests. Explicit `Refresh taste from all my Last.fm tracks`, `Refresh taste from the last N Last.fm tracks` and `Refresh taste from all my loved tracks on Last.fm` also support CSV input and save separate all-time, recent and loved aggregate [taste profiles](library.md#musical-preferences-and-local-caches). Creation and downloads still need YouTube Music access. [Genre cache warming](library.md#lastfm-genre-cache) requires Last.fm metadata access even with local history.
 
 ## Soundtrack playlists
 

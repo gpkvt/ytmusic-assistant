@@ -4593,8 +4593,8 @@ def taste_context(config):
                 return {}
             for row in db.execute("SELECT source, scope, summary FROM taste_profiles ORDER BY checked DESC, source"):
                 source, scope = row["source"], row["scope"]
-                if source in ("lastfm-live", "lastfm-csv") and scope in ("loved", "recent"):
-                    group = "lastfm_" + scope
+                if source in ("lastfm-live", "lastfm-csv") and scope in ("loved", "recent", "all-time"):
+                    group = "lastfm_" + scope.replace("-", "_")
                 elif source == "limusic" and scope in ("all-time", "last-30-days"):
                     group = "limusic_" + scope.replace("-", "_")
                 else:
@@ -4635,7 +4635,7 @@ def taste_context(config):
         print("Taste profile unavailable; continuing without personal hints.", file=sys.stderr)
         return {}
     return {key: profiles[key] for key in ("lastfm_loved", "limusic_last_30_days",
-            "lastfm_recent", "limusic_all_time") if key in profiles}
+            "lastfm_recent", "lastfm_all_time", "limusic_all_time") if key in profiles}
 
 
 def save_taste_profiles(config, profiles, *, preview=False):
@@ -4658,13 +4658,16 @@ def save_taste_profiles(config, profiles, *, preview=False):
 
 @timed_progress("Summarizing Last.fm taste")
 def refresh_lastfm_taste(config, tracks, *, local_csv, count, preview=False):
-    if not tracks:
-        raise DownloadError("No Last.fm entries; previous taste profile preserved.")
     lookup = taste_genre_lookup(config)
     entries = ((title, credits, album, 1, None) for title, credits, album in tracks)
+    # Consume the entire iterator before publishing. Failed or interrupted
+    # history reads must not replace a previously complete snapshot.
     summary = summarize_taste(entries, lookup)
+    if not summary["music_entries"]:
+        raise DownloadError("No Last.fm entries; previous taste profile preserved.")
+    scope = "all-time" if count == "all" else "loved" if count is None else "recent"
     save_taste_profiles(config, [("lastfm-csv" if local_csv else "lastfm-live",
-                                  "loved" if count is None else "recent", count, summary)], preview=preview)
+                                  scope, count if isinstance(count, int) else None, summary)], preview=preview)
 
 
 def limusic_database_path():

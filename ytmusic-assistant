@@ -2059,6 +2059,14 @@ def execute(yt, model, command, args, confirm=input):
 def lastfm_plan(command):
     """Recognize explicit Last.fm history requests before generic AI planning."""
     text = command.strip()
+    # Full listening history is not the loved-track collection. Keep the
+    # established None/integer plans intact; "all" is only for taste refresh.
+    if re.fullmatch(
+            r"refresh taste from\s+(?:all\s+(?:my\s+)?"
+            r"(?:last\.?fm\s+(?:tracks|songs|scrobbles)|(?:tracks|songs|scrobbles)\s+(?:on|from)\s+last\.?fm)"
+            r"|(?:(?:my|the)\s+)?(?:full|entire|all-time)\s+last\.?fm\s+(?:listening\s+)?history"
+            r"|all\s+(?:my\s+)?last\.?fm\s+(?:listening\s+)?history)\s*[.!]?", text, re.I):
+        return "refresh", "all", "Last.fm All-time History"
     match = re.fullmatch(
         r"(list|download|cache|refresh taste from|create a playlist (?:based on|from))\s+"
         r"(?:(?:all\s+)?(?:my\s+)?(?P<loved>(?:liked|loved)(?:\s+songs|\s+tracks))"
@@ -2066,6 +2074,10 @@ def lastfm_plan(command):
         r"(?:last\.?fm\s+(?:tracks|songs|scrobbles)|(?:tracks|songs|scrobbles)\s+(?:on|from)\s+last\.?fm))"
         r"(?:\s+as\s+\"(?P<title>[^\"]+)\")?", text, re.I)
     if not match:
+        if re.match(r"refresh\s+taste\b", text, re.I) and re.search(r"\blast\.?fm\b", text, re.I):
+            raise AssistantError("Use Refresh taste from all my Last.fm tracks, "
+                                 "Refresh taste from the last N Last.fm tracks, "
+                                 "or Refresh taste from all my loved tracks on Last.fm.")
         return None
     action = match[1].lower().split()[0]
     count = int(match["count"]) if match["count"] else None
@@ -2085,14 +2097,14 @@ def lastfm_config():
         raise AssistantError(str(exc)) from None
 
 
-def lastfm_page(method, user, key, page, cutoff=None):
+def lastfm_page(method, user, key, page, cutoff=None, *, limit=50):
     """Read only documented history methods; never forward credentials on redirects."""
     from urllib.parse import urlencode
     from urllib.request import HTTPRedirectHandler
     class NoRedirect(HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             return None
-    params = dict(method=method, user=user, api_key=key, page=page, limit=50, format="json")
+    params = dict(method=method, user=user, api_key=key, page=page, limit=limit, format="json")
     if cutoff is not None:
         params["to"] = cutoff
     request = Request("https://ws.audioscrobbler.com/2.0/?" + urlencode(params),
@@ -2118,19 +2130,28 @@ def lastfm_page(method, user, key, page, cutoff=None):
 
 @timed_progress("Reading Last.fm history")
 def lastfm_live(count):
+    return list(iter_lastfm_live(count))
+
+
+def iter_lastfm_live(count):
+    """Stream completed scrobbles or loved tracks with a fixed history cutoff."""
     user, key = lastfm_config()
     method = "user.getLovedTracks" if count is None else "user.getRecentTracks"
     container = "lovedtracks" if count is None else "recenttracks"
     cutoff = None if count is None else int(time.time())
-    tracks = []
+    full = count == "all"
+    collected = 0
+    expected_pages = None
     page = 1
     last_request = None
-    with Progress("Fetching Last.fm tracks", count) as progress:
+    with Progress("Fetching Last.fm tracks", None if full else count) as progress:
         while True:
             if last_request is not None:
                 time.sleep(max(0, 1.2 - (time.monotonic() - last_request)))
             last_request = time.monotonic()
-            data = lastfm_page(method, user, key, page, cutoff)
+            # Full history uses the documented getRecentTracks maximum of 200.
+            data = (lastfm_page(method, user, key, page, cutoff, limit=200)
+                    if full else lastfm_page(method, user, key, page, cutoff))
             try:
                 payload = data[container]
                 rows = payload["track"]
@@ -2142,6 +2163,11 @@ def lastfm_live(count):
                     raise ValueError
                 if pages == 0 and rows:
                     raise ValueError
+                if full:
+                    if expected_pages is None:
+                        expected_pages = pages
+                    elif pages != expected_pages:
+                        raise ValueError
                 for row in rows:
                     if row.get("@attr", {}).get("nowplaying") == "true":
                         continue
@@ -2152,31 +2178,36 @@ def lastfm_live(count):
                     album = album_data.get("#text") or album_data.get("name") or ""
                     if not all(isinstance(value, str) for value in (title, artist, album)) or not title.strip() or not artist.strip():
                         raise ValueError
-                    tracks.append((title, [artist], album))
+                    collected += 1
+                    if not full and collected > 100000:
+                        raise AssistantError("Last.fm collection exceeds the 100000-track safety limit.")
                     progress.note(f"{artist} — {title}")
                     progress.advance()
-                    if count is not None and len(tracks) == count:
-                        return tracks
-                    if len(tracks) > 100000:
-                        raise AssistantError("Last.fm collection exceeds the 100000-track safety limit.")
+                    yield title, [artist], album
+                    if isinstance(count, int) and collected == count:
+                        return
             except (KeyError, TypeError, ValueError, AttributeError):
                 raise AssistantError("Malformed Last.fm history response; nothing imported or downloaded.") from None
             if page >= pages:
-                return tracks
-            if page >= 2000:
+                return
+            if not full and page >= 2000:
                 raise AssistantError("Last.fm pagination limit reached; no partial collection imported.")
             page += 1
 
 
 @timed_progress("Reading local Last.fm CSV")
 def lastfm_csv(path, count):
+    return list(iter_lastfm_csv(path, count))
+
+
+def iter_lastfm_csv(path, count):
     """Explicit local source, ordered newest first; no Last.fm requests."""
     import csv
     path = Path(path).expanduser()
     try:
         if not path.is_file() or path.stat().st_size > 64 * 1024 * 1024:
             raise AssistantError("Last.fm CSV must be a regular file of at most 64 MiB.")
-        tracks = []
+        collected = 0
         with path.open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.DictReader(stream)
             fields = {name.strip().casefold(): name for name in reader.fieldnames or []}
@@ -2189,12 +2220,12 @@ def lastfm_csv(path, count):
                 name, credit = (row.get(title) or "").strip(), (row.get(artist) or "").strip()
                 if not name or not credit:
                     raise AssistantError("Last.fm CSV contains an incomplete track; nothing imported.")
-                tracks.append((name, [credit], (row.get(album) or "").strip()))
-                if count is not None and len(tracks) == count:
-                    break
-                if len(tracks) > 100000:
+                collected += 1
+                if count != "all" and collected > 100000:
                     raise AssistantError("Last.fm CSV exceeds the 100000-track safety limit.")
-        return tracks
+                yield name, [credit], (row.get(album) or "").strip()
+                if isinstance(count, int) and collected == count:
+                    return
     except (OSError, UnicodeError, csv.Error):
         raise AssistantError("Cannot read Last.fm CSV; check its encoding and format.") from None
 
@@ -2203,6 +2234,12 @@ def lastfm_csv(path, count):
 def execute_lastfm(yt, model, plan, args, confirm):
     action, count, title = plan
     path = getattr(args, "lastfm_file", None)
+    if action == "refresh" and count == "all":
+        from contextlib import closing
+        entries = iter_lastfm_csv(path, count) if path is not None else iter_lastfm_live(count)
+        with closing(entries):
+            refresh_lastfm_taste(CONFIG, entries, local_csv=path is not None, count=count, preview=args.dry_run)
+        return
     if path is not None:
         tracks = lastfm_csv(path, count)
     else:

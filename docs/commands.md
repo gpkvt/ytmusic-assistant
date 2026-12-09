@@ -579,6 +579,7 @@ The `Show` variants use the same read-only data, with headings, formatted counts
 #### Refresh and inspect personal taste
 
 ```bash
+ytmusic-assistant 'Refresh taste from all my Last.fm tracks'
 ytmusic-assistant 'Refresh taste from the last 1000 Last.fm tracks'
 ytmusic-assistant 'Refresh taste from all my loved tracks on Last.fm'
 ytmusic-assistant 'Refresh Limusic taste'
@@ -586,6 +587,7 @@ ytmusic-assistant 'Refresh Limusic taste'
 
 ```bash
 ytmusic-assistant --lastfm-file "$HOME/lastfm-recent.csv" 'Refresh taste from the last 1000 Last.fm tracks'
+ytmusic-assistant --lastfm-file "$HOME/lastfm-history.csv" 'Refresh taste from all my Last.fm tracks'
 ```
 
 ```bash

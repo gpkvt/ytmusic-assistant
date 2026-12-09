@@ -345,6 +345,7 @@ Liked-song curation reads the authenticated YouTube Music liked-songs playlist a
 Refresh a private aggregate taste profile explicitly:
 
 ```bash
+ytmusic-assistant 'Refresh taste from all my Last.fm tracks'
 ytmusic-assistant 'Refresh taste from the last 1000 Last.fm tracks'
 ytmusic-assistant 'Refresh taste from all my loved tracks on Last.fm'
 ytmusic-assistant 'Refresh Limusic taste'
@@ -354,11 +355,11 @@ ytmusic-assistant 'Refresh Limusic taste'
 ytmusic-assistant 'Show Taste status'
 ```
 
-Last.fm uses the existing history client and access requirements, or an explicitly supplied `--lastfm-file` CSV. Recent history counts completed scrobbles in the requested sample; loved tracks are a separate preference signal, not play counts.
+Last.fm uses the existing history client and access requirements, or an explicitly supplied `--lastfm-file` CSV. `Refresh taste from all my Last.fm tracks` streams the available completed listening history into a separate all-time aggregate; recent history counts completed scrobbles in the requested sample, and loved tracks are a separate preference signal, not play counts. All-time refresh uses a fixed cutoff and up to 200 rows per API page with the existing 1.2-second request spacing. It is not subject to the 100,000-track limit for recent/loved collections; the existing 100,000-page response sanity bound and 64 MiB CSV size limit still apply. The snapshot is published only after the entire source is successfully consumed; a failed refresh preserves the previous profile.
 
 Direct Limusic refresh reads only the upstream [listens and listen_songs tables](https://github.com/SimoHypers/limusic/blob/main/src-tauri/src/db.rs) in its own local database, defaulting to `$XDG_DATA_HOME/com.limusic.desktop/limusic.sqlite` (or `~/.local/share/com.limusic.desktop/limusic.sqlite`). Set `--limusic-db PATH` for another location. It reads a consistent SQLite snapshot in read-only mode; no account/settings queries, writes, API calls or credentials are required. Older or different schemas are rejected explicitly. All-time and rolling 30-day profiles count playback rows and actual recorded seconds. Music rankings exclude episodes, videos longer than 15 minutes when duration is known, and unparseable entries. Credit matching uses linked artist names when available or the stored artist string; song and album counts are normalized name/credit groups, not exact catalogue IDs. Unlike Limusic's UI, rankings are by event count rather than listening time, and local album names can contribute even without a remote ID.
 
-Profiles store only aggregate counts, top ten artists/songs/albums/genres, coverage, source, scope and refresh time under `taste.sqlite3`, protected by the shared SQLite writer lock. No raw event log, per-play timestamps or credentials are copied. Genres use consistent cached album matches and Last.fm artist hints, not new lookups; unmatched/ambiguous entries remain unknown. Multiple genres or artist credits can receive credit for one play. Sources and time windows may overlap; never add them together. Refresh replaces the relevant source/scope rather than incrementing counters; dry runs never write. Status reads the last saved profiles without network or Limusic database access. It does not yet feed profiles into playlist selection. Keep the private taste cache and CSV files outside Git.
+Profiles store only aggregate counts, top ten artists/songs/albums/genres, coverage, source, scope and refresh time under `taste.sqlite3`, protected by the shared SQLite writer lock. No raw event log, per-play timestamps or credentials are copied. Genres use consistent cached album matches and Last.fm artist hints, not new lookups; unmatched/ambiguous entries remain unknown. Multiple genres or artist credits can receive credit for one play. Sources and time windows may overlap; never add them together. Refresh replaces the relevant source/scope rather than incrementing counters; dry runs never write. Status reads the last saved profiles without network or Limusic database access. The bounded aggregate profiles can inform playlist selection as described below. Keep the private taste cache and CSV files outside Git.
 
 Audio download history and filesystem inventories are not stored in SQLite.
 
@@ -406,6 +407,7 @@ Refresh explicit Last.fm favorites, recent history and Limusic listening statist
 
 ```bash
 ytmusic-assistant 'Refresh taste from all my loved tracks on Last.fm'
+ytmusic-assistant 'Refresh taste from all my Last.fm tracks'
 ytmusic-assistant 'Refresh taste from the last 1000 Last.fm tracks'
 ytmusic-assistant 'Refresh Limusic taste'
 ```
