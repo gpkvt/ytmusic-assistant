@@ -2049,7 +2049,9 @@ def main():
         from ytmusicapi import YTMusic
         if not args.auth.is_file() or args.auth.stat().st_mode & 0o077:
             raise AssistantError('Auth file missing or accessible to other users. See README; chmod 600 the auth file.')
-        yt=YTMusic(str(args.auth)); model=Model(args)
+        with Progress("Connecting to YouTube Music"):
+            yt=YTMusic(str(args.auth))
+        model=Model(args)
         if args.command:
             execute(yt,model,' '.join(args.command),args)
         else:
