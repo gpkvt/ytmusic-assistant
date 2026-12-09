@@ -2950,8 +2950,15 @@ class MusicGenreResolver:
                 self.lastfm_offline = True
                 self.lastfm_cooldown = time.monotonic() + 300
                 return None
+            if info and data.get("error") in (10, 26, 29):
+                progress_print(f"Last.fm: authorization or rate-limit error {data['error']}; deferring identity lookup.", file=sys.stderr)
+                self.lastfm_outcome = "request failed"
+                self.lastfm_cooldown = time.monotonic() + 300
+                return None
             if "error" in data:
                 raise ValueError
+            if info:
+                self.lastfm_outcome = "response received"
             return data
         except HTTPError as exc:
             status = exc.code
@@ -2960,12 +2967,16 @@ class MusicGenreResolver:
                 self.lastfm_outcome = "entity unavailable"
                 return None
             reason = f"HTTP {status}"
+            if info and status in (401, 403, 429):
+                delay = artwork_retry_delay(exc.headers.get("Retry-After") if exc.headers else None) if status == 429 else 300
+                self.lastfm_cooldown = time.monotonic() + delay
         except (OSError, ValueError) as exc:
             reason = type(exc).__name__
         progress_print(f"Last.fm: {reason}; skipping unavailable lookup.", file=sys.stderr)
         self.lastfm_outcome = "request failed"
         self.lastfm_offline = True
-        self.lastfm_cooldown = time.monotonic() + 300
+        if not info:
+            self.lastfm_cooldown = time.monotonic() + 300
         return None
 
     def lastfm_genre(self, scope, title, artist):
@@ -4341,6 +4352,33 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
 
 
 ARTWORK_LIMIT = 12 * 1024 * 1024
+
+# Respect explicit provider throttling and briefly pause a host after repeated
+# exhausted requests. One timeout never disables the album/artist category.
+_artwork_retry_after = {}
+_artwork_recovery_after = {}
+_artwork_error_streak = {}
+
+
+class ArtworkDeferred(DownloadError):
+    pass
+
+
+class ArtworkTransient(DownloadError):
+    pass
+
+
+def artwork_retry_delay(value):
+    from email.utils import parsedate_to_datetime
+    if value:
+        try:
+            return max(1, int(value))
+        except (ValueError, TypeError):
+            try:
+                return max(1, int(parsedate_to_datetime(value).timestamp() - time.time()) + 1)
+            except (ValueError, TypeError, OverflowError):
+                pass
+    return 60
 ARTWORK_RECORD_LIMIT = 17 * 1024 * 1024
 ARTWORK_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 ARTWORK_NAMES = {"cover", "folder", "front", "album", "artist", "artist-photo", "fanart", "photo", "portrait"}
@@ -4356,6 +4394,8 @@ def lastfm_artwork_identity(resolver, scope, title, artist):
     if not resolver.lastfm_key:
         return ""
     data = resolver.lastfm_request(scope, title, artist, info=True)
+    if data is None and resolver.lastfm_outcome == "request failed" and time.monotonic() >= resolver.lastfm_cooldown:
+        data = resolver.lastfm_request(scope, title, artist, info=True)
     entity = data.get(scope) if isinstance(data, dict) else None
     if not isinstance(entity, dict) or not isinstance(entity.get("name"), str):
         return ""
@@ -4399,23 +4439,52 @@ def artwork_fetch(url, hosts, limit, *, accept, redirects=False):
         raise DownloadError("Invalid artwork provider URL.")
     request = Request(url, headers={"User-Agent": f"YTMusicAssistant/{application_version()} (https://github.com/gpkvt/ytmusic-assistant)",
                                     "Accept": accept})
-    try:
-        with build_opener(RestrictedRedirect()).open(request, timeout=15) as response:
-            if not allowed(response.geturl()):
-                raise DownloadError("Unexpected artwork response origin.")
-            mime = response.headers.get_content_type()
-            raw = response.read(limit + 1)
-        if len(raw) > limit:
-            raise DownloadError("Artwork provider response too large.")
-        return raw, mime
-    except HTTPError as exc:
-        status = exc.code
-        exc.close()
-        if status == 404:
-            return None, ""
-        raise DownloadError(f"Artwork provider HTTP {status}.") from None
-    except OSError as exc:
-        raise DownloadError(f"Artwork request failed ({type(exc).__name__}).") from None
+    host = urlsplit(url).hostname
+    if time.monotonic() < _artwork_retry_after.get(host, 0):
+        raise ArtworkDeferred(f"{host}: rate-limited; retry later.")
+    if time.monotonic() < _artwork_recovery_after.get(host, 0):
+        raise ArtworkDeferred(f"{host}: recovering from repeated request failures.")
+    for attempt in range(2):
+        try:
+            with build_opener(RestrictedRedirect()).open(request, timeout=15 if attempt == 0 else 25) as response:
+                if not allowed(response.geturl()):
+                    raise DownloadError("Unexpected artwork response origin.")
+                mime = response.headers.get_content_type()
+                raw = response.read(limit + 1)
+            _artwork_error_streak.pop(host, None)
+            _artwork_recovery_after.pop(host, None)
+            if len(raw) > limit:
+                raise DownloadError("Artwork provider response too large.")
+            return raw, mime
+        except HTTPError as exc:
+            status = exc.code
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            exc.close()
+            if status == 404:
+                _artwork_error_streak.pop(host, None)
+                _artwork_recovery_after.pop(host, None)
+                return None, ""
+            if status == 429 or (status == 503 and retry_after):
+                delay = artwork_retry_delay(retry_after)
+                _artwork_retry_after[host] = time.monotonic() + delay
+                if attempt == 0 and delay <= 5:
+                    time.sleep(delay)
+                    continue
+                raise ArtworkDeferred(f"{host}: HTTP {status}; retry after {delay}s.") from None
+            if status not in (408, 500, 502, 503, 504):
+                raise DownloadError(f"Artwork provider HTTP {status}.") from None
+            reason = f"HTTP {status}"
+        except OSError as exc:
+            reason = type(exc).__name__
+        if attempt == 0:
+            progress_note(f"Retrying artwork request ({reason})")
+            time.sleep(1)
+    streak = _artwork_error_streak.get(host, 0) + 1
+    if streak >= 3:
+        _artwork_recovery_after[host] = time.monotonic() + 30
+        streak = 0
+    _artwork_error_streak[host] = streak
+    raise ArtworkTransient(f"{host}: artwork request failed after two attempts ({reason}).") from None
 
 
 def artwork_json(url, host):
@@ -4439,42 +4508,94 @@ def archive_cover(mbid):
     if not artwork_mbid(mbid):
         return None
     hosts = {"coverartarchive.org", "archive.org", "www.archive.org", "s3.us.archive.org", "s3.archive.org"}
-    for scope in ("release", "release-group"):
-        url = f"https://coverartarchive.org/{scope}/{mbid}/front-500"
-        raw, mime = artwork_fetch(url, hosts, ARTWORK_LIMIT, accept="image/jpeg,image/png", redirects=True)
-        if raw is not None:
-            return raw, mime, {"provider": "Cover Art Archive", "source": url, "mbid": mbid,
-                               "scope": scope, "rights": "Album artwork may be copyrighted; use only where authorized."}
+    errors = []
+    for scope, size in (("release", 500), ("release-group", 500),
+                        ("release", 250), ("release-group", 250)):
+        url = f"https://coverartarchive.org/{scope}/{mbid}/front-{size}"
+        try:
+            raw, mime = artwork_fetch(url, hosts, ARTWORK_LIMIT, accept="image/jpeg,image/png", redirects=True)
+            if raw is not None:
+                artwork_extension(raw, mime)
+                return raw, mime, {"provider": "Cover Art Archive", "source": url, "mbid": mbid,
+                                   "scope": scope, "rights": "Album artwork may be copyrighted; use only where authorized."}
+        except ArtworkDeferred:
+            raise
+        except DownloadError as exc:
+            errors.append(exc)
+    if errors:
+        raise errors[-1]
     return None
 
 
-@timed_progress("Fetching artist photograph")
-def commons_artist_photo(mbid):
-    from urllib.parse import urlencode, unquote, quote
+def wikidata_artist_files(mbid):
+    """Use a verified external-ID statement; fall back to the Action API."""
+    from urllib.parse import urlencode, unquote
 
-    if not artwork_mbid(mbid):
-        return None
     query = ('SELECT DISTINCT ?item ?image WHERE { ?item wdt:P434 "' + mbid +
-             '" . OPTIONAL { ?item wdt:P18 ?image . } } LIMIT 3')
-    data = artwork_json("https://query.wikidata.org/sparql?" + urlencode({"query": query, "format": "json"}),
-                        "query.wikidata.org")
+             '" . OPTIONAL { ?item wdt:P18 ?image . } } LIMIT 8')
+    primary_error = None
     try:
+        data = artwork_json("https://query.wikidata.org/sparql?" + urlencode({"query": query, "format": "json"}),
+                            "query.wikidata.org")
         rows = data["results"]["bindings"]
         items = {row["item"]["value"] for row in rows}
-        images = {row["image"]["value"] for row in rows if "image" in row}
-        if len(items) != 1 or len(images) != 1 or len(rows) != 1:
-            return None
-        image = urlsplit(next(iter(images)))
-        if image.scheme not in ("http", "https") or image.netloc != "commons.wikimedia.org" or not image.path.startswith("/wiki/Special:FilePath/"):
-            return None
-        filename = unquote(image.path[len("/wiki/Special:FilePath/"):])
-        if not filename or len(filename) > 400 or not filename.isprintable() or "/" in filename or "|" in filename:
-            return None
-        item = next(iter(items))
+        if len(items) > 1 or len(rows) >= 8:
+            return None, []
+        if len(items) == 1:
+            item = next(iter(items))
+            files = set()
+            for row in rows:
+                if "image" not in row:
+                    continue
+                image = urlsplit(row["image"]["value"])
+                if image.scheme in ("http", "https") and image.netloc == "commons.wikimedia.org" and image.path.startswith("/wiki/Special:FilePath/"):
+                    files.add(unquote(image.path[len("/wiki/Special:FilePath/"):]))
+            if files:
+                return item, sorted(files)
+            return None, []
+    except DownloadError as exc:
+        primary_error = exc
     except (KeyError, TypeError, ValueError, AttributeError):
-        raise DownloadError("Malformed Wikidata image identity response.") from None
+        primary_error = DownloadError("Malformed Wikidata image identity response.")
+    # Search by exact external ID, then independently check the entity claims.
+    base = "https://www.wikidata.org/w/api.php?"
+    data = artwork_json(base + urlencode({"action": "query", "list": "search", "srnamespace": 0,
+                        "srsearch": "haswbstatement:P434=" + mbid, "srlimit": 3,
+                        "format": "json"}), "www.wikidata.org")
+    try:
+        rows = data["query"]["search"]
+        if data.get("continue") or len(rows) > 1:
+            return None, []
+        if not rows:
+            if primary_error:
+                raise primary_error
+            return None, []
+        ident = rows[0]["title"]
+        if not isinstance(ident, str) or not re.fullmatch(r"Q[1-9][0-9]*", ident):
+            return None, []
+        data = artwork_json(base + urlencode({"action": "wbgetentities", "ids": ident,
+                            "props": "claims", "format": "json"}), "www.wikidata.org")
+        claims = data["entities"][ident]["claims"]
+        def values(prop):
+            return [(row.get("rank"), row.get("mainsnak", {}).get("datavalue", {}).get("value"))
+                    for row in claims.get(prop, []) if row.get("rank") != "deprecated"]
+        ids = {value.lower() for _, value in values("P434") if isinstance(value, str)}
+        if mbid not in ids:
+            return None, []
+        files = [(rank, value) for rank, value in values("P18") if isinstance(value, str)]
+        preferred = [value for rank, value in files if rank == "preferred"]
+        return "https://www.wikidata.org/entity/" + ident, sorted(set(preferred or [value for _, value in files]))
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        raise DownloadError("Malformed Wikidata artist response.") from None
+
+
+def commons_file_photo(mbid, item, filename):
+    from urllib.parse import urlencode, quote
+
+    if not filename or len(filename) > 400 or not filename.isprintable() or "/" in filename or "|" in filename:
+        return None
     params = {"action": "query", "format": "json", "formatversion": 2, "titles": "File:" + filename,
-              "prop": "imageinfo", "iiprop": "url|mime|size|extmetadata", "iilimit": 1}
+              "prop": "imageinfo", "iiprop": "url|mime|size|extmetadata|thumbmime", "iiurlwidth": 960, "iilimit": 1}
     data = artwork_json("https://commons.wikimedia.org/w/api.php?" + urlencode(params), "commons.wikimedia.org")
     try:
         pages = data["query"]["pages"]
@@ -4491,18 +4612,54 @@ def commons_artist_photo(mbid):
             return None
         if not field("Artist") and not field("Attribution") and license_name.casefold().startswith("cc by"):
             return None
-        if info["mime"] not in ("image/jpeg", "image/png") or not 0 < info["size"] <= ARTWORK_LIMIT:
-            return None
-        source = "https://commons.wikimedia.org/wiki/File:" + quote(filename)
-        raw, mime = artwork_fetch(info["url"], {"upload.wikimedia.org"}, ARTWORK_LIMIT, accept="image/jpeg,image/png")
-        if raw is None:
-            return None
-        return raw, mime, {"provider": "Wikimedia Commons", "source": source, "wikidata": item,
-                           "mbid": mbid, "scope": "artist", "license": license_name, "license_url": field("LicenseUrl"),
-                           "creator": field("Artist"), "credit": field("Credit"),
-                           "attribution": field("Attribution"), "modifications": "None; original image bytes."}
+        options = []
+        if info.get("thumburl") and info.get("thumbmime") in ("image/jpeg", "image/png"):
+            options.append((info["thumburl"], True))
+        if info.get("mime") in ("image/jpeg", "image/png") and 0 < info.get("size", 0) <= ARTWORK_LIMIT:
+            options.append((info["url"], False))
+        errors = []
+        for url, resized in options:
+            try:
+                raw, mime = artwork_fetch(url, {"upload.wikimedia.org"}, ARTWORK_LIMIT, accept="image/jpeg,image/png")
+                if raw is None:
+                    continue
+                artwork_extension(raw, mime)
+                return raw, mime, {"provider": "Wikimedia Commons",
+                    "source": "https://commons.wikimedia.org/wiki/File:" + quote(filename),
+                    "wikidata": item, "mbid": mbid, "scope": "artist",
+                    "license": license_name, "license_url": field("LicenseUrl"),
+                    "creator": field("Artist"), "credit": field("Credit"), "attribution": field("Attribution"),
+                    "modifications": "Provider-generated thumbnail." if resized else "None; original image bytes."}
+            except ArtworkDeferred:
+                raise
+            except DownloadError as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[-1]
+        return None
     except (KeyError, TypeError, ValueError, AttributeError, IndexError):
         raise DownloadError("Malformed Commons image metadata.") from None
+
+
+@timed_progress("Fetching artist photograph")
+def commons_artist_photo(mbid):
+    if not artwork_mbid(mbid):
+        return None
+    item, files = wikidata_artist_files(mbid)
+    errors = []
+    # Multiple photos of one verified artist are not ambiguous artist identities.
+    for filename in files[:4]:
+        try:
+            payload = commons_file_photo(mbid, item, filename)
+            if payload is not None:
+                return payload
+        except ArtworkDeferred:
+            raise
+        except DownloadError as exc:
+            errors.append(exc)
+    if errors:
+        raise errors[-1]
+    return None
 
 
 def artwork_extension(raw, mime):
@@ -4695,53 +4852,87 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
         return
     resolver = MusicGenreResolver(None, preview=True, config=config)
     identities, unavailable = {}, set()
-    failures = missing = saved = skipped = reused = 0
-    cooldown = {}
+    failures = missing = saved = skipped = reused = deferred = no_identity = 0
+    from collections import Counter
+    pending = list(targets)
+    reasons = Counter()
+    cache_warnings = 0
     try:
-        for folder, scope, title, artist, ident in progress_iter(targets, "Fetching missing artwork", lambda item: f"{item[3]} — {item[2]}"):
-            try:
-                if artwork_present(folder, scope):
-                    skipped += 1
-                    continue
-                key = (scope, norm(title), norm(artist), ident)
-                if key not in identities:
-                    identities[key] = ident or lastfm_artwork_identity(resolver, scope, title, artist)
-                mbid = identities[key]
-                if not mbid or (scope, mbid) in unavailable:
-                    missing += 1
-                    continue
-                payload = read_cached_artwork(directory, scope, mbid)
-                hit = payload is not None
-                if not hit:
-                    if time.monotonic() < cooldown.get(scope, 0):
-                        failures += 1
+        for pass_number in range(2):
+            if not pending:
+                break
+            batch, pending = pending, []
+            phase = "Fetching missing artwork" if pass_number == 0 else "Retrying deferred artwork"
+            for folder, scope, title, artist, ident in progress_iter(batch, phase, lambda item: f"{item[3]} — {item[2]}"):
+                try:
+                    if artwork_present(folder, scope):
+                        skipped += 1
                         continue
-                    try:
-                        payload = archive_cover(mbid) if scope == "album" else commons_artist_photo(mbid)
-                    except DownloadError:
-                        cooldown[scope] = time.monotonic() + 300
-                        raise
-                    if payload is None:
-                        unavailable.add((scope, mbid))
+                    key = (scope, norm(title), norm(artist), ident)
+                    if key not in identities:
+                        mbid = ident or lastfm_artwork_identity(resolver, scope, title, artist)
+                        # Only use the optional MusicBrainz search when the user has
+                        # configured contact details. Its existing cooldown is retained.
+                        if not mbid and (config / "musicbrainz-contact").is_file():
+                            mbid = artwork_mbid(resolver.search_entity(
+                                "release-group" if scope == "album" else "artist", title, [artist]))
+                        if not mbid:
+                            if resolver.lastfm_key and resolver.lastfm_outcome in ("request failed", "skipped (cooldown)"):
+                                if time.monotonic() < resolver.lastfm_cooldown:
+                                    raise ArtworkDeferred("Last.fm identity lookup deferred.")
+                                raise ArtworkTransient("Last.fm identity lookup failed.")
+                            if getattr(resolver, "offline", False):
+                                raise ArtworkDeferred("MusicBrainz identity lookup unavailable.")
+                        identities[key] = mbid
+                    mbid = identities[key]
+                    if not mbid:
+                        no_identity += 1
+                        continue
+                    if (scope, mbid) in unavailable:
                         missing += 1
                         continue
-                if publish_artwork(root, folder, scope, payload, ffmpeg):
-                    saved += 1
-                    if hit:
-                        reused += 1
+                    payload = read_cached_artwork(directory, scope, mbid)
+                    hit = payload is not None
+                    if not hit:
+                        payload = archive_cover(mbid) if scope == "album" else commons_artist_photo(mbid)
+                        if payload is None:
+                            unavailable.add((scope, mbid))
+                            missing += 1
+                            continue
+                    if publish_artwork(root, folder, scope, payload, ffmpeg):
+                        saved += 1
+                        if hit:
+                            reused += 1
+                        else:
+                            try:
+                                cache_artwork(directory, scope, mbid, payload)
+                            except (OSError, ValueError, DownloadError) as exc:
+                                cache_warnings += 1
+                                print(f"Artwork saved, cache write failed: {summary_text(folder.relative_to(root))}: "
+                                      f"{summary_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__)}", file=sys.stderr)
+                        print(f"Saved {scope} artwork ({'cache' if hit else 'provider'}): {summary_text(folder.relative_to(root))}")
                     else:
-                        cache_artwork(directory, scope, mbid, payload)
-                    print(f"Saved {scope} artwork ({'cache' if hit else 'provider'}): {summary_text(folder.relative_to(root))}")
-                else:
-                    skipped += 1
-            except (OSError, ValueError, DownloadError, subprocess.SubprocessError) as exc:
-                failures += 1
-                print(f"Artwork skipped: {summary_text(folder.relative_to(root))}: "
-                      f"{summary_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__)}", file=sys.stderr)
+                        skipped += 1
+                except ArtworkDeferred as exc:
+                    if pass_number == 0:
+                        pending.append((folder, scope, title, artist, ident))
+                    else:
+                        deferred += 1
+                        reasons[str(exc)] += 1
+                    progress_status(f"Artwork deferred: {summary_text(folder.relative_to(root))}: {summary_text(exc)}", file=sys.stderr)
+                except (OSError, ValueError, DownloadError, subprocess.SubprocessError) as exc:
+                    failures += 1
+                    print(f"Artwork skipped: {summary_text(folder.relative_to(root))}: "
+                          f"{summary_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__)}", file=sys.stderr)
     finally:
         resolver.close()
-        print(f"Artwork summary: {saved} saved ({reused} cache hits); {missing} unavailable; {skipped} existing; {failures} failed.")
-    if failures:
+        print(f"Artwork summary: {saved} saved ({reused} cache hits); {missing} no image; "
+              f"{no_identity} no identity; {skipped} existing; {deferred} deferred; {failures} failed.")
+        for reason, count in sorted(reasons.items()):
+            print(f"  {count} deferred: {summary_text(reason)}", file=sys.stderr)
+        if cache_warnings:
+            print(f"  {cache_warnings} saved images could not be cached.", file=sys.stderr)
+    if failures or deferred or cache_warnings:
         raise DownloadError("Artwork maintenance incomplete; existing artwork and audio were preserved.")
 
 
