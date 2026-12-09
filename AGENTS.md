@@ -39,6 +39,7 @@
 - Address root causes rather than symptoms. Avoid unrelated refactoring.
 - Use descriptive names and keep code, comments, documentation and application messages in English.
 - Handle errors, interruptions and partial failures gracefully.
+- Long-running application operations should provide a shared, optional single-line terminal progress display on stderr. Use real completed/total counts when available and elapsed timers otherwise; show sanitized current filenames or musical metadata, do not invent percentages or ETA. Preserve ordinary previews, warnings, errors and summaries, pause for input, clean up on exceptions and interruption, support concurrent download workers without independent competing bars, disable live redraws for non-TTY output and preserve strict JSON-only database stdout. Support `--no-progress` and `YTMUSIC_PROGRESS=0` without new dependencies.
 - Never expose authentication credentials.
 - Never commit personal configuration or musical preferences.
 - Do not use real authenticated accounts in automated tests.

@@ -27,6 +27,233 @@ import threading
 _sqlite_locks = threading.local()
 
 
+import builtins
+from functools import wraps
+import sys
+import time
+
+
+def progress_text(value, width=220):
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in str(value)).split())[:width]
+
+
+def progress_width(text, width):
+    """Fit printable Unicode text without wrapping into another terminal line."""
+    result = []
+    used = 0
+    for char in text:
+        cells = 0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if used + cells > width:
+            break
+        result.append(char)
+        used += cells
+    return "".join(result)
+
+
+class Progress:
+    """One stderr status line; only the main thread owns progress scopes."""
+
+    enabled = True
+    _lock = threading.RLock()
+    _current = None
+    _paused = 0
+    _visible = False
+
+    def __init__(self, title, total=None):
+        self.title = progress_text(title)
+        self.total = total
+        self.completed = 0
+        self.item = ""
+        self.started = 0.0
+        self.parent = None
+        self.stream = None
+        self.stop = threading.Event()
+        self.thread = None
+        self.shown = False
+
+    @classmethod
+    def clear(cls):
+        if cls._visible and cls._current is not None:
+            cls._visible = False
+            try:
+                cls._current.stream.write("\r\x1b[2K")
+                cls._current.stream.flush()
+            except (OSError, ValueError):
+                pass
+
+    def __enter__(self):
+        if (not self.enabled or os.environ.get("YTMUSIC_PROGRESS") == "0"
+                or threading.current_thread() is not threading.main_thread()
+                or not sys.stderr.isatty() or os.environ.get("TERM") == "dumb"):
+            return self
+        with self._lock:
+            self.parent = Progress._current
+            self.clear()
+            self.stream = sys.stderr
+            self.started = time.monotonic()
+            Progress._current = self
+        self.thread = threading.Thread(target=self._tick, daemon=True)
+        try:
+            self.thread.start()
+        except RuntimeError:
+            with self._lock:
+                Progress._current = self.parent
+                self.thread = None
+                self.stream = None
+        return self
+
+    def line(self):
+        elapsed = max(0, int(time.monotonic() - self.started))
+        hours, remainder = divmod(elapsed, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        timer = f"{hours:02}:{minutes:02}:{seconds:02}"
+        if self.total is None:
+            count = f"{self.completed} processed | " if self.completed else ""
+            prefix = f"{self.title} | {count}{timer}"
+        else:
+            ratio = min(1.0, self.completed / self.total) if self.total else 1.0
+            filled = int(16 * ratio)
+            bar = "#" * filled + "-" * (16 - filled)
+            prefix = f"{self.title} [{bar}] {self.completed}/{self.total} {ratio:.0%} | {timer}"
+        return prefix + (f" | {self.item}" if self.item else "")
+
+    def terminal_width(self):
+        try:
+            return max(1, os.get_terminal_size(self.stream.fileno()).columns - 1)
+        except (OSError, ValueError, AttributeError):
+            return max(1, shutil.get_terminal_size((80, 24)).columns - 1)
+
+    def _render(self):
+        with self._lock:
+            if Progress._current is not self or Progress._paused:
+                return
+            try:
+                width = self.terminal_width()
+                self.stream.write("\r\x1b[2K" + progress_width(self.line(), width))
+                self.stream.flush()
+                self.shown = Progress._visible = True
+            except (OSError, ValueError):
+                self.stop.set()
+
+    def _tick(self):
+        while not self.stop.wait(0.25):
+            self._render()
+
+    def note(self, item):
+        if self.stream is not None:
+            with self._lock:
+                self.item = progress_text(item)
+
+    def advance(self, count=1):
+        if self.stream is not None:
+            with self._lock:
+                self.completed += count
+
+    def items(self, iterable, label=None):
+        for item in iterable:
+            if label is not None and self.stream is not None:
+                try:
+                    self.note(label(item))
+                except Exception:
+                    self.note("")
+            yield item
+            self.advance()
+
+    def __exit__(self, exc_type, *_):
+        if self.thread is None:
+            return
+        self.stop.set()
+        self.thread.join()
+        with self._lock:
+            if Progress._current is self:
+                self.clear()
+                Progress._current = self.parent
+                if self.shown:
+                    # Retain one elapsed summary per slow phase, not per item.
+                    suffix = " (interrupted)" if exc_type is KeyboardInterrupt else " (stopped)" if exc_type else ""
+                    try:
+                        self.stream.write(progress_width(self.line() + suffix,
+                            self.terminal_width()) + "\n")
+                        self.stream.flush()
+                    except (OSError, ValueError):
+                        pass
+
+
+def progress_iter(iterable, title, label=None, *, total=None):
+    """Count completed iterations, including skipped items; unknown totals use a timer."""
+    if total is None:
+        try:
+            total = len(iterable)
+        except TypeError:
+            pass
+    with Progress(title, total) as progress:
+        yield from progress.items(iterable, label)
+
+
+def progress_status(*args, **kwargs):
+    """Use transient status for routine messages, retaining logs on non-TTY output."""
+    with Progress._lock:
+        if Progress._current is not None and not globals().get('VERBOSE_DOWNLOADS', False):
+            Progress._current.note(" ".join(map(str, args)))
+            return
+        return progress_print(*args, **kwargs)
+
+
+def progress_note(item):
+    with Progress._lock:
+        if Progress._current is not None:
+            Progress._current.note(item)
+
+
+def timed_progress(title):
+    """Show an elapsed timer for blocking calls outside a more specific phase."""
+    def decorate(function):
+        @wraps(function)
+        def wrapped(*args, **kwargs):
+            current = Progress._current
+            if current is not None:
+                # Preserve the enclosing item/count during an individual lookup.
+                if current.total is None and not current.item:
+                    current.note(title)
+                    try:
+                        return function(*args, **kwargs)
+                    finally:
+                        if current.item == title:
+                            current.note("")
+                return function(*args, **kwargs)
+            with Progress(title):
+                return function(*args, **kwargs)
+        return wrapped
+    return decorate
+
+
+def progress_print(*args, **kwargs):
+    # Application messages must not overwrite the transient stderr line.
+    with Progress._lock:
+        Progress.clear()
+        if Progress._current is not None:
+            kwargs.setdefault("flush", True)
+        return builtins.print(*args, **kwargs)
+
+
+def progress_input(prompt=""):
+    with Progress._lock:
+        Progress.clear()
+        Progress._paused += 1
+    try:
+        return builtins.input(prompt)
+    finally:
+        with Progress._lock:
+            Progress._paused -= 1
+
+
+# Only this module and the CLI use these wrappers; never replace builtins globally.
+print = progress_print
+input = progress_input
+
+
+
+
 @contextmanager
 def sqlite_write_lock(config, *, timeout=15):
     """Serialize persistent SQLite writes across threads and processes.
@@ -256,6 +483,7 @@ def row_id(row, kind):
     return pid[2:] if isinstance(pid, str) and pid.startswith('VL') else pid
 
 
+@timed_progress("Catalogue request")
 def api(method, *args, **kwargs):
     try:
         return method(*args, **kwargs)
@@ -850,6 +1078,7 @@ from functools import lru_cache
 
 
 @lru_cache(maxsize=8192)
+@timed_progress("Validating audio")
 def inspect_audio_stream(filename, size, modified, inode):
     ffmpeg = shutil.which("ffmpeg")
 
@@ -981,6 +1210,7 @@ def write_music_playlist(title, entries):
 
 
 
+@timed_progress("Checking downloader dependencies")
 def ensure_ytdlp_current():
     import time
     from datetime import date
@@ -3018,7 +3248,7 @@ class MusicMetadataTagger:
                 genre, genre_source = self.genre_resolver.resolve(row, expected, self.genre_context)
                 if genre:
                     expected["genre"] = genre
-                    print(f"Genre: {genre} ({genre_source})", flush=True)
+                    progress_status(f"Genre: {genre} ({genre_source}) — {path.name}", flush=True)
                     if path.suffix.lower() in (".webm", ".mka", ".mkv"):
                         expected["genre_source"] = genre_source
             updates = self.changes(current, expected)
@@ -3096,7 +3326,7 @@ class MusicMetadataTagger:
                 except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
                     cache.warn()
 
-            print(
+            progress_status(
                 f"Metadata updated: {path.name} "
                 f"({', '.join(updates)})",
                 flush=True
@@ -3132,6 +3362,7 @@ def genre_refresh_request(command):
     return bool(re.fullmatch(r'\s*(?:refresh|overhaul)\s+(?:all\s+)?genres?(?:\s+in\s+(?:my\s+)?(?:music|library))?\s*[.!]?\s*', command, re.I))
 
 
+@timed_progress("Reading audio metadata")
 def genre_probe(path, ffprobe):
     import json
     result = subprocess.run([ffprobe, "-v", "error", "-protocol_whitelist", "file", "-show_format", "-show_streams",
@@ -3395,6 +3626,7 @@ def cache_json_value(value):
     return value
 
 
+@timed_progress("Reading SQLite cache")
 def inspect_database(request, config, *, limit=25, offset=0):
     """Emit one JSON document describing cached snapshots, never live state."""
     import json
@@ -3405,7 +3637,7 @@ def inspect_database(request, config, *, limit=25, offset=0):
     action, selected, field, query = request
     tables = INSPECT_TABLES if selected == "all" else (selected,)
     results = []
-    for table in tables:
+    for table in progress_iter(tables, "Reading SQLite tables", str):
         filename, columns, ordering = INSPECT_TABLES[table]
         result = {"table": table, "database": filename, "status": "ok"}
         if action == "inspect":
@@ -3476,6 +3708,20 @@ def tag_cache_request(command):
     return bool(re.fullmatch(r"\s*(?:refresh|update|scan)\s+(?:the\s+)?(?:audio\s+)?tag\s+cache\s*[.!]?\s*", command, re.I))
 
 
+def local_audio_paths(root, *, suffixes=TAG_AUDIO_SUFFIXES, onerror=None):
+    """Stream eligible audio paths; a library traversal has no known total."""
+    for directory, dirs, filenames in os.walk(root, followlinks=False, onerror=onerror):
+        base = Path(directory)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
+        progress_note(base.relative_to(root))
+        for filename in sorted(filenames):
+            path = base / filename
+            if (not filename.startswith(".") and path.suffix.lower() in suffixes
+                    and not path.is_symlink() and path.is_file()):
+                yield path
+
+
+@timed_progress("Scanning audio tags")
 def refresh_tag_cache(args, *, root=None, config=None):
     """Populate and prune the derived local audio metadata cache."""
     import time
@@ -3495,22 +3741,17 @@ def refresh_tag_cache(args, *, root=None, config=None):
 
     print("Scanning local audio metadata...", flush=True)
     with AudioTagCache(root=root, config=config, preview=args.dry_run) as cache:
-        for directory, dirs, filenames in os.walk(root, followlinks=False, onerror=scan_error):
-            base = Path(directory)
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
-            for filename in sorted(filenames):
-                path = base / filename
-                if filename.startswith(".") or path.suffix.lower() not in TAG_AUDIO_SUFFIXES or path.is_symlink() or not path.is_file():
+        for path in progress_iter(local_audio_paths(root, onerror=scan_error), "Refreshing audio tag cache", lambda p: p.relative_to(root)):
+            try:
+                key = cache.stamp(path)[:2]
+                if key in seen:
                     continue
-                try:
-                    key = cache.stamp(path)[:2]
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
-                except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
-                    failures += 1
-                    print(f"Could not read tags: {summary_text(path.relative_to(root))}")
+                seen.add(key)
+                cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
+            except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+                failures += 1
+                print(f"Could not read tags: {summary_text(path.relative_to(root))}")
+        progress_note("Removing stale cache rows")
         removed = cache.prune(seen, started) if not failures else 0
         print(f"Audio tag cache: {cache.hits} hits; {cache.misses} probes; "
               f"{removed} stale rows removed; {failures} failures."
@@ -3583,6 +3824,7 @@ def replace_genre_only(path, genre, original, ffmpeg, ffprobe):
         temporary.unlink(missing_ok=True)
 
 
+@timed_progress("Refreshing genres")
 def refresh_library_genres(model, args, confirm=input, *, root=None):
     """Explicit genre-only overhaul of existing local files; no catalogue auth."""
     root = Path(root if root is not None else Path.home() / "Music")
@@ -3591,13 +3833,8 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
     ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if not ffmpeg or not ffprobe:
         raise DownloadError("Genre refresh requires ffmpeg and ffprobe.")
-    files = []
-    for directory, dirs, names in os.walk(root, followlinks=False):
-        base = Path(directory)
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
-        files.extend(base / n for n in sorted(names)
-                     if not n.startswith(".") and Path(n).suffix.lower() in GENRE_AUDIO_SUFFIXES
-                     and not (base / n).is_symlink() and (base / n).is_file())
+    files = list(progress_iter(local_audio_paths(root, suffixes=GENRE_AUDIO_SUFFIXES),
+                               "Finding audio files", lambda path: path.relative_to(root)))
     print(f"Genre refresh: {len(files)} audio files in {root}; no downloads or moves.")
     if not files:
         return
@@ -3619,7 +3856,7 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
             if norm(artist) in {"various artists", "various", "unknown", "unknown artist"}:
                 artist = tags.get("artist", "")
             return norm(album), norm(artist), tags.get("date", "")[:4]
-        for path in files:
+        for path in progress_iter(files, "Collecting album metadata", lambda p: p.relative_to(root)):
             try:
                 tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
                 group = groups.setdefault(group_key(tags), [])
@@ -3627,7 +3864,7 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
                     group.append(tags["title"][:160])
             except Exception:
                 pass
-        for path in files:
+        for path in progress_iter(files, "Classifying genres", lambda p: p.relative_to(root)):
             try:
                 tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
                 original_tags = dict(tags)
@@ -3637,13 +3874,14 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
                     continue
                 artist = tags.get("artist") or tags.get("album_artist", "")
                 row = {"artists": [{"name": n.strip()} for n in artist.split(";") if n.strip()]}
+                progress_note(f"{artist} — {tags.get('album', '')} — {tags.get('title', path.name)}")
                 genre, source = resolver.resolve(row, tags, {"tracks": groups.get(group_key(tags), [])})
                 if not genre:
                     counts["unknown"] += 1
                 elif norm(old) == norm(genre):
                     counts["unchanged"] += 1
                 else:
-                    print(f"{'Would update' if args.dry_run else 'Genre'}: {summary_text(path.relative_to(root))}: "
+                    (print if args.dry_run else progress_status)(f"{'Would update' if args.dry_run else 'Genre'}: {summary_text(path.relative_to(root))}: "
                           f"{summary_text(old or '(none)')} -> {genre} ({source})")
                     if args.dry_run:
                         counts["preview"] += 1
@@ -3760,6 +3998,7 @@ def hardlink_compare(root, source, target, *, apply=False):
         return "linked", b.st_size if b.st_nlink == 1 else 0
 
 
+@timed_progress("Scanning duplicate files")
 def hardlink_library(args, confirm=input, *, root=None):
     """Explicit, local, byte-identical file deduplication; no persistent index."""
     import hashlib
@@ -3777,7 +4016,8 @@ def hardlink_library(args, confirm=input, *, root=None):
     def scan_error(exc):
         failures.append((getattr(exc, "filename", root), type(exc).__name__))
 
-    for directory, dirs, names in os.walk(root, followlinks=False, onerror=scan_error):
+    for directory, dirs, names in progress_iter(os.walk(root, followlinks=False, onerror=scan_error),
+                                                "Scanning directories", lambda row: Path(row[0]).relative_to(root)):
         base = Path(directory)
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
         for name in sorted(names):
@@ -3785,6 +4025,7 @@ def hardlink_library(args, confirm=input, *, root=None):
                 skipped += 1
                 continue
             path = base / name
+            progress_note(path.relative_to(root))
             try:
                 info = path.lstat()
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or not info.st_size:
@@ -3800,12 +4041,12 @@ def hardlink_library(args, confirm=input, *, root=None):
     estimated = 0
     already = 0
     incompatible = 0
-    for entries in sizes.values():
-        if len(entries) < 2:
-            continue
+    candidates = [entries for entries in sizes.values() if len(entries) > 1]
+    for entries in progress_iter(candidates, "Checking duplicate-size groups"):
         groups = defaultdict(list)
         hashes = {}
         for path, info in entries:
+            progress_note(f"Hashing {path.relative_to(root)}")
             try:
                 hardlink_safe_path(root, path)
                 with hardlink_open(path) as stream:
@@ -3829,6 +4070,7 @@ def hardlink_library(args, confirm=input, *, root=None):
             source, source_info = group[0]
             remaining = {}
             for target, info in group[1:]:
+                progress_note(f"Comparing {target.relative_to(root)}")
                 try:
                     status, _ = hardlink_compare(root, source, target)
                     if status == "already":
@@ -3855,7 +4097,7 @@ def hardlink_library(args, confirm=input, *, root=None):
             print("Cancelled.")
             return
         try:
-            for source, target in plan:
+            for source, target in progress_iter(plan, "Applying hardlinks", lambda pair: pair[1].relative_to(root)):
                 try:
                     status, released = hardlink_compare(root, source, target, apply=True)
                     if status == "linked":
@@ -3903,6 +4145,7 @@ def playlist_migration_request(command):
     return ("named", name)
 
 
+@timed_progress("Migrating playlist")
 def migrate_playlist(request, args, confirm, *, root=None):
     """Relocate a local playlist without network access or overwriting audio."""
     import filecmp
@@ -3986,7 +4229,7 @@ def migrate_playlist(request, args, confirm, *, root=None):
         original = signature(manifest)
         lines = read_lines(manifest)
         entries = {}
-        for i, line in enumerate(lines):
+        for i, line in enumerate(progress_iter(lines, "Checking playlist entries", lambda _: manifest.name)):
             if line.strip() and not line.lstrip().startswith("#"):
                 source = track_path(manifest, line)
                 if source.suffix.lower() not in audio_suffixes or not source.is_file():
@@ -4005,6 +4248,7 @@ def migrate_playlist(request, args, confirm, *, root=None):
                 uncertain = True
             for directory, dirs, files in os.walk(root, followlinks=False, onerror=inaccessible):
                 base = Path(directory)
+                progress_note(f"Checking shared references: {base.relative_to(root)}")
                 if any((base / d).is_symlink() for d in dirs):
                     uncertain = True
                 for name in files:
@@ -4035,7 +4279,7 @@ def migrate_playlist(request, args, confirm, *, root=None):
             if source.parent == folder:
                 mapping[source] = source
                 reserved.add(source)
-        for source in sources:
+        for source in progress_iter(sources, "Planning destination files", lambda p: p.name):
             if source in mapping:
                 continue
             stem = clean(source.stem)
@@ -4072,7 +4316,7 @@ def migrate_playlist(request, args, confirm, *, root=None):
             raise DownloadError("Playlist or audio changed since preview; nothing moved.")
         local_path(folder)
         folder.mkdir(exist_ok=True)
-        for source, target in mapping.items():
+        for source, target in progress_iter(mapping.items(), "Materializing playlist files", lambda pair: pair[0].name):
             local_path(source)
             local_path(target)
             if not target.exists():
@@ -4117,7 +4361,7 @@ def migrate_playlist(request, args, confirm, *, root=None):
         manifest.unlink()
         moved = retained = 0
         parents = {manifest.parent}
-        for source, target in mapping.items():
+        for source, target in progress_iter(mapping.items(), "Removing unshared originals", lambda pair: pair[0].name):
             if source == target:
                 continue
             try:
@@ -4216,7 +4460,7 @@ def convert_audio_to_mp3(audio, row):
     temporary = Path(name)
 
     try:
-        print("Converting to MP3:", audio.name, flush=True)
+        progress_status("Converting to MP3:", audio.name, flush=True)
 
         result = subprocess.run(
             [
@@ -4253,7 +4497,7 @@ def convert_audio_to_mp3(audio, row):
         temporary.chmod(audio.stat().st_mode & 0o777)
         os.replace(temporary, target)
 
-        print("MP3 created:", target.name, flush=True)
+        progress_status("MP3 created:", target.name, flush=True)
 
         return target
 
@@ -4682,6 +4926,7 @@ def local_album_request(command):
     return int(match[1])
 
 
+@timed_progress("Scanning local audio")
 def local_album_tracks(root, *, preview=False):
     """Collect tagged, distinct local songs from revalidated audio metadata."""
     from collections import defaultdict
@@ -4702,40 +4947,34 @@ def local_album_tracks(root, *, preview=False):
 
     print("Scanning existing local audio tags...", flush=True)
     with AudioTagCache(root=root, preview=preview) as cache:
-        for directory, dirs, filenames in os.walk(root, followlinks=False):
-            base = Path(directory)
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
-            for filename in sorted(filenames):
-                path = base / filename
-                if filename.startswith(".") or path.suffix.lower() not in TAG_AUDIO_SUFFIXES or path.is_symlink() or not path.is_file():
+        for path in progress_iter(local_audio_paths(root), "Reading local audio tags", lambda p: p.relative_to(root)):
+            try:
+                info = path.stat()
+                key = info.st_dev, info.st_ino
+                if key in seen:
                     continue
-                try:
-                    info = path.stat()
-                    key = info.st_dev, info.st_ino
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    if info.st_size <= 0:
-                        raise ValueError("Empty file")
-                    tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
-                    title = tags.get("title", "").strip()
-                    track_artists = names(tags.get("artist", "")) or names(tags.get("album_artist", ""))
-                    if norm(title) in unknown or not track_artists:
-                        skipped += 1
-                        continue
-                    songs[norm(title)].update(map(norm, track_artists))
-                    album = tags.get("album", "").strip()
-                    album_artists = names(tags.get("album_artist", "")) or track_artists
-                    # Do not turn a compilation into a fictitious release by one performer.
-                    explicit_album_artist = tags.get("album_artist", "").strip()
-                    if norm(album) in unknown or (explicit_album_artist and not names(explicit_album_artist)):
-                        for artist in track_artists:
-                            loose.setdefault((norm(artist), norm(title)), (artist, title))
-                        continue
-                    for artist in album_artists:
-                        albums.setdefault((norm(artist), norm(album)), (artist, album))
-                except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+                seen.add(key)
+                if info.st_size <= 0:
+                    raise ValueError("Empty file")
+                tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
+                title = tags.get("title", "").strip()
+                track_artists = names(tags.get("artist", "")) or names(tags.get("album_artist", ""))
+                if norm(title) in unknown or not track_artists:
                     skipped += 1
+                    continue
+                songs[norm(title)].update(map(norm, track_artists))
+                album = tags.get("album", "").strip()
+                album_artists = names(tags.get("album_artist", "")) or track_artists
+                # Do not turn a compilation into a fictitious release by one performer.
+                explicit_album_artist = tags.get("album_artist", "").strip()
+                if norm(album) in unknown or (explicit_album_artist and not names(explicit_album_artist)):
+                    for artist in track_artists:
+                        loose.setdefault((norm(artist), norm(title)), (artist, title))
+                    continue
+                for artist in album_artists:
+                    albums.setdefault((norm(artist), norm(album)), (artist, album))
+            except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+                skipped += 1
     print(f"Local scan: {len(seen)} audio inodes; {len(songs)} distinct normalized titles; "
           f"{len(albums)} tagged album candidates; {len(loose)} loose song lookups; "
           f"{skipped} unreadable or incomplete tags.", flush=True)
@@ -4758,6 +4997,7 @@ def local_album_overlap(data, songs):
     return frozenset(matched)
 
 
+@timed_progress("Discovering local albums")
 def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
     """Discover exact tagged releases and verify against all local song tags."""
     root = Path(root if root is not None else Path.home() / "Music")
@@ -4771,7 +5011,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
     qualified = {}
     # Loose tracks may have no album tag. Discover release hints only from exact
     # catalogue song matches, never from invented titles or IDs.
-    for (artist_key, title_key), (artist, title) in sorted(loose.items()):
+    for (artist_key, title_key), (artist, title) in progress_iter(sorted(loose.items()), "Matching loose songs", lambda item: " — ".join(item[1])):
         try:
             rows = api(yt.search, f"{artist} {title}", filter="songs", limit=20)
             if not isinstance(rows, list):
@@ -4791,7 +5031,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
                 seeds.setdefault((artist_key, norm(data["title"])), (artist, data["title"]))
         except DownloadError as exc:
             failures.append((artist, title, type(exc).__name__))
-    for (artist_key, title_key), (artist, title) in sorted(seeds.items()):
+    for (artist_key, title_key), (artist, title) in progress_iter(sorted(seeds.items()), "Checking candidate albums", lambda item: " — ".join(item[1])):
         try:
             rows = api(yt.search, f"{artist} {title}", filter="albums", limit=30)
             if not isinstance(rows, list):
@@ -4852,7 +5092,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
             groups.append(combined)
         else:
             groups.append([option])
-    for options in groups:
+    for options in progress_iter(groups, "Selecting competing releases", lambda group: group[0]["_local_artist"] + " — " + group[0]["title"]):
         artist = options[0]["_local_artist"]
         try:
             if len(options) > 1:
@@ -4881,6 +5121,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
     return list(chosen.values())
 
 
+@timed_progress("Preparing downloads")
 def download(yt, model, command, args, confirm, config):
     global VERBOSE_DOWNLOADS
     VERBOSE_DOWNLOADS = getattr(args, "verbose_downloads", False)
@@ -4919,10 +5160,11 @@ def download(yt, model, command, args, confirm, config):
         if not selected_targets:
             return
     plans = []
-    for target in (selected_targets if selected_targets is not None else download_targets(yt, model, command, args, confirm)):
+    targets_to_resolve = selected_targets if selected_targets is not None else download_targets(yt, model, command, args, confirm)
+    for target in progress_iter(targets_to_resolve, "Resolving download targets", lambda t: t.get('title') or t.get('id', '')):
         kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
         entries = []
-        for row in tracks:
+        for row in progress_iter(tracks, "Resolving track locations", label):
             folder, filename = music_location(yt, row)
             if kind == 'playlist' and getattr(args, 'playlist_directory', False):
                 folder = playlist_directory(title)
@@ -4968,6 +5210,7 @@ def download(yt, model, command, args, confirm, config):
         nonlocal active_workers
         with worker_lock:
             active_workers += 1
+            progress_note(f"{label(row)} ({active_workers} active)")
             if globals().get('VERBOSE_DOWNLOADS', False):
                 print(f'[ACTIVE {active_workers}/8] START: {label(row)}', flush=True)
         try:
@@ -5048,7 +5291,7 @@ def download(yt, model, command, args, confirm, config):
 
             cmd[1:1] = runtime_options
 
-            print("Downloading:", label(row), flush=True)
+            progress_status("Downloading:", label(row), flush=True)
 
             result = download_with_auth_fallback(
                 cmd, destination, config
@@ -5203,7 +5446,7 @@ def download(yt, model, command, args, confirm, config):
     try:
         for kind, title, entries, unavailable, target in plans:
             manifest = []
-            for row, folder, filename in entries:
+            for row, folder, filename in progress_iter(entries, "Checking existing audio", lambda entry: label(entry[0])):
                 if not retry_selected(target or {}, row):
                     manifest.append(None)
                     continue
@@ -5227,12 +5470,13 @@ def download(yt, model, command, args, confirm, config):
                 raise DownloadError('Install ffmpeg using APT.')
             runtime_options = downloader_js_runtime()
         print(f'{len(pending)} unique pending downloads; maximum 8 simultaneous downloads.', flush=True)
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with Progress("Downloading tracks", len(pending)) as transfer, ThreadPoolExecutor(max_workers=8) as pool:
             futures = {pool.submit(run_tracked_download, job): key for key, job in pending.items()}
             try:
                 for completed, future in enumerate(as_completed(futures), 1):
                     job = future.result()
-                    print(f'[{completed}/{len(pending)}] {job.status}: {label(job.row)}', flush=True)
+                    transfer.advance()
+                    progress_status(f'[{completed}/{len(pending)}] {job.status}: {label(job.row)}', flush=True)
             except KeyboardInterrupt:
                 for future in futures:
                     future.cancel()
@@ -5253,7 +5497,7 @@ def download(yt, model, command, args, confirm, config):
         for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
             ordered_audio = []
             missing_context = False
-            for key, (row, folder, filename) in zip(manifest, entries):
+            for key, (row, folder, filename) in progress_iter(zip(manifest, entries), "Tagging and processing audio", lambda item: label(item[1][0]), total=len(entries)):
                 if key is None:
                     # Other collection entries are only inspected to preserve
                     # the complete manifest; never download, tag or convert them.

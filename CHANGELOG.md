@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add single-line terminal progress bars, item counts and elapsed timers for downloads, metadata processing, local library scans, hardlinks, migration, album discovery, playlist imports and catalogue searches, release filtering, AI and database queries. Display current items on stderr, pause for prompts, preserve JSON stdout and support `--no-progress`/`YTMUSIC_PROGRESS=0`.
+
 - Emit a single strict jq-compatible JSON document for database inspection, browsing and searching; include structured table status and pagination, keep errors on stderr, and normalize nonfinite numbers to null.
 
 - Add offline `Inspect databases`, `Inspect database TABLE`, `Browse database TABLE` and `Search database TABLE [FIELD:]TEXT` commands for the audio tags, genre knowledge/evidence and release-year caches. Provide literal Unicode-aware searches, paginated JSON rows and read-only safety without authentication or AI.

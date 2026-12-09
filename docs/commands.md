@@ -29,6 +29,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `-h`, `--help` | Display available options |
 | `--version` | Display the installed semantic version without authentication |
 | `--dry-run` | Preview planned actions |
+| `--no-progress` | Disable the live terminal status line; retain ordinary logs |
 | `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, without downloads or other tag edits |
 | `--hardlink-identical`, `--hardlink` | Explicitly hardlink byte-identical local files under `~/Music/` |
 | `--yes` | Accept supported confirmation prompts, including local migrations |
@@ -52,6 +53,24 @@ Compatible options can be combined. The four maintenance flags (`--refresh-genre
 
 The installed application's `--help` output is authoritative if options differ between versions.
 
+## Terminal progress
+
+Long-running operations show a single updating status line on an interactive stderr terminal. Where the number of items is known, the line includes a progress bar, completed/total count, percentage, elapsed time and the current track, album, artist or filename. Unknown-length scans and blocking calls use an elapsed timer instead of an invented percentage; streaming audio scans also count completed entries. Progress is phase-specific, not an estimate of overall download bytes or remaining time. Parallel download counts reflect finished jobs, including failures; the item label shows a recent worker event, not every active worker. Detailed previews, warnings, failures and final summaries remain ordinary output. Confirmation prompts pause the renderer.
+
+### Disable progress
+
+```bash
+ytmusic-assistant --no-progress --refresh-tag-cache
+```
+
+### Disable progress using an environment variable
+
+```bash
+YTMUSIC_PROGRESS=0 ytmusic-assistant --complete-albums 3 --dry-run
+```
+
+Live progress is automatically disabled when stderr is not a terminal or `TERM=dumb`. Database stdout remains JSON-only, even when stderr is a terminal. `--verbose-downloads` still shows detailed downloader output. The installer and external build tools retain their own native progress output.
+
 ## Complete command and option examples
 
 All examples are for Linux. Commands are shown individually, not as a script to execute in full. Replace sample playlist names, local paths, model identifiers and uppercase URL identifiers with your own values. Preview operations with `--dry-run` before applying them. Catalogue operations require configured YouTube Music authentication; direct Spotify imports also require authorized Spotify API access. Natural-language examples cover supported operation families, not every possible phrasing. Local AI interpretation, search results and ranking may vary.
@@ -64,6 +83,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--help` | `ytmusic-assistant --help` |
 | `--version` | `ytmusic-assistant --version` |
 | `--dry-run` | `ytmusic-assistant --dry-run 'Download album Showbiz by Muse'` |
+| `--no-progress` | `ytmusic-assistant --no-progress --refresh-tag-cache` |
 | `--yes` | `ytmusic-assistant --yes 'Download album Showbiz by Muse'` |
 | `--backend auto` | `ytmusic-assistant --backend auto --dry-run 'Create a Top 20 Indie Rock playlist'` |
 | `--backend server` | `ytmusic-assistant --backend server --dry-run 'Create a Top 20 Indie Rock playlist'` |
