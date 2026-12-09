@@ -198,7 +198,16 @@ def timed_progress(title):
     def decorate(function):
         @wraps(function)
         def wrapped(*args, **kwargs):
-            if Progress._current is not None:
+            current = Progress._current
+            if current is not None:
+                # Preserve the enclosing item/count during an individual lookup.
+                if current.total is None and not current.item:
+                    current.note(title)
+                    try:
+                        return function(*args, **kwargs)
+                    finally:
+                        if current.item == title:
+                            current.note("")
                 return function(*args, **kwargs)
             with Progress(title):
                 return function(*args, **kwargs)
@@ -3687,6 +3696,19 @@ def tag_cache_request(command):
     return bool(re.fullmatch(r"\s*(?:refresh|update|scan)\s+(?:the\s+)?(?:audio\s+)?tag\s+cache\s*[.!]?\s*", command, re.I))
 
 
+def local_audio_paths(root, *, suffixes=TAG_AUDIO_SUFFIXES, onerror=None):
+    """Stream eligible audio paths; a library traversal has no known total."""
+    for directory, dirs, filenames in os.walk(root, followlinks=False, onerror=onerror):
+        base = Path(directory)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
+        progress_note(base.relative_to(root))
+        for filename in sorted(filenames):
+            path = base / filename
+            if (not filename.startswith(".") and path.suffix.lower() in suffixes
+                    and not path.is_symlink() and path.is_file()):
+                yield path
+
+
 @timed_progress("Scanning audio tags")
 def refresh_tag_cache(args, *, root=None, config=None):
     """Populate and prune the derived local audio metadata cache."""
@@ -3707,23 +3729,16 @@ def refresh_tag_cache(args, *, root=None, config=None):
 
     print("Scanning local audio metadata...", flush=True)
     with AudioTagCache(root=root, config=config, preview=args.dry_run) as cache:
-        for directory, dirs, filenames in os.walk(root, followlinks=False, onerror=scan_error):
-            base = Path(directory)
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
-            for filename in sorted(filenames):
-                path = base / filename
-                progress_note(path.relative_to(root))
-                if filename.startswith(".") or path.suffix.lower() not in TAG_AUDIO_SUFFIXES or path.is_symlink() or not path.is_file():
+        for path in progress_iter(local_audio_paths(root, onerror=scan_error), "Refreshing audio tag cache", lambda p: p.relative_to(root)):
+            try:
+                key = cache.stamp(path)[:2]
+                if key in seen:
                     continue
-                try:
-                    key = cache.stamp(path)[:2]
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
-                except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
-                    failures += 1
-                    print(f"Could not read tags: {summary_text(path.relative_to(root))}")
+                seen.add(key)
+                cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
+            except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+                failures += 1
+                print(f"Could not read tags: {summary_text(path.relative_to(root))}")
         progress_note("Removing stale cache rows")
         removed = cache.prune(seen, started) if not failures else 0
         print(f"Audio tag cache: {cache.hits} hits; {cache.misses} probes; "
@@ -3806,14 +3821,8 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
     ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if not ffmpeg or not ffprobe:
         raise DownloadError("Genre refresh requires ffmpeg and ffprobe.")
-    files = []
-    for directory, dirs, names in os.walk(root, followlinks=False):
-        base = Path(directory)
-        progress_note(base.relative_to(root))
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
-        files.extend(base / n for n in sorted(names)
-                     if not n.startswith(".") and Path(n).suffix.lower() in GENRE_AUDIO_SUFFIXES
-                     and not (base / n).is_symlink() and (base / n).is_file())
+    files = list(progress_iter(local_audio_paths(root, suffixes=GENRE_AUDIO_SUFFIXES),
+                               "Finding audio files", lambda path: path.relative_to(root)))
     print(f"Genre refresh: {len(files)} audio files in {root}; no downloads or moves.")
     if not files:
         return
@@ -3995,7 +4004,8 @@ def hardlink_library(args, confirm=input, *, root=None):
     def scan_error(exc):
         failures.append((getattr(exc, "filename", root), type(exc).__name__))
 
-    for directory, dirs, names in os.walk(root, followlinks=False, onerror=scan_error):
+    for directory, dirs, names in progress_iter(os.walk(root, followlinks=False, onerror=scan_error),
+                                                "Scanning directories", lambda row: Path(row[0]).relative_to(root)):
         base = Path(directory)
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
         for name in sorted(names):
@@ -4925,41 +4935,34 @@ def local_album_tracks(root, *, preview=False):
 
     print("Scanning existing local audio tags...", flush=True)
     with AudioTagCache(root=root, preview=preview) as cache:
-        for directory, dirs, filenames in os.walk(root, followlinks=False):
-            base = Path(directory)
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
-            for filename in sorted(filenames):
-                path = base / filename
-                progress_note(path.relative_to(root))
-                if filename.startswith(".") or path.suffix.lower() not in TAG_AUDIO_SUFFIXES or path.is_symlink() or not path.is_file():
+        for path in progress_iter(local_audio_paths(root), "Reading local audio tags", lambda p: p.relative_to(root)):
+            try:
+                info = path.stat()
+                key = info.st_dev, info.st_ino
+                if key in seen:
                     continue
-                try:
-                    info = path.stat()
-                    key = info.st_dev, info.st_ino
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    if info.st_size <= 0:
-                        raise ValueError("Empty file")
-                    tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
-                    title = tags.get("title", "").strip()
-                    track_artists = names(tags.get("artist", "")) or names(tags.get("album_artist", ""))
-                    if norm(title) in unknown or not track_artists:
-                        skipped += 1
-                        continue
-                    songs[norm(title)].update(map(norm, track_artists))
-                    album = tags.get("album", "").strip()
-                    album_artists = names(tags.get("album_artist", "")) or track_artists
-                    # Do not turn a compilation into a fictitious release by one performer.
-                    explicit_album_artist = tags.get("album_artist", "").strip()
-                    if norm(album) in unknown or (explicit_album_artist and not names(explicit_album_artist)):
-                        for artist in track_artists:
-                            loose.setdefault((norm(artist), norm(title)), (artist, title))
-                        continue
-                    for artist in album_artists:
-                        albums.setdefault((norm(artist), norm(album)), (artist, album))
-                except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+                seen.add(key)
+                if info.st_size <= 0:
+                    raise ValueError("Empty file")
+                tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
+                title = tags.get("title", "").strip()
+                track_artists = names(tags.get("artist", "")) or names(tags.get("album_artist", ""))
+                if norm(title) in unknown or not track_artists:
                     skipped += 1
+                    continue
+                songs[norm(title)].update(map(norm, track_artists))
+                album = tags.get("album", "").strip()
+                album_artists = names(tags.get("album_artist", "")) or track_artists
+                # Do not turn a compilation into a fictitious release by one performer.
+                explicit_album_artist = tags.get("album_artist", "").strip()
+                if norm(album) in unknown or (explicit_album_artist and not names(explicit_album_artist)):
+                    for artist in track_artists:
+                        loose.setdefault((norm(artist), norm(title)), (artist, title))
+                    continue
+                for artist in album_artists:
+                    albums.setdefault((norm(artist), norm(album)), (artist, album))
+            except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+                skipped += 1
     print(f"Local scan: {len(seen)} audio inodes; {len(songs)} distinct normalized titles; "
           f"{len(albums)} tagged album candidates; {len(loose)} loose song lookups; "
           f"{skipped} unreadable or incomplete tags.", flush=True)
