@@ -20,6 +20,7 @@ CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'ytmus
 
 from ytmusic_download import open_sqlite_cache, sqlite_write, AudioTagCache, TAG_AUDIO_SUFFIXES, genre_probe, genre_probe_tags, application_version
 from ytmusic_download import Progress, progress_iter, progress_note, progress_status, timed_progress, progress_text
+from ytmusic_download import read_lastfm_config, MusicGenreResolver
 from ytmusic_download import progress_print as print, progress_input as input
 
 class AssistantError(Exception):
@@ -1954,7 +1955,7 @@ def lastfm_plan(command):
     """Recognize explicit Last.fm history requests before generic AI planning."""
     text = command.strip()
     match = re.fullmatch(
-        r"(list|download|create a playlist (?:based on|from))\s+"
+        r"(list|download|cache|create a playlist (?:based on|from))\s+"
         r"(?:(?:all\s+)?(?:my\s+)?(?P<loved>(?:liked|loved)(?:\s+songs|\s+tracks))"
         r"\s+(?:on|from)\s+last\.?fm|(?:the\s+)?last\s+(?P<count>[0-9]+)\s+"
         r"(?:last\.?fm\s+(?:tracks|songs|scrobbles)|(?:tracks|songs|scrobbles)\s+(?:on|from)\s+last\.?fm))"
@@ -1972,21 +1973,11 @@ def lastfm_plan(command):
 
 
 def lastfm_config():
-    path = CONFIG / "lastfm.json"
     try:
-        info = path.lstat()
-        import stat
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 16384:
-            raise AssistantError("Last.fm configuration must be a private, user-owned regular file (chmod 600).")
-        data = json.loads(path.read_text(encoding="utf-8"))
-        user, key = data["username"], data["api_key"]
-        if not isinstance(user, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", user) or not isinstance(key, str) or not re.fullmatch(r"[A-Fa-f0-9]{32}", key):
-            raise ValueError
-        return user, key
-    except FileNotFoundError:
-        raise AssistantError("Configure lastfm.json for live access, or use --lastfm-file with a local CSV.") from None
-    except (OSError, ValueError, KeyError, TypeError):
-        raise AssistantError("Invalid Last.fm configuration; check username and API key.") from None
+        data = read_lastfm_config(CONFIG)
+        return data["username"], data["api_key"]
+    except _DownloadError as exc:
+        raise AssistantError(str(exc)) from None
 
 
 def lastfm_page(method, user, key, page, cutoff=None):
@@ -2109,6 +2100,32 @@ def execute_lastfm(yt, model, plan, args, confirm):
         tracks = lastfm_csv(path, count)
     else:
         tracks = lastfm_live(count)
+    if action == "cache":
+        if not tracks:
+            raise AssistantError("No Last.fm tracks found; nothing cached.")
+        # Deduplicate lookup targets, not listening-history occurrences.
+        targets = {}
+        for _, credits, album in tracks:
+            for artist in credits:
+                if artist:
+                    targets.setdefault(("artist", norm(artist), norm(artist)), (artist, artist))
+                    if album:
+                        targets.setdefault(("album", norm(album), norm(artist)), (album, artist))
+        resolver = MusicGenreResolver(None, preview=args.dry_run, config=CONFIG)
+        found = 0
+        try:
+            if not resolver.lastfm_key:
+                raise AssistantError("Genre caching needs a private lastfm.json with metadata enabled.")
+            for key, (title, artist) in progress_iter(list(targets.items()), "Caching Last.fm genre evidence", lambda item: " — ".join(item[1])):
+                if resolver.lastfm_genre(key[0], title, artist):
+                    found += 1
+            print(f"Last.fm genre cache: {found} of {len(targets)} entities with recognized genres"
+                  + (" (preview; no persistent writes)." if args.dry_run else "."))
+            if resolver.lastfm_offline:
+                raise AssistantError("Last.fm genre caching incomplete; successful entries retained (except in dry-run).")
+        finally:
+            resolver.close()
+        return
     if action == "list":
         for name, credit, album in tracks:
             print(progress_text(" — ".join([", ".join(credit), album, name])))
@@ -2219,7 +2236,7 @@ def main():
             raise AssistantError('--lastfm-file requires a Last.fm history command.')
         if lastfm and (args.refresh_tag_cache or args.refresh_genres or args.hardlink_identical or args.complete_albums is not None or args.db_limit is not None or args.db_offset is not None):
             raise AssistantError('Last.fm history commands cannot be combined with maintenance or database flags.')
-        if lastfm and lastfm[0] == 'list':
+        if lastfm and lastfm[0] in ('list', 'cache'):
             execute_lastfm(None, None, lastfm, args, input)
             return 0
         inspection = _database_request(command)

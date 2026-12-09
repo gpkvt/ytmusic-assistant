@@ -2405,7 +2405,7 @@ GENRE_ALIASES = {"hip-hop": "Hip Hop", "hiphop": "Hip Hop", "trip hop": "Trip-Ho
                  "synth-pop": "Synthpop", "drum & bass": "Drum and Bass",
                  "dnb": "Drum and Bass", "r & b": "R&B", "post punk": "Post-Punk",
                  "rock and roll": "Rock"}
-GENRE_CLASSIFIER_VERSION = 3
+GENRE_CLASSIFIER_VERSION = 4
 
 
 def genre_vocabulary(evidence=()):
@@ -2435,8 +2435,36 @@ def normalized_genres(values, evidence=()):
     return "; ".join(names)
 
 
+def read_lastfm_config(config):
+    """Read shared, private Last.fm configuration without following symlinks."""
+    import json
+    import stat
+
+    path = Path(config) / "lastfm.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise DownloadError("Last.fm configuration must be a private, user-owned regular file (chmod 600).")
+            raw = stream.read(16385)
+            if len(raw) > 16384:
+                raise ValueError
+        data = json.loads(raw.decode("utf-8"))
+        user, key = data["username"], data["api_key"]
+        if not isinstance(user, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", user) or not isinstance(key, str) or not re.fullmatch(r"[A-Fa-f0-9]{32}", key):
+            raise ValueError
+        if not isinstance(data.get("metadata", True), bool):
+            raise ValueError
+        return data
+    except FileNotFoundError:
+        raise DownloadError("Configure lastfm.json for live access, or use --lastfm-file with a local CSV.") from None
+    except (OSError, ValueError, KeyError, TypeError):
+        raise DownloadError("Invalid Last.fm configuration; check username, API key and metadata setting.") from None
+
+
 class MusicGenreResolver:
-    def __init__(self, model, *, preview=False):
+    def __init__(self, model, *, preview=False, config=None):
         import sqlite3
 
         self.model = model
@@ -2445,8 +2473,19 @@ class MusicGenreResolver:
         self.artist_evidence = {}
         self.offline = False
 
-        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant"
+        config = Path(config) if config is not None else Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant"
         self.config = config
+        self.lastfm_key = None
+        self.lastfm_offline = False
+        self.lastfm_last_request = None
+        self.lastfm_cooldown = 0
+        self.lastfm_results = {}
+        try:
+            lastfm = read_lastfm_config(config)
+            if lastfm.get("metadata", True):
+                self.lastfm_key = lastfm["api_key"]
+        except DownloadError:
+            pass  # Last.fm is optional; history commands report configuration errors.
         self.corrections = self.read_corrections()
         database = config / "genres.sqlite3"
         self.preview = preview
@@ -2513,14 +2552,22 @@ class MusicGenreResolver:
             if time.time() - checked > 7 * 86400 or (record is not None and record != (self.model_identity, GENRE_CLASSIFIER_VERSION)):
                 return None
 
-        elif source in ("qwen", "local-ai", "local-ai-assisted", "musicbrainz-artist-fallback"):
+        elif source == "lastfm-no-tags":
+            if time.time() - checked > 7 * 86400:
+                return None
+
+        elif source in ("lastfm-album", "lastfm-artist"):
+            if time.time() - checked > 30 * 86400:
+                return None
+
+        elif source in ("qwen", "local-ai", "local-ai-assisted", "musicbrainz-artist-fallback", "lastfm-artist-fallback"):
             if source == "qwen":
                 return None
             record = self.db.execute("SELECT model, classifier FROM genre_evidence WHERE key=?", (key,)).fetchone()
             if self.model_identity == "local-model-unspecified" or record != (self.model_identity, GENRE_CLASSIFIER_VERSION) or time.time() - checked > 30 * 86400:
                 return None
 
-        if getattr(self, "overwrite_tags", False) and source in ("qwen", "unknown", "local-ai", "local-ai-assisted", "musicbrainz-artist-fallback"):
+        if getattr(self, "overwrite_tags", False) and source in ("qwen", "unknown", "local-ai", "local-ai-assisted", "musicbrainz-artist-fallback", "lastfm-artist-fallback"):
             return None
         return genre, source
 
@@ -2535,7 +2582,10 @@ class MusicGenreResolver:
                 (key, genre, source, time.time())
             )
             if evidence is not None:
-                confidence = "catalogue" if source.startswith("musicbrainz") and source != "musicbrainz-artist-fallback" else "inferred-with-evidence" if source == "local-ai-assisted" else "unverified"
+                confidence = ("community-tags" if source in ("lastfm-album", "lastfm-artist")
+                              else "community-tag-hint" if source == "lastfm-artist-fallback"
+                              else "catalogue" if source.startswith("musicbrainz") and source != "musicbrainz-artist-fallback"
+                              else "inferred-with-evidence" if source == "local-ai-assisted" else "unverified")
                 self.db.execute("INSERT OR REPLACE INTO genre_evidence VALUES (?,?,?,?,?)",
                                 (key, self.model_identity, GENRE_CLASSIFIER_VERSION, confidence, json.dumps(evidence, ensure_ascii=False)))
             else:
@@ -2794,6 +2844,104 @@ class MusicGenreResolver:
 
         return genre
 
+    @timed_progress("Fetching Last.fm genre evidence")
+    def lastfm_request(self, scope, title, artist):
+        """One bounded read-only request; no redirects, account name or raw error logging."""
+        import json
+        from urllib.parse import urlencode
+        from urllib.request import Request, build_opener, HTTPRedirectHandler
+        from urllib.error import HTTPError
+
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        if time.monotonic() < self.lastfm_cooldown:
+            self.lastfm_offline = True
+            return None
+        params = dict(method="album.getTopTags" if scope == "album" else "artist.getTopTags",
+                      artist=artist, api_key=self.lastfm_key, format="json")
+        if scope == "album":
+            params["album"] = title
+        request = Request("https://ws.audioscrobbler.com/2.0/?" + urlencode(params),
+                          headers={"User-Agent": f"YTMusicAssistant/{application_version()}",
+                                   "Accept": "application/json"})
+        if self.lastfm_last_request is not None:
+            time.sleep(max(0, 1.2 - (time.monotonic() - self.lastfm_last_request)))
+        try:
+            self.lastfm_last_request = time.monotonic()
+            with build_opener(NoRedirect()).open(request, timeout=5) as response:
+                raw = response.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise ValueError
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError
+            if data.get("error") in (6, 7):
+                return None  # Unknown entity, not a service-wide failure.
+            if "error" in data:
+                raise ValueError
+            return data
+        except HTTPError as exc:
+            status = exc.code
+            exc.close()
+            if status == 404:
+                return None
+            reason = f"HTTP {status}"
+        except (OSError, ValueError) as exc:
+            reason = type(exc).__name__
+        progress_status(f"Last.fm: {reason}; using genre fallback.", file=sys.stderr)
+        self.lastfm_offline = True
+        self.lastfm_cooldown = time.monotonic() + 300
+        return None
+
+    def lastfm_genre(self, scope, title, artist):
+        """Cache only recognized community genre labels for exact artist/album names."""
+        import json
+
+        if scope not in ("album", "artist") or not artist or not title:
+            return ""
+        key = json.dumps(["lastfm-tags", scope, norm(title), norm(artist)], ensure_ascii=False)
+        if key in self.lastfm_results:
+            return self.lastfm_results[key]
+        cached = self.cached(key)
+        if cached is not None:
+            self.lastfm_results[key] = cached[0]
+            return cached[0]
+        if not self.lastfm_key:
+            return ""
+        data = self.lastfm_request(scope, title, artist)
+        if not isinstance(data, dict):
+            return ""
+        payload = data.get("toptags")
+        if not isinstance(payload, dict):
+            return ""
+        attrs, rows = payload.get("@attr"), payload.get("tag")
+        if (not isinstance(attrs, dict) or not isinstance(rows, list)
+                or norm(attrs.get("artist")) != norm(artist)
+                or (scope == "album" and norm(attrs.get("album")) != norm(title))):
+            return ""
+        names = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("name")
+            try:
+                count = int(row.get("count", 1))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if isinstance(name, str) and count > 0:
+                names.append(name)
+        # Last.fm tags include moods, places, usernames and arbitrary text.
+        # Unlike verified MusicBrainz genres, they cannot expand the vocabulary.
+        genre = normalized_genres(names)
+        self.lastfm_results[key] = genre
+        source = "lastfm-" + scope if genre else "lastfm-no-tags"
+        self.remember(key, genre, source, {"provider": "Last.fm", "scope": scope,
+                                          "title": title, "artist": artist,
+                                          "genres": genre.split("; ") if genre else []})
+        return genre
+
     def classify(self, tags, evidence=()):
         try:
             candidates = sorted(set(genre_vocabulary(evidence).values()))
@@ -2890,7 +3038,8 @@ class MusicGenreResolver:
             self.session_genres[key] = result
 
             # Persist usable local inference, but not temporary negative network results.
-            if genre or not self.offline:
+            if (genre or not (self.offline or self.lastfm_offline)) and not (
+                    self.lastfm_offline and source in ("local-ai", "local-ai-assisted", "lastfm-artist-fallback", "musicbrainz-artist-fallback")):
                 self.remember(key, genre, source, evidence)
 
             return result
@@ -2901,8 +3050,12 @@ class MusicGenreResolver:
             self.session_genres[key] = cached
             return cached
 
-        # Prefer an album-level MusicBrainz lookup.
+        # Prefer Last.fm community album tags when configured or cached.
         if album and artists:
+            genre = self.lastfm_genre("album", album, artist)
+            if genre:
+                return finish(genre, "lastfm-album", {"provider": "Last.fm", "scope": "album",
+                                                       "artist": artist, "title": album, "genres": genre.split("; ")})
             genre = self.entity_genre(
                 "release-group", album, artists
             )
@@ -2912,14 +3065,18 @@ class MusicGenreResolver:
 
         # Artist tags are evidence, not necessarily the album's style.
         evidence = []
+        artist_source = "musicbrainz"
         if artist:
             artist_name = norm(artist)
             if artist_name not in self.artist_evidence:
-                self.artist_evidence[artist_name] = self.entity_genre("artist", artist, [artist])
-            artist_genre = self.artist_evidence[artist_name]
+                lastfm_genre = self.lastfm_genre("artist", artist, artist)
+                self.artist_evidence[artist_name] = ((lastfm_genre, "lastfm") if lastfm_genre
+                    else (self.entity_genre("artist", artist, [artist]), "musicbrainz"))
+            artist_genre, artist_source = self.artist_evidence[artist_name]
             evidence = [name.strip() for name in artist_genre.split(";") if name.strip()]
             if not album and artist_genre:
-                return finish(artist_genre, "musicbrainz-artist")
+                return finish(artist_genre, artist_source + "-artist",
+                              {"provider": artist_source, "scope": "artist", "artist": artist, "genres": evidence})
         facts = {
             "title": album or artist,
             "album": album,
@@ -2933,9 +3090,9 @@ class MusicGenreResolver:
         local_evidence = list(dict.fromkeys(name.strip() for value in facts["known_release_genres"] if isinstance(value, str) for name in value.split(";") if name.strip()))
         genre = self.classify(facts, evidence + local_evidence)
         if genre:
-            return finish(genre, "local-ai-assisted" if evidence or local_evidence else "local-ai", facts | {"artist_genres": evidence})
+            return finish(genre, "local-ai-assisted" if evidence or local_evidence else "local-ai", facts | {"artist_genres": evidence, "artist_genre_source": artist_source if evidence else ""})
         if evidence:
-            return finish("; ".join(evidence[:3]), "musicbrainz-artist-fallback", facts | {"artist_genres": evidence})
+            return finish("; ".join(evidence[:3]), artist_source + "-artist-fallback", facts | {"artist_genres": evidence, "artist_genre_source": artist_source})
         return finish("", "unknown", facts)
 
 
