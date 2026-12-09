@@ -30,13 +30,13 @@ def test_default_week_and_invalid_period():
 
 def test_dated_csv_report_private_and_escaped(tmp_path):
     source = tmp_path / "source.csv"
-    source.write_text("artist,title,album,timestamp\n<x>,Song,Album,2026-10-31T23:59:00Z\n<x>,Song,Album,2026-11-01T00:00:00Z\n<x>,Song,Album,2026-11-01T01:00:00Z\n", encoding="utf-8")
+    source.write_text("artist,title,album,timestamp\n<x>,Song,Album,2024-10-31T23:59:00Z\n<x>,Song,Album,2024-11-01T00:00:00Z\n<x>,Song,Album,2024-11-01T01:00:00Z\n", encoding="utf-8")
     config = tmp_path / "config"
     output = tmp_path / "report.html"
     args = SimpleNamespace(stats_timezone="UTC", stats_output=output, lastfm_file=source, limusic_db=None, dry_run=True)
     def forbidden(*args):
         pytest.fail("No network")
-    plan = reports.report_plan("Export monthly stats website for 2026-11 from Last.fm")
+    plan = reports.report_plan("Export monthly stats website for 2024-11 from Last.fm")
     reports.export_report(config, plan, args, forbidden)
     assert not output.exists() and not config.exists()
     args.dry_run = False
@@ -65,12 +65,27 @@ def test_limusic_events_read_only(tmp_path):
 def test_cli_report_bypasses_model_and_auth(assistant, monkeypatch, tmp_path):
     from unittest.mock import Mock
     source = tmp_path / "history.csv"
-    source.write_text("artist,title,timestamp\nArtist,Song,2026-11-15T00:00:00Z\n")
+    source.write_text("artist,title,timestamp\nArtist,Song,2024-11-15T00:00:00Z\n")
     output = tmp_path / "report.html"
     monkeypatch.setattr(assistant, "CONFIG", tmp_path / "config")
     monkeypatch.setattr(assistant, "Model", Mock(side_effect=AssertionError("no local model")))
     monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--auth", str(tmp_path / "missing.json"),
                                      "--lastfm-file", str(source), "--stats-output", str(output),
-                                     "Export monthly stats website for 2026-11 from Last.fm"])
+                                     "Export monthly stats website for 2024-11 from Last.fm"])
     assert assistant.main() == 0
     assert output.is_file()
+
+
+def test_live_window_uses_exclusive_calendar_bounds_and_skips_now_playing(assistant, monkeypatch):
+    from unittest.mock import Mock
+    monkeypatch.setattr(assistant, "lastfm_config", lambda: ("test-user", "a" * 32))
+    song = {"name": "Song", "artist": {"#text": "Artist"}, "album": {"#text": "Album"}}
+    def event(stamp):
+        return dict(song, date={"uts": str(stamp)})
+    page = Mock(return_value={"recenttracks": {"track": [
+        dict(song, **{"@attr": {"nowplaying": "true"}}), event(99), event(100), event(199), event(200)
+    ], "@attr": {"page": "1", "totalPages": "1"}}})
+    monkeypatch.setattr(assistant, "lastfm_page", page)
+    assert list(assistant.iter_lastfm_live("all", window=(100, 200))) == [
+        (100, "Song", ["Artist"], "Album", None), (199, "Song", ["Artist"], "Album", None)]
+    page.assert_called_once_with("user.getRecentTracks", "test-user", "a" * 32, 1, 200, limit=200, since=99)

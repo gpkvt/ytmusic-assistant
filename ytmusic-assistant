@@ -2146,7 +2146,9 @@ def iter_lastfm_live(count, *, window=None):
     if window is not None:
         if not full:
             raise AssistantError("A dated history window requires full history mode.")
-        cutoff = window[1] - 1
+        # The API describes exclusive bounds. Widen by one second at the
+        # start and filter locally, also tolerating inclusive provider bounds.
+        cutoff = window[1]
     collected = 0
     expected_pages = None
     page = 1
@@ -2158,7 +2160,7 @@ def iter_lastfm_live(count, *, window=None):
             last_request = time.monotonic()
             # Full history uses the documented getRecentTracks maximum of 200.
             if window is not None:
-                data = lastfm_page(method, user, key, page, cutoff, limit=200, since=window[0])
+                data = lastfm_page(method, user, key, page, cutoff, limit=200, since=window[0] - 1)
             else:
                 data = (lastfm_page(method, user, key, page, cutoff, limit=200)
                         if full else lastfm_page(method, user, key, page, cutoff))
@@ -2195,8 +2197,10 @@ def iter_lastfm_live(count, *, window=None):
                     progress.advance()
                     if window is not None:
                         stamp = int(row["date"]["uts"])
-                        if not window[0] <= stamp < window[1]:
+                        if stamp < window[0] - 1 or stamp > window[1]:
                             raise ValueError
+                        if not window[0] <= stamp < window[1]:
+                            continue
                         yield stamp, title, [artist], album, None
                     else:
                         yield title, [artist], album

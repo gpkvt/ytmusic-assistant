@@ -7,13 +7,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import calendar
 import csv
-import json
 import os
 import re
 import sqlite3
 import tempfile
 
-from ytmusic_download import (DownloadError, Progress, progress_note, progress_print as print,
+from ytmusic_download import (DownloadError, Progress, progress_print as print,
                               inspect_connection, limusic_database_path, limusic_music_metadata,
                               validate_limusic_schema, norm, taste_genre_lookup, progress_text)
 
@@ -229,8 +228,10 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
         maximum = max((value for _, value in rows), default=0) or 1
         # Labels live in an accessible table as well as native browser tooltips.
         cells = "".join(f'<div title="{safe(name)}: {number(value)}"><i style="height:{100 * value / maximum:.2f}%"></i></div>' for name, value in rows)
+        step = max(1, (len(rows) + 7) // 8)
+        ticks = "".join(f'<span>{safe(name) if index % step == 0 else ""}</span>' for index, (name, _) in enumerate(rows))
         table = "".join(f"<tr><td>{safe(name)}</td><td>{number(value)}</td></tr>" for name, value in rows)
-        return f'<section><h2>{safe(title)}</h2><div class="columns" role="img" aria-label="{safe(title)}">{cells}</div><details><summary>View values</summary><table>{table}</table></details></section>'
+        return f'<section><h2>{safe(title)}</h2><div class="columns" role="img" aria-label="{safe(title)}">{cells}</div><div class="ticks" aria-hidden="true">{ticks}</div><details><summary>View values</summary><table>{table}</table></details></section>'
 
     days = (end - start).days
     active = len(current.days)
@@ -248,6 +249,7 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
         card("Albums", len(current.albums), len(previous.albums)),
         card("Tracks", len(current.tracks), len(previous.tracks)),
         card("Active days", active, len(previous.days)),
+        card("Plays per active day", f"{current.plays / active:.1f}" if active else "n/a", detail="Music plays / active days"),
         card("Longest listening streak", f"{longest} days", detail="Consecutive active days"),
         card("Busiest day", peak_day.isoformat() if peak_day else "n/a", detail=f"{current.days[peak_day]} music plays" if peak_day else "No plays"),
         card("Peak listening hour", f"{peak_hour:02d}:00" if peak_hour is not None else "n/a", detail=f"{current.hours[peak_hour]} music plays" if peak_hour is not None else "No plays"),
@@ -287,6 +289,7 @@ p,small{color:#a5b7b2}small{display:block;font-size:13px}.eyebrow{letter-spacing
 .barrow span{overflow-wrap:anywhere}.rail{background:#344448;height:7px;border-radius:6px;overflow:hidden}.rail i,.columns i{display:block;background:#74e0bd;border-radius:4px 4px 0 0}
 .columns{height:136px;display:flex;align-items:stretch;gap:3px;border-bottom:1px solid #49635e;padding-bottom:3px}
 .columns div{flex:1;display:flex;align-items:flex-end;min-width:0}.columns i{width:100%;min-height:0}
+.ticks{display:flex;gap:3px;height:20px;margin-top:6px;color:#a5b7b2;font-size:10px}.ticks span{flex:1;min-width:0;white-space:nowrap}
 details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-child{text-align:right}footer{margin-top:24px;color:#a5b7b2;font-size:13px}
 @media print{body{background:#fff;color:#111}.tile,section{background:#f4f4f4;border-color:#ccc;break-inside:avoid}p,small,footer,.tile span{color:#444}.hero,.eyebrow,h3{color:#17634f}}
 """
