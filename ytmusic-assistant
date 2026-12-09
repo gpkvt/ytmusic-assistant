@@ -19,6 +19,8 @@ from urllib.parse import urlsplit
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'ytmusic-assistant'
 
 from ytmusic_download import open_sqlite_cache, sqlite_write, AudioTagCache, TAG_AUDIO_SUFFIXES, genre_probe, genre_probe_tags, application_version
+from ytmusic_download import Progress, progress_iter, progress_note, progress_status, timed_progress
+from ytmusic_download import progress_print as print, progress_input as input
 
 class AssistantError(Exception):
     pass
@@ -161,6 +163,7 @@ class Model:
                 self.process.wait()
         if self.log is not None:
             self.log.close()
+    @timed_progress('Starting local AI')
     def prepare(self):
         if self.ready:
             return
@@ -203,6 +206,7 @@ class Model:
                 raise AssistantError(f'llama server did not become ready; see {logpath}')
             a.model = None
         self.ready = True
+    @timed_progress('Local AI inference')
     def ask(self, instruction, data):
         self.prepare()
         a = self.args
@@ -549,7 +553,7 @@ class CatalogueEraFilter:
 
         rows = list(rows)
 
-        for i, track in enumerate(rows, 1):
+        for i, track in enumerate(progress_iter(rows, 'Checking release metadata', label), 1):
             if not isinstance(track, dict):
                 continue
 
@@ -564,8 +568,8 @@ class CatalogueEraFilter:
             seen.add(vid)
 
             if len(rows) > 50 and (i == 1 or i % 50 == 0):
-                print(
-                    f"Checking release metadata: {i}/{len(rows)}...",
+                progress_status(
+                    f"Checking release metadata: {i}/{len(rows)} — {label(track)}",
                     flush=True
                 )
 
@@ -943,7 +947,7 @@ def dynamic_music_candidates(rows, existing, artist="", *, context=None):
     accepted = []
     unknown = outside = 0
 
-    for i, track in enumerate(rows, 1):
+    for i, track in enumerate(progress_iter(rows, 'Checking catalogue release years', label), 1):
         if not isinstance(track, dict):
             continue
 
@@ -951,8 +955,8 @@ def dynamic_music_candidates(rows, existing, artist="", *, context=None):
             continue
 
         if len(rows) > 50 and (i == 1 or i % 50 == 0):
-            print(
-                f"Checking catalogue release years: {i}/{len(rows)}...",
+            progress_status(
+                f"Checking catalogue release years: {i}/{len(rows)} — {label(track)}",
                 flush=True
             )
 
@@ -991,6 +995,7 @@ def dynamic_era_range(text):
     return state["periods"]
 
 
+@timed_progress("Reading liked songs")
 def curate_liked_and_catalogue(yt, model, theme, count, existing=(), *, only_liked=False):
     detail = yt.get_playlist('LM', limit=None)
 
@@ -1001,15 +1006,15 @@ def curate_liked_and_catalogue(yt, model, theme, count, existing=(), *, only_lik
     selected = []
 
     def classify(rows, source_name):
-        for start in range(0, len(rows), 15):
+        for start in progress_iter(range(0, len(rows), 15), f'Analysing {source_name} batches', lambda start: label(rows[start])):
             if len(selected) >= count:
                 break
 
             window = rows[start:start+15]
 
-            print(
+            progress_status(
                 f'Analysing {source_name} tracks '
-                f'{start+1}-{start+len(window)} of {len(rows)}...'
+                f'{start+1}-{start+len(window)} of {len(rows)} — {label(window[0])}'
             )
 
             result = model.ask(
@@ -1110,7 +1115,7 @@ def curate_liked_and_catalogue(yt, model, theme, count, existing=(), *, only_lik
 
     seen = list(existing)+liked
 
-    for q in dict.fromkeys(queries):
+    for q in progress_iter(list(dict.fromkeys(queries)), 'Searching catalogue', str):
         if len(selected) >= count:
             break
 
@@ -1145,6 +1150,7 @@ def select_liked(yt, model, theme, count, existing=(), *, only_liked=False):
 
 
 
+@timed_progress("Verifying playlist")
 def verify_write(yt, pid, ids, *, created=False):
     """Read back a playlist after a write without attempting another write."""
     expected = list(ids)
@@ -1171,6 +1177,7 @@ def verify_write(yt, pid, ids, *, created=False):
         raise AssistantError('Some additions could not be verified; inspect the playlist before retrying.')
 
 
+@timed_progress("Preparing playlist")
 def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, append=False):
     title, theme, count = plan
     playlists = yt.get_library_playlists(limit=None)
@@ -1223,7 +1230,7 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
         except AssistantError:
             print('AI search suggestions unavailable; using catalogue searches.', file=sys.stderr)
         rows = []
-        for q in dict.fromkeys(queries):
+        for q in progress_iter(list(dict.fromkeys(queries)), 'Searching catalogue', str):
             rows.extend(yt.search(q, filter='songs', limit=30))
         candidates = dynamic_music_candidates(rows, existing, context=locals())
         selected = []
@@ -1231,6 +1238,7 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
         # ranking hundreds of results in one request.
         while candidates and len(selected) < count:
             window = candidates[:30]
+            progress_note(f'Selecting tracks ({len(selected)}/{count}) — {label(window[0])}')
             try:
                 batch = choose(model, window, min(5,count-len(selected)), [], theme)
             except AssistantError:
@@ -1298,6 +1306,7 @@ def split_track(text):
     return (parts[1].strip(), [parts[0].strip()]) if len(parts) == 2 and all(parts) else (text.strip(), [])
 
 
+@timed_progress("Reading local playlist")
 def read_m3u(path, *, cache=None):
     try:
         lines = path.read_text(encoding='utf-8-sig').splitlines()
@@ -1309,7 +1318,7 @@ def read_m3u(path, *, cache=None):
         raise AssistantError('HLS streaming manifests are not music playlists.')
     pending = None
     tracks = []
-    for raw in lines:
+    for raw in progress_iter(lines, 'Reading playlist lines'):
         line = raw.strip()
         if line.startswith('#EXTINF:'):
             pending = line.partition(',')[2].strip()
@@ -1319,6 +1328,8 @@ def read_m3u(path, *, cache=None):
             if not info or not split_track(info)[1]:
                 # Local file metadata is more reliable than an arbitrary filename.
                 local = path.parent / line
+                if not urlsplit(line).scheme:
+                    progress_note(local.name)
                 if not urlsplit(line).scheme and local.suffix.lower() in TAG_AUDIO_SUFFIXES and local.is_file() and shutil.which('ffprobe'):
                     try:
                         def probe():
@@ -1335,6 +1346,7 @@ def read_m3u(path, *, cache=None):
     return path.stem, tracks
 
 
+@timed_progress("Reading CSV playlist")
 def read_csv_playlist(path):
     import csv
     with path.open(encoding='utf-8-sig',newline='') as stream:
@@ -1347,7 +1359,7 @@ def read_csv_playlist(path):
         artist = next((fields[x] for x in ('artist name(s)','artist name','artist names','artists','artist') if x in fields),None)
         if not title or not artist:
             raise AssistantError('CSV requires track title and artist columns (e.g. Track Name, Artist Name(s)).')
-        return path.stem, [((row.get(title) or '').strip(), [x.strip() for x in (row.get(artist) or '').split(';') if x.strip()]) for row in reader]
+        return path.stem, [((row.get(title) or '').strip(), [x.strip() for x in (row.get(artist) or '').split(';') if x.strip()]) for row in progress_iter(reader, 'Reading CSV tracks', lambda row: row.get(title) or '')]
 
 
 def spotify_id(source):
@@ -1405,6 +1417,7 @@ def spotify_error_detail(error):
     return ''
 
 
+@timed_progress("Spotify request")
 def spotify_json(url, token=None, data=None):
     from urllib.request import HTTPRedirectHandler
     class NoRedirect(HTTPRedirectHandler):
@@ -1435,6 +1448,7 @@ def spotify_json(url, token=None, data=None):
         raise AssistantError(f'Spotify API connection or response failed during {operation}.') from None
 
 
+@timed_progress("Waiting for Spotify authorization")
 def spotify_authorize():
     import base64, hashlib, secrets, webbrowser
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1489,6 +1503,7 @@ def spotify_pages(endpoint, token, *, maximum=10000):
     """Page through a known Spotify endpoint without following arbitrary URLs."""
     offset = 0
     while True:
+        progress_note(f'Reading Spotify page at offset {offset}')
         page = spotify_json(endpoint + f'?limit=50&offset={offset}', token)
         items = page.get('items') if isinstance(page, dict) else None
         if not isinstance(items, list):
@@ -1520,6 +1535,7 @@ def spotify_playlist_by_name(name, token):
     return next(iter(matches))
 
 
+@timed_progress("Reading Spotify playlist")
 def read_spotify(pid, *, by_name=False):
     token = spotify_authorize()
     if by_name:
@@ -1565,6 +1581,7 @@ def gdpr_plan(command):
     return None
 
 
+@timed_progress("Reading Spotify export")
 def read_spotify_export(source):
     """Read only playlist JSON files, never extract ZIP contents."""
     import zipfile
@@ -1585,11 +1602,11 @@ def read_spotify_export(source):
         rows = data.get('playlists') if isinstance(data, dict) else None
         if not isinstance(rows, list):
             raise AssistantError('Unsupported Spotify playlist JSON structure.')
-        for row in rows:
+        for row in progress_iter(rows, 'Reading exported playlists', lambda row: row.get('name', '')):
             if not isinstance(row, dict) or not isinstance(row.get('name'), str) or not row['name'].strip() or not isinstance(row.get('items'), list):
                 raise AssistantError('Malformed playlist in Spotify export; no import attempted.')
             tracks = []
-            for item in row['items']:
+            for item in progress_iter(row['items'], 'Reading exported tracks', lambda item: (item.get('track') or {}).get('trackName', '')):
                 track = item.get('track') if isinstance(item, dict) else None
                 if not isinstance(track, dict):
                     tracks.append(('(unavailable or non-music item)', [], ''))
@@ -1602,13 +1619,13 @@ def read_spotify_export(source):
             playlists.append((row['name'], tracks))
     try:
         if path.is_dir():
-            for file in sorted(path.rglob('*')):
+            for file in progress_iter(sorted(path.rglob('*')), 'Checking export files', lambda file: file.name):
                 if is_playlist_file(file.name) and file.is_file() and not file.is_symlink():
                     with file.open('rb') as stream:
                         read(stream)
         elif path.is_file() and path.suffix.casefold() == '.zip':
             with zipfile.ZipFile(path) as archive:
-                for member in sorted(archive.infolist(), key=lambda x: x.filename):
+                for member in progress_iter(sorted(archive.infolist(), key=lambda x: x.filename), 'Checking ZIP members', lambda member: Path(member.filename).name):
                     if not member.is_dir() and is_playlist_file(member.filename):
                         if member.file_size > limit or total + member.file_size > total_limit:
                             raise AssistantError('Spotify export exceeds the playlist data size limit.')
@@ -1626,6 +1643,7 @@ def read_spotify_export(source):
     return playlists
 
 
+@timed_progress("Importing Spotify export")
 def import_spotify_export(yt, plan, args, confirm):
     operation, name, source, destination = plan
     playlists = read_spotify_export(source)
@@ -1643,9 +1661,9 @@ def import_spotify_export(yt, plan, args, confirm):
     if any(not title.strip() or len(title) > 150 for title in titles):
         raise AssistantError('Invalid destination playlist title; import individually with a valid name.')
     # Validate all destinations before starting bulk imports.
-    for title in titles:
+    for title in progress_iter(titles, 'Checking import destinations', str):
         import_destination(yt, title, private=True)
-    for title, (_, tracks) in zip(titles, playlists):
+    for title, (_, tracks) in progress_iter(zip(titles, playlists), 'Importing playlists', lambda item: item[0], total=len(titles)):
         if not tracks and operation == 'all':
             print(f'Skipping empty playlist: {title}')
             continue
@@ -1693,6 +1711,7 @@ def import_destination(yt, title, *, private=False):
     return pid, tracks
 
 
+@timed_progress("Preparing playlist import")
 def import_playlist_tracks(yt, title, tracks, args, confirm, *, private=False, preserve_repeats=False):
     from collections import Counter
     if not title.strip() or len(title)>150: raise AssistantError('Invalid destination playlist title.')
@@ -1703,11 +1722,11 @@ def import_playlist_tracks(yt, title, tracks, args, confirm, *, private=False, p
     if not tracks:
         raise AssistantError('Source playlist is empty; nothing created.')
     visibility = 'private' if private else 'unlisted'
-    for number, entry in enumerate(tracks, 1):
+    for number, entry in enumerate(progress_iter(tracks, 'Matching playlist tracks', lambda entry: ' — '.join([', '.join(entry[1]), entry[0], *entry[2:3]])), 1):
         name, credit = entry[:2]
         album = entry[2] if len(entry) > 2 else ''
         if number == 1 or number % 25 == 0:
-            print(f'Matching source track {number}/{len(tracks)}…', file=sys.stderr)
+            progress_status(f'Matching source track {number}/{len(tracks)} — {name}', file=sys.stderr)
         source_key = (norm(name),tuple(sorted(map(norm,credit))))
         if not preserve_repeats and source_key in seen: duplicates+=1; continue
         seen.add(source_key)
@@ -1761,7 +1780,7 @@ def import_playlist_tracks(yt, title, tracks, args, confirm, *, private=False, p
         print(f'Created playlist: https://music.youtube.com/playlist?list={new_id}')
     else:
         new_id = pid
-    for start in range(len(first_batch), len(ids), 100):
+    for start in progress_iter(range(len(first_batch), len(ids), 100), 'Writing playlist batches', lambda start: title):
         response = yt.add_playlist_items(new_id, ids[start:start+100], duplicates=preserve_repeats)
         if (response.get('status') if isinstance(response, dict) else response) != 'STATUS_SUCCEEDED':
             raise AssistantError('Import partially completed; inspect the destination playlist before retrying.')
@@ -1791,6 +1810,7 @@ def is_playlist_listing(command):
         r'\s*[.!?]?\s*', command, re.I))
 
 
+@timed_progress("Reading library playlists")
 def list_library_playlists(yt):
     try:
         playlists = yt.get_library_playlists(limit=None)
@@ -1858,7 +1878,7 @@ def execute(yt, model, command, args, confirm=input):
     missing = []
     present = 0
     print(f"Playlist: {p['title']}")
-    for title in titles:
+    for title in progress_iter(titles, 'Matching requested songs', lambda title: f'{artist} — {title}'):
         if any(exact_song(t, title, artist) for t in existing):
             print(f'Already in playlist: {title}')
             present += 1
@@ -1891,13 +1911,14 @@ def execute(yt, model, command, args, confirm=input):
         if not isinstance(queries,list) or not 1<=len(queries)<=5 or any(not isinstance(q,str) or not q.strip() or len(q)>200 for q in queries):
             raise AssistantError('Invalid search queries from model.')
     rows = []
-    for q in queries:
+    for q in progress_iter(queries, 'Searching catalogue', str):
         rows.extend(yt.search(q, filter='songs', limit=30))
     candidates = dynamic_music_candidates(rows, existing+required, artist, context=locals())[:60]
     # Also exclude alternate releases of the named songs with extra credited artists.
     candidates = [t for t in candidates if not any(exact_song(t, title, artist) for title in titles)]
     selected = list(required)
     while remaining and candidates:
+        progress_note(f'Selecting tracks ({len(selected)}/{count-present}) — {label(candidates[0])}')
         batch = choose(model, candidates, min(5, remaining), context, command)
         if not batch:
             break
@@ -1944,6 +1965,7 @@ def main():
     parser.add_argument('--timeout', type=int, default=180,
                         help='Local AI startup and per-request timeout in seconds (default: %(default)s)')
     parser.add_argument('--dry-run',action='store_true')
+    parser.add_argument('--no-progress',action='store_true',help='Disable live terminal progress and retain ordinary logs')
     parser.add_argument('--db-limit', type=int, default=None, metavar='N', help='Rows per local database browse/search page (1–200; default 25)')
     parser.add_argument('--db-offset', type=int, default=None, metavar='N', help='Skip N matching database rows (default 0)')
     maintenance = parser.add_mutually_exclusive_group()
@@ -1983,6 +2005,7 @@ def main():
         help="Show complete yt-dlp download output"
     )
     args=parser.parse_args()
+    Progress.enabled = not args.no_progress
     if args.complete_albums is not None:
         if not 1 <= args.complete_albums <= 999999:
             parser.error('--complete-albums requires a positive integer up to 999999')
@@ -2068,6 +2091,7 @@ from ytmusic_download import inspect_database as _inspect_database
 _execute_without_download = execute
 
 
+@timed_progress("Processing music request")
 def execute(yt, model, command, args, confirm=input):
     try:
         inspection = _database_request(command)
