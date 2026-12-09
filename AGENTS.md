@@ -16,6 +16,7 @@
 
 - `ytmusic-assistant`: main application and command-line interface.
 - `ytmusic_download.py`: downloads and music library management.
+- `ytmusic_reports.py`: private offline calendar listening reports; include in installation, release packaging and syntax checks.
 - `README.md`: concise project overview, quick start and links to the documentation.
 - `docs/`, `mkdocs.yml`, `requirements-docs.txt`: structured MkDocs documentation, optional development dependency and local preview; do not publish private documentation without explicit authorization.
 - `VERSION`: single application version source; use stable MAJOR.MINOR.PATCH semantic versions (initially 0.1.0). `ytmusic-assistant --version`, installed files, changelog release headings and Git tags `vVERSION` must agree.
@@ -70,6 +71,7 @@
 - Cache actual local audio tags in `audio-tags.sqlite3` for faster reuse. Revalidate device, inode, size, mtime and ctime before reuse; share cache entries across hardlinks, never trust cached tags for stream verification, and prune stale rows only after a successful explicit refresh. Cache only eligible local files; dry-run must not persist audio tag cache changes. Preserve direct-probe fallback.
 - Local SQLite inspection and search must be deterministic and read-only, without authentication, inference, cache creation, or acquisition of the writer lock. Restrict database/table/column names to known application caches, bind literal search parameters, limit page sizes, sanitize output, and distinguish cached snapshots from live filesystem state. Never execute arbitrary user-supplied SQL. Standalone database inspection, browse and search commands must emit exactly one strict JSON document on stdout, including empty/missing results and pagination metadata; keep diagnostics on stderr and avoid partial output on failure. Preserve jq compatibility without requiring jq as an application dependency.
 - Provide human-readable status reports through explicit `Show ... status` commands using the same read-only payload as the existing JSON status commands. Preserve JSON output for the original commands regardless of TTY, and sanitize text reports. Align every metric value in one report-wide column, with display-cell-aware key padding, preserved nested indentation, a minimum two-space gap and a bounded key width with visible truncation.
+- Calendar listening reports must read explicit authorized timestamped source windows, use timezone-aware calendar boundaries, keep sources separate, and distinguish recorded time, completed scrobbles, partial periods and incomplete source coverage. Render only aggregate statistics as private self-contained HTML with escaped text, no remote assets, no raw event persistence, no overwrite and read-only dry runs. Never invent social/global comparisons, first-ever discoveries or missing metadata.
 - Full Last.fm taste refresh must be recognized without inference or YouTube Music authentication, stream completed scrobbles with a fixed cutoff into an independent all-time aggregate, preserve recent/loved profiles, use documented page sizes and existing request pacing, and publish only after successful full consumption. Do not retain raw listening events or mislabel a partial refresh as complete.
 - Explicit taste refresh may read authorized Last.fm history or the current user's Limusic listens/listen_songs tables read-only, with separate recent/loved and time-window profiles. Store only bounded aggregate rankings and counts in a private lock-protected cache, no raw events, per-play timestamps, credentials or account settings; do not sum overlapping sources or refresh during status reads. Keep dry-run read-only and distinguish event counts, time heard, genre coverage and name-based identities.
 - Status commands must distinguish cached name-based catalogue counts from verified identities, metadata completeness from accuracy, and targeted artwork filename presence from validated images. Aggregate operational request metrics may store only fixed action names, attempt counts and observation durations/timestamps in a lock-protected local cache; distinguish observed rates from configured spacing, exclude dry runs and benchmarks, support YTMUSIC_METRICS=0, and never write metrics during status reads.
@@ -153,6 +155,7 @@ bash -n install.sh
 bash -n scripts/build-release.sh
 python3 -m py_compile ytmusic-assistant
 python3 -m py_compile ytmusic_download.py
+python3 -m py_compile ytmusic_reports.py
 python3 -m pytest -q
 ```
 

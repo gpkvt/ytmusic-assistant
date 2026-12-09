@@ -43,7 +43,7 @@ dev-deps:
 syntax:
 	bash -n install.sh
 	bash -n scripts/build-release.sh
-	"$$PYTHON" -m py_compile ytmusic-assistant ytmusic_download.py
+	"$$PYTHON" -m py_compile ytmusic-assistant ytmusic_download.py ytmusic_reports.py
 
 test:
 	"$$PYTHON" -m pytest -q

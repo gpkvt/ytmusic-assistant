@@ -17,14 +17,14 @@ mkdir -p "$work/out" "$work/deb/DEBIAN" "$work/deb/usr/bin" "$work/deb/usr/share
 # Only explicitly approved tracked source paths enter the archive.
 git archive --format=tar --prefix="$name/" HEAD -- \
     VERSION README.md AGENTS.md CHANGELOG.md Makefile install.sh \
-    ytmusic-assistant ytmusic_download.py requirements.txt requirements-docs.txt \
+    ytmusic-assistant ytmusic_download.py ytmusic_reports.py requirements.txt requirements-docs.txt \
     mkdocs.yml docs tests scripts .github .gitignore | gzip -n > "$work/out/$name.tar.gz"
 tar -xzf "$work/out/$name.tar.gz" -C "$work"
 source="$work/$name"
 share="$work/deb/usr/share/ytmusic-assistant"
 doc="$work/deb/usr/share/doc/ytmusic-assistant"
 install -m 755 "$source/ytmusic-assistant" "$source/install.sh" "$share/"
-install -m 644 "$source/ytmusic_download.py" "$source/requirements.txt" "$source/VERSION" "$share/"
+install -m 644 "$source/ytmusic_download.py" "$source/ytmusic_reports.py" "$source/requirements.txt" "$source/VERSION" "$share/"
 install -m 644 "$source/README.md" "$source/CHANGELOG.md" "$source/mkdocs.yml" "$source/requirements-docs.txt" "$doc/"
 cp -r "$source/docs" "$doc/docs"
 # Package-managed code, user-owned runtime. No root-time pip, downloads, or model setup.

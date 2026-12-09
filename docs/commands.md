@@ -49,7 +49,9 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--steam-collections-file PATH` | Read collection tags from an explicitly selected Steam sharedconfig.vdf |
 | `--steam-collection NAME` | Exact tag to select (default `favorite`); requires `--steam-collections-file` |
 | `--lastfm-file PATH` | Read a local Last.fm CSV instead of live history; usable with list/create/download/cache/taste refresh commands |
-| `--limusic-db PATH` | Read an explicitly selected Limusic SQLite database for taste refresh |
+| `--limusic-db PATH` | Read an explicitly selected Limusic SQLite database for taste refresh or listening reports |
+| `--stats-timezone ZONE` | IANA timezone for calendar reports; defaults to system timezone |
+| `--stats-output PATH` | Explicit new HTML report filename |
 | `--db-limit N` | Rows per database browse/search page (1–200, default 25) |
 | `--db-offset N` | Skip matching database rows (0–10000000, default 0) |
 | `--prefer-m4a` | Prefer native M4A over other audio formats |
@@ -838,3 +840,18 @@ ytmusic-assistant --dry-run 'Create a Top 30 Alternative Rock playlist'
 ```
 
 The local model uses cached taste hints, with explicit Last.fm loved tracks prioritized over playback evidence. Explicit source and theme constraints still apply. No new history request occurs during curation.
+
+### Calendar listening reports
+
+```bash
+ytmusic-assistant 'Export weekly stats website for 2026-W48 from Last.fm'
+ytmusic-assistant 'Export monthly stats website for 2026-11 from Limusic'
+ytmusic-assistant 'Export yearly stats website for 2025 from Last.fm'
+```
+
+```bash
+ytmusic-assistant --stats-timezone Europe/Amsterdam --stats-output "$HOME/listening-november.html" 'Export monthly stats website for 2026-11 from Last.fm'
+ytmusic-assistant --lastfm-file "$HOME/lastfm-history.csv" 'Export monthly stats website from Last.fm'
+```
+
+Omit the period for the last completed calendar week, month or year. HTML reports read the selected period and preceding period directly, need no YouTube Music authentication or local AI, and are private offline files. Use `--dry-run` to read and summarize without creating output. See [calendar listening reports](library.md#calendar-listening-reports).
