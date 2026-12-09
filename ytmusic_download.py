@@ -93,7 +93,13 @@ class Progress:
             self.started = time.monotonic()
             Progress._current = self
         self.thread = threading.Thread(target=self._tick, daemon=True)
-        self.thread.start()
+        try:
+            self.thread.start()
+        except RuntimeError:
+            with self._lock:
+                Progress._current = self.parent
+                self.thread = None
+                self.stream = None
         return self
 
     def line(self):
@@ -111,12 +117,18 @@ class Progress:
             prefix = f"{self.title} [{bar}] {self.completed}/{self.total} {ratio:.0%} | {timer}"
         return prefix + (f" | {self.item}" if self.item else "")
 
+    def terminal_width(self):
+        try:
+            return max(1, os.get_terminal_size(self.stream.fileno()).columns - 1)
+        except (OSError, ValueError, AttributeError):
+            return max(1, shutil.get_terminal_size((80, 24)).columns - 1)
+
     def _render(self):
         with self._lock:
             if Progress._current is not self or Progress._paused:
                 return
             try:
-                width = max(1, shutil.get_terminal_size((80, 24)).columns - 1)
+                width = self.terminal_width()
                 self.stream.write("\r\x1b[2K" + progress_width(self.line(), width))
                 self.stream.flush()
                 self.shown = Progress._visible = True
@@ -161,7 +173,7 @@ class Progress:
                     suffix = " (interrupted)" if exc_type is KeyboardInterrupt else " (stopped)" if exc_type else ""
                     try:
                         self.stream.write(progress_width(self.line() + suffix,
-                            max(1, shutil.get_terminal_size((80, 24)).columns - 1)) + "\n")
+                            self.terminal_width()) + "\n")
                         self.stream.flush()
                     except (OSError, ValueError):
                         pass
