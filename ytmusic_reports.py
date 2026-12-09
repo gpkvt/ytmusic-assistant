@@ -200,6 +200,19 @@ def summarize_periods(events, zone, start, lookup):
     return previous, current
 
 
+def period_overlap(current, previous):
+    """Jaccard overlap of observed normalized identities, not a taste rating."""
+    if not previous:
+        return "n/a", "No comparable previous-period entries"
+    if not current:
+        return "n/a", "No comparable current-period entries"
+    shared = len(current.keys() & previous.keys())
+    combined = len(current.keys() | previous.keys())
+    rate = 100 * shared / combined
+    percent = "<0.1%" if 0 < rate < 0.1 else f"{rate:.1f}%"
+    return percent, f"{shared:,} shared / {combined:,} combined; {len(current):,} current, {len(previous):,} previous"
+
+
 def render_report(kind, label, source, zone_name, previous_day, start, end, partial, previous, current):
     def safe(value):
         return escape(progress_text(value, 220), quote=True)
@@ -208,6 +221,8 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
         return f"{value:,}"
 
     def delta(value, old):
+        if not previous.plays:
+            return "No previous-period music data"
         if partial:
             return "Previous: " + number(old) + " (full period)"
         change = value - old
@@ -241,9 +256,6 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
     for offset in range(days):
         streak = streak + 1 if current.days[start + timedelta(days=offset)] else 0
         longest = max(longest, streak)
-    def overlap(a, b):
-        union = a.keys() | b.keys()
-        return f"{len(a.keys() & b.keys()) / len(union):.0%}" if union else "n/a"
     tiles = "".join([
         card("Artists", len(current.artists), len(previous.artists)),
         card("Albums", len(current.albums), len(previous.albums)),
@@ -266,10 +278,14 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
         bars("Top tracks", current.top("track", current.tracks)),
         bars("Top known genres", current.top("genre", current.genres)),
     ])
+    artist_overlap, artist_detail = period_overlap(current.artists, previous.artists)
+    track_overlap, track_detail = period_overlap(current.tracks, previous.tracks)
     taste = "".join([
-        card("Artists not heard last period", len(current.artists.keys() - previous.artists.keys()), detail="Not necessarily new discoveries"),
-        card("Artist overlap", overlap(current.artists, previous.artists), detail="Shared artists / combined distinct artists"),
-        card("Track overlap", overlap(current.tracks, previous.tracks), detail="Shared tracks / combined distinct tracks"),
+        card("Artists not heard last period",
+             len(current.artists.keys() - previous.artists.keys()) if previous.artists and current.artists else "n/a",
+             detail="Not necessarily new discoveries" if previous.artists and current.artists else artist_detail),
+        card("Artist overlap", artist_overlap, detail=artist_detail),
+        card("Track overlap", track_overlap, detail=track_detail),
         card("Known genre coverage", f"{current.known / current.plays:.1%}" if current.plays else "n/a", detail="Cached metadata only"),
     ])
     headline = "Scrobbles" if source != "Limusic" else "Music playback events"
@@ -286,7 +302,7 @@ p,small{color:#a5b7b2}small{display:block;font-size:13px}.eyebrow{letter-spacing
 .tile strong{display:block;font-size:30px;font-weight:700;margin:7px 0;overflow-wrap:anywhere}
 .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:12px}
 .barrow{display:grid;grid-template-columns:minmax(0,2fr) minmax(36px,1fr) auto;gap:12px;align-items:center;margin:10px 0;font-size:13px}
-.barrow span{overflow-wrap:anywhere}.rail{background:#344448;height:7px;border-radius:6px;overflow:hidden}.rail i,.columns i{display:block;background:#74e0bd;border-radius:4px 4px 0 0}
+.barrow span{overflow-wrap:anywhere}.rail{background:#344448;height:7px;border-radius:6px;overflow:hidden}.rail i,.columns i{display:block;background:#74e0bd;border-radius:4px 4px 0 0}.rail i{height:100%;border-radius:6px}
 .columns{height:136px;display:flex;align-items:stretch;gap:3px;border-bottom:1px solid #49635e;padding-bottom:3px}
 .columns div{flex:1;display:flex;align-items:flex-end;min-width:0}.columns i{width:100%;min-height:0}
 .ticks{display:flex;gap:3px;height:20px;margin-top:6px;color:#a5b7b2;font-size:10px}.ticks span{flex:1;min-width:0;white-space:nowrap}
@@ -300,7 +316,8 @@ details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-ch
 <header><div class="eyebrow">YTMusic Assistant · {safe(source)}</div><h1>Your {safe(kind)} in music</h1>
 <p>{start.isoformat()} — {(end-timedelta(days=1)).isoformat()} · {safe(zone_name)}{safe(note)}</p>
 <div class="hero">{number(current.plays)}</div><div>{headline} · {safe(delta(current.plays, previous.plays))}</div>
-<p>Previous period: {previous_day.isoformat()} — {(start-timedelta(days=1)).isoformat()}</p></header>
+<p>Previous period: {previous_day.isoformat()} — {(start-timedelta(days=1)).isoformat()} · {number(previous.plays)} recorded music plays</p>
+<p>{safe(f"Previous-period observed music dates: {min(previous.days).isoformat()} — {max(previous.days).isoformat()}" if previous.days else "No usable music records in the previous period. Comparisons are unavailable; missing data does not establish that you did not listen.")}</p></header>
 <div class="grid">{tiles}</div><h3>Listening activity</h3><div class="charts">
 {columns("Daily activity" if kind != "yearly" else "Monthly activity", activity)}
 {columns("Listening clock · local hours", [(f"{hour:02d}:00", current.hours[hour]) for hour in range(24)])}

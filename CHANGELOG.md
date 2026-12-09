@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix invisible horizontal listening-report bar fills and misleading zero overlap when previous-period music data is unavailable. Show shared/combined counts, comparison sizes and prior observed music dates, and distinguish tiny positive overlap from zero.
+
 - Add private offline weekly, monthly and yearly listening HTML dashboards from timestamped Last.fm live/CSV history or direct read-only Limusic data, with calendar timezone boundaries, activity charts, rankings and prior-period comparisons. No raw history persisted.
 
 - Align human-readable status values in one adaptive column across all sections and nested detail rows, including coverage, timestamps and Unicode music labels. Indicate truncated long keys with an ellipsis; preserve JSON unchanged.
