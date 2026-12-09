@@ -1,0 +1,114 @@
+"""Machine-readable command output with mocked/offline operations."""
+import json
+from unittest.mock import Mock
+
+import pytest
+
+import ytmusic_download as dl
+from test_playlist_verification import assistant
+
+
+def invoke(assistant, monkeypatch, capsys, *args):
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", *args])
+    code = assistant.main()
+    streams = capsys.readouterr()
+    payload = json.loads(streams.out, parse_constant=lambda value: pytest.fail(value))
+    assert isinstance(payload, dict)
+    return code, payload, streams.err
+
+
+@pytest.mark.parametrize("command", ["Taste status", "Show Taste status"])
+def test_json_status_keeps_native_payload(assistant, monkeypatch, tmp_path, capsys, command):
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path / "missing")
+    code, payload, _ = invoke(assistant, monkeypatch, capsys, "--json", command)
+    assert code == 0
+    assert payload["action"] == "status"
+    assert payload["section"] == "taste"
+    assert payload["tables"][0]["status"] == "missing_database"
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.parametrize("option", ["--help", "--version"])
+def test_json_early_parser_output(assistant, monkeypatch, capsys, option):
+    code, payload, _ = invoke(assistant, monkeypatch, capsys, "--json", option)
+    assert code == 0
+    assert payload["ok"] is True
+    assert payload["messages"]
+    assert payload["results"] == []
+
+
+@pytest.mark.parametrize("args", [("--json", "--unknown-option"), ("--json",)])
+def test_json_argument_errors(assistant, monkeypatch, capsys, args):
+    code, payload, err = invoke(assistant, monkeypatch, capsys, *args)
+    assert code == 2
+    assert payload["exit_code"] == 2
+    assert not payload["ok"]
+    assert payload["diagnostics"]
+    assert "Error:" in err
+
+
+def test_json_operational_failure(assistant, monkeypatch, capsys):
+    code, payload, err = invoke(assistant, monkeypatch, capsys, "--json",
+                                "--db-limit", "1", "Taste status")
+    assert code == 1
+    assert payload["exit_code"] == 1
+    assert "Status does not support pagination" in err
+    assert any("Status does not support pagination" in line for line in payload["diagnostics"])
+
+
+def test_json_lastfm_tracks(assistant, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path)
+    monkeypatch.setattr(assistant, "lastfm_live", Mock(return_value=[("Jóga", ["Björk"], "Homogenic")]))
+    code, payload, _ = invoke(assistant, monkeypatch, capsys, "--json", "--no-progress",
+                              "List all my loved tracks on Last.fm")
+    assert code == 0
+    assert payload["ok"]
+    assert payload["results"] == [{"type": "lastfm_tracks", "data": {
+        "source": "lastfm-live", "scope": "loved", "count": 1,
+        "tracks": [{"title": "Jóga", "artists": ["Björk"], "album": "Homogenic"}]}}]
+    assert payload["messages"]
+
+
+def test_json_preview_and_confirmation(assistant, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path)
+    answer = Mock(return_value="n")
+    monkeypatch.setattr("builtins.input", answer)
+
+    def artwork(args, confirm, *, config):
+        dl.progress_print("Preview before confirmation")
+        assert confirm("Apply? ") == "n"
+        dl.progress_print("Cancelled")
+        dl.record_json_result("example", {"applied": False, "nonfinite": float("nan")})
+
+    monkeypatch.setattr(assistant, "_download_library_artwork", artwork)
+    code, payload, err = invoke(assistant, monkeypatch, capsys, "--json", "--download-artwork")
+    assert code == 0
+    assert payload["messages"] == ["Preview before confirmation", "Cancelled"]
+    assert "Preview before confirmation\nApply? " in err
+    assert payload["results"][0]["data"] == {"applied": False, "nonfinite": None}
+    answer.assert_called_once_with()
+
+
+def test_json_interruption(assistant, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path)
+    monkeypatch.setattr(assistant, "_refresh_tag_cache", Mock(side_effect=KeyboardInterrupt))
+    code, payload, _ = invoke(assistant, monkeypatch, capsys, "--json", "--refresh-tag-cache")
+    assert code == 130
+    assert payload["exit_code"] == 130
+    assert not payload["ok"]
+
+
+def test_json_native_stdout_cannot_pollute_document(assistant, monkeypatch, capfd, tmp_path):
+    import os
+
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path)
+
+    def refresh(args, *, config):
+        os.write(1, b"native diagnostic\n")
+        dl.progress_print("Finished")
+
+    monkeypatch.setattr(assistant, "_refresh_tag_cache", refresh)
+    code, payload, err = invoke(assistant, monkeypatch, capfd, "--json", "--refresh-tag-cache")
+    assert code == 0
+    assert payload["messages"] == ["Finished"]
+    assert "native diagnostic" in err
