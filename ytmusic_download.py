@@ -5125,6 +5125,14 @@ def format_status_report(payload):
             for profile in stats["profiles"]:
                 lines.extend(("", "  " + progress_text(profile["source"] + " / " + profile["scope"], 70)))
                 data = profile["summary"]
+                lastfm = profile["source"] in ("lastfm-live", "lastfm-csv")
+                loved = lastfm and profile["scope"] == "loved"
+                scrobbles = lastfm and profile["scope"] in ("all-time", "recent")
+                if loved:
+                    lines.append("  Loved tracks are preferences, not listening history.")
+                    metric("Count basis", "Loved-track entries")
+                elif scrobbles:
+                    metric("Count basis", "Scrobbles in imported history")
                 metric("Music entries", number(data["music_entries"]))
                 counts(data, (("distinct_artists", "Distinct artists"),
                               ("distinct_songs", "Distinct songs"),
@@ -5142,12 +5150,20 @@ def format_status_report(payload):
                     metric("Refreshed (UTC)", "n/a")
                 coverage("Known genre coverage", data["genre_coverage"])
                 for key in ("top_artists", "top_songs", "top_albums", "top_genres"):
-                    lines.append("  " + key.replace("_", " ").capitalize() + ":")
+                    label = key.replace("_", " ").capitalize()
+                    if loved:
+                        label = "Loved songs (sample)" if key == "top_songs" else label + " (loved-track entries)"
+                    elif scrobbles:
+                        label += " (scrobbles)"
+                    lines.append("  " + label + ":")
                     for item in data[key]:
                         label = (item.get("artist", "") + " - " if item.get("artist") else "") + item["name"]
-                        metric(label, number(item["count"]), indent=2)
+                        value = "Loved" if loved and key == "top_songs" else number(item["count"])
+                        metric(label, value, indent=2)
                     if not data[key]:
                         lines.append("    No known entries.")
+                if scrobbles and data["music_entries"] > 1 and data["music_entries"] == data["distinct_songs"]:
+                    lines.append("  No repeated song identities in this snapshot; check source coverage if unexpected.")
             lines.append("  Separate snapshots; do not sum overlapping sources or windows.")
         elif name == "request_metrics":
             if not stats["actions"]:

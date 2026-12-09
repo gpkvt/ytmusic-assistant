@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Distinguish Last.fm loved-track membership from actual scrobble counts in human-readable taste status, flag history snapshots without repeated song identities, and test that repeated scrobbles accumulate across album and case variations. Preserve JSON and cached snapshots.
+
 - Fix invisible horizontal listening-report bar fills and misleading zero overlap when previous-period music data is unavailable. Show shared/combined counts, comparison sizes and prior observed music dates, and distinguish tiny positive overlap from zero. Align chart labels, bars and values in shared columns, show prior source/excluded events, and reconcile Limusic artist identities using linked IDs and upstream lead-artist credits.
 
 - Fix misleading request-rate extrapolation for all measured operations. Report actual start intervals, duration, bounded HTTP/API outcomes and legacy counts using consistent aligned fields. Share MusicBrainz and Last.fm pacing across same-user processes; use 2s MusicBrainz spacing and honor shared cooldowns and Retry-After.

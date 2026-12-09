@@ -335,6 +335,7 @@ def test_taste_refresh_and_read_only_status(config, capsys):
     assert profile["summary"]["music_entries"] == 3
     assert profile["summary"]["distinct_artists"] == 2
     assert profile["summary"]["top_artists"][0]["count"] == 2
+    assert profile["summary"]["top_songs"][0] == {"name": "Sunburn", "artist": "Muse", "count": 2}
     assert profile["summary"]["genre_coverage"]["present"] == 3
     assert profile["summary"]["top_genres"][0] == {"name": "rock", "count": 2}
     assert "taste_profiles" not in [row["table"] for row in run(config, "Technical status", capsys)["tables"]]
@@ -342,6 +343,35 @@ def test_taste_refresh_and_read_only_status(config, capsys):
     dl.inspect_database(dl.database_request("Show Music status"), config)
     assert "Personal listening taste" in capsys.readouterr().out
     assert (config / "taste.sqlite3").read_bytes() == before
+
+
+def test_lastfm_taste_count_basis_and_repeat_scrobbles(config, capsys):
+    import re
+
+    loved = [("Loved song", ["Artist"], "Album")]
+    history = [("Repeated song", ["Artist"], "Album"),
+               ("Other song", ["Artist"], "Album"),
+               ("REPEATED SONG", ["ARTIST"], "Other album")]
+    dl.refresh_lastfm_taste(config, iter(loved), local_csv=False, count=None)
+    dl.refresh_lastfm_taste(config, iter(history), local_csv=False, count="all")
+    dl.refresh_lastfm_taste(config, iter(history[:2]), local_csv=False, count=2)
+    capsys.readouterr()
+    payload = run(config, "Taste status", capsys)
+    profiles = {p["scope"]: p["summary"] for p in payload["tables"][0]["stats"]["profiles"]}
+    assert profiles["loved"]["top_songs"][0]["count"] == 1
+    assert profiles["all-time"]["top_songs"][0]["count"] == 2
+    assert profiles["all-time"]["music_entries"] == 3
+    assert profiles["all-time"]["distinct_songs"] == 2
+    before = json.dumps(payload, sort_keys=True)
+    db_before = (config / "taste.sqlite3").read_bytes()
+    report = dl.format_status_report(payload)
+    assert "Loved songs (sample):" in report
+    assert re.search(r"Artist - Loved song +Loved$", report, re.M)
+    assert "Top songs (scrobbles):" in report
+    assert re.search(r"Artist - Repeated song +2$", report, re.M)
+    assert report.count("No repeated song identities in this snapshot") == 1
+    assert json.dumps(payload, sort_keys=True) == before
+    assert (config / "taste.sqlite3").read_bytes() == db_before
 
 
 def test_limusic_direct_stats(config, tmp_path, capsys):
