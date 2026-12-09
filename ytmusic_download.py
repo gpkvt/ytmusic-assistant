@@ -4330,6 +4330,67 @@ def summarize_taste(entries, lookup, *, listening_seconds=None, playback_events=
     }
 
 
+def taste_context(config):
+    """Bounded, local-only recommendation hints; select one snapshot per scope.
+
+    Prefer a loved profile over observed listening, without adding overlapping
+    source counts. Return only musical names, not source paths or history.
+    """
+    import json
+    import sqlite3
+
+    profiles = {}
+    try:
+        with inspect_connection(config, "taste.sqlite3") as db:
+            if db is None or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='taste_profiles' AND type='table'").fetchone():
+                return {}
+            for row in db.execute("SELECT source, scope, summary FROM taste_profiles ORDER BY checked DESC, source"):
+                source, scope = row["source"], row["scope"]
+                if source in ("lastfm-live", "lastfm-csv") and scope in ("loved", "recent"):
+                    group = "lastfm_" + scope
+                elif source == "limusic" and scope in ("all-time", "last-30-days"):
+                    group = "limusic_" + scope.replace("-", "_")
+                else:
+                    continue
+                if group in profiles:
+                    continue
+                try:
+                    summary = json.loads(row["summary"])
+                    if not isinstance(summary, dict):
+                        continue
+                    profile = {}
+                    for category, maximum in (("top_artists", 10), ("top_songs", 10),
+                                              ("top_albums", 6), ("top_genres", 6)):
+                        items = summary.get(category)
+                        if not isinstance(items, list):
+                            continue
+                        cleaned = []
+                        for item in items[:maximum]:
+                            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                                continue
+                            name = progress_text(item["name"], 160)
+                            if not name:
+                                continue
+                            credit = item.get("artist")
+                            if category in ("top_songs", "top_albums"):
+                                if not isinstance(credit, str) or not progress_text(credit, 160):
+                                    continue
+                                cleaned.append({"name": name, "artist": progress_text(credit, 160)})
+                            else:
+                                cleaned.append(name)
+                        if cleaned:
+                            profile[category] = cleaned
+                    if profile:
+                        profiles[group] = profile
+                except (TypeError, ValueError):
+                    continue
+    except (OSError, sqlite3.Error, DownloadError):
+        print("Taste profile unavailable; continuing without personal hints.", file=sys.stderr)
+        return {}
+    return {key: profiles[key] for key in ("lastfm_loved", "limusic_last_30_days",
+            "lastfm_recent", "limusic_all_time") if key in profiles}
+
+
 def save_taste_profiles(config, profiles, *, preview=False):
     """Atomically replace aggregate source/scope snapshots, not raw listening events."""
     import json
