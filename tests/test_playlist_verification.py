@@ -128,3 +128,18 @@ def test_preview_or_cancel_never_writes(assistant, monkeypatch, append, dry_run)
     assert yt.get_playlist.call_count == int(append)
     if dry_run:
         confirm.assert_not_called()
+
+
+def test_configure_catalogue_reads_browser_only(assistant):
+    from types import SimpleNamespace
+    client = SimpleNamespace()
+    assistant.configure_catalogue_reads(client, '{"access_token":"synthetic"}', Mock())
+    assert not hasattr(client, "_assistant_read_factory")
+    constructor = Mock()
+    assistant.configure_catalogue_reads(client, '{"Cookie":"synthetic","Authorization":"SAPISIDHASH synthetic"}', constructor)
+    worker, close = client._assistant_read_factory()
+    try:
+        assert worker is constructor.return_value
+        assert constructor.call_args.kwargs["requests_session"] is not None
+    finally:
+        close()
