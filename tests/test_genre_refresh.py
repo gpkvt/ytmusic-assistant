@@ -205,9 +205,10 @@ def test_refresh_batches_four_albums_without_writes_in_preview(tmp_path, monkeyp
     assert not (tmp_path / "config" / "ytmusic-assistant" / "genres.sqlite3").exists()
 
 
-@pytest.mark.parametrize("size", [1, 6, 8, 12, 16, 24, 32])
+@pytest.mark.parametrize("size", [1, 6, 8, 12, 16, 24, 32, 64, 128])
 def test_configurable_batch_size(resolver, size):
-    def ask(_instruction, data):
+    def ask(_instruction, data, *, temperature=0.1):
+        assert temperature == 0.0
         if "releases" not in data:
             return {"genres": ["Rock"]}
         return {"results": [{"id": row["id"], "genres": ["Rock"]} for row in data["releases"]]}
@@ -236,8 +237,8 @@ def test_genre_benchmark_cli_without_auth(assistant, monkeypatch, tmp_path):
 def test_benchmark_compares_equal_samples_without_writes(tmp_path, monkeypatch, capsys):
     root = tmp_path / "Music"
     root.mkdir()
-    for i in range(48):
-        (root / f"{i:02}.webm").write_bytes(b"synthetic audio")
+    for i in range(128):
+        (root / f"{i:03}.webm").write_bytes(b"synthetic audio")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(dl.shutil, "which", lambda n: n)
     def probe(path, _):
@@ -247,7 +248,8 @@ def test_benchmark_compares_equal_samples_without_writes(tmp_path, monkeypatch, 
     monkeypatch.setattr(dl, "genre_probe", probe)
     monkeypatch.setattr(dl.MusicGenreResolver, "entity_genre", Mock(side_effect=AssertionError("no network")))
     model = Mock()
-    def ask(_instruction, data):
+    def ask(_instruction, data, *, temperature=0.1):
+        assert temperature == 0.0
         return ({"results": [{"id": row["id"], "genres": ["Rock"]} for row in data["releases"]]}
                 if "releases" in data else {"genres": ["Rock"]})
     model.ask.side_effect = ask
@@ -267,11 +269,25 @@ def test_benchmark_compares_equal_samples_without_writes(tmp_path, monkeypatch, 
             depth -= 1
     monkeypatch.setattr(dl.MusicGenreResolver, "classify_batch", classify)
     dl.benchmark_genres(model, SimpleNamespace(), root=root)
-    assert sizes == [4] * 12 + [6] * 8 + [8] * 6 + [12] * 4 + [16] * 3 + [24] * 2 + [32, 16]
-    # One warmup plus the full 48 albums for each of the seven tested sizes.
-    assert sum(len(call.args[1].get("releases", [call.args[1]]))
-               for call in model.ask.call_args_list) == 1 + 48 * 7
-    assert "Recommended batch size" in capsys.readouterr().out
+    assert sizes == [4] * 32 + [8] * 16 + [16] * 8 + [32] * 4 + [64] * 2 + [128] + [4] * 32
+    # One warmup plus the full sample for six candidate sizes and a repeated baseline.
+    calls = [len(call.args[1].get("releases", [call.args[1]])) for call in model.ask.call_args_list]
+    assert sum(calls) == 1 + 128 * 7
+    output = capsys.readouterr().out
+    assert "Recommended batch size" in output
+    assert "Exact vs 4: identical normalized genre strings" in output
+    assert "Max/request" in output
+    assert "Set vs 4" in output and "Primary vs 4" in output and "Catalogue" in output
+    rows = [line.split() for line in output.splitlines()
+            if line.strip() and (line.split()[0].isdigit() or line.split()[0] == "4-repeat")]
+    assert [row[0] for row in rows] == ["4", "8", "16", "32", "64", "128", "4-repeat"]
+    assert rows[-1][4:7] == ["128/128"] * 3
+    offset = 1  # Exclude warmup.
+    for row in rows:
+        number_of_calls = int(row[-2])
+        assert int(row[-1]) == max(calls[offset:offset + number_of_calls])
+        offset += number_of_calls
+    assert offset == len(calls)
     assert not (tmp_path / "config" / "ytmusic-assistant" / "genres.sqlite3").exists()
 
 def test_benchmark_speed_not_exact_agreement():
@@ -298,17 +314,80 @@ def test_benchmark_no_nonempty_results():
 
 
 def test_large_batch_guard_splits_and_preserves_order(resolver):
-    jobs = [({"title": str(i), "artist": "Artist", "tracks": ["x" * 1000] * 4}, []) for i in range(32)]
-    def ask(_instruction, data):
+    jobs = [({"title": str(i), "artist": "Artist", "tracks": ["x" * 1000] * 4}, []) for i in range(128)]
+    def ask(_instruction, data, *, temperature=0.1):
+        assert temperature == 0.0
         if "releases" not in data:
             return {"genres": ["Rock" if int(data["title"]) % 2 == 0 else "Jazz"]}
         return {"results": [{"id": row["id"], "genres": ["Rock" if int(row["title"]) % 2 == 0 else "Jazz"]}
                             for row in data["releases"]]}
     resolver.model.ask.side_effect = ask
     stats = {"fallbacks": 0, "splits": 0}
-    assert resolver.classify_batch(jobs, stats=stats) == ["Rock", "Jazz"] * 16
+    assert resolver.classify_batch(jobs, stats=stats) == ["Rock", "Jazz"] * 64
     assert stats["splits"] > 0
     assert stats["fallbacks"] == 0
+
+
+def test_benchmark_diagnostics_do_not_affect_selection():
+    rows = [(4, 60.0, 40, 48, 0, 0, 12, 4),
+            (32, 25.0, 48, 11, 0, 1, 3, 16),
+            (128, 24.0, 48, 8, 0, 3, 4, 32)]
+    assert dl.select_genre_batch(rows)[0] == 128
+
+
+@pytest.mark.parametrize("size", [0, 129])
+def test_genre_batch_size_bounds(resolver, size):
+    with pytest.raises(dl.DownloadError, match="between 1 and 128"):
+        list(resolver.resolve_many(genre_entries(["One"]), batch_size=size))
+    resolver.model.ask.assert_not_called()
+
+
+def test_genre_agreement_distinguishes_order_primary_and_catalogue():
+    current = ["Rock; Alternative Rock", "Jazz; Blues", "", "Pop", "Rock"]
+    baseline = ["Alternative Rock; Rock", "Jazz", "", "Electronic", ""]
+    refs = ["Alternative Rock", "Blues", "Folk", "Electronic", ""]
+    assert dl.genre_benchmark_agreement(current, baseline, refs) == (1, 2, 2, 2)
+
+
+def test_benchmark_catalogue_references_only_album_sources(resolver):
+    facts = {"artist": "Artist", "album": "Album", "release_year": "2000"}
+    local_key = json.dumps(["album-genre-v3", "album", ["artist"], "2000"], ensure_ascii=False)
+    lastfm_key = json.dumps(["lastfm-tags", "album", "album", "artist"], ensure_ascii=False)
+    resolver.remember(local_key, "Rock", "local-ai", {})
+    assert dl.benchmark_catalogue_genre(resolver, facts) == ""
+    resolver.remember(local_key, "Jazz", "musicbrainz-album")
+    assert dl.benchmark_catalogue_genre(resolver, facts) == "Jazz"
+    resolver.remember(lastfm_key, "Blues", "lastfm-album")
+    assert dl.benchmark_catalogue_genre(resolver, facts) == "Blues"
+    with resolver.db:
+        resolver.db.execute("UPDATE genres SET checked=0 WHERE key=?", (lastfm_key,))
+    assert dl.benchmark_catalogue_genre(resolver, facts) == "Jazz"
+    assert dl.benchmark_catalogue_genre(resolver, dict(facts, artist="Various Artists")) == ""
+    assert dl.benchmark_catalogue_genre(resolver, dict(facts, artist="Artist; Other")) == ""
+    resolver.model.ask.assert_not_called()
+
+
+def test_genre_temperature_zero_for_single_and_batch(resolver):
+    resolver.model.ask.return_value = {"genres": ["Rock"]}
+    assert resolver.classify({"title": "One"}) == "Rock"
+    assert resolver.model.ask.call_args.kwargs == {"temperature": 0.0}
+    resolver.model.ask.return_value = {"results": [{"id": 1, "genres": ["Rock"]},
+                                                  {"id": 2, "genres": ["Jazz"]}]}
+    assert resolver.classify_batch([({"title": "One"}, []), ({"title": "Two"}, [])]) == ["Rock", "Jazz"]
+    assert resolver.model.ask.call_args.kwargs == {"temperature": 0.0}
+
+
+def test_model_temperature_default_and_genre_override(assistant, monkeypatch):
+    model = assistant.Model(SimpleNamespace(backend="cli", model="synthetic.gguf", timeout=1))
+    monkeypatch.setattr(model, "prepare", lambda: None)
+    run = Mock(return_value=SimpleNamespace(returncode=0, stdout='{"genres":["Rock"]}'))
+    monkeypatch.setattr(assistant.subprocess, "run", run)
+    assert model.ask("ordinary request", {}) == {"genres": ["Rock"]}
+    command = run.call_args.args[0]
+    assert command[command.index("--temp") + 1] == "0.1"
+    assert model.ask("genre request", {}, temperature=0.0) == {"genres": ["Rock"]}
+    command = run.call_args.args[0]
+    assert command[command.index("--temp") + 1] == "0.0"
 
 
 @pytest.mark.parametrize("preview", [False, True])

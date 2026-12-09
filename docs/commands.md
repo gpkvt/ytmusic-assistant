@@ -31,8 +31,8 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--dry-run` | Preview planned actions |
 | `--no-progress` | Disable the live terminal status display; retain ordinary logs |
 | `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, batching distinct uncached releases per local AI request, without downloads or other tag edits |
-| `--genre-batch-size N` | Set genre refresh batch size to 1–32 (default 4) |
-| `--benchmark-genres` | Compare local inference batch sizes 4, 6, 8, 12, 16, 24 and 32 using the same tagged albums |
+| `--genre-batch-size N` | Set genre refresh batch size to 1–128 (default 4) |
+| `--benchmark-genres` | Compare local inference batch sizes 4, 8, 16, 32, 64 and 128, repeat the baseline, and report agreement and available cached catalogue overlap |
 | `--hardlink-identical`, `--hardlink` | Explicitly hardlink byte-identical local files under `~/Music/` |
 | `--yes` | Accept supported confirmation prompts, including local migrations |
 | `--model PATH` | Select a GGUF model for local inference; defaults to `YTMUSIC_MODEL`, saved `model-path` or discovery. With an existing server, the value is its model identifier |
