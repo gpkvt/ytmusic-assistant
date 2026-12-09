@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Fix invisible horizontal listening-report bar fills and misleading zero overlap when previous-period music data is unavailable. Show shared/combined counts, comparison sizes and prior observed music dates, and distinguish tiny positive overlap from zero.
+- Fix invisible horizontal listening-report bar fills and misleading zero overlap when previous-period music data is unavailable. Show shared/combined counts, comparison sizes and prior observed music dates, and distinguish tiny positive overlap from zero. Align chart labels, bars and values in shared columns, show prior source/excluded events, and reconcile Limusic artist identities using linked IDs and upstream lead-artist credits.
+
+- Fix misleading request-rate extrapolation for all measured operations. Report actual start intervals, duration, bounded HTTP/API outcomes and legacy counts using consistent aligned fields. Share MusicBrainz and Last.fm pacing across same-user processes; use 2s MusicBrainz spacing and honor shared cooldowns and Retry-After.
 
 - Add private offline weekly, monthly and yearly listening HTML dashboards from timestamped Last.fm live/CSV history or direct read-only Limusic data, with calendar timezone boundaries, activity charts, rankings and prior-period comparisons. No raw history persisted.
 

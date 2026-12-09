@@ -143,3 +143,49 @@ def test_report_overlap_counts_when_both_periods_have_music():
     assert '<span>Artist overlap</span><strong>33.3%</strong>' in page
     assert "1 shared / 3 combined; 2 current, 2 previous" in page
     assert "Previous-period observed music dates: 2025-01-02" in page
+
+
+def test_limusic_artist_identity_overlap_across_years(tmp_path):
+    path = tmp_path / "limusic.sqlite"
+    before = int(datetime(2025, 6, 1, tzinfo=timezone.utc).timestamp())
+    after = int(datetime(2026, 6, 1, tzinfo=timezone.utc).timestamp())
+    songs = [
+        ("old", {"title": "Old song", "artists": "Old name", "artist_runs": [{"text": "Old name", "id": "UCsame"}]}),
+        ("new", {"title": "New song", "artists": "New name", "artist_runs": [{"text": "New name", "id": "UCsame"}]}),
+        ("local", {"title": "Local song", "artists": "New name; Guest", "video_id": "LOCAL:example"}),
+    ]
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE listens(video_id TEXT, played_at INTEGER, secs INTEGER)")
+        db.execute("CREATE TABLE listen_songs(video_id TEXT PRIMARY KEY, song_json TEXT)")
+        db.executemany("INSERT INTO listen_songs VALUES (?,?)", [(key, json.dumps(song)) for key, song in songs])
+        db.executemany("INSERT INTO listens VALUES (?,?,?)", [("old", before, 60), ("new", after, 60), ("local", after, 60)])
+    original = path.read_bytes()
+    previous, current = reports.summarize_periods(
+        reports.limusic_events(path, before, after + 1, artist_identity=True),
+        timezone.utc, after, lambda *args: ())
+    assert reports.period_overlap(current.artists, previous.artists)[0] == "100.0%"
+    assert len(current.artists) == 1 and sum(current.artists.values()) == 2
+    assert path.read_bytes() == original
+
+
+def test_ambiguous_names_do_not_merge_distinct_ids():
+    previous, current = reports.PeriodStats(), reports.PeriodStats()
+    for stats, ident in ((previous, "UCone"), (current, "UCtwo")):
+        stats.add((100, "Song", ["Same name"], "", 60, [("Same name", ident)]),
+                  timezone.utc, lambda *args: ())
+    reports.reconcile_artists(previous, current)
+    assert reports.period_overlap(current.artists, previous.artists)[0] == "0.0%"
+
+
+def test_report_uses_shared_bar_grid():
+    previous, current = reports.PeriodStats(), reports.PeriodStats()
+    for i in range(12):
+        current.add((100, "Song", ["Artist A" if i < 10 else "Artist B"], "", 60),
+                    timezone.utc, lambda *args: ())
+    page = reports.render_report("yearly", "1970", "Limusic", "UTC", date(1969, 1, 1),
+                                 date(1970, 1, 1), date(1971, 1, 1), False, previous, current)
+    assert '.barlist{display:grid;grid-template-columns:minmax(0,2fr) minmax(36px,1fr) max-content' in page
+    assert '.barrow{display:contents}' in page
+    assert '<div class="barlist">' in page
+    assert '<i style="width:100.00%"></i>' in page
+    assert '<i style="width:20.00%"></i>' in page
