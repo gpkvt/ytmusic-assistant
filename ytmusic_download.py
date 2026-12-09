@@ -4732,6 +4732,10 @@ def taste_genre_lookup(config):
     return lookup
 
 
+def taste_song_key(title, credits):
+    return tuple(sorted({norm(name) for name in credits if norm(name)})), norm(title)
+
+
 def summarize_taste(entries, lookup, *, listening_seconds=None, playback_events=None):
     """Entries are (title, credits, album, count, seconds); no event log retained."""
     from collections import Counter
@@ -4740,8 +4744,8 @@ def summarize_taste(entries, lookup, *, listening_seconds=None, playback_events=
     artist_names, song_names, album_names = {}, {}, {}
     total = known = 0
     for title, credits, album, weight, seconds in entries:
-        credit_keys = tuple(sorted({norm(name) for name in credits if norm(name)}))
-        if not credit_keys or not norm(title) or weight <= 0:
+        credit_keys, title_key = taste_song_key(title, credits)
+        if not credit_keys or not title_key or weight <= 0:
             continue
         total += weight
         for credit in credits:
@@ -4749,7 +4753,7 @@ def summarize_taste(entries, lookup, *, listening_seconds=None, playback_events=
                 artist_names.setdefault(norm(credit), credit)
         for key in credit_keys:
             artists[key] += weight
-        key = (credit_keys, norm(title))
+        key = (credit_keys, title_key)
         songs[key] += weight
         song_names.setdefault(key, title)
         if norm(album):
@@ -4815,6 +4819,11 @@ def taste_context(config):
                         items = summary.get(category)
                         if not isinstance(items, list):
                             continue
+                        if group == "lastfm_loved" and category == "top_songs":
+                            sample = summary.get("unmatched_loved_songs")
+                            if isinstance(sample, list):
+                                extra = [item for item in sample[:2] if item not in items[:maximum]]
+                                items = items[:maximum - len(extra)] + extra
                         cleaned = []
                         for item in items[:maximum]:
                             if not isinstance(item, dict) or not isinstance(item.get("name"), str):
@@ -4872,6 +4881,61 @@ def refresh_lastfm_taste(config, tracks, *, local_csv, count, preview=False):
     scope = "all-time" if count == "all" else "loved" if count is None else "recent"
     save_taste_profiles(config, [("lastfm-csv" if local_csv else "lastfm-live",
                                   scope, count if isinstance(count, int) else None, summary)], preview=preview)
+
+
+def summarize_loved_taste(loved_tracks, history, lookup):
+    """Match the entire loved collection against streamed, completed scrobbles."""
+    from collections import Counter
+
+    membership, scrobbles = Counter(), Counter()
+    names = {}
+
+    def loved_entries():
+        for title, credits, album in loved_tracks:
+            key = taste_song_key(title, credits)
+            if key[0] and key[1]:
+                membership[key] += 1
+                credit_names = {norm(name): name for name in credits if norm(name)}
+                names.setdefault(key, {"name": title,
+                                       "artist": " / ".join(credit_names[name] for name in key[0])})
+            yield title, credits, album, 1, None
+
+    loved = summarize_taste(loved_entries(), lookup)
+    if not loved["music_entries"]:
+        raise DownloadError("No Last.fm loved tracks; previous taste profiles preserved.")
+
+    def history_entries():
+        for title, credits, album in history:
+            key = taste_song_key(title, credits)
+            if key in membership:
+                scrobbles[key] += 1
+            yield title, credits, album, 1, None
+
+    overall = summarize_taste(history_entries(), lookup)
+    ranked = sorted(membership, key=lambda key: (-scrobbles[key], key))
+
+    def entry(key):
+        return {**names[key], "count": membership[key], "scrobbles": scrobbles[key]}
+
+    unmatched = [key for key in ranked if not scrobbles[key]]
+    loved.update(top_songs=[entry(key) for key in ranked[:10]],
+                 loved_history_entries=overall["music_entries"],
+                 loved_songs_with_observed_scrobbles=len(scrobbles),
+                 loved_songs_without_observed_scrobbles=len(unmatched),
+                 unmatched_loved_songs=[entry(key) for key in unmatched[:2]])
+    return loved, overall
+
+
+@timed_progress("Ranking loved Last.fm tracks")
+def refresh_lastfm_loved_taste(config, loved_tracks, history, *, preview=False):
+    """Publish both independent live profiles only after successful history consumption."""
+    loved, overall = summarize_loved_taste(loved_tracks, history, taste_genre_lookup(config))
+    profiles = [("lastfm-live", "loved", None, loved)]
+    if overall["music_entries"]:
+        profiles.append(("lastfm-live", "all-time", None, overall))
+    else:
+        print("No Last.fm scrobbles available; previous all-time taste preserved.", file=sys.stderr)
+    save_taste_profiles(config, profiles, preview=preview)
 
 
 def limusic_database_path():
@@ -5128,9 +5192,15 @@ def format_status_report(payload):
                 lastfm = profile["source"] in ("lastfm-live", "lastfm-csv")
                 loved = lastfm and profile["scope"] == "loved"
                 scrobbles = lastfm and profile["scope"] in ("all-time", "recent")
+                ranked_loved = loved and isinstance(data.get("loved_history_entries"), int)
                 if loved:
                     lines.append("  Loved tracks are preferences, not listening history.")
                     metric("Count basis", "Loved-track entries")
+                    if ranked_loved:
+                        metric("History scrobbles checked", number(data["loved_history_entries"]))
+                        metric("Loved songs with observed plays", number(data.get("loved_songs_with_observed_scrobbles")))
+                        metric("Loved songs without observed plays", number(data.get("loved_songs_without_observed_scrobbles")))
+                        lines.append("  Zero observed scrobbles does not establish that a song was never played.")
                 elif scrobbles:
                     metric("Count basis", "Scrobbles in imported history")
                 metric("Music entries", number(data["music_entries"]))
@@ -5152,13 +5222,19 @@ def format_status_report(payload):
                 for key in ("top_artists", "top_songs", "top_albums", "top_genres"):
                     label = key.replace("_", " ").capitalize()
                     if loved:
-                        label = "Loved songs (sample)" if key == "top_songs" else label + " (loved-track entries)"
+                        if key == "top_songs":
+                            label = "Most-played loved songs (observed scrobbles)" if ranked_loved else "Loved songs (sample)"
+                        else:
+                            label += " (loved-track entries)"
                     elif scrobbles:
                         label += " (scrobbles)"
                     lines.append("  " + label + ":")
                     for item in data[key]:
                         label = (item.get("artist", "") + " - " if item.get("artist") else "") + item["name"]
-                        value = "Loved" if loved and key == "top_songs" else number(item["count"])
+                        if loved and key == "top_songs":
+                            value = number(item.get("scrobbles")) if ranked_loved else "Loved"
+                        else:
+                            value = number(item["count"])
                         metric(label, value, indent=2)
                     if not data[key]:
                         lines.append("    No known entries.")
