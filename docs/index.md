@@ -46,6 +46,7 @@ To update an existing installation, run `git pull --ff-only` followed by `make u
 - List exported playlists offline, import one or all, and preserve intentional repeated tracks in Account data imports.
 - Merge imports into uniquely named editable playlists without overwriting tracks, renaming or changing visibility.
 - Curate playlists using liked songs and catalogue results.
+- List, import or download Last.fm loved tracks and recent history from authorized live access or local CSV; cache recognized Last.fm community genre evidence.
 - Interpret musical eras using local AI and cache catalogue release years.
 - Preview changes before applying them.
 

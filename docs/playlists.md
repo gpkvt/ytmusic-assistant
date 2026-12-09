@@ -143,3 +143,27 @@ Spotify development-mode apps require the app owner to have Premium, and the imp
 For repeated 403 errors, check the operation named in the error. `OAuth token exchange` indicates the token request was rejected; `library lookup` means the authorized user's playlist list is inaccessible, independently of the requested playlist name. `Playlist metadata` or `playlist contents` indicates a later, playlist-specific request was refused. The assistant reports recognized Spotify error categories without printing raw responses, tokens, or playlist IDs. Try a direct playlist URL to distinguish a library lookup failure from a playlist-specific failure. No automatic retry is made for access or quota errors.
 
 Official references: [OAuth scopes](https://developer.spotify.com/documentation/web-api/concepts/scopes), [development-mode requirements](https://developer.spotify.com/documentation/web-api/concepts/quota-modes), and [playlist endpoint changes](https://developer.spotify.com/documentation/web-api/tutorials/february-2026-migration-guide).
+
+## Last.fm history
+
+With [Last.fm API setup](configuration.md#lastfm-setup), list loved tracks or recent completed scrobbles, create private playlists and download matching music. Recent history retains repeated plays and excludes the currently playing track. Loved tracks are retrieved with pagination. Since December 1, 2026, the API key owner needs Last.fm Pro for live history reads unless separately authorized; no session password is needed. Local CSV listing does not require Pro or a key.
+
+```bash
+ytmusic-assistant 'List the last 25 Last.fm tracks'
+```
+
+```bash
+ytmusic-assistant --dry-run 'Create a playlist based on the last 25 Last.fm tracks as "Recent listens"'
+```
+
+The existing import preview, confirmation, catalogue matching and safe merge behavior apply. Newly created destinations are private; existing public destinations are rejected. Recent history preserves intentional repeats; loved tracks do not require repeat preservation.
+
+### Local CSV history
+
+Supply a user-provided UTF-8 CSV with headers `artist,title,album` (album is optional; `track` is an alternative to `title`). For recent history put the newest completed plays first. For loved-track commands provide a CSV containing only loved tracks. The application cannot infer loved status from arbitrary history exports. Keep files outside the repository.
+
+```bash
+ytmusic-assistant --lastfm-file "$HOME/lastfm-recent.csv" 'List the last 25 Last.fm tracks'
+```
+
+Local listing makes no network requests. Creation and downloads still need YouTube Music access. [Genre cache warming](library.md#lastfm-genre-cache) requires Last.fm metadata access even with local history.

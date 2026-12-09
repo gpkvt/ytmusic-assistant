@@ -2,7 +2,7 @@
 
 A local, AI-powered command-line assistant for YouTube Music on Linux. Manage playlists, discover music, import playlists, download albums and discographies, and organize local audio and metadata using natural-language commands.
 
-Uses local llama.cpp inference; no cloud AI account, AI subscription or API key is required. Spotify Account data imports work without Spotify Premium or Spotify OAuth.
+Uses local llama.cpp inference; no cloud AI account, AI subscription or API key is required. Spotify Account data imports work without Spotify Premium or Spotify OAuth. Optional [Last.fm integration](docs/playlists.md#lastfm-history) supports loved tracks, recent history and local genre caching.
 
 ## Quick start
 

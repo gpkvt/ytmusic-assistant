@@ -29,6 +29,8 @@ model-path
 musicbrainz-contact
 genre-corrections.json
 spotify-client-id
+lastfm.json
+[Ll]ast[Ff][Mm]*.csv
 config.json
 .config/
 
