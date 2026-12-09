@@ -370,3 +370,41 @@ ytmusic-assistant 'Download the last 25 Last.fm tracks'
 ```
 
 See [Last.fm history](playlists.md#lastfm-history) for live and local CSV input. Exact normalized track and artist matches are required, and album names must match when provided. Unmatched tracks are reported. Repeated scrobbles resolving to the same catalogue ID are downloaded once; separate catalogue editions and ordinary download safety remain intact. No YouTube Music playlist is created by a download command.
+
+## Film and game soundtracks
+
+Soundtrack discovery uses your explicitly supplied film/game preferences. The assistant does not buy or retrieve audio from Letterboxd or Steam; it searches YouTube Music and passes selected album IDs to the existing download pipeline. Use only material you are authorized to download.
+
+### Letterboxd
+
+Download your account export at https://letterboxd.com/user/exportdata/. Supply the ZIP directly, an extracted directory, or the relevant UTF-8 CSV. The liked-film mode reads only `likes/films.csv`; the rated-film mode reads only `ratings.csv` and filters half-star ratings. No archive files are extracted. Favorite films are distinct from likes and ratings: provide a selected CSV with `Name,Year` headers (year may be blank); pinned profile favorites are not fetched automatically.
+
+```bash
+ytmusic-assistant --letterboxd-file "$HOME/letterboxd.zip" --dry-run 'Download soundtracks of my liked movies on Letterboxd'
+```
+
+```bash
+ytmusic-assistant --letterboxd-file "$HOME/letterboxd.zip" 'Download soundtracks of movies rated at least 4 stars on Letterboxd'
+```
+
+```bash
+ytmusic-assistant --letterboxd-file "$HOME/letterboxd-favorites.csv" 'Download soundtracks of my favourite movies on Letterboxd'
+```
+
+### Steam
+
+Supply a selected UTF-8 CSV with `Name,AppID` headers for favorite games. For most-played selection include `playtime_forever` in minutes, or provide the unmodified JSON response from Steam's GetOwnedGames method (response.game_count and response.games with appid, name and playtime_forever). Owned and most-played modes can also use [authorized Steam API access](configuration.md#steam-setup). Owned or played does not mean favorite; favorites collections are not read automatically. No visibility changes or Steam purchases are performed.
+
+```bash
+ytmusic-assistant --steam-file "$HOME/steam-favorites.csv" 'Download soundtracks of my favourite Steam games'
+```
+
+```bash
+ytmusic-assistant --dry-run 'Download soundtracks of my 25 most played Steam games'
+```
+
+### Selection and limitations
+
+List commands show source titles without YouTube Music authentication or local AI. Local input makes no source-service requests. Live Steam reads require authorized access to game details. Download commands require YouTube Music access; dry-run shows bounded catalogue album candidates and performs no selection, writes or downloads. Candidates require a matching title prefix, a soundtrack/score marker, a valid catalogue ID, album credits and an available track. Common cover/tribute markers are excluded, but these checks cannot prove official status, correct composer or the identity of same-title films/games. Film years inform search and are displayed, not required to equal an album release year. Unconventionally titled soundtracks may be missed.
+
+In a non-preview run, select one or several numbered candidates per title (comma-separated), press Enter to skip, or type q to cancel the entire selection. Even a single candidate or `--yes` requires explicit selection. The ordinary download preview and confirmation then apply, respecting `--yes` for the final confirmation only. Duplicate album IDs are collapsed; distinct editions remain selectable. There is no persistent source history or download inventory. Keep private exports outside the repository. Input limits: 16 MiB per CSV/JSON, 128 MiB per Letterboxd ZIP, 10000 distinct titles.
