@@ -124,3 +124,88 @@ def test_cli_refresh_taste_from_csv(assistant, monkeypatch, tmp_path, capsys):
     assert assistant.main() == 0
     assert "Saved taste" in capsys.readouterr().out
     assert (tmp_path / "config" / "taste.sqlite3").is_file()
+
+
+@pytest.mark.parametrize("command", [
+    "Refresh taste from all my Last.fm tracks",
+    "Refresh taste from all Last.fm scrobbles",
+    "Refresh taste from all my tracks on Last.fm",
+    "Refresh taste from my full Last.fm listening history",
+    "Refresh taste from all my Last.fm history",
+])
+def test_all_history_taste_parsing(assistant, command):
+    assert assistant.lastfm_plan(command) == ("refresh", "all", "Last.fm All-time History")
+
+
+def test_invalid_lastfm_taste_is_not_sent_to_model(assistant):
+    with pytest.raises(assistant.AssistantError, match="Refresh taste from all my Last.fm tracks"):
+        assistant.lastfm_plan("Refresh taste from random Last.fm tracks")
+
+
+def test_all_history_streams_all_pages_without_loved_mixup(assistant, monkeypatch):
+    monkeypatch.setattr(assistant, "lastfm_config", lambda: ("test-user", "a" * 32))
+    monkeypatch.setattr(assistant.time, "sleep", lambda _: None)
+    song = {"name": "Song", "artist": {"#text": "Artist"}, "album": {"#text": "Album"}}
+    fetch = Mock(side_effect=[
+        {"recenttracks": {"track": [dict(song, **{"@attr": {"nowplaying": "true"}}), song],
+                          "@attr": {"page": "1", "totalPages": "2"}}},
+        {"recenttracks": {"track": [song], "@attr": {"page": "2", "totalPages": "2"}}},
+    ])
+    monkeypatch.setattr(assistant, "lastfm_page", fetch)
+    entries = assistant.iter_lastfm_live("all")
+    fetch.assert_not_called()
+    assert list(entries) == [("Song", ["Artist"], "Album")] * 2
+    assert fetch.call_count == 2
+    assert all(call.args[0] == "user.getRecentTracks" and call.kwargs == {"limit": 200}
+               for call in fetch.call_args_list)
+    assert fetch.call_args_list[0].args[-1] == fetch.call_args_list[1].args[-1]
+    assert isinstance(fetch.call_args_list[0].args[-1], int)
+
+
+def test_all_history_csv_cli_bypasses_model_and_auth(assistant, monkeypatch, tmp_path, capsys):
+    import json
+    import sqlite3
+    source = tmp_path / "history.csv"
+    source.write_text("artist,title,album\nArtist,Song,Album\nArtist,Song,Album\n", encoding="utf-8")
+    config = tmp_path / "config"
+    monkeypatch.setattr(assistant, "CONFIG", config)
+    monkeypatch.setattr(assistant, "Model", Mock(side_effect=AssertionError("no local model")))
+    monkeypatch.setattr(assistant, "lastfm_config", Mock(side_effect=AssertionError("no API")))
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--auth", str(tmp_path / "missing.json"),
+                                    "--lastfm-file", str(source), "Refresh taste from all my Last.fm tracks"])
+    assert assistant.main() == 0
+    assert "Saved taste: lastfm-csv / all-time" in capsys.readouterr().out
+    with sqlite3.connect(config / "taste.sqlite3") as db:
+        scope, count, summary = db.execute("SELECT scope, requested_count, summary FROM taste_profiles").fetchone()
+    assert (scope, count) == ("all-time", None)
+    assert json.loads(summary)["music_entries"] == 2
+
+
+def test_all_history_failed_later_page_preserves_previous_snapshot(assistant, monkeypatch, tmp_path):
+    import ytmusic_download as dl
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path)
+    dl.refresh_lastfm_taste(tmp_path, [("Old song", ["Artist"], "")],
+                            local_csv=False, count="all")
+    database = tmp_path / "taste.sqlite3"
+    before = database.read_bytes()
+    monkeypatch.setattr(assistant, "lastfm_config", lambda: ("test-user", "a" * 32))
+    monkeypatch.setattr(assistant.time, "sleep", lambda _: None)
+    monkeypatch.setattr(assistant, "lastfm_page", Mock(side_effect=[
+        {"recenttracks": {"track": [{"name": "New", "artist": {"#text": "Artist"}}],
+                          "@attr": {"page": "1", "totalPages": "2"}}},
+        assistant.AssistantError("Last.fm request failed"),
+    ]))
+    with pytest.raises(assistant.AssistantError, match="Last.fm request failed"):
+        assistant.execute_lastfm(None, None, ("refresh", "all", "History"),
+                                 SimpleNamespace(lastfm_file=None, dry_run=False), Mock())
+    assert database.read_bytes() == before
+
+
+def test_all_history_csv_dry_run_does_not_save(assistant, monkeypatch, tmp_path):
+    source = tmp_path / "history.csv"
+    source.write_text("artist,title\nArtist,Song\n", encoding="utf-8")
+    config = tmp_path / "config"
+    monkeypatch.setattr(assistant, "CONFIG", config)
+    assistant.execute_lastfm(None, None, ("refresh", "all", "History"),
+                             SimpleNamespace(lastfm_file=source, dry_run=True), Mock())
+    assert not (config / "taste.sqlite3").exists()

@@ -62,3 +62,14 @@ def test_recommendations_receive_loved_hints(assistant, tmp_path, monkeypatch):
 def test_no_taste_maintains_original_prompt(assistant):
     data = {"request": "Rock"}
     assert assistant.personal_music_prompt("Select", data, {}) == ("Select", data)
+
+
+def test_all_time_history_is_separate_from_recent_and_loved(tmp_path):
+    dl.save_taste_profiles(tmp_path, [
+        ("lastfm-live", "loved", None, summary("Loved")),
+        ("lastfm-live", "recent", 100, summary("Recent")),
+        ("lastfm-csv", "all-time", None, summary("All-time")),
+    ])
+    hints = dl.taste_context(tmp_path)
+    assert list(hints) == ["lastfm_loved", "lastfm_recent", "lastfm_all_time"]
+    assert hints["lastfm_all_time"]["top_artists"] == ["All-time"]
