@@ -205,7 +205,7 @@ def test_refresh_batches_four_albums_without_writes_in_preview(tmp_path, monkeyp
     assert not (tmp_path / "config" / "ytmusic-assistant" / "genres.sqlite3").exists()
 
 
-@pytest.mark.parametrize("size", [1, 6, 8, 12])
+@pytest.mark.parametrize("size", [1, 6, 8, 12, 16, 24, 32])
 def test_configurable_batch_size(resolver, size):
     def ask(_instruction, data):
         if "releases" not in data:
@@ -231,7 +231,7 @@ def test_genre_benchmark_cli_without_auth(assistant, monkeypatch, tmp_path):
 def test_benchmark_compares_equal_samples_without_writes(tmp_path, monkeypatch, capsys):
     root = tmp_path / "Music"
     root.mkdir()
-    for i in range(24):
+    for i in range(48):
         (root / f"{i:02}.webm").write_bytes(b"synthetic audio")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(dl.shutil, "which", lambda n: n)
@@ -246,8 +246,49 @@ def test_benchmark_compares_equal_samples_without_writes(tmp_path, monkeypatch, 
         return ({"results": [{"id": row["id"], "genres": ["Rock"]} for row in data["releases"]]}
                 if "releases" in data else {"genres": ["Rock"]})
     model.ask.side_effect = ask
+    # Verify the equal-input schedule independently of the prompt-size guard.
+    sizes = []
+    def classify(self, jobs, *, stats=None):
+        sizes.append(len(jobs))
+        return ["Rock"] * len(jobs)
+    monkeypatch.setattr(dl.MusicGenreResolver, "classify_batch", classify)
     dl.benchmark_genres(model, SimpleNamespace(), root=root)
-    sizes = [len(call.args[1]["releases"]) for call in model.ask.call_args_list if "releases" in call.args[1]]
-    assert sizes == [4] * 6 + [6] * 4 + [8] * 3 + [12] * 2
-    assert "Fastest matching batch size" in capsys.readouterr().out
+    assert sizes == [4] * 12 + [6] * 8 + [8] * 6 + [12] * 4 + [16] * 3 + [24] * 2 + [32, 16]
+    assert "Recommended batch size" in capsys.readouterr().out
     assert not (tmp_path / "config" / "ytmusic-assistant" / "genres.sqlite3").exists()
+
+def test_benchmark_speed_not_exact_agreement():
+    # Synthetic timing regression: faster batches may classify more albums
+    # without agreeing exactly with a slower, unverified baseline.
+    results = [(4, 48.0, 21, 24, 0, 0, 6),
+               (6, 28.0, 24, 5, 0, 0, 4),
+               (8, 27.0, 24, 7, 0, 0, 3),
+               (12, 23.0, 24, 12, 0, 0, 2)]
+    assert dl.select_genre_batch(results)[0] == 12
+
+
+def test_benchmark_rejects_reduced_coverage_and_extra_retries():
+    results = [(4, 48.0, 21, 24, 0, 0, 6),
+               (8, 10.0, 20, 20, 0, 0, 3),
+               (16, 9.0, 24, 10, 1, 0, 3),
+               (32, 20.0, 24, 1, 0, 1, 2)]
+    assert dl.select_genre_batch(results)[0] == 32
+
+
+def test_benchmark_no_nonempty_results():
+    assert dl.select_genre_batch([(4, 1.0, 0, 24, 0, 0, 6),
+                                  (32, 0.5, 0, 24, 0, 0, 1)]) is None
+
+
+def test_large_batch_guard_splits_and_preserves_order(resolver):
+    jobs = [({"title": str(i), "artist": "Artist", "tracks": ["x" * 1000] * 4}, []) for i in range(32)]
+    def ask(_instruction, data):
+        if "releases" not in data:
+            return {"genres": ["Rock" if int(data["title"]) % 2 == 0 else "Jazz"]}
+        return {"results": [{"id": row["id"], "genres": ["Rock" if int(row["title"]) % 2 == 0 else "Jazz"]}
+                            for row in data["releases"]]}
+    resolver.model.ask.side_effect = ask
+    stats = {"fallbacks": 0, "splits": 0}
+    assert resolver.classify_batch(jobs, stats=stats) == ["Rock", "Jazz"] * 16
+    assert stats["splits"] > 0
+    assert stats["fallbacks"] == 0
