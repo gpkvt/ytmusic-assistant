@@ -3147,8 +3147,8 @@ class MusicGenreResolver:
         Already-resolved files are returned immediately; duplicate pending releases
         share one inference. Bound the number of waiting files for very large albums.
         """
-        if type(batch_size) is not int or not 1 <= batch_size <= 12:
-            raise DownloadError("Genre batch size must be between 1 and 12.")
+        if type(batch_size) is not int or not 1 <= batch_size <= 32:
+            raise DownloadError("Genre batch size must be between 1 and 32.")
         pending = {}
         waiting = 0
 
@@ -4936,6 +4936,18 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
         raise DownloadError("Artwork maintenance incomplete; existing artwork and audio were preserved.")
 
 
+def select_genre_batch(results):
+    """Select the fastest measured size without lower coverage or more row retries.
+
+    Each row contains (size, seconds, classified, agreement, retries, splits, calls).
+    The first row is the four-release baseline. Agreement is diagnostic, not accuracy.
+    """
+    base = results[0]
+    eligible = [row for row in results if row[2] >= base[2] and row[2] > 0
+                and row[4] <= base[4]]
+    return min(eligible, key=lambda row: (row[1], -row[2], row[4], row[0]), default=None)
+
+
 @timed_progress("Benchmarking local genre inference")
 def benchmark_genres(model, args, *, root=None):
     """Compare equal real-library inputs, without provider calls or persistent genre writes."""
@@ -4958,7 +4970,7 @@ def benchmark_genres(model, args, *, root=None):
                 continue
             key = norm(artist), norm(album), tags.get("date", "")[:4]
             if key not in groups:
-                if len(groups) >= 24:
+                if len(groups) >= 48:
                     continue
                 groups[key] = {"title": album, "album": album, "artist": artist,
                     "classification_scope": "album", "release_year": tags.get("date", "")[:10],
@@ -4970,7 +4982,8 @@ def benchmark_genres(model, args, *, root=None):
     jobs = [(facts, []) for facts in groups.values()]
     if len(jobs) < 12:
         raise DownloadError("Benchmark requires at least 12 distinct tagged albums.")
-    print(f"Genre benchmark: {len(jobs)} distinct local albums; sizes 4, 6, 8, 12.")
+    sizes = [size for size in (4, 6, 8, 12, 16, 24, 32) if size <= len(jobs)]
+    print(f"Genre benchmark: {len(jobs)} distinct local albums; sizes {', '.join(map(str, sizes))}.")
     print("Local AI only; no Last.fm/MusicBrainz requests, audio edits or persistent genre-cache writes.")
     model.prepare()
     class CountedModel:
@@ -4987,7 +5000,7 @@ def benchmark_genres(model, args, *, root=None):
     try:
         # Warm the already-loaded model before starting timed runs.
         resolver.classify(*jobs[0])
-        for size in (4, 6, 8, 12):
+        for size in sizes:
             stats = {"fallbacks": 0, "splits": 0}
             counted.calls = 0
             started = time.monotonic()
@@ -5012,15 +5025,19 @@ def benchmark_genres(model, args, *, root=None):
         print(f"{size:5d}   {seconds:7.2f}   {60*len(jobs)/seconds:10.1f}   {nonempty:3}/{len(jobs):<3}"
               f"       {agreement:3}/{len(jobs):<3}   {retries:7d}   {splits:6d}   {calls:5d}")
     base = results[0]
-    eligible = [row for row in results if row[2] >= base[2] and row[3] == len(jobs)
-                and row[4] <= base[4] and row[2] > 0]
-    if eligible:
-        best = min(eligible, key=lambda row: row[1])
-        print(f"Fastest matching batch size: {best[0]} ({base[1]/best[1]:.2f}x baseline throughput).")
+    fastest = min(results, key=lambda row: (row[1], -row[2], row[4], row[0]))
+    best = select_genre_batch(results)
+    print(f"Fastest measured batch size: {fastest[0]} ({base[1]/fastest[1]:.2f}x baseline throughput).")
+    if best is not None:
+        print(f"Recommended batch size: {best[0]} ({base[1]/best[1]:.2f}x baseline throughput; "
+              f"{best[2]}/{len(jobs)} classified, {best[4]} row retries).")
         print(f"ytmusic-assistant --refresh-genres --genre-batch-size {best[0]}")
+        if best != fastest:
+            print("The fastest measured size had lower classification coverage or more row retries than batch 4.")
     else:
-        print("No reliable faster size identified; retain the default of 4.")
-    print("One warmed run per size; agreement is not genre accuracy. Rerun to check variability.")
+        print("No batch met the coverage and retry requirements with a nonempty classification; retain the default of 4.")
+    print("Selection uses elapsed time, nonempty coverage and row retries; agreement is diagnostic only.")
+    print("One warmed run per size; agreement and coverage are not genre accuracy. Rerun to check variability.")
 
 
 def hardlink_request(command):
