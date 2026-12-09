@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Align human-readable status values in one adaptive column across all sections and nested detail rows, including coverage, timestamps and Unicode music labels. Indicate truncated long keys with an ellipsis; preserve JSON unchanged.
+
 - Recognize full Last.fm history taste refresh directly, stream all available scrobbles with 200 rows per API page, and preserve distinct all-time, recent and loved snapshots. Reject unrecognized Last.fm taste requests before inference and keep previous snapshots on failed refreshes.
 
 - Prefetch uncached local audio metadata with up to four independent ffprobe workers, coalesce same-inode reads, revalidate freshness before serial cache writes, and replenish artwork worker slots as jobs complete rather than waiting for fixed batches. Run independent duplicate-size hashing groups with two bounded workers while preserving full-byte comparison and serial hardlink application. Keep parent worker rows visible during nested phases.

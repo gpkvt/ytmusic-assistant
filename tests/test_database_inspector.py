@@ -376,3 +376,58 @@ def test_limusic_unknown_schema_not_modified(tmp_path):
         dl.refresh_limusic_taste(tmp_path / "config", path)
     assert path.read_bytes() == before
     assert not (tmp_path / "config").exists()
+
+
+def test_status_metrics_share_one_display_column(config, capsys):
+    import re
+    import unicodedata
+
+    long_artist = "日本語" * 20
+    dl.refresh_lastfm_taste(config, [
+        (long_artist, [long_artist], "Album"),
+        ("Cafe\u0301", ["Björk"], "Album"),
+        ("Sunburn", ["Muse"], "Album"),
+    ], local_csv=True, count=3)
+    capsys.readouterr()
+    payload = run(config, "Music status", capsys)
+    before = json.dumps(payload, sort_keys=True)
+    report = dl.format_status_report(payload)
+    assert json.dumps(payload, sort_keys=True) == before
+
+    # Compare visible cell offsets, not Python character indices. Percentages
+    # (including n/a), counts, timestamps and spacing settings share a column.
+    rows = []
+    for line in report.splitlines():
+        match = re.fullmatch(r"( {2,4}\S.*?)( {2,})(\S.*)", line)
+        if match:
+            key, padding, value = match.groups()
+            column = sum(0 if unicodedata.combining(char)
+                         else 2 if unicodedata.east_asian_width(char) in ("W", "F")
+                         else 1 for char in key + padding)
+            rows.append((key, value, column))
+    assert len(rows) >= 20
+    assert len({column for _, _, column in rows}) == 1
+    assert any("Cached audio records" in key and value == "4" for key, value, _ in rows)
+    assert any(value.startswith("100.0%  ") for _, value, _ in rows)
+    assert any(value.startswith("n/a") for _, value, _ in rows)
+    assert any("Refreshed (UTC)" in key for key, _, _ in rows)
+    assert any("日本語" in key and key.endswith("…") for key, _, _ in rows)
+    assert any("Cafe\u0301" in key for key, _, _ in rows)
+    assert any("Musicbrainz metadata" in key and value == "1.2 s" for key, value, _ in rows)
+
+
+def test_status_indent_and_compact_width():
+    payload = {"section": "technical", "tables": [
+        {"table": "genre_evidence", "row_count": 2, "stats": {
+            "records_by_confidence": {"high": 2}}},
+        {"table": "release_years", "row_count": 1, "stats": {
+            "identifiers_with_year": 1}},
+    ]}
+    lines = dl.format_status_report(payload).splitlines()
+    first = next(line for line in lines if "Evidence records" in line)
+    nested = next(line for line in lines if line.strip().startswith("high"))
+    last = next(line for line in lines if "Identifiers with year" in line)
+    assert first.startswith("  Evidence records")
+    assert nested.startswith("    high")
+    assert first.rindex("2") == nested.rindex("2") == last.rindex("1")
+    assert first.rindex("2") == len("  Identifiers with year") + 2
