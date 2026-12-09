@@ -41,6 +41,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--select-albums` | Interactively select artist releases or competing album-completion candidates |
 | `--complete-albums N` | Download verified albums with at least N distinct matching local songs |
 | `--refresh-tag-cache` | Update the local SQLite audio metadata cache |
+| `--download-artwork` | Download and cache missing album covers and artist photos in recognized library folders |
 | `--letterboxd-file PATH` | Read a Letterboxd export ZIP, directory or selected film CSV |
 | `--steam-file PATH` | Read a selected game CSV or Steam owned-games JSON snapshot |
 | `--steam-collections-file PATH` | Read collection tags from an explicitly selected Steam sharedconfig.vdf |
@@ -54,7 +55,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--playlist-directory` | Store playlist tracks in a dedicated directory |
 | `--verbose-downloads` | Show complete yt-dlp output and active worker start/end messages |
 
-Compatible options can be combined. The four maintenance flags (`--refresh-genres`, `--hardlink-identical`/`--hardlink`, `--complete-albums`, `--refresh-tag-cache`) are mutually exclusive.
+Compatible options can be combined. The maintenance flags (`--refresh-genres`, `--hardlink-identical`/`--hardlink`, `--complete-albums`, `--refresh-tag-cache`, `--download-artwork`) are mutually exclusive.
 
 The installed application's `--help` output is authoritative if options differ between versions.
 
@@ -109,6 +110,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--hardlink` | `ytmusic-assistant --hardlink --dry-run` |
 | `--complete-albums N` | `ytmusic-assistant --complete-albums 3 --dry-run` |
 | `--refresh-tag-cache` | `ytmusic-assistant --refresh-tag-cache --dry-run` |
+| `--download-artwork` | `ytmusic-assistant --download-artwork --dry-run` |
 | `--letterboxd-file PATH` | `ytmusic-assistant --letterboxd-file "$HOME/letterboxd.zip" 'List soundtracks of my liked films on Letterboxd'` |
 | `--steam-file PATH` | `ytmusic-assistant --steam-file "$HOME/steam-favorites.csv" 'List soundtracks of my favorite Steam games'` |
 | `--steam-collections-file PATH` | `ytmusic-assistant --steam-collections-file "$HOME/sharedconfig.vdf" 'List soundtracks of my favorite Steam games'` |
@@ -117,7 +119,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--db-limit N` | `ytmusic-assistant --db-limit 10 'Browse database audio_tags'` |
 | `--db-offset N` | `ytmusic-assistant --db-offset 25 'Browse database audio_tags'` |
 
-`--refresh-genres`, `--hardlink-identical` (including `--hardlink`), `--complete-albums` and `--refresh-tag-cache` are mutually exclusive. Maintenance flags do not need a positional music request. `--yes` skips supported confirmations, not ambiguity or safety checks. Explicit album selection can still prompt. Model/server options matter only when a command actually uses local AI. The server backend requires an already running local inference server. Examples containing `--dry-run` do not download audio or apply playlist/library changes.
+`--refresh-genres`, `--hardlink-identical` (including `--hardlink`), `--complete-albums`, `--refresh-tag-cache` and `--download-artwork` are mutually exclusive. Maintenance flags do not need a positional music request. `--yes` skips supported confirmations, not ambiguity or safety checks. Explicit album selection can still prompt. Model/server options matter only when a command actually uses local AI. The server backend requires an already running local inference server. Examples containing `--dry-run` do not download audio or apply playlist/library changes.
 
 ### Interactive mode
 
@@ -743,3 +745,25 @@ make docs-clean
 ```
 
 See [Build and preview the documentation](development.md#build-and-preview-the-documentation). These targets are optional and do not install or run the music assistant. Documentation dependencies are isolated in `.venv-docs/`; no activation or system pip installation is required.
+
+### Download missing library artwork
+
+#### Preview artwork destinations without provider requests
+
+```bash
+ytmusic-assistant --download-artwork --dry-run
+```
+
+#### Download missing album and artist images
+
+```bash
+ytmusic-assistant --download-artwork
+```
+
+#### Apply without confirmation
+
+```bash
+ytmusic-assistant --download-artwork --yes
+```
+
+See [artwork maintenance](library.md#download-missing-artwork) for identity matching, persistent image caching and provider limitations.

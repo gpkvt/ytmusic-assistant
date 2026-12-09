@@ -327,3 +327,23 @@ Liked-song curation reads the authenticated YouTube Music liked-songs playlist a
 The current implementation stores genre and release-year information in local SQLite caches (`genres.sqlite3` and `release-years.sqlite3`). It does not expose `--show-taste` or `--refresh-taste`, and does not currently maintain a separate persistent taste database.
 
 Audio download history and filesystem inventories are not stored in SQLite.
+
+### Download missing artwork
+
+```bash
+ytmusic-assistant --download-artwork --dry-run
+```
+
+```bash
+ytmusic-assistant --download-artwork
+```
+
+This explicit artwork-only command scans canonical `~/Music/<artist>/<album>/` folders using audio tags, not guessed names. It skips mismatched or ambiguous folders, generic album artists, existing common artwork filenames, and symbolic links. Album art is saved as `cover.jpg` or `cover.png` in the album directory; artist art is saved as `artist.jpg` or `artist.png` in the artist directory. Each image has a corresponding `.source.json` sidecar with provenance and, for Commons images, licensing and attribution metadata. Audio files, embedded artwork, tags and playlists are never modified. No YouTube Music authentication, local inference or MusicBrainz search request is required.
+
+MusicBrainz IDs already present in tags take precedence. Otherwise the existing Last.fm configuration provides identity metadata through exact-name `album.getInfo` / `artist.getInfo` requests (subject to access requirements and the `metadata` opt-out). Last.fm artwork is excluded from its [API license](https://www.last.fm/api/tos); the assistant does not retrieve its image URLs, scrape pages or use placeholder images. Album front art is retrieved from the [Cover Art Archive](https://musicbrainz.org/doc/Cover_Art_Archive/API) using the supplied release or release-group ID, and artist photos use an unambiguous Wikidata MusicBrainz artist-ID mapping and a freely licensed [Wikimedia Commons](https://commons.wikimedia.org/) image. IDs may be missing, and name matches alone do not prove the exact release edition or disambiguate all artists. Review results; cover art can be copyrighted and must only be used where authorized. Commons photos are saved without transformations; retain the attribution/license sidecar when reusing them. Unsupported, ambiguous or unavailable images are skipped, not replaced with guesses.
+
+#### Persistent image cache
+
+The scan creates one missing-artwork target per album folder and one per artist folder, not per song. The private `${XDG_CONFIG_HOME:-$HOME/.config}/ytmusic-assistant/artwork-cache/` directory retains actual validated JPEG/PNG bytes and source/license metadata in atomic JSON records keyed by entity type and MusicBrainz ID. Distinct album IDs and artist IDs stay separate. Records include a SHA-256 integrity digest; invalid records are ignored and may be fetched again. Cached images are decoded before publication, and source metadata is copied with the image. Existing library artwork is checked first. An image whose identity is already known can be reused across runs or folders without another image request; if local tags do not contain the ID, a new Last.fm identity lookup may still be necessary. Missing/failed provider results are not persisted. No raw Last.fm responses or keys are stored in the image cache. The cache is not an audio download inventory and does not determine whether an audio file is complete. It grows with unique artwork; with the assistant stopped, remove the artwork-cache directory if desired without deleting library images.
+
+Preview performs local inspection only and does not fetch images or modify the cache. Confirm a real run or use `--yes`. Image requests are bounded, restricted to HTTPS provider hosts, and decoded with FFmpeg before no-overwrite publication. Existing artwork (including alternate common extensions) is preserved. Provider failures are reported; retry later. The artwork command is separate from audio downloads and genre refresh; run it after adding music. No additional Python dependencies are required.

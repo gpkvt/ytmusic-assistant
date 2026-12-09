@@ -1,0 +1,152 @@
+"""Artwork maintenance tests; all remote services are mocked."""
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+import ytmusic_download as dl
+from test_playlist_verification import assistant
+
+MBID = "12345678-1234-1234-1234-123456789abc"
+OTHER = "22345678-1234-1234-1234-123456789abc"
+JPEG = b"\xff\xd8\xffsynthetic"
+PAYLOAD = (JPEG, "image/jpeg", {"provider": "Cover Art Archive", "mbid": MBID,
+                                "source": "https://coverartarchive.org/release/" + MBID + "/front-500"})
+
+
+def test_lastfm_identity_ignores_images():
+    resolver = Mock(lastfm_key="synthetic")
+    resolver.lastfm_request.return_value = {"album": {"name": "Album", "artist": "Artist",
+        "mbid": MBID, "image": [{"#text": "https://last.fm/image.jpg"}]}}
+    assert dl.lastfm_artwork_identity(resolver, "album", "Album", "Artist") == MBID
+    resolver.lastfm_request.assert_called_once_with("album", "Album", "Artist", info=True)
+    assert not dl.lastfm_artwork_identity(resolver, "album", "Wrong", "Artist")
+
+
+def test_archive_uses_exact_id_and_fallback(monkeypatch):
+    fetch = Mock(side_effect=[(None, ""), (b"png", "image/png")])
+    monkeypatch.setattr(dl, "artwork_fetch", fetch)
+    result = dl.archive_cover(MBID)
+    assert result[:2] == (b"png", "image/png")
+    assert result[2]["scope"] == "release-group"
+    assert fetch.call_args_list[0].args[0] == f"https://coverartarchive.org/release/{MBID}/front-500"
+    assert not dl.archive_cover("../invalid")
+
+
+def test_commons_identity_and_attribution(monkeypatch):
+    meta = {"LicenseShortName": {"value": "CC BY-SA 4.0"}, "Artist": {"value": "Example photographer"}}
+    responses = [{"results": {"bindings": [{"item": {"value": "http://www.wikidata.org/entity/Q123"},
+                   "image": {"value": "http://commons.wikimedia.org/wiki/Special:FilePath/Photo.jpg"}}]}},
+                 {"query": {"pages": [{"imageinfo": [{"mime": "image/jpeg", "size": 20,
+                    "url": "https://upload.wikimedia.org/wikipedia/commons/a/ab/Photo.jpg", "extmetadata": meta}]}]}}]
+    monkeypatch.setattr(dl, "artwork_json", Mock(side_effect=responses))
+    monkeypatch.setattr(dl, "artwork_fetch", Mock(return_value=(JPEG, "image/jpeg")))
+    data = dl.commons_artist_photo(MBID)
+    assert data[2]["license"] == "CC BY-SA 4.0"
+    assert data[2]["creator"] == "Example photographer"
+
+
+def test_ambiguous_commons_identity_skips(monkeypatch):
+    monkeypatch.setattr(dl, "artwork_json", Mock(return_value={"results": {"bindings": [
+        {"item": {"value": "one"}}, {"item": {"value": "two"}}]}}))
+    fetch = Mock()
+    monkeypatch.setattr(dl, "artwork_fetch", fetch)
+    assert dl.commons_artist_photo(MBID) is None
+    fetch.assert_not_called()
+
+
+def test_cache_persistent_bytes_and_entity_separation(tmp_path):
+    directory = tmp_path / "artwork-cache"
+    dl.cache_artwork(directory, "album", MBID, PAYLOAD)
+    assert dl.read_cached_artwork(directory, "album", MBID) == PAYLOAD
+    assert dl.read_cached_artwork(directory, "album", OTHER) is None
+    assert dl.read_cached_artwork(directory, "artist", MBID) is None
+    assert not dl.artwork_cache_path(directory, "album", MBID).stat().st_mode & 0o077
+    record = dl.artwork_cache_path(directory, "album", MBID)
+    data = json.loads(record.read_text())
+    data["sha256"] = "0" * 64
+    record.write_text(json.dumps(data))
+    assert dl.read_cached_artwork(directory, "album", MBID) is None
+
+
+def test_preserve_existing_cover(tmp_path, monkeypatch):
+    folder = tmp_path / "Artist" / "Album"
+    folder.mkdir(parents=True)
+    existing = folder / "folder.png"
+    existing.write_bytes(b"existing")
+    decode = Mock()
+    monkeypatch.setattr(dl.subprocess, "run", decode)
+    assert not dl.publish_artwork(tmp_path, folder, "album", PAYLOAD, "ffmpeg")
+    assert existing.read_bytes() == b"existing"
+    decode.assert_not_called()
+
+
+def test_invalid_image_never_published(tmp_path, monkeypatch):
+    folder = tmp_path / "Artist" / "Album"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=1)))
+    with pytest.raises(dl.DownloadError, match="decoded"):
+        dl.publish_artwork(tmp_path, folder, "album", PAYLOAD, "ffmpeg")
+    assert list(folder.iterdir()) == []
+
+
+def test_group_targets_once_per_album_and_artist(tmp_path):
+    folder = tmp_path / "Artist" / "Album"
+    folder.mkdir(parents=True)
+    for name in ("One.webm", "Two.webm", "Three.webm"):
+        (folder / name).write_bytes(b"audio")
+    cache = Mock()
+    cache.tags.return_value = {"artist": "Artist", "album": "Album", "musicbrainz_albumid": MBID}
+    targets = dl.artwork_targets(tmp_path, cache, "ffprobe")
+    assert targets == [(folder, "album", "Album", "Artist", MBID),
+                       (folder.parent, "artist", "Artist", "Artist", "")]
+
+
+def test_repeated_runs_reuse_artwork_bytes(tmp_path, monkeypatch):
+    root, config = tmp_path / "Music", tmp_path / "config"
+    folder = root / "Artist" / "Album"
+    folder.mkdir(parents=True)
+    track = folder / "Song.webm"
+    track.write_bytes(b"audio")
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    monkeypatch.setattr(dl, "artwork_targets", lambda *args: [(folder, "album", "Album", "Artist", MBID)])
+    fetch = Mock(return_value=PAYLOAD)
+    monkeypatch.setattr(dl, "archive_cover", fetch)
+    monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
+    resolver = Mock(lastfm_key=None)
+    monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=resolver))
+    args = SimpleNamespace(dry_run=False, yes=True)
+    dl.download_library_artwork(args, root=root, config=config)
+    assert (folder / "cover.jpg").read_bytes() == JPEG
+    assert json.loads((folder / "cover.source.json").read_text()) == PAYLOAD[2]
+    dl.download_library_artwork(args, root=root, config=config)
+    fetch.assert_called_once_with(MBID)
+    (folder / "cover.jpg").unlink()
+    (folder / "cover.source.json").unlink()
+    dl.download_library_artwork(args, root=root, config=config)
+    fetch.assert_called_once_with(MBID)
+    assert (folder / "cover.jpg").read_bytes() == JPEG
+    assert track.read_bytes() == b"audio"
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_preview_and_cancel_no_cache_or_provider(tmp_path, monkeypatch, preview):
+    root, config = tmp_path / "Music", tmp_path / "config"
+    root.mkdir()
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    monkeypatch.setattr(dl, "artwork_targets", lambda *args: [(root, "album", "Album", "Artist", MBID)])
+    resolver = Mock(side_effect=AssertionError("no provider"))
+    monkeypatch.setattr(dl, "MusicGenreResolver", resolver)
+    dl.download_library_artwork(SimpleNamespace(dry_run=preview, yes=False), lambda _: "n", root=root, config=config)
+    resolver.assert_not_called()
+    assert not (config / "artwork-cache").exists()
+
+
+def test_artwork_cli_without_auth(assistant, tmp_path, monkeypatch):
+    handler = Mock()
+    monkeypatch.setattr(assistant, "_download_library_artwork", handler)
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--download-artwork", "--dry-run",
+                                    "--auth", str(tmp_path / "missing.json")])
+    assert assistant.main() == 0
+    handler.assert_called_once()

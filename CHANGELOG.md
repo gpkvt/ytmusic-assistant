@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add standalone `--download-artwork` maintenance to fill missing album and artist images using existing MusicBrainz IDs or exact Last.fm identity lookups, Cover Art Archive and licensed Wikimedia Commons images. Persist validated image bytes and provenance by entity ID for reuse across tracks, folders and runs. Preserve audio, existing artwork, attribution, dry-run safety and provider restrictions; no Last.fm image scraping.
+
 - Batch up to four distinct pending release genre classifications per local AI request during `--refresh-genres`, sharing results across album tracks and retrying malformed or missing batch rows individually. Preserve provider rate limits, cache locking, dry-run and per-file audio verification.
 
 - Discover soundtrack album candidates from Letterboxd liked/rated films, exported pinned favorites or selected favorites and Steam selected favorites, local collection tags, owned games or most-played games. Support local sources, authorized read-only Steam access, candidate-only previews and explicit release selection before downloads or verified private playlist imports.
