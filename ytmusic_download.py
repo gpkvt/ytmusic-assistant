@@ -27,6 +27,200 @@ import threading
 _sqlite_locks = threading.local()
 
 
+import builtins
+from functools import wraps
+import sys
+import time
+
+
+def progress_text(value, width=220):
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in str(value)).split())[:width]
+
+
+def progress_width(text, width):
+    """Fit printable Unicode text without wrapping into another terminal line."""
+    result = []
+    used = 0
+    for char in text:
+        cells = 0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if used + cells > width:
+            break
+        result.append(char)
+        used += cells
+    return "".join(result)
+
+
+class Progress:
+    """One stderr status line; only the main thread owns progress scopes."""
+
+    enabled = True
+    _lock = threading.RLock()
+    _current = None
+    _paused = 0
+    _visible = False
+
+    def __init__(self, title, total=None):
+        self.title = progress_text(title)
+        self.total = total
+        self.completed = 0
+        self.item = ""
+        self.started = 0.0
+        self.parent = None
+        self.stream = None
+        self.stop = threading.Event()
+        self.thread = None
+        self.shown = False
+
+    @classmethod
+    def clear(cls):
+        if cls._visible and cls._current is not None:
+            cls._visible = False
+            try:
+                cls._current.stream.write("\r\x1b[2K")
+                cls._current.stream.flush()
+            except (OSError, ValueError):
+                pass
+
+    def __enter__(self):
+        if (not self.enabled or os.environ.get("YTMUSIC_PROGRESS") == "0"
+                or threading.current_thread() is not threading.main_thread()
+                or not sys.stderr.isatty() or os.environ.get("TERM") == "dumb"):
+            return self
+        with self._lock:
+            self.parent = Progress._current
+            self.clear()
+            self.stream = sys.stderr
+            self.started = time.monotonic()
+            Progress._current = self
+        self.thread = threading.Thread(target=self._tick, daemon=True)
+        self.thread.start()
+        return self
+
+    def line(self):
+        elapsed = max(0, int(time.monotonic() - self.started))
+        hours, remainder = divmod(elapsed, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        timer = f"{hours:02}:{minutes:02}:{seconds:02}"
+        if self.total is None:
+            count = f"{self.completed} processed | " if self.completed else ""
+            prefix = f"{self.title} | {count}{timer}"
+        else:
+            ratio = min(1.0, self.completed / self.total) if self.total else 1.0
+            filled = int(16 * ratio)
+            bar = "#" * filled + "-" * (16 - filled)
+            prefix = f"{self.title} [{bar}] {self.completed}/{self.total} {ratio:.0%} | {timer}"
+        return prefix + (f" | {self.item}" if self.item else "")
+
+    def _render(self):
+        with self._lock:
+            if Progress._current is not self or Progress._paused:
+                return
+            try:
+                width = max(1, shutil.get_terminal_size((80, 24)).columns - 1)
+                self.stream.write("\r\x1b[2K" + progress_width(self.line(), width))
+                self.stream.flush()
+                self.shown = Progress._visible = True
+            except (OSError, ValueError):
+                self.stop.set()
+
+    def _tick(self):
+        while not self.stop.wait(0.25):
+            self._render()
+
+    def note(self, item):
+        if self.stream is not None:
+            with self._lock:
+                self.item = progress_text(item)
+
+    def advance(self, count=1):
+        if self.stream is not None:
+            with self._lock:
+                self.completed += count
+
+    def items(self, iterable, label=None):
+        for item in iterable:
+            if label is not None and self.stream is not None:
+                self.note(label(item))
+            yield item
+            self.advance()
+
+    def __exit__(self, exc_type, *_):
+        if self.thread is None:
+            return
+        self.stop.set()
+        self.thread.join()
+        with self._lock:
+            if Progress._current is self:
+                self.clear()
+                Progress._current = self.parent
+                if self.shown:
+                    # Retain one elapsed summary per slow phase, not per item.
+                    suffix = " (interrupted)" if exc_type is KeyboardInterrupt else " (stopped)" if exc_type else ""
+                    try:
+                        self.stream.write(progress_width(self.line() + suffix,
+                            max(1, shutil.get_terminal_size((80, 24)).columns - 1)) + "\n")
+                        self.stream.flush()
+                    except (OSError, ValueError):
+                        pass
+
+
+def progress_iter(iterable, title, label=None, *, total=None):
+    """Count completed iterations, including skipped items; unknown totals use a timer."""
+    if total is None:
+        try:
+            total = len(iterable)
+        except TypeError:
+            pass
+    with Progress(title, total) as progress:
+        yield from progress.items(iterable, label)
+
+
+def progress_note(item):
+    with Progress._lock:
+        if Progress._current is not None:
+            Progress._current.note(item)
+
+
+def timed_progress(title):
+    """Show an elapsed timer for blocking calls outside a more specific phase."""
+    def decorate(function):
+        @wraps(function)
+        def wrapped(*args, **kwargs):
+            if Progress._current is not None:
+                return function(*args, **kwargs)
+            with Progress(title):
+                return function(*args, **kwargs)
+        return wrapped
+    return decorate
+
+
+def progress_print(*args, **kwargs):
+    # Application messages must not overwrite the transient stderr line.
+    with Progress._lock:
+        Progress.clear()
+        if Progress._current is not None:
+            kwargs.setdefault("flush", True)
+        return builtins.print(*args, **kwargs)
+
+
+def progress_input(prompt=""):
+    with Progress._lock:
+        Progress.clear()
+        Progress._paused += 1
+    try:
+        return builtins.input(prompt)
+    finally:
+        with Progress._lock:
+            Progress._paused -= 1
+
+
+# Only this module and the CLI use these wrappers; never replace builtins globally.
+print = progress_print
+input = progress_input
+
+
+
+
 @contextmanager
 def sqlite_write_lock(config, *, timeout=15):
     """Serialize persistent SQLite writes across threads and processes.
