@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Try independent TheAudioDB artwork on missing, failed or deferred primary requests, prioritize it on deferred retries, and resolve missing album IDs through its exact-name lookup before MusicBrainz. Preserve identity checks, attribution, provider pacing and cached artwork.
+
 - Add global `--json` mode for single commands and maintenance actions, preserve native database JSON, provide structured results for common lists, taste refreshes, reports and download summaries, retain other output as message lines, and keep progress, confirmations and diagnostics on stderr.
 
 - Rank all live Last.fm loved tracks by observed scrobbles during an explicit loved refresh, atomically update independent loved and all-time profiles, and reserve bounded preference hints for favorites without observed plays. Preserve membership counts, offline CSV behavior and read-only status.

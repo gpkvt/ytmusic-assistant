@@ -571,7 +571,7 @@ REQUEST_ACTIONS = (
     "musicbrainz_metadata", "lastfm_tags", "lastfm_identity", "lastfm_history",
     "artwork_http", "local_ai_cli", "local_ai_server",
 )
-PROVIDER_SPACING = {"musicbrainz": 2.0, "lastfm": 1.2}
+PROVIDER_SPACING = {"musicbrainz": 2.0, "lastfm": 1.2, "theaudiodb": 2.1}
 REQUEST_METRICS_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS request_metrics ("
     "action TEXT PRIMARY KEY, attempts INTEGER NOT NULL, observations INTEGER NOT NULL, "
@@ -5786,6 +5786,7 @@ def artwork_reset_streak(host):
 
 def artwork_fetch(url, hosts, limit, *, accept, redirects=False):
     """Fetch bounded data from fixed HTTPS providers without credentials."""
+    from contextlib import nullcontext
     from urllib.request import Request, build_opener, HTTPRedirectHandler
     from urllib.error import HTTPError
 
@@ -5807,7 +5808,10 @@ def artwork_fetch(url, hosts, limit, *, accept, redirects=False):
         for attempt in range(2):
             artwork_check_cooldown(host)
             try:
-                with measured_request("artwork_http"), build_opener(RestrictedRedirect()).open(request, timeout=15 if attempt == 0 else 25) as response:
+                pacing = (provider_request_slot("theaudiodb")
+                          if host == "www.theaudiodb.com" and urlsplit(url).path.startswith("/api/")
+                          else nullcontext())
+                with pacing, measured_request("artwork_http"), build_opener(RestrictedRedirect()).open(request, timeout=15 if attempt == 0 else 25) as response:
                     if not artwork_url_allowed(response.geturl(), hosts):
                         raise DownloadError("Unexpected artwork response origin: " + artwork_url_host(response.geturl()))
                     mime = response.headers.get_content_type()
@@ -5816,6 +5820,8 @@ def artwork_fetch(url, hosts, limit, *, accept, redirects=False):
                 if len(raw) > limit:
                     raise DownloadError("Artwork provider response too large.")
                 return raw, mime
+            except ProviderDeferred as exc:
+                raise ArtworkDeferred("TheAudioDB: " + str(exc)) from None
             except HTTPError as exc:
                 status = exc.code
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
@@ -5862,6 +5868,107 @@ def artwork_json(url, host):
     if not isinstance(data, dict):
         raise DownloadError("Malformed artwork metadata.")
     return data
+
+
+AUDIODB_HOST = "www.theaudiodb.com"
+AUDIODB_IMAGE_HOSTS = {AUDIODB_HOST, "theaudiodb.com", "r2.theaudiodb.com"}
+
+
+def audiodb_entity(scope, *, mbid="", title="", artist=""):
+    """Read the documented free API; reject mismatches and ambiguous rows."""
+    from urllib.parse import urlencode
+
+    if scope not in ("album", "artist"):
+        return None
+    if mbid:
+        if not artwork_mbid(mbid):
+            return None
+        endpoint, params = scope + "-mb.php", {"i": mbid}
+    elif scope == "album" and title and artist:
+        endpoint, params = "searchalbum.php", {"s": artist, "a": title}
+    else:
+        # A name alone cannot distinguish identically named artists.
+        return None
+    data = artwork_json("https://" + AUDIODB_HOST + "/api/v1/json/123/" +
+                        endpoint + "?" + urlencode(params), AUDIODB_HOST)
+    if data is None:
+        return None
+    key = "album" if scope == "album" else "artists"
+    if key not in data:
+        raise DownloadError("Unexpected TheAudioDB identity response.")
+    rows = data[key]
+    if rows is None:
+        return None
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise DownloadError("Malformed TheAudioDB identity response.")
+    matches = []
+    for row in rows:
+        ident = artwork_mbid(row.get("strMusicBrainzID"))
+        provider_id = row.get("idAlbum" if scope == "album" else "idArtist")
+        if not ident or not isinstance(provider_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", provider_id):
+            continue
+        if mbid:
+            if ident != mbid:
+                continue
+        elif (not isinstance(row.get("strArtist"), str) or not isinstance(row.get("strAlbum"), str)
+              or norm(row["strArtist"]) != norm(artist) or norm(row["strAlbum"]) != norm(title)):
+            continue
+        matches.append(row)
+    # A name lookup is release-group evidence, not proof of an exact edition.
+    return matches[0] if len(matches) == 1 else None
+
+
+@timed_progress("Fetching alternative artwork")
+def audiodb_artwork(scope, mbid, row=None):
+    if row is None:
+        row = audiodb_entity(scope, mbid=mbid)
+    if row is None or artwork_mbid(row.get("strMusicBrainzID")) != mbid:
+        return None
+    provider_id = row.get("idAlbum" if scope == "album" else "idArtist")
+    if not isinstance(provider_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", provider_id):
+        return None
+    fields = ("strAlbumThumb", "strAlbumThumbHQ") if scope == "album" else ("strArtistThumb",)
+    errors, seen = [], set()
+    for field in fields:
+        url = row.get(field)
+        if not isinstance(url, str) or url in seen or not artwork_url_allowed(url, AUDIODB_IMAGE_HOSTS):
+            continue
+        seen.add(url)
+        try:
+            raw, mime = artwork_fetch(url, AUDIODB_IMAGE_HOSTS, ARTWORK_LIMIT,
+                                      accept="image/jpeg,image/png", redirects=True)
+            if raw is not None:
+                artwork_extension(raw, mime)
+                return raw, mime, {"provider": "TheAudioDB", "source": url, "mbid": mbid,
+                                   "scope": scope, "provider_id": provider_id,
+                                   "identity_type": "release-group" if scope == "album" else "artist",
+                                   "terms": "https://www.theaudiodb.com/docs_terms_of_use.php",
+                                   "rights": "Source: TheAudioDB. Preserve notices; use artwork only where authorized."}
+        except ArtworkDeferred:
+            raise
+        except DownloadError as exc:
+            errors.append(exc)
+    if errors:
+        raise errors[-1]
+    return None
+
+
+def fetch_artwork_with_fallback(scope, mbid, *, row=None, alternate_first=False):
+    """Try independent providers before declaring a target deferred or failed."""
+    primary = lambda: archive_cover(mbid) if scope == "album" else commons_artist_photo(mbid)
+    alternate = lambda: audiodb_artwork(scope, mbid, row)
+    errors = []
+    for fetch in ((alternate, primary) if alternate_first else (primary, alternate)):
+        try:
+            payload = fetch()
+            if payload is not None:
+                return payload
+        except DownloadError as exc:
+            errors.append(exc)
+    if errors:
+        deferred = next((exc for exc in errors if isinstance(exc, ArtworkDeferred)), None)
+        raise deferred or errors[0]
+    return None
 
 
 @timed_progress("Fetching album artwork")
@@ -6063,7 +6170,13 @@ def read_cached_artwork(directory, scope, mbid):
         meta = data["source"]
         if (data["version"] != 1 or data["scope"] != scope or data["mbid"] != mbid
                 or not isinstance(meta, dict) or meta.get("mbid") != mbid
-                or meta.get("provider") != ("Cover Art Archive" if scope == "album" else "Wikimedia Commons")
+                or meta.get("provider") not in {"TheAudioDB", "Cover Art Archive" if scope == "album" else "Wikimedia Commons"}
+                or (meta.get("provider") == "TheAudioDB" and
+                    (meta.get("scope") != scope or meta.get("identity_type") != ("release-group" if scope == "album" else "artist")
+                     or not isinstance(meta.get("provider_id"), str)
+                     or not re.fullmatch(r"[1-9][0-9]{0,19}", meta["provider_id"])
+                     or not isinstance(meta.get("source"), str)
+                     or not artwork_url_allowed(meta["source"], AUDIODB_IMAGE_HOSTS)))
                 or hashlib.sha256(image).hexdigest() != data["sha256"]):
             return None
         artwork_extension(image, data["mime"])
@@ -6216,6 +6329,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
 
     resolver = MusicGenreResolver(None, preview=True, config=config)
     identities, unavailable = {}, set()
+    alternate_rows = {}
     failures = missing = saved = skipped = reused = shared = deferred = no_identity = 0
     pending = list(targets)
     reasons = Counter()
@@ -6227,25 +6341,39 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
         key = (scope, norm(title), norm(artist), ident)
         if key not in identities:
             mbid = ident or lastfm_artwork_identity(resolver, scope, title, artist)
+            alternate_error = None
+            if not mbid and scope == "album":
+                try:
+                    row = audiodb_entity(scope, title=title, artist=artist)
+                    if row is not None:
+                        mbid = artwork_mbid(row["strMusicBrainzID"])
+                        alternate_rows[(scope, mbid)] = row
+                except DownloadError as exc:
+                    alternate_error = exc
             if not mbid and (config / "musicbrainz-contact").is_file():
                 mbid = artwork_mbid(resolver.search_entity(
                     "release-group" if scope == "album" else "artist", title, [artist]))
             if not mbid:
+                if isinstance(alternate_error, ArtworkDeferred):
+                    raise alternate_error
                 if resolver.lastfm_key and resolver.lastfm_outcome in ("request failed", "skipped (cooldown)"):
                     if time.monotonic() < resolver.lastfm_cooldown:
                         raise ArtworkDeferred("Last.fm identity lookup deferred.")
                     raise ArtworkTransient("Last.fm identity lookup failed.")
                 if getattr(resolver, "offline", False):
                     raise ArtworkDeferred("MusicBrainz identity lookup unavailable.")
+                if alternate_error is not None:
+                    raise alternate_error
             identities[key] = mbid
         return scope, identities[key]
 
-    def fetch(key):
+    def fetch(key, row, retry):
         scope, mbid = key
         payload = read_cached_artwork(directory, scope, mbid)
         if payload is not None:
             return payload, True
-        return (archive_cover(mbid) if scope == "album" else commons_artist_photo(mbid)), False
+        return fetch_artwork_with_fallback(scope, mbid, row=row,
+                                           alternate_first=retry or row is not None), False
 
     def failed(target, exc, pass_number):
         nonlocal failures, deferred
@@ -6314,7 +6442,8 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                                             print(f"Artwork saved, cache write failed: {summary_text(folder.relative_to(root))}: "
                                                   f"{summary_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__)}", file=sys.stderr)
                                     published = True
-                                    print(f"Saved {scope} artwork ({source}): {summary_text(folder.relative_to(root))}")
+                                    provider = payload[2].get("provider", "unknown")
+                                    print(f"Saved {scope} artwork ({source}: {summary_text(provider)}): {summary_text(folder.relative_to(root))}")
                                 else:
                                     skipped += 1
                             except expected_errors as exc:
@@ -6347,7 +6476,8 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                                 future = keys.get(key)
                                 if future is None:
                                     future = keys[key] = progress.submit(
-                                        pool, f"{artist} — {title} — fetching {scope}", fetch, key)
+                                        pool, f"{artist} — {title} — fetching {scope}", fetch, key,
+                                        alternate_rows.get(key), pass_number > 0)
                                     jobs[future] = (key, [])
                                 jobs[future][1].append(target)
                                 queued = True
