@@ -63,6 +63,7 @@ def test_reject_mismatch(resolver):
     resolver.lastfm_request = Mock(return_value=response(artist="Other"))
     assert resolver.lastfm_genre("album", "Album", "Artist") == ""
     assert resolver.lastfm_incomplete
+    assert resolver.lastfm_outcome == "identity mismatch"
     assert resolver.db.execute("SELECT count(*) FROM genres").fetchone()[0] == 0
 
 
@@ -81,7 +82,9 @@ def test_rate_limit_has_no_retry_or_credential_logging(resolver, monkeypatch, ca
     opener.open.side_effect = HTTPError("https://example.invalid/?key=secret", 429, "secret", {}, None)
     monkeypatch.setattr(urllib.request, "build_opener", Mock(return_value=opener))
     assert not resolver.lastfm_genre("album", "Album", "Artist")
+    assert resolver.lastfm_outcome == "request failed"
     assert not resolver.lastfm_genre("artist", "Artist", "Artist")
+    assert resolver.lastfm_outcome == "skipped (cooldown)"
     opener.open.assert_called_once()
     assert resolver.lastfm_offline
     assert "secret" not in capsys.readouterr().err
@@ -125,6 +128,7 @@ def test_cache_command_offline_history_deduplicates(assistant, tmp_path, monkeyp
     mock.lastfm_offline = False
     mock.lastfm_incomplete = False
     mock.lastfm_genre.return_value = "Rock"
+    mock.lastfm_outcome = "recognized genres"
     factory = Mock(return_value=mock)
     monkeypatch.setattr(assistant, "MusicGenreResolver", factory)
     monkeypatch.setattr(assistant, "lastfm_live", Mock(side_effect=AssertionError("CSV only")))
@@ -148,3 +152,94 @@ def test_pro_required_error_disables_further_requests(resolver, monkeypatch, cap
     err = capsys.readouterr().err
     assert "Pro access required" in err
     assert "private response" not in err
+
+
+
+def test_cache_command_reports_genres_and_failed_entities(assistant, resolver, monkeypatch, capsys):
+    resolver.lastfm_request = Mock(side_effect=[
+        response("artist", "Artist", names=("Rock",)),
+        response("album", "Artist", "Album", names=("Indie Rock",)),
+        response("artist", "Empty", names=("not a genre",)),
+        response("artist", "Different"),
+        {},
+    ])
+    monkeypatch.setattr(assistant, "lastfm_live", lambda count: [
+        ("Song", ["Artist"], "Album"),
+        ("Song", ["Empty"], ""),
+        ("Song", ["Mismatch"], ""),
+        ("Song", ["Malformed"], ""),
+    ])
+    monkeypatch.setattr(assistant, "MusicGenreResolver", lambda *args, **kwargs: resolver)
+    # Keep the fixture-owned connection available for assertions, then restore close.
+    close = resolver.close
+    monkeypatch.setattr(resolver, "close", Mock())
+    notes = Mock()
+    monkeypatch.setattr(assistant, "progress_note", notes)
+    args = SimpleNamespace(lastfm_file=None, dry_run=False)
+    with pytest.raises(assistant.AssistantError, match="Successful entries retained"):
+        assistant.execute_lastfm(None, None, ("cache", None, "Loved"), args, None)
+    labels = [call.args[0] for call in notes.call_args_list]
+    assert "Artist — Rock" in labels
+    assert "Artist — Album — Indie Rock" in labels
+    assert "Empty — no recognized genres" in labels
+    assert "Mismatch — identity mismatch" in labels
+    assert "Malformed — malformed response" in labels
+    assert all("Artist — Artist" not in label for label in labels)
+    captured = capsys.readouterr()
+    assert "2 of 5 entities with recognized genres" in captured.out
+    assert "identity mismatch: 1" in captured.out
+    assert "malformed response: 1" in captured.out
+    assert "no recognized genres: 1" in captured.out
+    assert "Mismatch — identity mismatch" in captured.err
+    assert "Malformed — malformed response" in captured.err
+    assert resolver.db.execute("SELECT count(*) FROM genres").fetchone()[0] == 3
+    monkeypatch.setattr(resolver, "close", close)
+
+
+def test_cache_command_unavailable_and_cached_are_not_errors(assistant, resolver, monkeypatch, capsys):
+    resolver.lastfm_request = Mock(side_effect=[
+        response("artist", "Cached", names=("Rock",)),
+        response("artist", "Empty", names=()),
+    ])
+    assert resolver.lastfm_genre("artist", "Cached", "Cached") == "Rock"
+    assert resolver.lastfm_genre("artist", "Empty", "Empty") == ""
+    # Simulate another run with the persisted cache and an unavailable entity.
+    resolver.lastfm_results.clear()
+
+    def unavailable(*args):
+        resolver.lastfm_outcome = "entity unavailable"
+        return None
+
+    resolver.lastfm_request = Mock(side_effect=unavailable)
+    monkeypatch.setattr(assistant, "lastfm_live", lambda count: [
+        ("Song", ["Cached"], ""), ("Song", ["Empty"], ""), ("Song", ["Unavailable"], ""),
+    ])
+    monkeypatch.setattr(assistant, "MusicGenreResolver", lambda *args, **kwargs: resolver)
+    close = resolver.close
+    monkeypatch.setattr(resolver, "close", Mock())
+    assistant.execute_lastfm(None, None, ("cache", None, "Loved"),
+                             SimpleNamespace(lastfm_file=None, dry_run=False), None)
+    resolver.lastfm_request.assert_called_once_with("artist", "Unavailable", "Unavailable")
+    output = capsys.readouterr().out
+    assert "1 of 3 entities with recognized genres" in output
+    assert "cached genres: 1" in output
+    assert "cached without genres: 1" in output
+    assert "entity unavailable: 1" in output
+    assert not resolver.lastfm_incomplete
+    assert not resolver.lastfm_offline
+    assert resolver.db.execute("SELECT count(*) FROM genres").fetchone()[0] == 2
+    monkeypatch.setattr(resolver, "close", close)
+
+
+def test_lastfm_unknown_entity_does_not_trigger_cooldown(resolver, monkeypatch):
+    import urllib.request
+    opener = Mock()
+    opener.open.return_value.__enter__ = Mock(return_value=Mock(read=Mock(return_value=b'{"error":6}')))
+    opener.open.return_value.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(urllib.request, "build_opener", Mock(return_value=opener))
+    assert not resolver.lastfm_genre("artist", "Missing", "Missing")
+    assert resolver.lastfm_outcome == "entity unavailable"
+    assert not resolver.lastfm_offline
+    assert not resolver.lastfm_incomplete
+    assert resolver.lastfm_cooldown == 0
+    assert resolver.db.execute("SELECT count(*) FROM genres").fetchone()[0] == 0

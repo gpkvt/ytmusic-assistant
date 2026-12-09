@@ -2115,16 +2115,30 @@ def execute_lastfm(yt, model, plan, args, confirm):
                         targets.setdefault(("album", norm(album), norm(artist)), (album, artist))
         resolver = MusicGenreResolver(None, preview=args.dry_run, config=CONFIG)
         found = 0
+        outcomes = {}
         try:
             if not resolver.lastfm_key:
                 raise AssistantError("Genre caching needs a private lastfm.json with metadata enabled.")
-            for key, (title, artist) in progress_iter(list(targets.items()), "Caching Last.fm genre evidence", lambda item: " — ".join(item[1])):
-                if resolver.lastfm_genre(key[0], title, artist):
+            for key, (title, artist) in progress_iter(list(targets.items()), "Caching Last.fm genre evidence"):
+                name = artist if key[0] == "artist" else f"{artist} — {title}"
+                if not outcomes:
+                    progress_note(f"{name} — looking up")
+                genre = resolver.lastfm_genre(key[0], title, artist)
+                outcome = resolver.lastfm_outcome
+                if genre:
                     found += 1
+                outcomes[outcome] = outcomes.get(outcome, 0) + 1
+                progress_note(f"{name} — {genre or outcome}")
+                if outcome in ("malformed response", "identity mismatch", "request failed"):
+                    print(f"Last.fm genre lookup: {progress_text(name)} — {outcome}.", file=sys.stderr)
             print(f"Last.fm genre cache: {found} of {len(targets)} entities with recognized genres"
                   + (" (preview; no persistent writes)." if args.dry_run else "."))
+            if outcomes:
+                print("Lookup outcomes: " + "; ".join(
+                    f"{label}: {number}" for label, number in sorted(outcomes.items())) + ".")
             if resolver.lastfm_offline or resolver.lastfm_incomplete:
-                raise AssistantError("Last.fm genre caching incomplete; successful entries retained (except in dry-run).")
+                raise AssistantError("Last.fm genre caching incomplete; see lookup outcomes above. "
+                                     + ("Preview; no persistent writes." if args.dry_run else "Successful entries retained."))
         finally:
             resolver.close()
         return

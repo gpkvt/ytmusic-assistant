@@ -313,7 +313,7 @@ ytmusic-assistant 'Search database genres source:lastfm' | jq '.rows'
 ytmusic-assistant 'Search database genre_evidence confidence:community-tags'
 ```
 
-History listing and cache warming do not require YouTube Music authentication or local AI. Cache warming always needs Last.fm metadata access, including when its history source is a CSV. The command writes only local genre evidence, not playlists, audio or raw history. See [setup](configuration.md#lastfm-setup) and [history format](playlists.md#lastfm-history).
+History listing and cache warming do not require YouTube Music authentication or local AI. Cache warming always needs Last.fm metadata access, including when its history source is a CSV. The command writes only local genre evidence, not playlists, audio or raw history. Progress shows the most recently resolved artist or album and its genres or lookup outcome. The final summary distinguishes cached and new results, unavailable entities and lookup failures. Missing genres alone do not cause an error; failures retain successful entries outside dry-run. See [setup](configuration.md#lastfm-setup) and [history format](playlists.md#lastfm-history).
 
 ### Audio downloads and album discovery
 
