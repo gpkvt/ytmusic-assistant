@@ -245,9 +245,25 @@ ytmusic-assistant 'Search database genres genre:Shoegaze'
 
 `Inspect databases` lists all supported tables, their row counts and supported column names. A missing database or table is reported without creating it. `Browse database TABLE` lists stored rows; `Search database TABLE TEXT` searches all supported columns in one table. Use `FIELD:TEXT` for a specific column (the field name must appear in the inspector output). Table names are case-insensitive and accept hyphens in place of underscores. Search uses Unicode case folding and literal substring matches, including `%` and `_`; it is not a full-text index, SQL prompt or AI search. It may scan the selected table, so broad searches of large caches can be slower. Quote the full command in the shell.
 
-Each result is a JSON object on one line, with escaped Unicode and control characters for safe terminal output. JSON-valued metadata and evidence are decoded where possible. Results are ordered by stable table keys. The default page size is 25 rows; use `--db-limit N` (1–200) and `--db-offset N` (0–10000000) to browse further. Pages reflect the database at the time of each invocation; concurrent refreshes can change subsequent pages. Commands also work in the existing authenticated interactive session with default pagination.
+Every standalone inspector, browse and search command emits exactly one JSON document on stdout, with no prose or progress messages. Diagnostics go to stderr; failed commands return a nonzero exit status without partial JSON. `Inspect databases` and `Inspect database TABLE` return a `tables` array containing `table`, `database`, `status`, `columns` and `row_count` (null when unavailable). Browse/search returns a `rows` array, `count` for the current page, `limit`, `offset`, `has_more`, `next_offset` (null at the end), and table/database/status information. Search also returns `field` (null for all columns) and `query`. The top-level `action`, `cached` and `read_only` fields describe the operation. Status is `ok`, `missing_database` or `missing_table`; missing caches and no matches are valid JSON results, with empty browse/search rows. JSON-valued metadata and evidence are decoded where possible; nonfinite numbers are represented as null and control characters are escaped. Results are ordered by stable table keys. The default page size is 25 rows; use `--db-limit N` (1–200) and `--db-offset N` (0–10000000) to browse further. Pages reflect the database at the time of each invocation; concurrent refreshes can change subsequent pages. Commands also work in the existing authenticated interactive session with default pagination.
 
 The inspector opens only the three known cache files under the configured directory in SQLite read-only mode, rejects non-regular or non-user-owned cache files, and enables query-only mode. It does not acquire the writer lock or issue arbitrary SQL. Normal SQLite read locking still applies; a writer can temporarily delay reads. The existing caches are derived snapshots, not a live filesystem inventory: deleted or changed audio may still appear until refresh, and hardlinked names can share one representative row. Results can contain private music metadata and paths; avoid posting them publicly.
+
+#### Process results with jq
+
+Use standalone commands for machine-readable output, rather than the interactive prompt. Install `jq` separately if needed; the assistant itself does not depend on it.
+
+```bash
+ytmusic-assistant 'Inspect databases' | jq '.tables[] | {table, status, row_count}'
+```
+
+```bash
+ytmusic-assistant 'Search database audio_tags artist:Muse' | jq -r '.rows[] | [.artist, .album, .title] | @tsv'
+```
+
+```bash
+ytmusic-assistant --db-limit 100 'Browse database audio_tags' | jq '.next_offset'
+```
 
 See the [command reference](commands.md#sqlite-cache-inspection-and-search) for additional examples.
 

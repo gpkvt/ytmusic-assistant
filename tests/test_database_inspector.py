@@ -32,19 +32,25 @@ def config(tmp_path):
 
 def run(config, command, capsys, **kwargs):
     dl.inspect_database(dl.database_request(command), config, **kwargs)
-    return capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    # Parse the entire stdout stream, not just lines that look like JSON.
+    return json.loads(captured.out, parse_constant=lambda value: pytest.fail(f"Invalid JSON constant: {value}"))
 
 
 def records(output):
-    return [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    return output["rows"]
 
 
 def test_inspect_counts_columns_and_missing_tables(config, capsys):
     output = run(config, "Inspect databases", capsys)
-    assert "audio_tags (audio-tags.sqlite3): 4 rows" in output
-    assert "release_years (release-years.sqlite3): 1 rows" in output
-    assert "genre_evidence: database not created" in output
-    assert "Columns: title, artist" in output
+    assert output["action"] == "inspect"
+    tables = {row["table"]: row for row in output["tables"]}
+    assert tables["audio_tags"]["row_count"] == 4
+    assert tables["release_years"]["row_count"] == 1
+    assert tables["genre_evidence"]["status"] == "missing_database"
+    assert tables["genre_evidence"]["row_count"] is None
+    assert tables["audio_tags"]["columns"][:2] == ["title", "artist"]
 
 
 def test_search_unicode_and_field_filter(config, capsys):
@@ -63,15 +69,20 @@ def test_pagination_and_no_database_writes(config, capsys):
     before = {p.name: p.read_bytes() for p in config.iterdir()}
     first = run(config, "Browse database audio_tags", capsys, limit=2)
     second = run(config, "Browse database audio_tags", capsys, limit=2, offset=2)
-    assert "More results: repeat with --db-offset 2" in first
-    assert "More results" not in second
+    assert first["has_more"] is True
+    assert first["next_offset"] == 2
+    assert first["count"] == 2
+    assert second["has_more"] is False
+    assert second["next_offset"] is None
     assert {r["title"] for r in records(first)}.isdisjoint(r["title"] for r in records(second))
     assert {p.name: p.read_bytes() for p in config.iterdir()} == before
 
 
 def test_missing_cache_is_not_created(tmp_path, capsys):
     config = tmp_path / "absent"
-    assert "database not created" in run(config, "Inspect databases", capsys)
+    assert all(row["status"] == "missing_database" for row in run(config, "Inspect databases", capsys)["tables"])
+    empty = run(config, "Browse database audio_tags", capsys)
+    assert empty["status"] == "missing_database" and empty["rows"] == []
     assert not config.exists()
 
 
@@ -115,3 +126,33 @@ def test_conflicting_maintenance_rejected(assistant, monkeypatch):
     monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--refresh-tag-cache", "Inspect databases"])
     assert assistant.main() == 1
     handler.assert_not_called()
+
+
+def test_empty_results_and_nested_json(config, capsys):
+    empty = run(config, "Search database audio_tags title:does-not-exist", capsys)
+    assert empty["status"] == "ok" and empty["rows"] == []
+    assert empty["count"] == 0 and empty["next_offset"] is None
+    with sqlite3.connect(config / "audio-tags.sqlite3") as db:
+        db.execute("UPDATE audio_tags SET tags_json=? WHERE title='Sunburn'",
+                   ('{"nested":[NaN,Infinity,-Infinity,1e999],"text":"\\u001b[31m"}',))
+    result = run(config, "Search database audio_tags title:Sunburn", capsys)
+    assert result["rows"][0]["tags_json"] == {
+        "nested": [None, None, None, None], "text": "\x1b[31m"}
+    assert result["field"] == "title" and result["query"] == "Sunburn"
+
+
+def test_cli_error_uses_stderr_only(assistant, monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "Search database audio_tags invalid:query"])
+    assert assistant.main() == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Unknown search field" in captured.err
+
+
+def test_cli_emits_only_json(assistant, monkeypatch, config, capsys):
+    monkeypatch.setattr(assistant, "CONFIG", config)
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "Browse database audio_tags"])
+    assert assistant.main() == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert len(json.loads(captured.out)["rows"]) == 4
