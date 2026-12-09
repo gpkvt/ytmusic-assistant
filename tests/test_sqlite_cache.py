@@ -200,3 +200,18 @@ def test_parallel_probe_rejects_changed_file(tmp_path, monkeypatch):
         rows = list(dl.iter_audio_tags(cache, [audio], "ffprobe", "Probe"))
         assert isinstance(rows[0][2], dl.DownloadError)
         assert cache.db.execute("SELECT COUNT(*) FROM audio_tags").fetchone()[0] == 0
+
+
+def test_expected_stamp_cannot_cache_prefetched_tags_after_change(tmp_path):
+    root, config = tmp_path / "Music", tmp_path / "config"
+    root.mkdir()
+    audio = root / "Track.webm"
+    audio.write_bytes(b"old")
+    with dl.AudioTagCache(root=root, config=config) as cache:
+        stamp = cache.stamp(audio)
+        audio.write_bytes(b"new content")
+        probe = Mock(return_value={"title": "Old"})
+        with pytest.raises(dl.DownloadError, match="changed"):
+            cache.tags(audio, probe, expected_stamp=stamp)
+        probe.assert_not_called()
+        assert cache.db.execute("SELECT COUNT(*) FROM audio_tags").fetchone()[0] == 0

@@ -130,6 +130,10 @@ class Progress:
         """Align active items after the elapsed time; stack below on narrow terminals."""
         with self._lock:
             rows = tuple(row for activity in self.activities.values() for row in activity)
+            parent = self.parent
+            while parent is not None:
+                rows += tuple(row for activity in parent.activities.values() for row in activity)
+                parent = parent.parent
             if rows and self.item:
                 rows += (self.item,)
             rows += self.rows
@@ -285,8 +289,9 @@ def progress_iter(iterable, title, label=None, *, total=None):
 def parallel_results(items, title, function, label=str, *, workers=4, capture_errors=False):
     """Bound independent jobs; yield (item, result) in input order.
 
-    Only actual running jobs have live rows. At most workers jobs are buffered,
-    and pending work is cancelled when a consumer closes or interrupts the scan.
+    Only actual running jobs have live rows. Buffer at most twice the worker
+    count so a slow early result does not immediately idle the other workers.
+    Pending work is cancelled when a consumer closes or interrupts the scan.
     With capture_errors, ordinary exceptions are returned as results.
     """
     from collections import deque
@@ -317,7 +322,7 @@ def parallel_results(items, title, function, label=str, *, workers=4, capture_er
                 return
             pending.append((item, progress.submit(pool, label(item), function, item, count=True)))
         try:
-            for _ in range(workers):
+            for _ in range(2 * workers):
                 submit_next()
             while pending:
                 item, future = pending[0]
@@ -4126,7 +4131,7 @@ class AudioTagCache:
                 self.warn()
         return tags
 
-    def tags(self, path, probe):
+    def tags(self, path, probe, *, expected_stamp=None):
         """Return a copy of verified cached tags or probe the existing file.
 
         The callback must read the actual audio, not catalogue/model metadata.
@@ -4137,9 +4142,13 @@ class AudioTagCache:
 
         path = Path(path).absolute()
         if not self.eligible(path):
+            if expected_stamp is not None:
+                raise DownloadError("Audio path changed before accepting prefetched tags.")
             return probe()
         path = Path(os.path.abspath(path))
         stamp = self.stamp(path)
+        if expected_stamp is not None and stamp != expected_stamp:
+            raise DownloadError("Audio changed before accepting prefetched tags.")
         tags = self.lookup_cached(stamp)
         if tags is not None:
             if self.stamp(path) != stamp:
@@ -4223,9 +4232,11 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str):
                 for path in batch:
                     try:
                         absolute = Path(path).absolute()
-                        stamp = cache.stamp(absolute) if cache.eligible(absolute) else None
-                        cached = cache.lookup_cached(stamp) if stamp is not None else None
-                        key = stamp if stamp is not None else absolute
+                        if not cache.eligible(absolute):
+                            raise DownloadError("Unsafe or unavailable audio path.")
+                        stamp = cache.stamp(absolute)
+                        cached = cache.lookup_cached(stamp)
+                        key = stamp
                         if cached is not None:
                             future = None
                         elif key in jobs:
@@ -4248,7 +4259,10 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str):
                             result = future.result() if future is not None else cached
                             if stamp is not None and (not cache.eligible(path) or cache.stamp(path) != stamp):
                                 raise DownloadError("Audio changed while reading tags.")
-                            tags = cache.tags(path, lambda: result)
+                            if cached is not None:
+                                # The original stamp is still checked inside tags().
+                                cache.session.setdefault(stamp, cached)
+                            tags = cache.tags(path, lambda: result, expected_stamp=stamp)
                             if stamp is not None and cache.stamp(path) != stamp:
                                 raise DownloadError("Audio changed while reading tags.")
                         except Exception as exc:
@@ -6279,7 +6293,9 @@ def hardlink_library(args, confirm=input, *, root=None):
     already = 0
     incompatible = 0
     candidates = [entries for entries in sizes.values() if len(entries) > 1]
-    for entries in progress_iter(candidates, "Checking duplicate-size groups"):
+    def inspect_group(entries):
+        plan, failures = [], []
+        estimated = already = incompatible = 0
         groups = defaultdict(list)
         hashes = {}
         for path, info in entries:
@@ -6321,9 +6337,22 @@ def hardlink_library(args, confirm=input, *, root=None):
                     remaining[inode] = remaining.get(inode, info.st_nlink) - 1
                     if remaining[inode] == 0:
                         estimated += info.st_size
-                    print(f"{'Would hardlink' if args.dry_run else 'Plan'}: {summary_text(target.relative_to(root))} -> {summary_text(source.relative_to(root))}")
                 except (OSError, DownloadError) as exc:
                     failures.append((target, str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
+
+        return plan, estimated, already, incompatible, failures
+
+    for _, result in parallel_results(candidates, "Checking duplicate-size groups", inspect_group,
+                                      lambda entries: f"{len(entries)} files — {entries[0][1].st_size:,} bytes",
+                                      workers=2):
+        pairs, size, linked, unmatched, errors = result
+        plan.extend(pairs)
+        estimated += size
+        already += linked
+        incompatible += unmatched
+        failures.extend(errors)
+        for source, target in pairs:
+            print(f"{'Would hardlink' if args.dry_run else 'Plan'}: {summary_text(target.relative_to(root))} -> {summary_text(source.relative_to(root))}")
 
     print(f"Hardlink plan: {len(plan)} paths; {already} already linked; "
           f"{estimated / 1024**2:.2f} MiB logical duplicate bytes potentially freed.")

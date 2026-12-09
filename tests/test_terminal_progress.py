@@ -185,3 +185,28 @@ def test_catalogue_workers_use_separate_clients_and_close():
     assert [item for item, _ in results] == ["A", "B"]
     assert {client for _, client in results} == set(clients)
     assert set(closed) == set(clients)
+
+
+def test_nested_scope_keeps_parent_worker_visible(terminal):
+    from concurrent.futures import ThreadPoolExecutor
+    ready = threading.Event()
+    release = threading.Event()
+
+    def work():
+        dl.progress_note("requesting")
+        ready.set()
+        assert release.wait(timeout=5)
+
+    with dl.Progress("Outer", 1) as outer, ThreadPoolExecutor(max_workers=1) as pool:
+        future = outer.submit(pool, "Artist — Song", work)
+        try:
+            assert ready.wait(timeout=5)
+            with dl.Progress("Checking metadata") as inner:
+                inner.note("Album")
+                rows = inner.render_lines(160, 24)
+                assert any("Artist — Song — requesting" in row for row in rows)
+                assert any("Album" in row for row in rows)
+        finally:
+            release.set()
+        future.result()
+        assert not outer.activities

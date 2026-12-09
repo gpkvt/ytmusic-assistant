@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Prefetch uncached local audio metadata with up to four independent ffprobe workers, coalesce same-inode reads, revalidate freshness before serial cache writes, and replenish artwork worker slots as jobs complete rather than waiting for fixed batches.
+- Prefetch uncached local audio metadata with up to four independent ffprobe workers, coalesce same-inode reads, revalidate freshness before serial cache writes, and replenish artwork worker slots as jobs complete rather than waiting for fixed batches. Run independent duplicate-size hashing groups with two bounded workers while preserving full-byte comparison and serial hardlink application. Keep parent worker rows visible during nested phases.
 
 - Unify live concurrent progress through a shared worker tracker and run independent catalogue searches, playlist import matching, requested-song lookups, soundtrack reads, local album searches and track-location lookups with up to four isolated browser-auth clients. Keep ordered validation and writes on the caller thread.
 
