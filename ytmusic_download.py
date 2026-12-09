@@ -6453,6 +6453,7 @@ def publish_artist_fallback(root, folder, payload, ffmpeg):
 def artwork_targets(root, cache, ffprobe, artist_albums=None):
     """Only existing canonical artist/album folders with consistent audio tags."""
     folders, artists = {}, {}
+    album_names = {}
     paths = (path for path in local_audio_paths(root) if len(path.relative_to(root).parts) == 3)
     for path, tags, error in iter_audio_tags(cache, paths, ffprobe, "Inspecting artwork destinations", lambda p: p.relative_to(root)):
         parts = path.relative_to(root).parts
@@ -6481,8 +6482,7 @@ def artwork_targets(root, cache, ffprobe, artist_albums=None):
         if len(ids) > 1:
             continue
         artist, album, _ = sorted(entries)[0]
-        if artist_albums is not None:
-            artist_albums.setdefault(folder.parent, []).append(album)
+        album_names.setdefault(folder.parent, []).append(album)
         if not artwork_present(folder, "album"):
             targets.append((folder, "album", album, artist, next(iter(ids), "")))
     for folder, entries in sorted(artists.items()):
@@ -6492,6 +6492,8 @@ def artwork_targets(root, cache, ffprobe, artist_albums=None):
         if len(ids) > 1:
             continue
         artist, _ = sorted(entries)[0]
+        if artist_albums is not None and folder in album_names:
+            artist_albums[folder] = album_names[folder]
         if not artwork_present(folder, "artist"):
             targets.append((folder, "artist", artist, artist, next(iter(ids), "")))
     return targets
@@ -6552,6 +6554,8 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
     if args.dry_run:
         for folder, scope, title, artist, ident in targets:
             print(f"Would check {scope}: {summary_text(artist)} — {summary_text(title)} -> {summary_text(folder.relative_to(root))}")
+            if scope == "album" and title in artist_albums.get(folder.parent, ()):
+                print("  If no cover is found, check the parent artist photo for a display fallback.")
         print("Preview only; no provider requests or writes.")
         return
     if not args.yes and confirm("Download available artwork for these folders (use only where authorized)? [y/N] ").strip().lower() not in ("y", "yes"):
@@ -6791,9 +6795,10 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                         progress.note("")
         # Only after the exact-cover and artist-photo passes (including retries).
         # Parent photos are reused once per artist; no audio or existing art changes.
-        album_targets = [target for target in targets if target[1] == "album"
-                         and len(target[0].relative_to(root).parts) == 2]
-        photos = {}
+        album_targets = sorted((target for target in targets if target[1] == "album"
+                                and len(target[0].relative_to(root).parts) == 2),
+                               key=lambda target: target[0])
+        last_parent, photo = None, None
         with Progress("Filling album display artwork", len(album_targets)) as progress:
             for folder, _, title, artist, _ in album_targets:
                 progress.note(f"{artist} — {title} — local artist fallback")
@@ -6804,9 +6809,15 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                     if managed_artist_fallback(folder) is not None:
                         fallback_existing += 1
                         continue
-                    if folder.parent not in photos:
-                        photos[folder.parent] = local_artist_payload(root, folder.parent)
-                    payload = photos[folder.parent]
+                    # Only reuse a photo from a parent whose complete scanned
+                    # artist credits and known artist IDs are consistent.
+                    if title not in artist_albums.get(folder.parent, ()):
+                        fallback_missing += 1
+                        continue
+                    if folder.parent != last_parent:
+                        photo = local_artist_payload(root, folder.parent)
+                        last_parent = folder.parent
+                    payload = photo
                     if payload is None:
                         fallback_missing += 1
                         continue
