@@ -26,7 +26,11 @@ def response(scope="album", artist="Artist", title="Album", names=("Indie Rock",
 
 
 @pytest.fixture
-def resolver(tmp_path):
+def resolver(tmp_path, monkeypatch):
+    # Never use the real user's shared provider state in mocked API tests.
+    runtime = tmp_path / "provider-rates"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setattr(dl, "provider_runtime_directory", lambda: runtime)
     config(tmp_path)
     model = Mock()
     model.genre_model_identity = "synthetic"

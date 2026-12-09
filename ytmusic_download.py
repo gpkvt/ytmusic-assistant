@@ -787,6 +787,14 @@ def provider_request_slot(provider):
             if provider == "musicbrainz":
                 defer(300)
             raise
+        finally:
+            # Also space from completion: serialization and state-file I/O
+            # must not accidentally shorten the real request-start interval.
+            state["next_start"] = time.monotonic() + PROVIDER_SPACING[provider]
+            try:
+                save_state()
+            except OSError:
+                progress_print("Provider pacing state could not be updated.", file=sys.stderr)
     finally:
         if fd is not None:
             os.close(fd)
