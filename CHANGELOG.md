@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Rank all live Last.fm loved tracks by observed scrobbles during an explicit loved refresh, atomically update independent loved and all-time profiles, and reserve bounded preference hints for favorites without observed plays. Preserve membership counts, offline CSV behavior and read-only status.
+
 - Distinguish Last.fm loved-track membership from actual scrobble counts in human-readable taste status, flag history snapshots without repeated song identities, and test that repeated scrobbles accumulate across album and case variations. Preserve JSON and cached snapshots.
 
 - Fix invisible horizontal listening-report bar fills and misleading zero overlap when previous-period music data is unavailable. Show shared/combined counts, comparison sizes and prior observed music dates, and distinguish tiny positive overlap from zero. Align chart labels, bars and values in shared columns, show prior source/excluded events, and reconcile Limusic artist identities using linked IDs and upstream lead-artist credits.

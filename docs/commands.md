@@ -587,6 +587,8 @@ ytmusic-assistant 'Refresh taste from all my loved tracks on Last.fm'
 ytmusic-assistant 'Refresh Limusic taste'
 ```
 
+The live loved-track refresh also scans full available Last.fm history to rank all loved songs by observed scrobbles and refresh the all-time profile in the same operation. The standalone all-time and recent commands remain separate; CSV imports do not make live requests.
+
 ```bash
 ytmusic-assistant --lastfm-file "$HOME/lastfm-recent.csv" 'Refresh taste from the last 1000 Last.fm tracks'
 ytmusic-assistant --lastfm-file "$HOME/lastfm-history.csv" 'Refresh taste from all my Last.fm tracks'

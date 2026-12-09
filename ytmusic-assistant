@@ -22,7 +22,7 @@ from ytmusic_download import open_sqlite_cache, sqlite_write, AudioTagCache, TAG
 from ytmusic_download import Progress, progress_iter, progress_note, progress_status, timed_progress, progress_text, catalogue_results
 from ytmusic_download import read_lastfm_config, MusicGenreResolver
 from ytmusic_download import begin_request_metrics, measured_request, finish_request_metrics, provider_request_slot, ProviderDeferred
-from ytmusic_download import refresh_lastfm_taste, refresh_limusic_taste, taste_context
+from ytmusic_download import refresh_lastfm_taste, refresh_lastfm_loved_taste, refresh_limusic_taste, taste_context
 from ytmusic_reports import report_plan, export_report
 from ytmusic_download import progress_print as print, progress_input as input
 
@@ -2271,7 +2271,12 @@ def execute_lastfm(yt, model, plan, args, confirm):
     else:
         tracks = lastfm_live(count)
     if action == "refresh":
-        refresh_lastfm_taste(CONFIG, tracks, local_csv=path is not None, count=count, preview=args.dry_run)
+        if path is None and count is None:
+            from contextlib import closing
+            with closing(iter_lastfm_live("all")) as history:
+                refresh_lastfm_loved_taste(CONFIG, tracks, history, preview=args.dry_run)
+        else:
+            refresh_lastfm_taste(CONFIG, tracks, local_csv=path is not None, count=count, preview=args.dry_run)
         return
     if action == "cache":
         if not tracks:
