@@ -1,4 +1,4 @@
-"""Terminal progress stays optional, single-line and separate from stdout."""
+"""Terminal progress stays optional, multiline and separate from stdout."""
 import io
 import threading
 from unittest.mock import patch
@@ -113,3 +113,75 @@ def test_stdout_json_is_not_contaminated(terminal, capsys):
         bar._render()
         dl.progress_print('{"rows":[]}')
     assert capsys.readouterr().out == '{"rows":[]}\n'
+
+
+def test_tracked_workers_keep_independent_rows_and_clear(terminal):
+    from concurrent.futures import ThreadPoolExecutor
+
+    ready = threading.Barrier(3)
+    release = threading.Event()
+
+    def work(name):
+        dl.progress_note("requesting")
+        ready.wait(timeout=5)
+        assert release.wait(timeout=5)
+        return name
+
+    with dl.Progress("Parallel", 2) as progress, ThreadPoolExecutor(max_workers=2) as pool:
+        first = progress.submit(pool, "Artist A — Song A", work, "A", count=True)
+        second = progress.submit(pool, "Artist B — Song B", work, "B", count=True)
+        try:
+            ready.wait(timeout=5)
+            rows = progress.render_lines(160, 24)
+            assert len(rows) == 2
+            assert "Artist A — Song A — requesting" in "\n".join(rows)
+            assert "Artist B — Song B — requesting" in "\n".join(rows)
+            assert progress.completed == 0
+        finally:
+            release.set()
+        assert first.result() == "A" and second.result() == "B"
+        assert progress.completed == 2
+        assert not progress.activities
+
+
+def test_parallel_results_preserve_order_and_capture_errors():
+    barrier = threading.Barrier(2)
+    def work(item):
+        barrier.wait(timeout=5)
+        if item == 1:
+            raise ValueError("synthetic")
+        return item * 2
+    results = list(dl.parallel_results([1, 2], "Work", work, workers=2, capture_errors=True))
+    assert [item for item, _ in results] == [1, 2]
+    assert isinstance(results[0][1], ValueError) and results[1][1] == 4
+
+
+def test_worker_failure_removes_activity(terminal):
+    from concurrent.futures import ThreadPoolExecutor
+    def work():
+        raise ValueError("synthetic")
+    with dl.Progress("Failure", 1) as progress, ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(ValueError):
+            progress.submit(pool, "Song", work, count=True).result()
+        assert not progress.activities
+        assert progress.completed == 1
+
+
+def test_catalogue_workers_use_separate_clients_and_close():
+    from types import SimpleNamespace
+    main = SimpleNamespace()
+    clients = []
+    closed = []
+    barrier = threading.Barrier(2)
+    def factory():
+        client = object()
+        clients.append(client)
+        return client, lambda: closed.append(client)
+    main._assistant_read_factory = factory
+    def read(client, item):
+        barrier.wait(timeout=5)
+        return client
+    results = list(dl.catalogue_results(main, ["A", "B"], "Search", read))
+    assert [item for item, _ in results] == ["A", "B"]
+    assert {client for _, client in results} == set(clients)
+    assert set(closed) == set(clients)

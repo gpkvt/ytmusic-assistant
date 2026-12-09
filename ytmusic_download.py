@@ -58,6 +58,7 @@ class Progress:
     _current = None
     _paused = 0
     _visible = False
+    _worker = threading.local()
 
     def __init__(self, title, total=None):
         self.title = progress_text(title)
@@ -65,6 +66,7 @@ class Progress:
         self.completed = 0
         self.item = ""
         self.rows = ()
+        self.activities = {}
         self.drawn_rows = 0
         self.started = 0.0
         self.parent = None
@@ -126,7 +128,12 @@ class Progress:
 
     def render_lines(self, width, height):
         """Align active items after the elapsed time; stack below on narrow terminals."""
-        if not self.rows:
+        with self._lock:
+            rows = tuple(row for activity in self.activities.values() for row in activity)
+            if rows and self.item:
+                rows += (self.item,)
+            rows += self.rows
+        if not rows:
             return [progress_width(self.line(), width)]
         prefix = self.prefix()
         cells = sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in prefix)
@@ -136,9 +143,10 @@ class Progress:
             indent = min(2, max(0, width - 1))
         # Keep the whole live block on screen, even for large batches.
         capacity = max(1, min(12, height - (1 if inline else 2)))
-        rows = list(self.rows[:capacity])
-        if len(self.rows) > capacity:
-            rows[-1] = f"... {len(self.rows) - capacity + 1} more active"
+        count = len(rows)
+        rows = list(rows[:capacity])
+        if count > capacity:
+            rows[-1] = f"... {count - capacity + 1} more active"
         if inline:
             return [progress_width(prefix + "  " + rows[0], width)] + [
                 progress_width(" " * indent + row, width) for row in rows[1:]]
@@ -181,12 +189,52 @@ class Progress:
     def note(self, item):
         if self.stream is not None:
             with self._lock:
-                self.item = progress_text(item)
+                worker = getattr(self._worker, "activity", None)
+                if worker is not None and worker[0] is self:
+                    _, key, label = worker
+                    detail = progress_text(item)
+                    self.activities[key] = (progress_text(f"{label} — {detail}") if detail else label,)
+                else:
+                    self.item = progress_text(item)
 
     def note_rows(self, rows):
         if self.stream is not None:
             with self._lock:
-                self.rows = tuple(progress_text(row) for row in rows)
+                worker = getattr(self._worker, "activity", None)
+                clean_rows = tuple(progress_text(row) for row in rows)
+                if worker is not None and worker[0] is self:
+                    _, key, label = worker
+                    self.activities[key] = tuple(progress_text(f"{label} — {row}")
+                                                 for row in clean_rows) or (label,)
+                else:
+                    self.rows = clean_rows
+
+    @contextmanager
+    def activity(self, label):
+        """One live row per running worker, with thread-local status updates."""
+        key = object()
+        label = progress_text(label)
+        previous = getattr(self._worker, "activity", None)
+        with self._lock:
+            self.activities[key] = (label,)
+            self._worker.activity = (self, key, label)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self.activities.pop(key, None)
+                self._worker.activity = previous
+
+    def submit(self, pool, label, function, *args, count=False):
+        """Track actual running work, not the queue; clean up on every outcome."""
+        def run():
+            with self.activity(label):
+                try:
+                    return function(*args)
+                finally:
+                    if count:
+                        self.advance()
+        return pool.submit(run)
 
     def advance(self, count=1):
         if self.stream is not None:
@@ -234,11 +282,109 @@ def progress_iter(iterable, title, label=None, *, total=None):
         yield from progress.items(iterable, label)
 
 
+def parallel_results(items, title, function, label=str, *, workers=4, capture_errors=False):
+    """Bound independent jobs; yield (item, result) in input order.
+
+    Only actual running jobs have live rows. At most workers jobs are buffered,
+    and pending work is cancelled when a consumer closes or interrupts the scan.
+    With capture_errors, ordinary exceptions are returned as results.
+    """
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        total = len(items)
+    except TypeError:
+        total = None
+    if threading.current_thread() is not threading.main_thread():
+        # No nested pools or competing progress scopes from worker threads.
+        for item in items:
+            try:
+                result = function(item)
+            except Exception as exc:
+                if not capture_errors:
+                    raise
+                result = exc
+            yield item, result
+        return
+    iterator = iter(items)
+    pending = deque()
+    with Progress(title, total) as progress, ThreadPoolExecutor(max_workers=workers) as pool:
+        def submit_next():
+            try:
+                item = next(iterator)
+            except StopIteration:
+                return
+            pending.append((item, progress.submit(pool, label(item), function, item, count=True)))
+        try:
+            for _ in range(workers):
+                submit_next()
+            while pending:
+                item, future = pending[0]
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    if not capture_errors:
+                        raise
+                    result = exc
+                pending.popleft()
+                submit_next()
+                yield item, result
+        finally:
+            for _, future in pending:
+                future.cancel()
+
+
+def catalogue_results(yt, items, title, function, label=str, *, capture_errors=False):
+    """Run independent read-only catalogue jobs with isolated client sessions.
+
+    Only the CLI's explicit browser-auth factory opts in. Other supplied clients
+    retain serial semantics. Validation, ranking, prompts and writes stay on the
+    caller thread; the result order is unchanged.
+    """
+    from contextlib import ExitStack
+    from queue import SimpleQueue
+
+    items = list(items)
+    factory = getattr(yt, "__dict__", {}).get("_assistant_read_factory")
+    if not factory or len(items) < 2 or threading.current_thread() is not threading.main_thread():
+        for item in progress_iter(items, title, label):
+            try:
+                result = function(yt, item)
+            except Exception as exc:
+                if not capture_errors:
+                    raise
+                result = exc
+            yield item, result
+        return
+    workers = min(4, len(items))
+    available = SimpleQueue()
+    with ExitStack() as stack:
+        # Construct clients serially: ytmusicapi initialization sets process locale.
+        with Progress("Connecting catalogue workers", workers) as progress:
+            for _ in range(workers):
+                client, close = factory()
+                stack.callback(close)
+                available.put(client)
+                progress.advance()
+
+        def run(item):
+            client = available.get()
+            try:
+                return function(client, item)
+            finally:
+                available.put(client)
+
+        yield from parallel_results(items, title, run, label, workers=workers,
+                                    capture_errors=capture_errors)
+
+
 def progress_status(*args, **kwargs):
     """Use transient status for routine messages, retaining logs on non-TTY output."""
     with Progress._lock:
         if Progress._current is not None and not globals().get('VERBOSE_DOWNLOADS', False):
-            Progress._current.note(" ".join(map(str, args)))
+            worker = getattr(Progress._worker, "activity", None)
+            (worker[0] if worker else Progress._current).note(" ".join(map(str, args)))
             return
         return progress_print(*args, **kwargs)
 
@@ -246,13 +392,15 @@ def progress_status(*args, **kwargs):
 def progress_note(item):
     with Progress._lock:
         if Progress._current is not None:
-            Progress._current.note(item)
+            worker = getattr(Progress._worker, "activity", None)
+            (worker[0] if worker else Progress._current).note(item)
 
 
 def progress_note_rows(rows):
     with Progress._lock:
         if Progress._current is not None:
-            Progress._current.note_rows(rows)
+            worker = getattr(Progress._worker, "activity", None)
+            (worker[0] if worker else Progress._current).note_rows(rows)
 
 
 def timed_progress(title):
@@ -260,6 +408,8 @@ def timed_progress(title):
     def decorate(function):
         @wraps(function)
         def wrapped(*args, **kwargs):
+            if getattr(Progress._worker, "activity", None) is not None:
+                return function(*args, **kwargs)
             current = Progress._current
             if current is not None:
                 # Preserve the enclosing item/count during an individual lookup.
@@ -5642,10 +5792,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                         try:
                             for target in batch[offset:offset + workers]:
                                 folder, scope, title, artist, ident = target
-                                progress.note_rows(
-                                    [f"{group[0][3]} — {group[0][2]} — fetching {key[0]}"
-                                     for key, group in jobs.values()]
-                                    + [f"{artist} — {title} — resolving identity"])
+                                progress.note(f"{artist} — {title} — resolving identity")
                                 queued = False
                                 try:
                                     if artwork_present(folder, scope):
@@ -5660,7 +5807,8 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                                         continue
                                     future = keys.get(key)
                                     if future is None:
-                                        future = keys[key] = pool.submit(fetch, key)
+                                        future = keys[key] = progress.submit(
+                                            pool, f"{artist} — {title} — fetching {scope}", fetch, key)
                                         jobs[future] = (key, [])
                                     jobs[future][1].append(target)
                                     queued = True
@@ -5671,10 +5819,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                                         progress.advance()
                             for future in as_completed(jobs):
                                 key, group = jobs.pop(future)
-                                progress.note_rows(
-                                    [f"{targets[0][3]} — {targets[0][2]} — fetching {active_key[0]}"
-                                     for active_key, targets in jobs.values()]
-                                    + [f"{group[0][3]} — {group[0][2]} — verifying artwork"])
+                                progress.note(f"{group[0][3]} — {group[0][2]} — verifying artwork")
                                 try:
                                     payload, hit = future.result()
                                 except expected_errors as exc:
@@ -5722,7 +5867,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                                 future.cancel()
                             raise
                         finally:
-                            progress.note_rows(())
+                            progress.note("")
     finally:
         resolver.close()
         print(f"Artwork summary: {saved} saved ({reused} cache hits, {shared} shared images); {missing} no image; "
@@ -7002,9 +7147,13 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
     qualified = {}
     # Loose tracks may have no album tag. Discover release hints only from exact
     # catalogue song matches, never from invented titles or IDs.
-    for (artist_key, title_key), (artist, title) in progress_iter(sorted(loose.items()), "Matching loose songs", lambda item: " — ".join(item[1])):
+    for ((artist_key, title_key), (artist, title)), rows in catalogue_results(
+            yt, sorted(loose.items()), "Matching loose songs",
+            lambda client, item: api(client.search, " ".join(item[1]), filter="songs", limit=20),
+            lambda item: " — ".join(item[1]), capture_errors=True):
         try:
-            rows = api(yt.search, f"{artist} {title}", filter="songs", limit=20)
+            if isinstance(rows, Exception):
+                raise rows
             if not isinstance(rows, list):
                 raise DownloadError("Unexpected song search response.")
             for row in rows:
@@ -7022,9 +7171,13 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
                 seeds.setdefault((artist_key, norm(data["title"])), (artist, data["title"]))
         except DownloadError as exc:
             failures.append((artist, title, type(exc).__name__))
-    for (artist_key, title_key), (artist, title) in progress_iter(sorted(seeds.items()), "Checking candidate albums", lambda item: " — ".join(item[1])):
+    for ((artist_key, title_key), (artist, title)), rows in catalogue_results(
+            yt, sorted(seeds.items()), "Checking candidate albums",
+            lambda client, item: api(client.search, " ".join(item[1]), filter="albums", limit=30),
+            lambda item: " — ".join(item[1]), capture_errors=True):
         try:
-            rows = api(yt.search, f"{artist} {title}", filter="albums", limit=30)
+            if isinstance(rows, Exception):
+                raise rows
             if not isinstance(rows, list):
                 raise DownloadError("Unexpected album search response.")
             candidates = {}
@@ -7157,8 +7310,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     for target in progress_iter(targets_to_resolve, "Resolving download targets", lambda t: t.get('title') or t.get('id', '')):
         kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
         entries = []
-        for row in progress_iter(tracks, "Resolving track locations", label):
-            folder, filename = music_location(yt, row)
+        for row, location in catalogue_results(yt, tracks, "Resolving track locations", music_location, label):
+            folder, filename = location
             if kind == 'playlist' and getattr(args, 'playlist_directory', False):
                 folder = playlist_directory(title)
                 filename = clean(row.get('title'))
@@ -7194,20 +7347,21 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         print('Cancelled.')
         return
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    from threading import Lock
-    worker_lock = Lock()
-    active_jobs = {}
+
+    def download_job_label(job):
+        row = job.row
+        text = ("; ".join(credits(row)) or "Unknown artist") + " — " + (row.get("title") or job.filename)
+        if isinstance(row.get("genre"), str) and row["genre"]:
+            text += " — " + row["genre"]
+        return text
 
     def run_tracked_download(job):
-        row, folder, filename = job.row, job.folder, job.filename
-        with worker_lock:
-            active_jobs[id(job)] = ("; ".join(credits(row)) or "Unknown artist") + " — " + (row.get("title") or filename)
-            if isinstance(row.get("genre"), str) and row["genre"]:
-                active_jobs[id(job)] += " — " + row["genre"]
-            active_workers = len(active_jobs)
-            progress_note_rows(active_jobs.values())
-            if globals().get('VERBOSE_DOWNLOADS', False):
-                print(f'[ACTIVE {active_workers}/8] START: {label(row)}', flush=True)
+        row = job.row
+        if globals().get('VERBOSE_DOWNLOADS', False):
+            with Progress._lock:
+                active = getattr(Progress._worker, "activity", None)
+                count = len(active[0].activities) if active else 1
+                print(f'[ACTIVE {count}/8] START: {label(row)}', flush=True)
         try:
             try:
                 job.audio, job.status = parallel_download_track(job)
@@ -7220,12 +7374,11 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 job.reason = 'downloaded audio missing or failed validation'
             return job
         finally:
-            with worker_lock:
-                active_jobs.pop(id(job), None)
-                active_workers = len(active_jobs)
-                progress_note_rows(active_jobs.values())
-                if globals().get('VERBOSE_DOWNLOADS', False):
-                    print(f'[ACTIVE {active_workers}/8] END: {label(row)}', flush=True)
+            if globals().get('VERBOSE_DOWNLOADS', False):
+                with Progress._lock:
+                    active = getattr(Progress._worker, "activity", None)
+                    count = max(0, len(active[0].activities) - 1) if active else 0
+                    print(f'[ACTIVE {count}/8] END: {label(row)}', flush=True)
 
     from threading import Lock
     recording_lookup_lock = Lock()
@@ -7468,7 +7621,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             runtime_options = downloader_js_runtime()
         print(f'{len(pending)} unique pending downloads; maximum 8 simultaneous downloads.', flush=True)
         with Progress("Downloading tracks", len(pending)) as transfer, ThreadPoolExecutor(max_workers=8) as pool:
-            futures = {pool.submit(run_tracked_download, job): key for key, job in pending.items()}
+            futures = {transfer.submit(pool, download_job_label(job), run_tracked_download, job): key
+                       for key, job in pending.items()}
             try:
                 for completed, future in enumerate(as_completed(futures), 1):
                     job = future.result()

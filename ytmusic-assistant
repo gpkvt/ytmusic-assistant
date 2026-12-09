@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'ytmusic-assistant'
 
 from ytmusic_download import open_sqlite_cache, sqlite_write, AudioTagCache, TAG_AUDIO_SUFFIXES, genre_probe, genre_probe_tags, application_version
-from ytmusic_download import Progress, progress_iter, progress_note, progress_status, timed_progress, progress_text
+from ytmusic_download import Progress, progress_iter, progress_note, progress_status, timed_progress, progress_text, catalogue_results
 from ytmusic_download import read_lastfm_config, MusicGenreResolver
 from ytmusic_download import begin_request_metrics, measured_request, finish_request_metrics
 from ytmusic_download import refresh_lastfm_taste, refresh_limusic_taste, taste_context
@@ -27,6 +27,32 @@ from ytmusic_download import progress_print as print, progress_input as input
 
 class AssistantError(Exception):
     pass
+
+def configure_catalogue_reads(yt, auth_text, client_type):
+    """Opt in to isolated read-only sessions for existing browser authentication."""
+    try:
+        headers = json.loads(auth_text)
+    except (TypeError, ValueError):
+        return
+    if not isinstance(headers, dict) or not any(key.casefold() == "cookie" for key in headers):
+        return
+
+    def factory():
+        from functools import partial
+        from requests import Session
+
+        session = Session()
+        session.request = partial(session.request, timeout=30)
+        try:
+            # Each worker gets its own headers, mutable context and HTTP session.
+            client = client_type(auth_text, requests_session=session)
+        except BaseException:
+            session.close()
+            raise
+        return client, session.close
+
+    yt._assistant_read_factory = factory
+
 
 def norm(s):
     return ' '.join(unicodedata.normalize('NFKC', s).casefold().split())
@@ -1142,21 +1168,23 @@ def curate_liked_and_catalogue(yt, model, theme, count, existing=(), *, only_lik
 
     seen = list(existing)+liked
 
-    for q in progress_iter(list(dict.fromkeys(queries)), 'Searching catalogue', str):
-        if len(selected) >= count:
-            break
+    from contextlib import closing
+    if len(selected) < count:
+        with closing(catalogue_results(
+                yt, list(dict.fromkeys(queries)), 'Searching catalogue',
+                lambda client, q: client.search(q, filter='songs', limit=30))) as results:
+            for _, rows in results:
+                if not isinstance(rows, list):
+                    raise AssistantError(
+                        'Unexpected catalogue search response; nothing changed.'
+                    )
 
-        rows = yt.search(q, filter='songs', limit=30)
+                candidates = dynamic_music_candidates([t for t in rows if isinstance(t, dict)], seen+selected, context=locals())
 
-        if not isinstance(rows, list):
-            raise AssistantError(
-                'Unexpected catalogue search response; nothing changed.'
-            )
-
-        candidates = dynamic_music_candidates([t for t in rows if isinstance(t, dict)], seen+selected, context=locals())
-
-        seen.extend(candidates)
-        classify(candidates, 'catalogue')
+                seen.extend(candidates)
+                classify(candidates, 'catalogue')
+                if len(selected) >= count:
+                    break
 
     print(f'Total selected: {len(selected)}/{count}.')
 
@@ -1260,8 +1288,9 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
         except AssistantError:
             print('AI search suggestions unavailable; using catalogue searches.', file=sys.stderr)
         rows = []
-        for q in progress_iter(list(dict.fromkeys(queries)), 'Searching catalogue', str):
-            rows.extend(yt.search(q, filter='songs', limit=30))
+        for _, result in catalogue_results(yt, list(dict.fromkeys(queries)), 'Searching catalogue',
+                                           lambda client, q: client.search(q, filter='songs', limit=30)):
+            rows.extend(result)
         candidates = dynamic_music_candidates(rows, existing, context=locals())
         selected = []
         # Keep prompts small and rotate through the pool rather than repeatedly
@@ -1751,28 +1780,42 @@ def import_playlist_tracks(yt, title, tracks, args, confirm, *, private=False, p
     selected=[]; missing=[]; duplicates=0; seen=set()
     if not tracks:
         raise AssistantError('Source playlist is empty; nothing created.')
-    for number, entry in enumerate(progress_iter(tracks, 'Matching playlist tracks', lambda entry: ' — '.join([', '.join(entry[1]), entry[0], *entry[2:3]])), 1):
+    lookup_entries = []
+    for entry in tracks:
+        name, credit = entry[:2]
+        source_key = (norm(name),tuple(sorted(map(norm,credit))))
+        if not preserve_repeats and source_key in seen:
+            duplicates += 1
+            continue
+        seen.add(source_key)
+        lookup_entries.append(entry)
+
+    def lookup(client, entry):
         name, credit = entry[:2]
         album = entry[2] if len(entry) > 2 else ''
-        if number == 1 or number % 25 == 0:
-            progress_status(f'Matching source track {number}/{len(tracks)} — {name}', file=sys.stderr)
-        source_key = (norm(name),tuple(sorted(map(norm,credit))))
-        if not preserve_repeats and source_key in seen: duplicates+=1; continue
-        seen.add(source_key)
         if not name or not credit:
-            missing.append(f'{name or "(empty title)"} (missing artist metadata)'); continue
-        results = yt.search(' '.join(credit+[name]+([album] if album else [])),filter='songs',limit=30)
+            return None
+        results = client.search(' '.join(credit+[name]+([album] if album else [])),filter='songs',limit=30)
         def matching(rows):
             return [t for t in rows if isinstance(t, dict) and available([t], []) and norm(t['title']) == norm(name) and set(map(norm,credit)).issubset(set(map(norm,artists(t))))]
         matches = matching(results)
         if album and not matches:
-            matches = matching(yt.search(' '.join(credit+[name]),filter='songs',limit=30))
+            matches = matching(client.search(' '.join(credit+[name]),filter='songs',limit=30))
         if album and matches:
             def album_matches(t):
                 info = t.get('album')
                 candidate = info.get('name') if isinstance(info, dict) else info
                 return isinstance(candidate, str) and norm(candidate) == norm(album)
             matches.sort(key=album_matches, reverse=True)
+        return matches
+
+    for entry, matches in catalogue_results(
+            yt, lookup_entries, 'Matching playlist tracks', lookup,
+            lambda entry: ' — '.join([', '.join(entry[1]), entry[0], *entry[2:3]])):
+        name, credit = entry[:2]
+        if matches is None:
+            missing.append(f'{name or "(empty title)"} (missing artist metadata)')
+            continue
         if not matches:
             missing.append(f'{name} — {", ".join(credit)}'); continue
         t = matches[0]
@@ -1917,12 +1960,17 @@ def execute(yt, model, command, args, confirm=input):
     missing = []
     present = 0
     print(f"Playlist: {p['title']}")
-    for title in progress_iter(titles, 'Matching requested songs', lambda title: f'{artist} — {title}'):
+    def lookup_requested(client, title):
         if any(exact_song(t, title, artist) for t in existing):
+            return None
+        return client.search(' '.join(filter(None, [artist, title])), filter='songs', limit=30)
+
+    for title, matches in catalogue_results(yt, titles, 'Matching requested songs',
+                                            lookup_requested, lambda title: f'{artist} — {title}'):
+        if matches is None:
             print(f'Already in playlist: {title}')
             present += 1
             continue
-        matches = yt.search(' '.join(filter(None, [artist, title])), filter='songs', limit=30)
         matches = dynamic_music_candidates([t for t in matches if exact_song(t, title, artist)], existing + required, artist, context=locals())
         if not matches:
             print(f'Explicit song not found: {title} ({artist or "any artist"})')
@@ -1953,8 +2001,9 @@ def execute(yt, model, command, args, confirm=input):
         if not isinstance(queries,list) or not 1<=len(queries)<=5 or any(not isinstance(q,str) or not q.strip() or len(q)>200 for q in queries):
             raise AssistantError('Invalid search queries from model.')
     rows = []
-    for q in progress_iter(queries, 'Searching catalogue', str):
-        rows.extend(yt.search(q, filter='songs', limit=30))
+    for _, result in catalogue_results(yt, queries, 'Searching catalogue',
+                                       lambda client, q: client.search(q, filter='songs', limit=30)):
+        rows.extend(result)
     candidates = dynamic_music_candidates(rows, existing+required, artist, context=locals())[:60]
     # Also exclude alternate releases of the named songs with extra credited artists.
     candidates = [t for t in candidates if not any(exact_song(t, title, artist) for title in titles)]
@@ -2201,12 +2250,20 @@ def execute_lastfm(yt, model, plan, args, confirm):
     targets = []
     missing = []
     seen = set()
-    for name, credit, album in progress_iter(tracks, "Matching Last.fm downloads", lambda entry: " — ".join([", ".join(entry[1]), entry[0]])):
+    unique_tracks = []
+    for name, credit, album in tracks:
         key = (norm(name), tuple(map(norm, credit)), norm(album))
-        if key in seen:
-            continue
-        seen.add(key)
-        rows = yt.search(" ".join(credit + [name] + ([album] if album else [])), filter="songs", limit=30)
+        if key not in seen:
+            seen.add(key)
+            unique_tracks.append((name, credit, album))
+
+    def lookup_lastfm(client, entry):
+        name, credit, album = entry
+        return client.search(" ".join(credit + [name] + ([album] if album else [])), filter="songs", limit=30)
+
+    for (name, credit, album), rows in catalogue_results(
+            yt, unique_tracks, "Matching Last.fm downloads", lookup_lastfm,
+            lambda entry: " — ".join([", ".join(entry[1]), entry[0]])):
         matches = [row for row in rows if isinstance(row, dict) and available([row], []) and norm(row["title"]) == norm(name) and set(map(norm, credit)).issubset(set(map(norm, artists(row))))]
         if album:
             # Do not silently substitute a different album edition when specified.
@@ -2613,8 +2670,8 @@ def soundtrack_candidates(yt, title, year):
     queries = [f"{title} original soundtrack", f"{title} original score"]
     if year:
         queries.insert(0, f"{title} {year} soundtrack")
-    for query in queries:
-        rows = api(yt.search, query, filter="albums", limit=30)
+    for query, rows in catalogue_results(yt, queries, "Searching soundtrack albums",
+                                         lambda client, query: api(client.search, query, filter="albums", limit=30)):
         if not isinstance(rows, list):
             raise AssistantError("Malformed soundtrack catalogue search response.")
         for row in rows:
@@ -2704,9 +2761,10 @@ def import_soundtrack_albums(yt, title, albums, args, confirm):
     selected, missing = [], []
     duplicates = 0
     source_count = 0
-    for album in progress_iter(albums, "Reading selected soundtrack tracks", lambda row: row["title"]):
+    for album, data in catalogue_results(yt, albums, "Reading selected soundtrack tracks",
+                                         lambda client, row: api(client.get_album, row["id"]),
+                                         lambda row: row["title"]):
         ident = album["id"]
-        data = api(yt.get_album, ident)
         if (not isinstance(data, dict) or norm(data.get("title") or "") != norm(album["title"])
                 or norm(", ".join(credits(data))) != norm(album["artist"])
                 or not isinstance(data.get("tracks"), list)):
@@ -2889,7 +2947,9 @@ def main():
         if not args.auth.is_file() or args.auth.stat().st_mode & 0o077:
             raise AssistantError('Auth file missing or accessible to other users. See README; chmod 600 the auth file.')
         with Progress("Connecting to YouTube Music"):
-            yt=YTMusic(str(args.auth))
+            auth_text = args.auth.read_text(encoding="utf-8")
+            yt = YTMusic(auth_text)
+            configure_catalogue_reads(yt, auth_text, YTMusic)
         model=Model(args)
         if args.command:
             execute(yt,model,' '.join(args.command),args)
