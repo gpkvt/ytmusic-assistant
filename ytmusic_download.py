@@ -5122,7 +5122,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
 
 
 @timed_progress("Preparing downloads")
-def download(yt, model, command, args, confirm, config):
+def download(yt, model, command, args, confirm, config, *, targets_override=None):
     global VERBOSE_DOWNLOADS
     VERBOSE_DOWNLOADS = getattr(args, "verbose_downloads", False)
 
@@ -5141,9 +5141,11 @@ def download(yt, model, command, args, confirm, config):
     import copy
     args = copy.copy(args)
     if retry:
+        if targets_override is not None:
+            raise DownloadError('Retry file cannot be combined with explicit targets.')
         selected_targets, fmt = read_retry_file(retry_file, args)
     else:
-        selected_targets = None
+        selected_targets = targets_override
         fmt = setting(config, 'download-format', 'original').lower()
     override = None if retry else re.search('\\s+(?:as|in)\\s+(mp3|m4a|original)\\s*$', command, re.I)
     if override:
