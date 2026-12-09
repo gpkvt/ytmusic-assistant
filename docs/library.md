@@ -250,6 +250,7 @@ Browse the existing cache contents without starting the local model, connecting 
 | `genre_evidence` | `genres.sqlite3` | Genre inference evidence, model identity, classifier version and confidence |
 | `release_years` | `release-years.sqlite3` | Catalogue identifiers, cached release years and check times |
 | `request_metrics` | `request-metrics.sqlite3` | Aggregate request attempts, elapsed observation time and invocation counts |
+| `taste_profiles` | `taste.sqlite3` | Private aggregate source/scope taste snapshots |
 
 #### Catalogue and technical status
 
@@ -265,7 +266,7 @@ Technical status (also included in music status) adds per-field tag completeness
 
 Request metrics are collected for MusicBrainz metadata, Last.fm tags/identity/history, artwork HTTP attempts, and local AI CLI/server inference. They include failed attempts and application-level retries, but not redirects, cache hits, YouTube Music API internals or yt-dlp internals. Rates are total attempts divided by the summed observed spans from first attempt start to last attempt finish in each invocation, including intervening waits and work; these are not provider quotas or instantaneous rates. The configured 1.2-second request spacing for MusicBrainz and Last.fm is separate. Metrics are saved once on CLI exit, including handled interruptions, with no request URLs, payloads, account names or music identifiers. Dry runs and genre benchmarks do not persist measurements. Set YTMUSIC_METRICS=0 to disable future collection; existing aggregates remain readable. An absent metrics cache is reported as missing, not zero historical traffic.
 
-Status returns the same table/status structure as inspection with an additional stats object (null for missing caches). No status command creates a cache, performs network requests, starts a model or takes the writer lock. For a human-readable view, use `Show Catalog status`, `Show Technical status` or `Show Music status` (including the existing aliases). The same data are rendered as plain text with headings, counts, coverage, request rates and explicit missing-cache notices. Commands without `Show` retain JSON output. Neither view contains personal listening preferences.
+Status returns the same table/status structure as inspection with an additional stats object (null for missing caches). No status command creates a cache, performs network requests, starts a model or takes the writer lock. For a human-readable view, use `Show Catalog status`, `Show Technical status` or `Show Music status` (including the existing aliases). The same data are rendered as plain text with headings, counts, coverage, request rates and explicit missing-cache notices. Commands without `Show` retain JSON output. Music status includes personal taste snapshots; use `Taste status` or `Show Taste status` for only those snapshots. Catalogue and technical status omit personal taste.
 
 #### Inspect table structure and row counts
 
@@ -286,7 +287,7 @@ ytmusic-assistant 'Search database genres genre:Shoegaze'
 
 Every standalone inspector, browse and search command emits exactly one JSON document on stdout, with no prose or progress messages. Diagnostics go to stderr; failed commands return a nonzero exit status without partial JSON. `Inspect databases` and `Inspect database TABLE` return a `tables` array containing `table`, `database`, `status`, `columns` and `row_count` (null when unavailable). Browse/search returns a `rows` array, `count` for the current page, `limit`, `offset`, `has_more`, `next_offset` (null at the end), and table/database/status information. Search also returns `field` (null for all columns) and `query`. The top-level `action`, `cached` and `read_only` fields describe the operation. Status is `ok`, `missing_database` or `missing_table`; missing caches and no matches are valid JSON results, with empty browse/search rows. JSON-valued metadata and evidence are decoded where possible; nonfinite numbers are represented as null and control characters are escaped. Results are ordered by stable table keys. The default page size is 25 rows; use `--db-limit N` (1–200) and `--db-offset N` (0–10000000) to browse further. Pages reflect the database at the time of each invocation; concurrent refreshes can change subsequent pages. Commands also work in the existing authenticated interactive session with default pagination.
 
-The inspector opens only the four known cache files under the configured directory in SQLite read-only mode, rejects non-regular or non-user-owned cache files, and enables query-only mode. It does not acquire the writer lock or issue arbitrary SQL. Normal SQLite read locking still applies; a writer can temporarily delay reads. The existing caches are derived snapshots, not a live filesystem inventory: deleted or changed audio may still appear until refresh, and hardlinked names can share one representative row. Results can contain private music metadata and paths; avoid posting them publicly.
+The inspector opens only the five known cache files under the configured directory in SQLite read-only mode, rejects non-regular or non-user-owned cache files, and enables query-only mode. It does not acquire the writer lock or issue arbitrary SQL. Normal SQLite read locking still applies; a writer can temporarily delay reads. The existing caches are derived snapshots, not a live filesystem inventory: deleted or changed audio may still appear until refresh, and hardlinked names can share one representative row. Results can contain private music metadata and paths; avoid posting them publicly.
 
 #### Process results with jq
 
@@ -308,7 +309,7 @@ See the [command reference](commands.md#sqlite-cache-inspection-and-search) for 
 
 ### Concurrent database writes
 
-All persistent writes by the assistant to the audio tag, genre, release-year and request-metrics SQLite caches use the same `sqlite-write.lock` file in the configuration directory. Linux advisory `flock` serializes schema creation and write transactions, including commits and rollbacks. The lock is reentrant within the same thread, released on exceptions or process exit, and retained as an empty file between invocations. Do not delete the lockfile while any assistant process may be using it. A busy lock times out after approximately 15 seconds. The lock is not held during network lookups, downloads or model inference; read-only lookups and in-memory preview writes do not acquire it. Other programs editing SQLite files directly must cooperate with the same lock if they need this additional serialization; SQLite's own transaction locking still applies.
+All persistent writes by the assistant to the audio tag, genre, release-year, request-metrics and taste SQLite caches use the same `sqlite-write.lock` file in the configuration directory. Linux advisory `flock` serializes schema creation and write transactions, including commits and rollbacks. The lock is reentrant within the same thread, released on exceptions or process exit, and retained as an empty file between invocations. Do not delete the lockfile while any assistant process may be using it. A busy lock times out after approximately 15 seconds. The lock is not held during network lookups, downloads or model inference; read-only lookups and in-memory preview writes do not acquire it. Other programs editing SQLite files directly must cooperate with the same lock if they need this additional serialization; SQLite's own transaction locking still applies.
 
 Keep caches and their lockfile private. The assistant does not upload the cache or include it in Git. If necessary, stop all assistant processes before removing a derived cache; it can be rebuilt from the local audio files. Do not delete your authentication or genre correction configuration.
 
@@ -341,7 +342,23 @@ Existing incorrectly encoded artist or album directory names may require manual 
 
 Liked-song curation reads the authenticated YouTube Music liked-songs playlist and uses local AI to select tracks for the requested theme. Catalogue results can supplement liked tracks unless the request explicitly restricts the selection to likes.
 
-The current implementation stores genre and release-year information in local SQLite caches (`genres.sqlite3` and `release-years.sqlite3`). It does not expose `--show-taste` or `--refresh-taste`, and does not currently maintain a separate persistent taste database.
+Refresh a private aggregate taste profile explicitly:
+
+```bash
+ytmusic-assistant 'Refresh taste from the last 1000 Last.fm tracks'
+ytmusic-assistant 'Refresh taste from all my loved tracks on Last.fm'
+ytmusic-assistant 'Refresh Limusic taste'
+```
+
+```bash
+ytmusic-assistant 'Show Taste status'
+```
+
+Last.fm uses the existing history client and access requirements, or an explicitly supplied `--lastfm-file` CSV. Recent history counts completed scrobbles in the requested sample; loved tracks are a separate preference signal, not play counts.
+
+Direct Limusic refresh reads only the upstream [listens and listen_songs tables](https://github.com/SimoHypers/limusic/blob/main/src-tauri/src/db.rs) in its own local database, defaulting to `$XDG_DATA_HOME/com.limusic.desktop/limusic.sqlite` (or `~/.local/share/com.limusic.desktop/limusic.sqlite`). Set `--limusic-db PATH` for another location. It reads a consistent SQLite snapshot in read-only mode; no account/settings queries, writes, API calls or credentials are required. Older or different schemas are rejected explicitly. All-time and rolling 30-day profiles count playback rows and actual recorded seconds. Music rankings exclude episodes, videos longer than 15 minutes when duration is known, and unparseable entries. Credit matching uses linked artist names when available or the stored artist string; song and album counts are normalized name/credit groups, not exact catalogue IDs. Unlike Limusic's UI, rankings are by event count rather than listening time, and local album names can contribute even without a remote ID.
+
+Profiles store only aggregate counts, top ten artists/songs/albums/genres, coverage, source, scope and refresh time under `taste.sqlite3`, protected by the shared SQLite writer lock. No raw event log, per-play timestamps or credentials are copied. Genres use consistent cached album matches and Last.fm artist hints, not new lookups; unmatched/ambiguous entries remain unknown. Multiple genres or artist credits can receive credit for one play. Sources and time windows may overlap; never add them together. Refresh replaces the relevant source/scope rather than incrementing counters; dry runs never write. Status reads the last saved profiles without network or Limusic database access. It does not yet feed profiles into playlist selection. Keep the private taste cache and CSV files outside Git.
 
 Audio download history and filesystem inventories are not stored in SQLite.
 

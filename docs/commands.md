@@ -48,7 +48,8 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--steam-file PATH` | Read a selected game CSV or Steam owned-games JSON snapshot |
 | `--steam-collections-file PATH` | Read collection tags from an explicitly selected Steam sharedconfig.vdf |
 | `--steam-collection NAME` | Exact tag to select (default `favorite`); requires `--steam-collections-file` |
-| `--lastfm-file PATH` | Read a local Last.fm CSV instead of live history; usable with list/create/download/cache commands |
+| `--lastfm-file PATH` | Read a local Last.fm CSV instead of live history; usable with list/create/download/cache/taste refresh commands |
+| `--limusic-db PATH` | Read an explicitly selected Limusic SQLite database for taste refresh |
 | `--db-limit N` | Rows per database browse/search page (1–200, default 25) |
 | `--db-offset N` | Skip matching database rows (0–10000000, default 0) |
 | `--prefer-m4a` | Prefer native M4A over other audio formats |
@@ -120,6 +121,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--steam-collections-file PATH` | `ytmusic-assistant --steam-collections-file "$HOME/sharedconfig.vdf" 'List soundtracks of my favorite Steam games'` |
 | `--steam-collection NAME` | `ytmusic-assistant --steam-collections-file "$HOME/sharedconfig.vdf" --steam-collection Scores 'List soundtracks of my favorite Steam games'` |
 | `--lastfm-file PATH` | `ytmusic-assistant --lastfm-file "$HOME/lastfm-recent.csv" 'List the last 25 Last.fm tracks'` |
+| `--limusic-db PATH` | `ytmusic-assistant --limusic-db "$HOME/.local/share/com.limusic.desktop/limusic.sqlite" 'Refresh Limusic taste'` |
 | `--db-limit N` | `ytmusic-assistant --db-limit 10 'Browse database audio_tags'` |
 | `--db-offset N` | `ytmusic-assistant --db-offset 25 'Browse database audio_tags'` |
 
@@ -572,7 +574,30 @@ ytmusic-assistant 'Show Technical status'
 ytmusic-assistant 'Show Music status'
 ```
 
-The `Show` variants use the same read-only data, with headings, formatted counts, coverage percentages and request rates. They are plain text even when redirected or piped. Personal listening preferences are not included.
+The `Show` variants use the same read-only data, with headings, formatted counts, coverage percentages and request rates. They are plain text even when redirected or piped. Music status includes separate cached personal taste profiles; the catalogue and technical reports omit them. See the [taste guide](library.md#musical-preferences-and-local-caches).
+
+#### Refresh and inspect personal taste
+
+```bash
+ytmusic-assistant 'Refresh taste from the last 1000 Last.fm tracks'
+ytmusic-assistant 'Refresh taste from all my loved tracks on Last.fm'
+ytmusic-assistant 'Refresh Limusic taste'
+```
+
+```bash
+ytmusic-assistant --lastfm-file "$HOME/lastfm-recent.csv" 'Refresh taste from the last 1000 Last.fm tracks'
+```
+
+```bash
+ytmusic-assistant --limusic-db "$HOME/.local/share/com.limusic.desktop/limusic.sqlite" 'Refresh Limusic taste'
+```
+
+```bash
+ytmusic-assistant 'Show Taste status'
+ytmusic-assistant 'Taste status' | jq
+```
+
+Use `--dry-run` with any taste refresh to compute without saving. Status commands never refresh sources.
 
 ```bash
 ytmusic-assistant 'Technical status' | jq '.tables[] | {table, status, stats}'

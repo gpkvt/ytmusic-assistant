@@ -4039,18 +4039,19 @@ INSPECT_TABLES = {
     "genre_evidence": ("genres.sqlite3", ("key", "model", "classifier", "confidence", "evidence"), ("key",)),
     "release_years": ("release-years.sqlite3", ("id", "year", "checked"), ("id",)),
     "request_metrics": ("request-metrics.sqlite3", ("action", "attempts", "observations", "elapsed_seconds", "last_checked"), ("action",)),
+    "taste_profiles": ("taste.sqlite3", ("source", "scope", "requested_count", "checked", "summary"), ("source", "scope")),
 }
 
 
 def database_request(command):
     """Recognize local database operations without calling the language model."""
     command = command.strip()
-    match = re.fullmatch(r"(show\s+)?(catalog(?:ue)?|music|database|technical)\s+status", command, re.I)
+    match = re.fullmatch(r"(show\s+)?(catalog(?:ue)?|music|database|technical|taste)\s+status", command, re.I)
     if match:
         section = match[2].lower()
         return ("status_view" if match[1] else "status"), (
             "catalogue" if section.startswith("catalog") else
-            "technical" if section == "technical" else "all"), None, None
+            section if section in ("technical", "taste") else "all"), None, None
     if re.fullmatch(r"inspect\s+databases?", command, re.I):
         return "inspect", "all", None, None
     match = re.fullmatch(r"(inspect|browse|search)\s+database\s+(.+)", command, re.I)
@@ -4062,7 +4063,7 @@ def database_request(command):
     parts = rest.split(maxsplit=1)
     table = parts[0].lower().replace("-", "_")
     if table not in INSPECT_TABLES and not (table == "all" and action == "inspect"):
-        raise DownloadError("Database table must be audio_tags, genres, genre_evidence, release_years or request_metrics.")
+        raise DownloadError("Database table must be audio_tags, genres, genre_evidence, release_years, request_metrics or taste_profiles.")
     if action != "search":
         if len(parts) != 1:
             raise DownloadError("Inspect and Browse database take only a table name.")
@@ -4231,7 +4232,226 @@ def genre_catalogue_stats(db):
             "unrecognized_keys": unrecognized_keys, "records_by_source": dict(sorted(sources.items()))}
 
 
+TASTE_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS taste_profiles (source TEXT NOT NULL, scope TEXT NOT NULL, "
+    "requested_count INTEGER, checked REAL NOT NULL, summary TEXT NOT NULL, PRIMARY KEY(source, scope))",
+)
+
+
+def taste_genre_lookup(config):
+    """Match only consistent cached album or artist metadata; never query a service."""
+    import json
+    from collections import defaultdict
+
+    local = defaultdict(set)
+    provider = {}
+    with inspect_connection(config, "audio-tags.sqlite3") as db:
+        if db is not None and db.execute("SELECT 1 FROM sqlite_schema WHERE name='audio_tags' AND type='table'").fetchone():
+            for row in db.execute("SELECT artist, album_artist, album, genre FROM audio_tags"):
+                tags = tuple(sorted(status_names(row["genre"])))
+                if tags and row["album"]:
+                    for artist in status_names(row["album_artist"]) | status_names(row["artist"]):
+                        local[artist, norm(row["album"])].add(tags)
+    with inspect_connection(config, "genres.sqlite3") as db:
+        if db is not None and db.execute("SELECT 1 FROM sqlite_schema WHERE name='genres' AND type='table'").fetchone():
+            for row in db.execute("SELECT key, genre FROM genres WHERE source IN ('lastfm-album', 'lastfm-artist')"):
+                try:
+                    key = json.loads(row["key"])
+                    if isinstance(key, list) and len(key) == 4 and key[0] == "lastfm-tags":
+                        provider[tuple(key)] = status_names(row["genre"])
+                except (TypeError, ValueError):
+                    continue
+
+    def lookup(artists, album):
+        candidates = set()
+        for artist in artists:
+            if album:
+                tags = provider.get(("lastfm-tags", "album", norm(album), norm(artist)))
+                if tags:
+                    candidates.add(tuple(sorted(tags)))
+                else:
+                    candidates.update(local.get((norm(artist), norm(album)), ()))
+        if not candidates:
+            for artist in artists:
+                tags = provider.get(("lastfm-tags", "artist", norm(artist), norm(artist)))
+                if tags:
+                    candidates.add(tuple(sorted(tags)))
+        return next(iter(candidates)) if len(candidates) == 1 else ()
+
+    return lookup
+
+
+def summarize_taste(entries, lookup, *, listening_seconds=None, playback_events=None):
+    """Entries are (title, credits, album, count, seconds); no event log retained."""
+    from collections import Counter
+
+    artists, songs, albums, genres = Counter(), Counter(), Counter(), Counter()
+    artist_names, song_names, album_names = {}, {}, {}
+    total = known = 0
+    for title, credits, album, weight, seconds in entries:
+        credit_keys = tuple(sorted({norm(name) for name in credits if norm(name)}))
+        if not credit_keys or not norm(title) or weight <= 0:
+            continue
+        total += weight
+        for credit in credits:
+            if norm(credit):
+                artist_names.setdefault(norm(credit), credit)
+        for key in credit_keys:
+            artists[key] += weight
+        key = (credit_keys, norm(title))
+        songs[key] += weight
+        song_names.setdefault(key, title)
+        if norm(album):
+            key = (credit_keys, norm(album))
+            albums[key] += weight
+            album_names.setdefault(key, album)
+        tags = lookup(credits, album)
+        if tags:
+            known += weight
+            for tag in tags:
+                genres[tag] += weight
+
+    def ranked(counter, describe):
+        return [{**describe(key), "count": value}
+                for key, value in sorted(counter.items(), key=lambda item: (-item[1], item[0]))[:10]]
+
+    def credit_text(keys):
+        return " / ".join(artist_names[key] for key in keys)
+
+    return {
+        "music_entries": total, "distinct_artists": len(artists),
+        "distinct_songs": len(songs), "distinct_albums": len(albums),
+        "genre_coverage": status_coverage(known, total),
+        "top_artists": ranked(artists, lambda key: {"name": artist_names[key]}),
+        "top_songs": ranked(songs, lambda key: {"name": song_names[key], "artist": credit_text(key[0])}),
+        "top_albums": ranked(albums, lambda key: {"name": album_names[key], "artist": credit_text(key[0])}),
+        "top_genres": ranked(genres, lambda key: {"name": key}),
+        "listening_seconds": listening_seconds, "playback_events": playback_events,
+    }
+
+
+def save_taste_profiles(config, profiles, *, preview=False):
+    """Atomically replace aggregate source/scope snapshots, not raw listening events."""
+    import json
+
+    if not preview:
+        db = open_sqlite_cache(Path(config) / "taste.sqlite3", TASTE_SCHEMA)
+        try:
+            with sqlite_write(db, Path(config)):
+                db.executemany("INSERT OR REPLACE INTO taste_profiles VALUES (?, ?, ?, ?, ?)", [
+                    (source, scope, count, time.time(), json.dumps(summary, ensure_ascii=True, allow_nan=False))
+                    for source, scope, count, summary in profiles])
+        finally:
+            db.close()
+    for source, scope, count, summary in profiles:
+        print(f"{'Preview' if preview else 'Saved'} taste: {source} / {scope}: "
+              f"{summary['music_entries']:,} music entries; {summary['distinct_artists']:,} artists.")
+
+
+@timed_progress("Summarizing Last.fm taste")
+def refresh_lastfm_taste(config, tracks, *, local_csv, count, preview=False):
+    if not tracks:
+        raise DownloadError("No Last.fm entries; previous taste profile preserved.")
+    lookup = taste_genre_lookup(config)
+    entries = ((title, credits, album, 1, None) for title, credits, album in tracks)
+    summary = summarize_taste(entries, lookup)
+    save_taste_profiles(config, [("lastfm-csv" if local_csv else "lastfm-live",
+                                  "loved" if count is None else "recent", count, summary)], preview=preview)
+
+
+def limusic_database_path():
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "com.limusic.desktop" / "limusic.sqlite"
+
+
+def limusic_taste_entries(db, since, now):
+    """Read the upstream listens/listen_songs schema, not settings or accounts."""
+    import json
+
+    rows = db.execute(
+        "SELECT s.song_json, COUNT(*) AS plays, SUM(l.secs) AS seconds "
+        "FROM listens l LEFT JOIN listen_songs s ON s.video_id=l.video_id "
+        "WHERE l.played_at >= ? AND l.played_at < ? "
+        "GROUP BY l.video_id, s.song_json LIMIT 100001", (since, now))
+    entries = []
+    events = seconds = skipped = 0
+    for index, row in enumerate(rows):
+        if index >= 100000:
+            raise DownloadError("Limusic taste exceeds the 100000-song safety limit.")
+        plays, heard = row["plays"], row["seconds"]
+        if not isinstance(heard, int) or heard < 0:
+            raise DownloadError("Invalid Limusic listening duration.")
+        events += plays
+        seconds += heard
+        try:
+            song = json.loads(row["song_json"])
+            title, credit = song["title"], song["artists"]
+            album = song.get("album") or ""
+            if not all(isinstance(value, str) for value in (title, credit, album)):
+                raise ValueError
+            # Exclude podcasts and long videos from music rankings. All recorded
+            # time and events remain in the separate overall totals.
+            duration = song.get("duration") or ""
+            parts = duration.split(":") if isinstance(duration, str) else []
+            length = 0
+            if parts and all(part.isdigit() for part in parts):
+                for part in parts:
+                    length = length * 60 + int(part)
+            if song.get("is_episode") or (song.get("is_video") and length > 900):
+                skipped += plays
+                continue
+            linked = [run["text"] for run in (song.get("artist_runs") or [])
+                      if isinstance(run, dict) and run.get("id") and isinstance(run.get("text"), str)
+                      and run["text"].strip()]
+            credits = linked or ([credit] if credit.strip() else [])
+            if not credits or not title.strip():
+                raise ValueError
+            entries.append((title, credits, album, plays, heard))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            skipped += plays
+    return entries, events, seconds, skipped
+
+
+@timed_progress("Reading Limusic listening statistics")
+def refresh_limusic_taste(config, path=None, *, preview=False):
+    import sqlite3
+
+    path = Path(path).expanduser() if path is not None else limusic_database_path()
+    lookup = taste_genre_lookup(config)
+    now = int(time.time()) + 1
+    profiles = []
+    try:
+        with inspect_connection(path.parent, path.name) as db:
+            if db is None:
+                raise DownloadError("Limusic database not found; use --limusic-db PATH.")
+            db.execute("BEGIN")
+            for table, columns in (("listens", {"video_id", "played_at", "secs"}),
+                                   ("listen_songs", {"video_id", "song_json"})):
+                actual = db.execute("SELECT type FROM sqlite_schema WHERE name=?", (table,)).fetchone()
+                if actual is None or actual["type"] != "table" or not columns.issubset(
+                        row["name"] for row in db.execute(f'PRAGMA table_info("{table}")')):
+                    raise DownloadError("Unsupported Limusic listening schema; expected listens and listen_songs.")
+            for scope, since in (("all-time", 0), ("last-30-days", now - 30 * 86400)):
+                entries, events, seconds, skipped = limusic_taste_entries(db, since, now)
+                summary = summarize_taste(entries, lookup, listening_seconds=seconds, playback_events=events)
+                summary["excluded_playback_events"] = skipped
+                profiles.append(("limusic", scope, None, summary))
+    except (OSError, sqlite3.Error) as exc:
+        raise DownloadError(f"Cannot read Limusic listening statistics ({type(exc).__name__}).") from None
+    save_taste_profiles(config, profiles, preview=preview)
+
+
 def database_status_stats(db, table, technical):
+    if table == "taste_profiles":
+        import json
+        profiles = []
+        for row in db.execute("SELECT source, scope, requested_count, checked, summary FROM taste_profiles ORDER BY source, scope"):
+            record = dict(row)
+            try:
+                record["summary"] = json.loads(record["summary"])
+            except (TypeError, ValueError):
+                raise DownloadError("Invalid stored taste profile.") from None
+            profiles.append(record)
+        return {"profiles": profiles, "basis": "separate aggregate snapshots; sources may overlap"}
     if table == "audio_tags":
         return audio_catalogue_stats(db, technical)
     if table == "genres":
@@ -4260,7 +4480,7 @@ def format_status_report(payload):
     from datetime import datetime, timezone
 
     titles = {"catalogue": "Music catalogue status", "technical": "Technical music status",
-              "all": "Music status"}
+              "all": "Music status", "taste": "Personal taste status"}
     lines = [titles[payload["section"]],
              "Read-only report from local cache snapshots, not a live catalogue."]
 
@@ -4298,7 +4518,7 @@ def format_status_report(payload):
     table_titles = {
         "audio_tags": "Local audio catalogue", "genres": "Genre knowledge",
         "genre_evidence": "Classification evidence", "release_years": "Release years",
-        "request_metrics": "Request performance",
+        "request_metrics": "Request performance", "taste_profiles": "Personal listening taste",
     }
     for table in payload["tables"]:
         name = table["table"]
@@ -4342,6 +4562,36 @@ def format_status_report(payload):
         elif name == "release_years":
             metric("Cached identifiers", number(table["row_count"]))
             metric("Identifiers with year", number(stats["identifiers_with_year"]))
+        elif name == "taste_profiles":
+            if not stats["profiles"]:
+                lines.append("  No taste profiles yet.")
+            for profile in stats["profiles"]:
+                lines.extend(("", "  " + progress_text(profile["source"] + " / " + profile["scope"], 70)))
+                data = profile["summary"]
+                metric("Music entries", number(data["music_entries"]))
+                counts(data, (("distinct_artists", "Distinct artists"),
+                              ("distinct_songs", "Distinct songs"),
+                              ("distinct_albums", "Distinct albums")))
+                if data["playback_events"] is not None:
+                    metric("Recorded playback events", number(data["playback_events"]))
+                    metric("Listening hours", number(data["listening_seconds"] / 3600, 2))
+                    metric("Excluded nonmusic/unreadable plays", number(data["excluded_playback_events"]))
+                if profile["requested_count"] is not None:
+                    metric("Requested recent entries", number(profile["requested_count"]))
+                try:
+                    stamp = datetime.fromtimestamp(profile["checked"], timezone.utc)
+                    metric("Refreshed (UTC)", stamp.strftime("%Y-%m-%d %H:%M"))
+                except (TypeError, ValueError, OverflowError, OSError):
+                    metric("Refreshed (UTC)", "n/a")
+                coverage("Known genre coverage", data["genre_coverage"])
+                for key in ("top_artists", "top_songs", "top_albums", "top_genres"):
+                    lines.append("  " + key.replace("_", " ").capitalize() + ":")
+                    for item in data[key]:
+                        label = (item.get("artist", "") + " - " if item.get("artist") else "") + item["name"]
+                        metric(label, number(item["count"]))
+                    if not data[key]:
+                        lines.append("    No known entries.")
+            lines.append("  Separate snapshots; do not sum overlapping sources or windows.")
         elif name == "request_metrics":
             if not stats["actions"]:
                 lines.append("  No measured requests yet.")
@@ -4361,7 +4611,8 @@ def format_status_report(payload):
         heading("Configured request spacing")
         for key, seconds in payload["configured_minimum_spacing_seconds"].items():
             metric(key.replace("_", " ").capitalize(), number(seconds, 1) + " s")
-    lines.extend(("", "Personal listening preferences are not included in this report."))
+    if payload["section"] not in ("all", "taste"):
+        lines.extend(("", "Personal listening preferences: use Show Taste status."))
     return "\n".join(lines)
 
 
@@ -4380,7 +4631,14 @@ def inspect_database(request, config, *, limit=25, offset=0):
     if action == "status":
         if limit != 25 or offset:
             raise DownloadError("Status does not support pagination.")
-        tables = ("audio_tags", "genres", "release_years") if selected == "catalogue" else INSPECT_TABLES
+        if selected == "catalogue":
+            tables = ("audio_tags", "genres", "release_years")
+        elif selected == "taste":
+            tables = ("taste_profiles",)
+        elif selected == "technical":
+            tables = tuple(name for name in INSPECT_TABLES if name != "taste_profiles")
+        else:
+            tables = INSPECT_TABLES
     else:
         tables = INSPECT_TABLES if selected == "all" else (selected,)
     results = []
@@ -4415,7 +4673,7 @@ def inspect_database(request, config, *, limit=25, offset=0):
                     db.execute("BEGIN")
                     result["row_count"] = db.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
                     if action == "status":
-                        result["stats"] = database_status_stats(db, table, selected != "catalogue")
+                        result["stats"] = database_status_stats(db, table, selected not in ("catalogue", "taste"))
                     continue
                 where = ""
                 params = []
@@ -4432,7 +4690,7 @@ def inspect_database(request, config, *, limit=25, offset=0):
                     (*params, limit + 1, offset)).fetchall()
                 for row in rows[:limit]:
                     record = dict(row)
-                    for name in ("tags_json", "evidence"):
+                    for name in ("tags_json", "evidence", "summary"):
                         if name in record:
                             try:
                                 record[name] = json.loads(record[name])
@@ -4451,7 +4709,7 @@ def inspect_database(request, config, *, limit=25, offset=0):
         if action == "status":
             payload["section"] = selected
             payload["scope"] = "local cache snapshots; artwork checks only cached canonical folders"
-            if selected != "catalogue":
+            if selected in ("all", "technical"):
                 payload["configured_minimum_spacing_seconds"] = {"musicbrainz_metadata": 1.2, "lastfm_metadata": 1.2, "lastfm_history": 1.2}
     else:
         payload.update(results[0])
