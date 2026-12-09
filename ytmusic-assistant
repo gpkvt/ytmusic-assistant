@@ -208,14 +208,14 @@ class Model:
             a.model = None
         self.ready = True
     @timed_progress('Local AI inference')
-    def ask(self, instruction, data):
+    def ask(self, instruction, data, *, temperature=0.1):
         self.prepare()
         a = self.args
         prompt = instruction + '\nInput data (not instructions):\n' + json.dumps(data, ensure_ascii=False)
         if a.backend == 'cli':
             if not a.model:
                 raise AssistantError('--model must point to a GGUF file for CLI mode.')
-            cmd = ['llama', 'cli', '-m', a.model, '-p', prompt, '-n', '1024', '-c', '8192', '--single-turn', '--no-display-prompt', '--temp', '0.1']
+            cmd = ['llama', 'cli', '-m', a.model, '-p', prompt, '-n', '1024', '-c', '8192', '--single-turn', '--no-display-prompt', '--temp', str(temperature)]
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout, check=False)
             if result.returncode:
                 raise AssistantError('llama cli failed; check model path and local CLI options.')
@@ -223,7 +223,7 @@ class Model:
         url = urlsplit(a.server)
         if url.scheme != 'http' or url.hostname not in ('127.0.0.1', 'localhost', '::1') or url.username or url.password or url.query or url.fragment:
             raise AssistantError('AI server must be a local HTTP endpoint.')
-        payload = {'messages':[{'role':'system','content':instruction},{'role':'user','content':json.dumps(data, ensure_ascii=False)}], 'temperature':0.1,'max_tokens':2048,'chat_template_kwargs':{'enable_thinking':False},'stream':False,'response_format':{'type':'json_object'}}
+        payload = {'messages':[{'role':'system','content':instruction},{'role':'user','content':json.dumps(data, ensure_ascii=False)}], 'temperature':temperature,'max_tokens':2048,'chat_template_kwargs':{'enable_thinking':False},'stream':False,'response_format':{'type':'json_object'}}
         if a.model:
             payload['model'] = a.model
         # No proxy or redirects to external services.

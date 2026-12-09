@@ -2455,7 +2455,7 @@ GENRE_ALIASES = {"hip-hop": "Hip Hop", "hiphop": "Hip Hop", "trip hop": "Trip-Ho
                  "synth-pop": "Synthpop", "drum & bass": "Drum and Bass",
                  "dnb": "Drum and Bass", "r & b": "R&B", "post punk": "Post-Punk",
                  "rock and roll": "Rock"}
-GENRE_CLASSIFIER_VERSION = 4
+GENRE_CLASSIFIER_VERSION = 5
 
 
 def genre_vocabulary(evidence=()):
@@ -3049,7 +3049,8 @@ class MusicGenreResolver:
                 "Do not infer genre merely from a title, language, mood or release year. "
                 "If you do not recognize the release or lack reliable evidence, return an empty array. "
                 "Prefer a broad supported genre over an invented or uncertain subgenre.",
-                dict(tags, candidates=candidates, artist_genre_evidence=list(evidence))
+                dict(tags, candidates=candidates, artist_genre_evidence=list(evidence)),
+                temperature=0.0
             )
             return normalized_genres(result.get("genres"), evidence) if isinstance(result, dict) else ""
         except Exception:
@@ -3091,7 +3092,8 @@ class MusicGenreResolver:
                 "Do not infer genre merely from a title, language, mood or release year. "
                 "If you do not recognize a release or lack reliable evidence, return an empty array for that id. "
                 "Prefer a broad supported genre over an invented or uncertain subgenre.",
-                payload
+                payload,
+                temperature=0.0
             )
             rows = result.get("results") if isinstance(result, dict) else None
             if isinstance(rows, list):
@@ -4936,6 +4938,39 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
         raise DownloadError("Artwork maintenance incomplete; existing artwork and audio were preserved.")
 
 
+def benchmark_catalogue_genre(resolver, facts):
+    """Use only previously matched album-level provider cache records, never live lookups."""
+    import json
+    artist, title = facts["artist"], facts["album"]
+    # Do not guess which credit a compound or generic album artist represents.
+    if ";" in artist or norm(artist) in {"various artists", "various", "unknown", "unknown artist", "verschiedene interpreten"}:
+        return ""
+    keys = (
+        json.dumps(["lastfm-tags", "album", norm(title), norm(artist)], ensure_ascii=False),
+        json.dumps(["album-genre-v3", norm(title), [norm(artist)], facts["release_year"][:4]], ensure_ascii=False),
+    )
+    for key in keys:
+        cached = resolver.cached(key)
+        if cached and cached[0] and cached[1] in ("lastfm-album", "musicbrainz-album"):
+            return cached[0]
+    return ""
+
+
+def genre_benchmark_agreement(genres, baseline, references):
+    """Compare exact strings, unordered sets, primary tags and cached catalogue overlap."""
+    def names(value):
+        return tuple(norm(name) for name in value.split(";") if name.strip())
+
+    exact = unordered = primary = catalogue = 0
+    for genre, previous, reference in zip(genres, baseline, references, strict=True):
+        current, base, known = names(genre), names(previous), names(reference)
+        exact += genre == previous
+        unordered += set(current) == set(base)
+        primary += current[:1] == base[:1]
+        catalogue += bool(set(current) & set(known))
+    return exact, unordered, primary, catalogue
+
+
 def select_genre_batch(results):
     """Select the fastest measured size without lower coverage or more row retries.
 
@@ -4991,25 +5026,32 @@ def benchmark_genres(model, args, *, root=None):
         def __init__(self):
             self.calls = 0
             self.max_releases = 0
-        def ask(self, instruction, data):
+        def ask(self, instruction, data, **kwargs):
             self.calls += 1
             self.max_releases = max(self.max_releases, len(data["releases"]) if "releases" in data else 1)
-            return model.ask(instruction, data)
+            return model.ask(instruction, data, **kwargs)
 
     counted = CountedModel()
     resolver = MusicGenreResolver(counted, preview=True)
     results = []
     baseline = None
+    repeat = None
     try:
+        references = [benchmark_catalogue_genre(resolver, facts) for facts, _ in jobs]
+        reference_count = sum(bool(genre) for genre in references)
+        print(f"Cached album-level catalogue references: {reference_count}/{len(jobs)} (not passed to the model).")
+        print("Genre temperature: 0.0; repeating batch 4 after the comparison.")
         # Warm the already-loaded model before starting timed runs.
         resolver.classify(*jobs[0])
-        for size in sizes:
+        for index, size in enumerate(sizes + [4]):
+            repeated = index == len(sizes)
             stats = {"fallbacks": 0, "splits": 0}
             counted.calls = 0
             counted.max_releases = 0
             started = time.monotonic()
             genres = []
-            with Progress(f"Benchmark batch {size}", len(jobs)) as progress:
+            phase = "Repeat benchmark batch 4" if repeated else f"Benchmark batch {size}"
+            with Progress(phase, len(jobs)) as progress:
                 for offset in range(0, len(jobs), size):
                     chunk = jobs[offset:offset + size]
                     genres.extend(resolver.classify_batch(chunk, stats=stats))
@@ -5019,16 +5061,27 @@ def benchmark_genres(model, args, *, root=None):
             if baseline is None:
                 baseline = list(genres)
             nonempty = sum(bool(genre) for genre in genres)
-            agreement = sum(a == b for a, b in zip(genres, baseline))
-            results.append((size, seconds, nonempty, agreement, stats["fallbacks"], stats["splits"],
-                            counted.calls, counted.max_releases))
+            exact, unordered, primary, catalogue = genre_benchmark_agreement(genres, baseline, references)
+            row = (size, seconds, nonempty, exact, stats["fallbacks"], stats["splits"],
+                   counted.calls, counted.max_releases, unordered, primary, catalogue)
+            if repeated:
+                repeat = row
+            else:
+                results.append(row)
     finally:
         progress_note_rows([])
         resolver.close()
-    print("Batch   Seconds   Albums/min   Classified   Exact vs 4   Retries   Splits   Calls   Max/request")
-    for size, seconds, nonempty, agreement, retries, splits, calls, max_releases in results:
-        print(f"{size:5d}   {seconds:7.2f}   {60*len(jobs)/seconds:10.1f}   {nonempty:3}/{len(jobs):<3}"
-              f"       {agreement:3}/{len(jobs):<3}   {retries:7d}   {splits:6d}   {calls:5d}   {max_releases:11d}")
+    print("Batch    Seconds  Albums/min  Classified  Exact vs 4   Set vs 4  Primary vs 4  Catalogue  Retries  Splits  Calls  Max/request")
+    def show(row, label):
+        _, seconds, nonempty, exact, retries, splits, calls, max_releases, unordered, primary, catalogue = row
+        total = len(jobs)
+        reference = f"{catalogue}/{reference_count}" if reference_count else "n/a"
+        print(f"{label:>8} {seconds:8.2f} {60*total/seconds:11.1f} {f'{nonempty}/{total}':>11} "
+              f"{f'{exact}/{total}':>11} {f'{unordered}/{total}':>10} {f'{primary}/{total}':>13} {reference:>10} "
+              f"{retries:8d} {splits:7d} {calls:6d} {max_releases:12d}")
+    for row in results:
+        show(row, str(row[0]))
+    show(repeat, "4-repeat")
     base = results[0]
     fastest = min(results, key=lambda row: (row[1], -row[2], row[4], row[0]))
     best = select_genre_batch(results)
@@ -5041,10 +5094,14 @@ def benchmark_genres(model, args, *, root=None):
             print("The fastest measured size had lower classification coverage or more row retries than batch 4.")
     else:
         print("No batch met the coverage and retry requirements with a nonempty classification; retain the default of 4.")
-    print("Exact vs 4: identical normalized genre strings (including order and empty results) versus the batch-4 run.")
+    print("Exact vs 4: identical normalized genre strings, including order; Set vs 4 ignores genre order.")
+    print("Primary vs 4: first genre matches. Two empty results count as agreement in all three columns.")
+    print("Catalogue: at least one shared tag with an available cached album reference; not an accuracy score.")
+    print("4-repeat: same inputs and batch size as the first run, measured again at the end; excluded from ranking.")
     print("Max/request: largest number of releases submitted in one model call, after prompt splitting.")
     print("Selection uses elapsed time, nonempty coverage and row retries; agreement is diagnostic only.")
-    print("One warmed run per size; agreement and coverage are not genre accuracy. Rerun to check variability.")
+    print("Temperature zero reduces sampling variability but does not guarantee identical outputs.")
+    print("Throughput is measured once per candidate size; review agreement and catalogue overlap before bulk edits.")
 
 
 def hardlink_request(command):

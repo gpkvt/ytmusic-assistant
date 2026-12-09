@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use temperature zero for genre inference only and advance the classifier version. Extend the benchmark with a repeated batch-4 baseline, unordered/primary genre agreement and read-only cached album-level catalogue overlap alongside exact agreement. Keep all agreement measures diagnostic rather than accuracy or ranking guarantees.
+
 - Extend configurable genre batches to 128, benchmark doubling steps 4/8/16/32/64/128 on up to 128 local albums, clarify exact baseline agreement and report the maximum actual releases per model call after prompt splitting. Retain the existing context guard and default size four.
 
 - Fix genre benchmark recommendations to select the fastest batch with baseline-or-better nonempty coverage and no additional row retries, regardless of exact genre agreement. Report the absolute fastest size separately. Extend batch sizes to 32 and compare 4/6/8/12/16/24/32 on up to 48 albums with existing prompt splitting.
