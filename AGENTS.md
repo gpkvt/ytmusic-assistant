@@ -95,7 +95,7 @@
 - Treat model-generated catalogue information as unverified.
 - Use SQLite for musical knowledge, preferences and revalidated derived local audio metadata, never for download tracking or a persistent download inventory.
 - Minimize unnecessary inference requests.
-- Preserve musical preferences between sessions.
+- Preserve musical preferences between sessions. Supply bounded local aggregate taste hints to playlist discovery and candidate ranking, prioritizing explicitly loved Last.fm tracks over listening evidence. Select only the newest Last.fm snapshot per scope, keep Limusic time windows separate, never sum overlapping histories, and never override explicit request constraints or catalogue verification. Pass only musical names to local inference, not raw events, credentials, paths or account data; do not implicitly refresh sources.
 
 ## Playlist management
 
