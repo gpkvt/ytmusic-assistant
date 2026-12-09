@@ -6013,11 +6013,13 @@ def audiodb_artwork(scope, mbid, row=None):
 def fetch_artwork_with_fallback(scope, mbid, *, row=None, alternate_first=False, stats=None, label=""):
     """Try independent providers before declaring a target deferred or failed."""
     primary = ("Cover Art Archive", lambda: archive_cover(mbid)) if scope == "album" else (
-        "Wikimedia Commons", lambda: commons_artist_photo(mbid))
+        "Wikimedia Commons", lambda: commons_artist_photo(mbid, row) if mbid.startswith("wikidata-")
+        else commons_artist_photo(mbid))
     alternate = ("TheAudioDB", lambda: audiodb_artwork(scope, mbid, row))
     # A provider-specific ID cannot be submitted to a MusicBrainz-ID endpoint.
-    order = (alternate,) if scope == "album" and mbid.startswith("audiodb-") else (
-        (alternate, primary) if alternate_first else (primary, alternate))
+    order = ((alternate,) if scope == "album" and mbid.startswith("audiodb-")
+             else (primary,) if scope == "artist" and mbid.startswith("wikidata-")
+             else (alternate, primary) if alternate_first else (primary, alternate))
     errors = []
     for provider, fetch in order:
         try:
@@ -6120,6 +6122,70 @@ def wikidata_artist_files(mbid):
         raise DownloadError("Malformed Wikidata artist response.") from None
 
 
+def wikidata_claim_values(entity, prop):
+    """Read nondeprecated, concrete claim values only."""
+    return [row.get("mainsnak", {}).get("datavalue", {}).get("value")
+            for row in entity.get("claims", {}).get(prop, [])
+            if row.get("rank") != "deprecated"
+            and row.get("mainsnak", {}).get("snaktype") == "value"]
+
+
+def wikidata_names(entity):
+    names = [row["value"] for row in entity.get("labels", {}).values()]
+    names.extend(row["value"] for rows in entity.get("aliases", {}).values() for row in rows)
+    return {norm(name) for name in names if isinstance(name, str)}
+
+
+def wikidata_artist_from_albums(artist, albums):
+    """Corroborate an artist name with an independently linked local album."""
+    from urllib.parse import urlencode
+
+    def request(**params):
+        return artwork_json("https://www.wikidata.org/w/api.php?" +
+                            urlencode(dict(params, format="json")), "www.wikidata.org")
+
+    def entities(ids):
+        if not ids:
+            return {}
+        data = request(action="wbgetentities", ids="|".join(sorted(ids)), props="labels|aliases|claims")
+        rows = data["entities"]
+        return {key: value for key, value in rows.items()
+                if isinstance(value, dict) and value.get("id") == key and "missing" not in value}
+
+    matches = {}
+    try:
+        # Keep lookup costs bounded even for large artist discographies.
+        for album in sorted(set(albums), key=lambda x: (-len(x), x))[:2]:
+            result = request(action="wbsearchentities", search=album, language="en",
+                             type="item", limit=10)
+            if result.get("search-continue") is not None or result.get("continue"):
+                continue
+            ids = {row["id"] for row in result["search"]
+                   if isinstance(row.get("id"), str) and re.fullmatch(r"Q[1-9][0-9]*", row["id"])}
+            performers = set()
+            for item in entities(ids).values():
+                if norm(album) not in wikidata_names(item):
+                    continue
+                performers.update(value["id"] for value in wikidata_claim_values(item, "P175")
+                                  if isinstance(value, dict) and isinstance(value.get("id"), str)
+                                  and re.fullmatch(r"Q[1-9][0-9]*", value["id"]))
+            if len(performers) > 10:
+                continue
+            for qid, entity in entities(performers).items():
+                if norm(artist) in wikidata_names(entity):
+                    # Multiple corroborated artist identities remain ambiguous,
+                    # even if only one provides a photograph.
+                    matches[qid] = entity
+        if len(matches) != 1:
+            return "", []
+        qid, entity = next(iter(matches.items()))
+        files = sorted({value for value in wikidata_claim_values(entity, "P18")
+                        if isinstance(value, str)})
+        return qid, files
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise DownloadError("Malformed Wikidata album/artist identity response.") from None
+
+
 def commons_file_photo(mbid, item, filename):
     from urllib.parse import urlencode, quote
 
@@ -6173,10 +6239,16 @@ def commons_file_photo(mbid, item, filename):
 
 
 @timed_progress("Fetching artist photograph")
-def commons_artist_photo(mbid):
-    if not artwork_mbid(mbid):
+def commons_artist_photo(mbid, files=None):
+    if re.fullmatch(r"wikidata-Q[1-9][0-9]*", mbid):
+        if files is None:
+            return None
+        item = "https://www.wikidata.org/entity/" + mbid.removeprefix("wikidata-")
+        mbid = ""
+    elif artwork_mbid(mbid):
+        item, files = wikidata_artist_files(mbid)
+    else:
         return None
-    item, files = wikidata_artist_files(mbid)
     errors = []
     # Multiple photos of one verified artist are not ambiguous artist identities.
     for filename in files[:4]:
@@ -6206,7 +6278,9 @@ def artwork_extension(raw, mime):
 def artwork_cache_path(directory, scope, mbid):
     native = (scope == "album" and isinstance(mbid, str)
               and re.fullmatch(r"audiodb-[1-9][0-9]{0,19}", mbid))
-    if scope not in ("album", "artist") or not (artwork_mbid(mbid) or native):
+    wikidata = (scope == "artist" and isinstance(mbid, str)
+                and re.fullmatch(r"wikidata-Q[1-9][0-9]*", mbid))
+    if scope not in ("album", "artist") or not (artwork_mbid(mbid) or native or wikidata):
         raise DownloadError("Invalid artwork cache identity.")
     return directory / (scope + "-" + mbid.lower() + ".json")
 
@@ -6242,6 +6316,12 @@ def read_cached_artwork(directory, scope, mbid):
                     or meta.get("provider") != "TheAudioDB" or meta.get("mbid") != ""
                     or audiodb_album_identity(meta.get("provider_id")) != mbid):
                 return None
+        elif mbid.startswith("wikidata-"):
+            if (data["version"] != 2 or data.get("identity") != mbid
+                    or meta.get("provider") != "Wikimedia Commons" or meta.get("mbid") != ""
+                    or meta.get("scope") != "artist"
+                    or meta.get("wikidata") != "https://www.wikidata.org/entity/" + mbid.removeprefix("wikidata-")):
+                return None
         elif (data["version"] != 1 or data["mbid"] != mbid or meta.get("mbid") != mbid
               or meta.get("provider") not in {"TheAudioDB", "Cover Art Archive" if scope == "album" else "Wikimedia Commons"}):
             return None
@@ -6271,7 +6351,7 @@ def cache_artwork(directory, scope, mbid, payload):
     info = directory.lstat()
     if directory.is_symlink() or not directory.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise DownloadError("Artwork cache must be a private user-owned directory.")
-    identity = ({"version": 2, "identity": mbid} if mbid.startswith("audiodb-")
+    identity = ({"version": 2, "identity": mbid} if mbid.startswith(("audiodb-", "wikidata-"))
                 else {"version": 1, "mbid": mbid})
     record = json.dumps({**identity, "scope": scope, "mime": mime,
                          "sha256": hashlib.sha256(raw).hexdigest(), "source": meta,
@@ -6541,6 +6621,20 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                     alternate_error = exc
                     provider_stats.add("TheAudioDB", "identity",
                                        "deferred" if isinstance(exc, ArtworkDeferred) else "failed")
+            wikidata_error = None
+            if not mbid and scope == "artist" and artist_albums.get(target[0]):
+                progress_note(f"{artist} — Wikidata: album-linked identity")
+                try:
+                    qid, files = wikidata_artist_from_albums(artist, artist_albums[target[0]])
+                    if qid and files:
+                        mbid = "wikidata-" + qid
+                        alternate_rows[(scope, mbid)] = files
+                    provider_stats.add("Wikimedia Commons", "identity",
+                                       "matched" if mbid else "no match or image")
+                except DownloadError as exc:
+                    wikidata_error = exc
+                    provider_stats.add("Wikimedia Commons", "identity",
+                                       "deferred" if isinstance(exc, ArtworkDeferred) else "failed")
             musicbrainz_error = None
             if not mbid:
                 if (config / "musicbrainz-contact").is_file():
@@ -6558,7 +6652,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                 else:
                     provider_stats.add("MusicBrainz", "identity", "disabled")
             if not mbid:
-                errors = [exc for exc in (alternate_error, lastfm_error, musicbrainz_error) if exc is not None]
+                errors = [exc for exc in (alternate_error, wikidata_error, lastfm_error, musicbrainz_error) if exc is not None]
                 if errors:
                     raise next((exc for exc in errors if isinstance(exc, ArtworkDeferred)), errors[0])
             identities[key] = mbid
