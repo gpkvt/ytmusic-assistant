@@ -4045,11 +4045,12 @@ INSPECT_TABLES = {
 def database_request(command):
     """Recognize local database operations without calling the language model."""
     command = command.strip()
-    match = re.fullmatch(r"(catalog(?:ue)?|music|database|technical)\s+status", command, re.I)
+    match = re.fullmatch(r"(show\s+)?(catalog(?:ue)?|music|database|technical)\s+status", command, re.I)
     if match:
-        section = match[1].lower()
-        return "status", ("catalogue" if section.startswith("catalog") else
-                          "technical" if section == "technical" else "all"), None, None
+        section = match[2].lower()
+        return ("status_view" if match[1] else "status"), (
+            "catalogue" if section.startswith("catalog") else
+            "technical" if section == "technical" else "all"), None, None
     if re.fullmatch(r"inspect\s+databases?", command, re.I):
         return "inspect", "all", None, None
     match = re.fullmatch(r"(inspect|browse|search)\s+database\s+(.+)", command, re.I)
@@ -4254,6 +4255,116 @@ def database_status_stats(db, table, technical):
     raise DownloadError("Unsupported status table.")
 
 
+def format_status_report(payload):
+    """Render the existing status payload as plain, terminal-safe text."""
+    from datetime import datetime, timezone
+
+    titles = {"catalogue": "Music catalogue status", "technical": "Technical music status",
+              "all": "Music status"}
+    lines = [titles[payload["section"]],
+             "Read-only report from local cache snapshots, not a live catalogue."]
+
+    def number(value, digits=None):
+        if not isinstance(value, (int, float)):
+            return "n/a"
+        return f"{value:,.{digits}f}" if digits is not None else f"{value:,}"
+
+    def heading(title):
+        lines.extend(("", title, "-" * len(title)))
+
+    def metric(label, value):
+        lines.append(f"  {progress_text(label, 48):<31} {value}")
+
+    def counts(stats, labels):
+        for key, label in labels:
+            metric(label, number(stats[key]))
+
+    def distribution(title, values):
+        lines.append(f"  {title}:")
+        if not values:
+            lines.append("    No records.")
+        for label, count in sorted(values.items(), key=lambda pair: (-pair[1], pair[0])):
+            metric("  " + label, number(count))
+
+    def coverage(label, row):
+        percent = row["percent"]
+        rate = "n/a" if percent is None else f"{percent:.1f}%"
+        metric(label, f'{rate:>6}  {number(row["present"])}/{number(row["total"])}')
+        if row.get("missing"):
+            metric("  Missing", number(row["missing"]))
+        if row.get("unavailable_folders"):
+            metric("  Unavailable folders", number(row["unavailable_folders"]))
+
+    table_titles = {
+        "audio_tags": "Local audio catalogue", "genres": "Genre knowledge",
+        "genre_evidence": "Classification evidence", "release_years": "Release years",
+        "request_metrics": "Request performance",
+    }
+    for table in payload["tables"]:
+        name = table["table"]
+        heading(table_titles[name])
+        stats = table["stats"]
+        if stats is None:
+            reason = {"missing_database": "Cache not created yet.",
+                      "missing_table": "Cache table not present."}.get(table["status"], "Unavailable.")
+            lines.append("  " + reason)
+            continue
+        if name == "audio_tags":
+            counts(stats, (
+                ("cached_audio_records", "Cached audio records"),
+                ("artist_names", "Distinct artist names"),
+                ("song_title_credit_pairs", "Songs (title + credits)"),
+                ("album_credit_title_year_groups", "Album groups"),
+                ("distinct_genres", "Distinct local genres"),
+            ))
+            lines.append("  Name-based counts, not verified unique recordings.")
+            if "metadata" in stats:
+                heading("Metadata completeness")
+                for key, row in stats["metadata"].items():
+                    coverage(key.replace("_", " ").capitalize(), row)
+                lines.append("  Tag presence does not establish correctness.")
+                heading("Artwork coverage")
+                for key, row in stats["artwork"].items():
+                    coverage(key.replace("_", " ").capitalize(), row)
+                lines.append("  Cached canonical folders only; images are not decoded.")
+        elif name == "genres":
+            metric("Cached genre records", number(table["row_count"]))
+            counts(stats, (("distinct_genres", "Distinct cached genres"),
+                           ("classified_artist_keys", "Classified artist keys"),
+                           ("classified_album_keys", "Classified album keys"),
+                           ("empty_records", "Empty genre records"),
+                           ("unrecognized_keys", "Unrecognized keys")))
+            distribution("Records by source", stats["records_by_source"])
+            lines.append("  Provider keys may refer to the same entity.")
+        elif name == "genre_evidence":
+            metric("Evidence records", number(table["row_count"]))
+            distribution("Records by confidence", stats["records_by_confidence"])
+        elif name == "release_years":
+            metric("Cached identifiers", number(table["row_count"]))
+            metric("Identifiers with year", number(stats["identifiers_with_year"]))
+        elif name == "request_metrics":
+            if not stats["actions"]:
+                lines.append("  No measured requests yet.")
+            for row in stats["actions"]:
+                lines.append("  " + progress_text(row["action"].replace("_", " "), 48).title())
+                metric("  Attempts/minute", number(row["attempts_per_minute"], 2))
+                metric("  Attempts", number(row["attempts"]))
+                metric("  Observations", number(row["observations"]))
+                metric("  Observed seconds", number(row["elapsed_seconds"], 2))
+                try:
+                    stamp = datetime.fromtimestamp(row["last_checked"], timezone.utc)
+                    metric("  Last recorded (UTC)", stamp.strftime("%Y-%m-%d %H:%M"))
+                except (TypeError, ValueError, OverflowError, OSError):
+                    metric("  Last recorded (UTC)", "n/a")
+            lines.append("  Observed attempt rates include retries and failures, not provider quotas.")
+    if "configured_minimum_spacing_seconds" in payload:
+        heading("Configured request spacing")
+        for key, seconds in payload["configured_minimum_spacing_seconds"].items():
+            metric(key.replace("_", " ").capitalize(), number(seconds, 1) + " s")
+    lines.extend(("", "Personal listening preferences are not included in this report."))
+    return "\n".join(lines)
+
+
 @timed_progress("Reading SQLite cache")
 def inspect_database(request, config, *, limit=25, offset=0):
     """Emit one JSON document describing cached snapshots, never live state."""
@@ -4263,6 +4374,9 @@ def inspect_database(request, config, *, limit=25, offset=0):
     if not 1 <= limit <= 200 or not 0 <= offset <= 10000000:
         raise DownloadError("Database limit must be 1–200 and offset 0–10000000.")
     action, selected, field, query = request
+    human = action == "status_view"
+    if human:
+        action = "status"
     if action == "status":
         if limit != 25 or offset:
             raise DownloadError("Status does not support pagination.")
@@ -4344,7 +4458,11 @@ def inspect_database(request, config, *, limit=25, offset=0):
         if action == "search":
             payload.update(field=field, query=query)
     # Serialize completely before writing stdout, including escaping terminal controls.
-    print(json.dumps(cache_json_value(payload), ensure_ascii=True, default=str, allow_nan=False))
+    payload = cache_json_value(payload)
+    if human:
+        print(format_status_report(payload))
+    else:
+        print(json.dumps(payload, ensure_ascii=True, default=str, allow_nan=False))
 
 
 def tag_cache_request(command):

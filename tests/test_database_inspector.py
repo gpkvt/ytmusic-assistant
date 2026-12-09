@@ -266,3 +266,53 @@ def test_cli_status_pagination_rejected(assistant, monkeypatch, capsys):
     assert assistant.main() == 1
     captured = capsys.readouterr()
     assert captured.out == "" and "Status does not support pagination" in captured.err
+
+
+@pytest.mark.parametrize("command", ["Show Music status", "Show Technical status", "Show Catalog status",
+                                     "Show Catalogue status", "Show Database status"])
+def test_human_status_missing(config, command, capsys):
+    before = {p.name: p.read_bytes() for p in config.iterdir()}
+    dl.inspect_database(dl.database_request(command), config)
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "Distinct artist names" in captured.out
+    assert "Songs (title + credits)" in captured.out
+    assert "Cache not created yet." in captured.out
+    assert "Personal listening preferences are not included" in captured.out
+    assert not captured.out.startswith("{")
+    assert {p.name: p.read_bytes() for p in config.iterdir()} == before
+
+
+def test_human_technical_report(config, capsys):
+    dl.inspect_database(dl.database_request("Show Technical status"), config)
+    report = capsys.readouterr().out
+    assert "Metadata completeness" in report
+    assert "100.0%  4/4" in report
+    assert "Artwork coverage" in report
+    assert "Configured request spacing" in report
+    assert "n/a" in report
+
+
+def test_human_report_sanitizes_source_labels(config, capsys):
+    with sqlite3.connect(config / "genres.sqlite3") as db:
+        db.execute("CREATE TABLE genres (key TEXT PRIMARY KEY, genre TEXT NOT NULL, source TEXT NOT NULL, checked REAL NOT NULL)")
+        db.execute("INSERT INTO genres VALUES (?, ?, ?, 0)", ("test", "Rock", "source\x1b[31m\nbad"))
+    dl.inspect_database(dl.database_request("Show Catalog status"), config)
+    report = capsys.readouterr().out
+    assert "\x1b" not in report
+    assert "source [31m bad" in report
+
+
+def test_cli_human_status_without_auth(assistant, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path / "missing")
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--auth", str(tmp_path / "missing.json"), "Show Music status"])
+    assert assistant.main() == 0
+    captured = capsys.readouterr()
+    assert captured.out.startswith("Music status\n")
+    assert captured.err == ""
+
+
+def test_cli_human_status_pagination_rejected(assistant, monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--db-offset", "0", "Show Music status"])
+    assert assistant.main() == 1
+    assert capsys.readouterr().out == ""

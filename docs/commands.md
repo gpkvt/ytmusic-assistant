@@ -564,7 +564,15 @@ ytmusic-assistant 'Technical status'
 ytmusic-assistant 'Music status'
 ```
 
-`Catalogue status` is an alias for `Catalog status`; `Database status` is an alias for `Music status`. Status commands emit JSON, require no authentication and do not accept pagination flags.
+`Catalogue status` is an alias for `Catalog status`; `Database status` is an alias for `Music status`. These commands emit JSON, require no authentication and do not accept pagination flags. Prefix any status command with `Show` for a human-readable report instead:
+
+```bash
+ytmusic-assistant 'Show Catalog status'
+ytmusic-assistant 'Show Technical status'
+ytmusic-assistant 'Show Music status'
+```
+
+The `Show` variants use the same read-only data, with headings, formatted counts, coverage percentages and request rates. They are plain text even when redirected or piped. Personal listening preferences are not included.
 
 ```bash
 ytmusic-assistant 'Technical status' | jq '.tables[] | {table, status, stats}'
@@ -637,7 +645,7 @@ ytmusic-assistant 'Search database audio_tags artist:Muse' | jq -r '.rows[] | .t
 ytmusic-assistant --db-limit 100 'Browse database audio_tags' | jq '{count, has_more, next_offset}'
 ```
 
-Standalone database commands emit one JSON document only on stdout; diagnostics go to stderr. Missing caches have explicit status fields; empty searches return an empty `rows` array. Use `jq` optionally for filtering and formatting.
+Standalone database commands emit one JSON document only on stdout, except explicit `Show ... status` reports; diagnostics go to stderr. Missing caches have explicit status fields; empty searches return an empty `rows` array. Use `jq` optionally for filtering and formatting.
 
 These deterministic commands open existing caches read-only, with no authentication, local inference or filesystem rescan. The optional pagination flags require a standalone database command. Queries are literal case-insensitive Unicode substring matches, not SQL or regular expressions. See [SQLite cache inspector](library.md#sqlite-cache-inspector) for table names, output format and limitations.
 

@@ -2699,7 +2699,7 @@ def import_soundtrack_albums(yt, title, albums, args, confirm):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
-    parser.add_argument('command', nargs='*', help='Music request, offline migration, or local Catalog status / Technical status / Music status')
+    parser.add_argument('command', nargs='*', help='Music request, offline migration, or local [Show] Catalog status / Technical status / Music status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
@@ -2805,7 +2805,7 @@ def main():
             return 0
         inspection = _database_request(command)
         if inspection:
-            if inspection[0] == 'status' and (args.db_limit is not None or args.db_offset is not None):
+            if inspection[0] in ('status', 'status_view') and (args.db_limit is not None or args.db_offset is not None):
                 raise AssistantError('Status does not support pagination.')
             if args.refresh_tag_cache or args.refresh_genres or args.hardlink_identical or args.complete_albums is not None:
                 raise AssistantError('Database inspection cannot be combined with a maintenance action.')

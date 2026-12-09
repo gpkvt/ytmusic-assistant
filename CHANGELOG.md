@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add explicit human-readable `Show Catalog status`, `Show Technical status` and `Show Music status` reports with formatted counts, coverage, source distributions and request performance. Preserve the existing JSON status commands unchanged.
+
 - Add JSON-only Catalog status, Technical status and Music status commands for local catalogue counts, metadata completeness, cached-folder artwork coverage, genre sources and evidence, and aggregate observed request/inference rates. Persist only fixed action names, counts and timing under the shared SQLite writer lock; exclude previews and genre benchmarks and support YTMUSIC_METRICS=0.
 
 - Count intentionally preserved hard-linked audio files as nonfatal genre-refresh skips, not failures, in both previews and real runs; bypass genre classification for these paths and retain shared inodes and genuine failure reporting.
