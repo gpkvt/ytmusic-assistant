@@ -92,3 +92,6 @@ yt-dlp-venv-last-update
 .idea/
 *.swp
 *~
+
+# Private artwork cache
+artwork-cache/

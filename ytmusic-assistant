@@ -2722,6 +2722,7 @@ def main():
     maintenance.add_argument('--hardlink-identical', '--hardlink', dest='hardlink_identical', action='store_true', help='Hardlink byte-identical local files under ~/Music, preserving names and directories')
     maintenance.add_argument('--complete-albums', type=int, metavar='N', help='Download verified albums with at least N distinct matching local songs in ~/Music')
     maintenance.add_argument('--refresh-tag-cache', action='store_true', help='Refresh local SQLite audio tag cache without changing music files')
+    maintenance.add_argument('--download-artwork', action='store_true', help='Download missing album covers and artist photos for existing library folders')
     parser.add_argument('--yes',action='store_true',help='Apply supported changes, downloads and migrations without confirmation')
     parser.add_argument(
         "--playlist-directory",
@@ -2763,6 +2764,11 @@ def main():
         args.command = ['Download albums with at least', str(args.complete_albums), 'local songs']
     try:
         command = ' '.join(args.command)
+        if args.download_artwork:
+            if command or args.db_limit is not None or args.db_offset is not None or args.lastfm_file is not None or args.letterboxd_file is not None or args.steam_file is not None or args.steam_collections_file is not None or args.steam_collection is not None or args.overwrite_tags or args.playlist_directory or args.convert_mp3 or args.prefer_m4a or args.select_albums:
+                raise AssistantError("--download-artwork is a standalone artwork-only maintenance action.")
+            _download_library_artwork(args, input, config=CONFIG)
+            return 0
         soundtrack = soundtrack_plan(command)
         if args.letterboxd_file is not None and (not soundtrack or soundtrack[1] != "letterboxd"):
             raise AssistantError("--letterboxd-file requires a Letterboxd soundtrack command.")
@@ -2854,6 +2860,7 @@ from ytmusic_download import playlist_migration_request as _migration_request
 from ytmusic_download import migrate_playlist as _migrate_playlist
 from ytmusic_download import genre_refresh_request as _genre_refresh_request
 from ytmusic_download import refresh_library_genres as _refresh_library_genres
+from ytmusic_download import download_library_artwork as _download_library_artwork
 from ytmusic_download import hardlink_request as _hardlink_request
 from ytmusic_download import hardlink_library as _hardlink_library
 from ytmusic_download import tag_cache_request as _tag_cache_request

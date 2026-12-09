@@ -118,7 +118,7 @@ External network requests are nevertheless made to services required for music m
 - Python package repositories during dependency updates.
 - Spotify, only when using live Spotify API imports.
 - Steam, only for explicitly requested live owned-game or most-played queries, or local collection AppID resolution when no game snapshot is supplied. Letterboxd exports, explicit Steam collection files and local snapshots are read locally; titles are sent to YouTube Music only for soundtrack searches.
-- Last.fm, when reading live history or when configured for genre enrichment; only the relevant artist/album names and API key are sent for community tags.
+- Last.fm, when reading live history, when configured for genre enrichment, or when explicitly downloading missing artwork and local MusicBrainz IDs are absent; only the relevant names and API key are sent for metadata lookups. Artwork maintenance sends MusicBrainz IDs to Cover Art Archive/Wikidata and Commons file identifiers to Wikimedia. It never uses Last.fm image URLs. Actual images and provenance are cached privately under `artwork-cache/`, not raw Last.fm responses.
 - Official runtime/model download hosts during automated installation when components are missing.
 
 Genre and release-year caches are stored locally. Last.fm cache warming retains normalized community genre evidence and entity names, not the API key, username, raw listening history or play timestamps. Live history imports use the supplied account name and API key only for read-only requests. Liked-song data is read from the authenticated account for curation; direct Spotify imports use read-only authorization.
