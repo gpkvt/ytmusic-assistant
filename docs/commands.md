@@ -576,7 +576,7 @@ ytmusic-assistant 'Show Technical status'
 ytmusic-assistant 'Show Music status'
 ```
 
-The `Show` variants use the same read-only data, with headings, formatted counts, coverage percentages and request rates. All metric values start in one report-wide column, including indented detail rows; the key width adapts to the displayed labels (up to 48 terminal cells), with an ellipsis for longer names. They are plain text even when redirected or piped. Music status includes separate cached personal taste profiles; the catalogue and technical reports omit them. See the [taste guide](library.md#musical-preferences-and-local-caches).
+The `Show` variants use the same read-only data, with headings, formatted counts, coverage percentages and consistently labelled request intervals, durations, outcome counts and configured limits. Observed request rates are unavailable until consecutive starts have been measured; historical counts are retained. All metric values start in one report-wide column, including indented detail rows; the key width adapts to the displayed labels (up to 48 terminal cells), with an ellipsis for longer names. They are plain text even when redirected or piped. Music status includes separate cached personal taste profiles; the catalogue and technical reports omit them. See the [taste guide](library.md#musical-preferences-and-local-caches).
 
 #### Refresh and inspect personal taste
 

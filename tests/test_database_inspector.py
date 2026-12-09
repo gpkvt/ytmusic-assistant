@@ -219,7 +219,12 @@ def test_request_metrics_aggregate(tmp_path, monkeypatch, capsys):
     rows = next(row["stats"]["actions"] for row in result["tables"] if row["table"] == "request_metrics")
     assert rows[0]["attempts"] == 3 and rows[0]["observations"] == 2
     assert rows[0]["elapsed_seconds"] == 7
-    assert rows[0]["attempts_per_minute"] == 25.71
+    assert rows[0]["attempts_per_minute"] == 20.0
+    assert rows[0]["interval_count"] == 1
+    assert rows[0]["average_interval_seconds"] == 3.0
+    assert rows[0]["minimum_interval_seconds"] == 3.0
+    assert rows[0]["average_duration_seconds"] == 1.6667
+    assert rows[0]["outcomes"] == {"completed": 2, "error": 1}
 
 
 def test_request_metrics_disabled(tmp_path, monkeypatch):
@@ -413,7 +418,7 @@ def test_status_metrics_share_one_display_column(config, capsys):
     assert any("Refreshed (UTC)" in key for key, _, _ in rows)
     assert any("日本語" in key and key.endswith("…") for key, _, _ in rows)
     assert any("Cafe\u0301" in key for key, _, _ in rows)
-    assert any("Musicbrainz metadata" in key and value == "1.2 s" for key, value, _ in rows)
+    assert any("Musicbrainz metadata" in key and value == "2.0 s" for key, value, _ in rows)
 
 
 def test_status_indent_and_compact_width():
@@ -431,3 +436,84 @@ def test_status_indent_and_compact_width():
     assert nested.startswith("    high")
     assert first.rindex("2") == nested.rindex("2") == last.rindex("1")
     assert first.rindex("2") == len("  Identifiers with year") + 2
+
+
+def test_single_failed_attempt_is_not_a_rate(tmp_path, monkeypatch, capsys):
+    from urllib.error import HTTPError
+    monkeypatch.delenv("YTMUSIC_METRICS", raising=False)
+    dl.begin_request_metrics(True)
+    with monkeypatch.context() as patch:
+        clock = iter([1.0, 1.192])
+        patch.setattr(dl.time, "monotonic", lambda: next(clock))
+        with pytest.raises(HTTPError):
+            with dl.measured_request("musicbrainz_metadata"):
+                raise HTTPError("https://musicbrainz.org/", 503, "busy", {}, None)
+    dl.finish_request_metrics(tmp_path)
+    payload = run(tmp_path, "Technical status", capsys)
+    row = next(table["stats"]["actions"][0] for table in payload["tables"]
+               if table["table"] == "request_metrics")
+    assert row["attempts"] == 1
+    assert row["attempts_per_minute"] is None
+    assert row["average_duration_seconds"] == 0.192
+    assert row["outcomes"] == {"http_503": 1}
+    assert row["configured_maximum_attempts_per_minute"] == 30
+    assert "HTTP 503" in dl.format_status_report(payload)
+
+
+def test_legacy_metric_counts_are_preserved(tmp_path, monkeypatch, capsys):
+    import sqlite3
+    monkeypatch.delenv("YTMUSIC_METRICS", raising=False)
+    with sqlite3.connect(tmp_path / "request-metrics.sqlite3") as db:
+        db.execute(dl.REQUEST_METRICS_SCHEMA[0])
+        db.execute("INSERT INTO request_metrics VALUES ('musicbrainz_metadata',1,1,0.192,1000)")
+    payload = run(tmp_path, "Technical status", capsys)
+    row = next(table["stats"]["actions"][0] for table in payload["tables"]
+               if table["table"] == "request_metrics")
+    assert row["legacy_attempts"] == 1
+    assert row["attempts_per_minute"] is None
+    assert row["average_duration_seconds"] is None
+    assert row["outcomes"] == {}
+    dl.begin_request_metrics(True)
+    with dl.measured_request("musicbrainz_metadata"):
+        pass
+    dl.finish_request_metrics(tmp_path)
+    payload = run(tmp_path, "Technical status", capsys)
+    row = next(table["stats"]["actions"][0] for table in payload["tables"]
+               if table["table"] == "request_metrics")
+    assert row["attempts"] == 2 and row["legacy_attempts"] == 1
+    assert row["measured_attempts"] == 1
+    assert row["attempts_per_minute"] is None
+
+
+def test_provider_slots_share_pacing_and_cooldown(tmp_path, monkeypatch):
+    from urllib.error import HTTPError
+    now = [1000.0]
+    monkeypatch.setattr(dl, "provider_runtime_directory", lambda: tmp_path)
+    monkeypatch.setattr(dl.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(dl.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+    with dl.provider_request_slot("musicbrainz"):
+        pass
+    with dl.provider_request_slot("musicbrainz"):
+        assert now[0] == 1002
+        pass
+    with pytest.raises(HTTPError):
+        with dl.provider_request_slot("musicbrainz"):
+            raise HTTPError("https://musicbrainz.org/", 503, "busy", {"Retry-After": "600"}, None)
+    with pytest.raises(dl.ProviderDeferred):
+        with dl.provider_request_slot("musicbrainz"):
+            pytest.fail("Cooldown must prevent network work")
+    with dl.provider_request_slot("lastfm"):
+        pass
+    now[0] += 601
+    with dl.provider_request_slot("musicbrainz"):
+        pass
+
+
+def test_provider_state_fail_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "provider_runtime_directory", lambda: tmp_path)
+    path = tmp_path / "musicbrainz.json"
+    path.write_text("invalid")
+    path.chmod(0o600)
+    with pytest.raises(dl.ProviderDeferred):
+        with dl.provider_request_slot("musicbrainz"):
+            pytest.fail("Corrupt state must not bypass pacing")

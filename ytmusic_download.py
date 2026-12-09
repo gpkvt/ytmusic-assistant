@@ -553,10 +553,14 @@ REQUEST_ACTIONS = (
     "musicbrainz_metadata", "lastfm_tags", "lastfm_identity", "lastfm_history",
     "artwork_http", "local_ai_cli", "local_ai_server",
 )
+PROVIDER_SPACING = {"musicbrainz": 2.0, "lastfm": 1.2}
 REQUEST_METRICS_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS request_metrics ("
     "action TEXT PRIMARY KEY, attempts INTEGER NOT NULL, observations INTEGER NOT NULL, "
     "elapsed_seconds REAL NOT NULL, last_checked REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS request_metric_details ("
+    "action TEXT PRIMARY KEY, attempts INTEGER NOT NULL, duration_seconds REAL NOT NULL, "
+    "intervals INTEGER NOT NULL, interval_seconds REAL NOT NULL, minimum_interval REAL, outcomes TEXT NOT NULL)",
 )
 _request_metrics = None
 _request_metrics_lock = threading.Lock()
@@ -570,27 +574,72 @@ def begin_request_metrics(enabled):
 
 @contextmanager
 def measured_request(action):
-    """Count application-level attempts, including failed attempts, not redirects."""
+    """Observe actual start intervals, operation durations and bounded outcomes."""
+    from urllib.error import HTTPError
+
     with _request_metrics_lock:
         enabled = _request_metrics is not None and action in REQUEST_ACTIONS
+        if enabled:
+            started = time.monotonic()
+            row = _request_metrics.setdefault(action, {
+                "count": 0, "first": started, "end": started, "last_start": None,
+                "duration": 0.0, "intervals": 0, "interval_seconds": 0.0,
+                "minimum": None, "outcomes": {},
+            })
+            if row["last_start"] is not None:
+                gap = max(0.0, started - row["last_start"])
+                row["intervals"] += 1
+                row["interval_seconds"] += gap
+                row["minimum"] = gap if row["minimum"] is None else min(row["minimum"], gap)
+            row["last_start"] = started
+    outcome = "completed"
+
+    def api_error(code):
+        nonlocal outcome
+        outcome = f"api_{code}" if type(code) is int and 1 <= code <= 99 else "error"
+
     if not enabled:
-        yield
+        yield api_error
         return
-    started = time.monotonic()
     try:
-        yield
+        yield api_error
+    except HTTPError as exc:
+        outcome = f"http_{exc.code}" if type(exc.code) is int and 100 <= exc.code <= 599 else "error"
+        raise
+    except (KeyboardInterrupt, SystemExit):
+        outcome = "interrupted"
+        raise
+    except BaseException:
+        if not outcome.startswith("api_"):
+            outcome = "error"
+        raise
     finally:
         ended = time.monotonic()
         with _request_metrics_lock:
-            if _request_metrics is not None and action in REQUEST_ACTIONS:
-                row = _request_metrics.setdefault(action, [0, started, ended])
-                row[0] += 1
-                row[1] = min(row[1], started)
-                row[2] = max(row[2], ended)
+            if _request_metrics is not None and _request_metrics.get(action) is row:
+                row["count"] += 1
+                row["end"] = max(row["end"], ended)
+                row["duration"] += max(0.0, ended - started)
+                row["outcomes"][outcome] = row["outcomes"].get(outcome, 0) + 1
+
+
+def metric_outcomes(raw):
+    import json
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: value for key, value in data.items()
+            if (key in ("completed", "error", "interrupted")
+                or re.fullmatch(r"http_[1-5][0-9]{2}|api_[1-9][0-9]?", key))
+            and type(value) is int and value >= 0}
 
 
 def finish_request_metrics(config):
-    """Flush once per invocation, outside network work."""
+    """Flush once per invocation, outside network work; preserve legacy counts."""
+    import json
     import sqlite3
     global _request_metrics
     with _request_metrics_lock:
@@ -601,18 +650,154 @@ def finish_request_metrics(config):
         db = open_sqlite_cache(Path(config) / "request-metrics.sqlite3", REQUEST_METRICS_SCHEMA)
         try:
             with sqlite_write(db, Path(config)):
-                db.executemany(
-                    "INSERT INTO request_metrics VALUES (?, ?, 1, ?, ?) "
-                    "ON CONFLICT(action) DO UPDATE SET "
-                    "attempts=attempts+excluded.attempts, observations=observations+1, "
-                    "elapsed_seconds=elapsed_seconds+excluded.elapsed_seconds, "
-                    "last_checked=excluded.last_checked",
-                    [(action, count, max(0.0, end - start), time.time())
-                     for action, (count, start, end) in metrics.items()])
+                for action, row in metrics.items():
+                    count = row["count"]
+                    if not count:
+                        continue
+                    db.execute(
+                        "INSERT INTO request_metrics VALUES (?, ?, 1, ?, ?) "
+                        "ON CONFLICT(action) DO UPDATE SET "
+                        "attempts=attempts+excluded.attempts, observations=observations+1, "
+                        "elapsed_seconds=elapsed_seconds+excluded.elapsed_seconds, last_checked=excluded.last_checked",
+                        (action, count, max(0.0, row["end"] - row["first"]), time.time()))
+                    old = db.execute("SELECT outcomes FROM request_metric_details WHERE action=?", (action,)).fetchone()
+                    outcomes = metric_outcomes(old[0]) if old else {}
+                    for key, value in row["outcomes"].items():
+                        outcomes[key] = outcomes.get(key, 0) + value
+                    db.execute(
+                        "INSERT INTO request_metric_details VALUES (?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(action) DO UPDATE SET "
+                        "attempts=attempts+excluded.attempts, duration_seconds=duration_seconds+excluded.duration_seconds, "
+                        "intervals=intervals+excluded.intervals, interval_seconds=interval_seconds+excluded.interval_seconds, "
+                        "minimum_interval=CASE WHEN minimum_interval IS NULL THEN excluded.minimum_interval "
+                        "WHEN excluded.minimum_interval IS NULL THEN minimum_interval "
+                        "ELSE min(minimum_interval, excluded.minimum_interval) END, outcomes=excluded.outcomes",
+                        (action, count, row["duration"], row["intervals"], row["interval_seconds"],
+                         row["minimum"], json.dumps(outcomes, sort_keys=True)))
         finally:
             db.close()
     except (OSError, sqlite3.Error, DownloadError):
         progress_print("Request metrics could not be saved.", file=sys.stderr)
+
+
+class ProviderDeferred(DownloadError):
+    """Provider is cooling down or another process owns its request slot."""
+
+
+def provider_runtime_directory():
+    """Private, per-user/per-boot coordination independent of cache/profile paths."""
+    import stat
+
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    if not re.fullmatch(r"[a-f0-9-]{36}", boot):
+        raise ProviderDeferred("Provider coordination unavailable.")
+    path = Path("/tmp") / f"ytmusic-assistant-rates-{os.getuid()}-{boot}"
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ProviderDeferred("Unsafe provider coordination directory.")
+    return path
+
+
+@contextmanager
+def provider_request_slot(provider):
+    """Serialize real requests across processes without holding the SQLite lock."""
+    import fcntl
+    import json
+    import math
+    import stat
+    from urllib.error import HTTPError
+
+    if provider not in PROVIDER_SPACING:
+        raise ValueError("Unknown metadata provider.")
+    fd = None
+    try:
+        try:
+            directory = provider_runtime_directory()
+            path = directory / (provider + ".json")
+            fd = os.open(directory / (provider + ".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+                raise ProviderDeferred("Unsafe provider coordination lock.")
+            deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise ProviderDeferred("Metadata provider busy; retry later.")
+                    time.sleep(0.1)
+            try:
+                state_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                state = {"next_start": 0.0, "cooldown_until": 0.0}
+            else:
+                with os.fdopen(state_fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+                        raise ProviderDeferred("Unsafe provider coordination state.")
+                    state = json.loads(stream.read(1025))
+                if (not isinstance(state, dict) or set(state) != {"next_start", "cooldown_until"}
+                        or any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
+                               for value in state.values())):
+                    raise ProviderDeferred("Invalid provider coordination state.")
+            now = time.monotonic()
+            if now < state["cooldown_until"]:
+                raise ProviderDeferred(f"Metadata provider cooling down ({math.ceil(state['cooldown_until'] - now)}s remaining).")
+            delay = state["next_start"] - now
+            if delay > PROVIDER_SPACING[provider] + 1:
+                raise ProviderDeferred("Invalid provider request deadline.")
+            if delay > 0:
+                time.sleep(delay)
+
+            def save_state():
+                with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=".rate-", delete=False) as stream:
+                    temporary = Path(stream.name)
+                    try:
+                        json.dump(state, stream)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                        stream.close()
+                        os.replace(temporary, path)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+
+            state["next_start"] = time.monotonic() + PROVIDER_SPACING[provider]
+            save_state()
+        except (OSError, ValueError, OverflowError):
+            raise ProviderDeferred("Metadata provider coordination unavailable; using fallback.") from None
+
+        def defer(seconds):
+            state["cooldown_until"] = max(state["cooldown_until"], time.monotonic() + seconds)
+            try:
+                save_state()
+            except OSError:
+                raise ProviderDeferred("Could not save provider cooldown; using fallback.") from None
+
+        try:
+            yield defer
+        except HTTPError as exc:
+            status = exc.code
+            if provider == "musicbrainz" or status in (401, 403, 429, 503):
+                header = exc.headers.get("Retry-After") if exc.headers else None
+                defer(max(300 if provider == "musicbrainz" else 60, artwork_retry_delay(header)))
+            raise
+        except (OSError, ValueError):
+            if provider == "musicbrainz":
+                defer(300)
+            raise
+        finally:
+            # Also space from completion: serialization and state-file I/O
+            # must not accidentally shorten the real request-start interval.
+            state["next_start"] = time.monotonic() + PROVIDER_SPACING[provider]
+            try:
+                save_state()
+            except OSError:
+                progress_print("Provider pacing state could not be updated.", file=sys.stderr)
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def is_download_request(command):
@@ -2942,24 +3127,19 @@ class MusicGenreResolver:
             }
         )
 
-        # Respect the API rate limit during normal operation.
-        delay = 1.2 - (
-            time.monotonic() - self.last_request
-        )
-
-        if delay > 0:
-            time.sleep(delay)
-
         try:
-            self.last_request = time.monotonic()
-
-            with measured_request("musicbrainz_metadata"), urllib.request.urlopen(
-                request, timeout=5
-            ) as response:
-                data = json.loads(response.read(8_000_000))
-
-            if not isinstance(data, dict):
-                raise ValueError("Unexpected API response")
+            with provider_request_slot("musicbrainz"), measured_request("musicbrainz_metadata"):
+                self.last_request = time.monotonic()
+                class NoRedirect(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, *args, **kwargs):
+                        return None
+                with urllib.request.build_opener(NoRedirect()).open(request, timeout=5) as response:
+                    raw = response.read(8_000_001)
+                if len(raw) > 8_000_000:
+                    raise ValueError("Oversized API response")
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise ValueError("Unexpected API response")
 
             self.requests[url] = data
             self.offline = False
@@ -2970,6 +3150,12 @@ class MusicGenreResolver:
 
             return data
 
+        except ProviderDeferred as exc:
+            self.offline = True
+            if not getattr(self, "provider_deferred_warning", False):
+                print(f"MusicBrainz: {exc}; using genre fallback.", file=sys.stderr)
+                self.provider_deferred_warning = True
+            return {}
         except urllib.error.HTTPError as exc:
             print(
                 f"MusicBrainz: HTTP {exc.code}; "
@@ -3161,17 +3347,20 @@ class MusicGenreResolver:
         request = Request("https://ws.audioscrobbler.com/2.0/?" + urlencode(params),
                           headers={"User-Agent": f"YTMusicAssistant/{application_version()}",
                                    "Accept": "application/json"})
-        if self.lastfm_last_request is not None:
-            time.sleep(max(0, 1.2 - (time.monotonic() - self.lastfm_last_request)))
         try:
-            self.lastfm_last_request = time.monotonic()
-            with measured_request("lastfm_identity" if info else "lastfm_tags"), build_opener(NoRedirect()).open(request, timeout=5) as response:
-                raw = response.read(1024 * 1024 + 1)
-            if len(raw) > 1024 * 1024:
-                raise ValueError
-            data = json.loads(raw)
-            if not isinstance(data, dict):
-                raise ValueError
+            with provider_request_slot("lastfm") as defer, measured_request("lastfm_identity" if info else "lastfm_tags") as api_error:
+                self.lastfm_last_request = time.monotonic()
+                with build_opener(NoRedirect()).open(request, timeout=5) as response:
+                    raw = response.read(1024 * 1024 + 1)
+                if len(raw) > 1024 * 1024:
+                    raise ValueError
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise ValueError
+                if "error" in data:
+                    api_error(data["error"])
+                if data.get("error") in (10, 26, 29, 33):
+                    defer(300)
             if data.get("error") in (6, 7):
                 self.lastfm_outcome = "entity unavailable"
                 return None  # Unknown entity, not a service-wide failure.
@@ -3191,15 +3380,21 @@ class MusicGenreResolver:
             if info:
                 self.lastfm_outcome = "response received"
             return data
+        except ProviderDeferred:
+            self.lastfm_outcome = "skipped (cooldown)"
+            self.lastfm_offline = True
+            self.lastfm_cooldown = time.monotonic() + 5
+            return None
         except HTTPError as exc:
             status = exc.code
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
             exc.close()
             if status == 404:
                 self.lastfm_outcome = "entity unavailable"
                 return None
             reason = f"HTTP {status}"
             if info and status in (401, 403, 429):
-                delay = artwork_retry_delay(exc.headers.get("Retry-After") if exc.headers else None) if status == 429 else 300
+                delay = artwork_retry_delay(retry_after) if status == 429 else 300
                 self.lastfm_cooldown = time.monotonic() + delay
         except (OSError, ValueError) as exc:
             reason = type(exc).__name__
@@ -4797,15 +4992,38 @@ def database_status_stats(db, table, technical):
         return {"identifiers_with_year": db.execute(
             "SELECT COUNT(*) FROM release_years WHERE year BETWEEN 1000 AND 9999").fetchone()[0]}
     if table == "request_metrics":
+        details = {}
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='request_metric_details' AND type='table'").fetchone():
+            details = {row["action"]: dict(row) for row in db.execute(
+                "SELECT action, attempts, duration_seconds, intervals, interval_seconds, minimum_interval, outcomes "
+                "FROM request_metric_details")}
         rows = []
         for row in db.execute("SELECT action, attempts, observations, elapsed_seconds, last_checked FROM request_metrics ORDER BY action"):
             if row["action"] not in REQUEST_ACTIONS:
                 continue
             record = dict(row)
-            seconds = record["elapsed_seconds"]
-            record["attempts_per_minute"] = round(60 * record["attempts"] / seconds, 2) if seconds > 0 else None
+            detail = details.get(row["action"], {})
+            measured = detail.get("attempts", 0)
+            intervals = detail.get("intervals", 0)
+            seconds = detail.get("interval_seconds", 0)
+            record.update(
+                measured_attempts=measured,
+                legacy_attempts=max(0, record["attempts"] - measured),
+                interval_count=intervals,
+                interval_seconds=seconds,
+                attempts_per_minute=round(60 * intervals / seconds, 2) if intervals and seconds > 0 else None,
+                average_interval_seconds=round(seconds / intervals, 4) if intervals else None,
+                minimum_interval_seconds=detail.get("minimum_interval"),
+                average_duration_seconds=round(detail["duration_seconds"] / measured, 4) if measured else None,
+                outcomes=metric_outcomes(detail.get("outcomes", "{}")),
+            )
+            provider = ("musicbrainz" if row["action"] == "musicbrainz_metadata" else
+                        "lastfm" if row["action"].startswith("lastfm_") else None)
+            spacing = PROVIDER_SPACING.get(provider)
+            record["configured_minimum_spacing_seconds"] = spacing
+            record["configured_maximum_attempts_per_minute"] = 60 / spacing if spacing else None
             rows.append(record)
-        return {"actions": rows, "basis": "sum of first-attempt-start to last-attempt-end spans per invocation"}
+        return {"actions": rows, "basis": "within-invocation, same-action start intervals; no extrapolation from isolated requests"}
     raise DownloadError("Unsupported status table.")
 
 
@@ -4936,16 +5154,27 @@ def format_status_report(payload):
                 lines.append("  No measured requests yet.")
             for row in stats["actions"]:
                 lines.append("  " + progress_text(row["action"].replace("_", " "), 48).title())
-                metric("Attempts/minute", number(row["attempts_per_minute"], 2), indent=2)
-                metric("Attempts", number(row["attempts"]), indent=2)
-                metric("Observations", number(row["observations"]), indent=2)
-                metric("Observed seconds", number(row["elapsed_seconds"], 2), indent=2)
+                for label, key, digits in (
+                    ("Attempts", "attempts", None), ("Invocations", "observations", None),
+                    ("Detailed attempts", "measured_attempts", None), ("Legacy attempts", "legacy_attempts", None),
+                    ("Measured intervals", "interval_count", None), ("Observed attempts/min", "attempts_per_minute", 2),
+                    ("Average interval (s)", "average_interval_seconds", 3), ("Minimum interval (s)", "minimum_interval_seconds", 3),
+                    ("Average duration (s)", "average_duration_seconds", 3), ("Observed span (s)", "elapsed_seconds", 2),
+                    ("Configured spacing (s)", "configured_minimum_spacing_seconds", 1),
+                    ("Configured max/min", "configured_maximum_attempts_per_minute", 1),
+                ):
+                    metric(label, number(row.get(key), digits), indent=2)
+                for outcome, count in sorted(row.get("outcomes", {}).items()):
+                    metric(outcome.replace("_", " ").upper() if outcome.startswith(("http_", "api_"))
+                           else outcome.capitalize(), number(count), indent=2)
                 try:
                     stamp = datetime.fromtimestamp(row["last_checked"], timezone.utc)
                     metric("Last recorded (UTC)", stamp.strftime("%Y-%m-%d %H:%M"), indent=2)
                 except (TypeError, ValueError, OverflowError, OSError):
                     metric("Last recorded (UTC)", "n/a", indent=2)
-            lines.append("  Observed attempt rates include retries and failures, not provider quotas.")
+            lines.append("  Rates use measured start intervals, not response duration; n/a means insufficient data or no configured limit.")
+            lines.append("  Limits are shared across actions of each provider; completed operations do not prove metadata accuracy.")
+            lines.append("  Legacy attempts retain counts and spans only; historical durations and outcomes are unknown.")
     if "configured_minimum_spacing_seconds" in payload:
         heading("Configured request spacing")
         for key, seconds in payload["configured_minimum_spacing_seconds"].items():
@@ -5057,7 +5286,7 @@ def inspect_database(request, config, *, limit=25, offset=0):
             payload["section"] = selected
             payload["scope"] = "local cache snapshots; artwork checks only cached canonical folders"
             if selected in ("all", "technical"):
-                payload["configured_minimum_spacing_seconds"] = {"musicbrainz_metadata": 1.2, "lastfm_metadata": 1.2, "lastfm_history": 1.2}
+                payload["configured_minimum_spacing_seconds"] = {"musicbrainz_metadata": PROVIDER_SPACING["musicbrainz"], "lastfm_metadata": PROVIDER_SPACING["lastfm"], "lastfm_history": PROVIDER_SPACING["lastfm"]}
     else:
         payload.update(results[0])
         if action == "search":

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix misleading request-rate extrapolation for all measured operations. Report actual start intervals, duration, bounded HTTP/API outcomes and legacy counts using consistent aligned fields. Share MusicBrainz and Last.fm pacing across same-user processes; use 2s MusicBrainz spacing and honor shared cooldowns and Retry-After.
+
 - Add private offline weekly, monthly and yearly listening HTML dashboards from timestamped Last.fm live/CSV history or direct read-only Limusic data, with calendar timezone boundaries, activity charts, rankings and prior-period comparisons. No raw history persisted.
 
 - Align human-readable status values in one adaptive column across all sections and nested detail rows, including coverage, timestamps and Unicode music labels. Indicate truncated long keys with an ellipsis; preserve JSON unchanged.

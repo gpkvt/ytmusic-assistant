@@ -21,7 +21,7 @@ CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'ytmus
 from ytmusic_download import open_sqlite_cache, sqlite_write, AudioTagCache, TAG_AUDIO_SUFFIXES, genre_probe, genre_probe_tags, application_version
 from ytmusic_download import Progress, progress_iter, progress_note, progress_status, timed_progress, progress_text, catalogue_results
 from ytmusic_download import read_lastfm_config, MusicGenreResolver
-from ytmusic_download import begin_request_metrics, measured_request, finish_request_metrics
+from ytmusic_download import begin_request_metrics, measured_request, finish_request_metrics, provider_request_slot, ProviderDeferred
 from ytmusic_download import refresh_lastfm_taste, refresh_limusic_taste, taste_context
 from ytmusic_reports import report_plan, export_report
 from ytmusic_download import progress_print as print, progress_input as input
@@ -259,9 +259,9 @@ class Model:
             cmd = ['llama', 'cli', '-m', a.model, '-p', prompt, '-n', '1024', '-c', '8192', '--single-turn', '--no-display-prompt', '--temp', str(temperature)]
             with measured_request('local_ai_cli'):
                 result = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout, check=False)
-            if result.returncode:
-                raise AssistantError('llama cli failed; check model path and local CLI options.')
-            return parse_json(result.stdout)
+                if result.returncode:
+                    raise AssistantError('llama cli failed; check model path and local CLI options.')
+                return parse_json(result.stdout)
         url = urlsplit(a.server)
         if url.scheme != 'http' or url.hostname not in ('127.0.0.1', 'localhost', '::1') or url.username or url.password or url.query or url.fragment:
             raise AssistantError('AI server must be a local HTTP endpoint.')
@@ -2113,11 +2113,20 @@ def lastfm_page(method, user, key, page, cutoff=None, *, limit=50, since=None):
     request = Request("https://ws.audioscrobbler.com/2.0/?" + urlencode(params),
                       headers={"User-Agent": f"YTMusicAssistant/{application_version()}", "Accept": "application/json"})
     try:
-        with measured_request('lastfm_history'), build_opener(NoRedirect()).open(request, timeout=15) as response:
-            raw = response.read(4 * 1024 * 1024 + 1)
+        with provider_request_slot("lastfm") as defer, measured_request('lastfm_history') as api_error:
+            with build_opener(NoRedirect()).open(request, timeout=15) as response:
+                raw = response.read(4 * 1024 * 1024 + 1)
             if len(raw) > 4 * 1024 * 1024:
                 raise ValueError("Oversized response")
             data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("Invalid response")
+            if "error" in data:
+                api_error(data["error"])
+            if data.get("error") in (10, 26, 29, 33):
+                defer(300)
+    except ProviderDeferred as exc:
+        raise AssistantError(f"Last.fm: {exc} Use --lastfm-file for local history.") from None
     except HTTPError as exc:
         status = exc.code
         exc.close()
@@ -2152,12 +2161,9 @@ def iter_lastfm_live(count, *, window=None):
     collected = 0
     expected_pages = None
     page = 1
-    last_request = None
     with Progress("Fetching Last.fm tracks", None if full else count) as progress:
         while True:
-            if last_request is not None:
-                time.sleep(max(0, 1.2 - (time.monotonic() - last_request)))
-            last_request = time.monotonic()
+            # lastfm_page enforces the shared Last.fm provider pacing.
             # Full history uses the documented getRecentTracks maximum of 200.
             if window is not None:
                 data = lastfm_page(method, user, key, page, cutoff, limit=200, since=window[0] - 1)
