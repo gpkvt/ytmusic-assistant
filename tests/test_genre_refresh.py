@@ -97,7 +97,7 @@ def test_refresh_dry_run_and_unknown_preserve_files(tmp_path, monkeypatch):
     monkeypatch.setattr(dl, "genre_probe", Mock(return_value=fake_probe()))
     resolver = Mock()
     resolver.resolve.return_value = ("Rock", "manual")
-    resolver.resolve_many.side_effect = lambda entries: (
+    resolver.resolve_many.side_effect = lambda entries, **kwargs: (
         (token, resolver.resolve(row, tags, context)) for token, row, tags, context in entries)
     monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=resolver))
     writer = Mock()
@@ -202,4 +202,52 @@ def test_refresh_batches_four_albums_without_writes_in_preview(tmp_path, monkeyp
     model.ask.assert_called_once()
     assert len(model.ask.call_args.args[1]["releases"]) == 4
     writer.assert_not_called()
+    assert not (tmp_path / "config" / "ytmusic-assistant" / "genres.sqlite3").exists()
+
+
+@pytest.mark.parametrize("size", [1, 6, 8, 12])
+def test_configurable_batch_size(resolver, size):
+    def ask(_instruction, data):
+        if "releases" not in data:
+            return {"genres": ["Rock"]}
+        return {"results": [{"id": row["id"], "genres": ["Rock"]} for row in data["releases"]]}
+    resolver.model.ask.side_effect = ask
+    entries = genre_entries([str(i) for i in range(size + 1)])
+    assert len(dict(resolver.resolve_many(entries, batch_size=size))) == size + 1
+    assert resolver.model.ask.call_count == 2
+    if size > 1:
+        assert len(resolver.model.ask.call_args_list[0].args[1]["releases"]) == size
+
+
+def test_genre_benchmark_cli_without_auth(assistant, monkeypatch, tmp_path):
+    handler = Mock()
+    monkeypatch.setattr(assistant, "_benchmark_genres", handler)
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--benchmark-genres",
+                                    "--auth", str(tmp_path / "missing.json")])
+    assert assistant.main() == 0
+    handler.assert_called_once()
+
+
+def test_benchmark_compares_equal_samples_without_writes(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "Music"
+    root.mkdir()
+    for i in range(24):
+        (root / f"{i:02}.webm").write_bytes(b"synthetic audio")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    def probe(path, _):
+        result = fake_probe()
+        result["format"]["tags"]["album"] = path.stem
+        return result
+    monkeypatch.setattr(dl, "genre_probe", probe)
+    monkeypatch.setattr(dl.MusicGenreResolver, "entity_genre", Mock(side_effect=AssertionError("no network")))
+    model = Mock()
+    def ask(_instruction, data):
+        return ({"results": [{"id": row["id"], "genres": ["Rock"]} for row in data["releases"]]}
+                if "releases" in data else {"genres": ["Rock"]})
+    model.ask.side_effect = ask
+    dl.benchmark_genres(model, SimpleNamespace(), root=root)
+    sizes = [len(call.args[1]["releases"]) for call in model.ask.call_args_list if "releases" in call.args[1]]
+    assert sizes == [4] * 6 + [6] * 4 + [8] * 3 + [12] * 2
+    assert "Fastest matching batch size" in capsys.readouterr().out
     assert not (tmp_path / "config" / "ytmusic-assistant" / "genres.sqlite3").exists()
