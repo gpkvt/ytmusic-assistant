@@ -205,7 +205,7 @@ def test_refresh_batches_four_albums_without_writes_in_preview(tmp_path, monkeyp
     assert not (tmp_path / "config" / "ytmusic-assistant" / "genres.sqlite3").exists()
 
 
-@pytest.mark.parametrize("size", [1, 6, 8, 12, 16, 24, 32])
+@pytest.mark.parametrize("size", [1, 6, 8, 12, 16, 24, 32, 64, 128])
 def test_configurable_batch_size(resolver, size):
     def ask(_instruction, data):
         if "releases" not in data:
@@ -236,8 +236,8 @@ def test_genre_benchmark_cli_without_auth(assistant, monkeypatch, tmp_path):
 def test_benchmark_compares_equal_samples_without_writes(tmp_path, monkeypatch, capsys):
     root = tmp_path / "Music"
     root.mkdir()
-    for i in range(48):
-        (root / f"{i:02}.webm").write_bytes(b"synthetic audio")
+    for i in range(128):
+        (root / f"{i:03}.webm").write_bytes(b"synthetic audio")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(dl.shutil, "which", lambda n: n)
     def probe(path, _):
@@ -267,11 +267,22 @@ def test_benchmark_compares_equal_samples_without_writes(tmp_path, monkeypatch, 
             depth -= 1
     monkeypatch.setattr(dl.MusicGenreResolver, "classify_batch", classify)
     dl.benchmark_genres(model, SimpleNamespace(), root=root)
-    assert sizes == [4] * 12 + [6] * 8 + [8] * 6 + [12] * 4 + [16] * 3 + [24] * 2 + [32, 16]
-    # One warmup plus the full 48 albums for each of the seven tested sizes.
-    assert sum(len(call.args[1].get("releases", [call.args[1]]))
-               for call in model.ask.call_args_list) == 1 + 48 * 7
-    assert "Recommended batch size" in capsys.readouterr().out
+    assert sizes == [4] * 32 + [8] * 16 + [16] * 8 + [32] * 4 + [64] * 2 + [128]
+    # One warmup plus the full 128 albums for each of the six tested sizes.
+    calls = [len(call.args[1].get("releases", [call.args[1]])) for call in model.ask.call_args_list]
+    assert sum(calls) == 1 + 128 * 6
+    output = capsys.readouterr().out
+    assert "Recommended batch size" in output
+    assert "Exact vs 4: identical normalized genre strings" in output
+    assert "Max/request" in output
+    rows = [line.split() for line in output.splitlines() if line.strip() and line.split()[0].isdigit()]
+    assert [int(row[0]) for row in rows] == [4, 8, 16, 32, 64, 128]
+    offset = 1  # Exclude warmup.
+    for row in rows:
+        number_of_calls = int(row[-2])
+        assert int(row[-1]) == max(calls[offset:offset + number_of_calls])
+        offset += number_of_calls
+    assert offset == len(calls)
     assert not (tmp_path / "config" / "ytmusic-assistant" / "genres.sqlite3").exists()
 
 def test_benchmark_speed_not_exact_agreement():
@@ -298,7 +309,7 @@ def test_benchmark_no_nonempty_results():
 
 
 def test_large_batch_guard_splits_and_preserves_order(resolver):
-    jobs = [({"title": str(i), "artist": "Artist", "tracks": ["x" * 1000] * 4}, []) for i in range(32)]
+    jobs = [({"title": str(i), "artist": "Artist", "tracks": ["x" * 1000] * 4}, []) for i in range(128)]
     def ask(_instruction, data):
         if "releases" not in data:
             return {"genres": ["Rock" if int(data["title"]) % 2 == 0 else "Jazz"]}
@@ -306,6 +317,20 @@ def test_large_batch_guard_splits_and_preserves_order(resolver):
                             for row in data["releases"]]}
     resolver.model.ask.side_effect = ask
     stats = {"fallbacks": 0, "splits": 0}
-    assert resolver.classify_batch(jobs, stats=stats) == ["Rock", "Jazz"] * 16
+    assert resolver.classify_batch(jobs, stats=stats) == ["Rock", "Jazz"] * 64
     assert stats["splits"] > 0
     assert stats["fallbacks"] == 0
+
+
+def test_benchmark_diagnostics_do_not_affect_selection():
+    rows = [(4, 60.0, 40, 48, 0, 0, 12, 4),
+            (32, 25.0, 48, 11, 0, 1, 3, 16),
+            (128, 24.0, 48, 8, 0, 3, 4, 32)]
+    assert dl.select_genre_batch(rows)[0] == 128
+
+
+@pytest.mark.parametrize("size", [0, 129])
+def test_genre_batch_size_bounds(resolver, size):
+    with pytest.raises(dl.DownloadError, match="between 1 and 128"):
+        list(resolver.resolve_many(genre_entries(["One"]), batch_size=size))
+    resolver.model.ask.assert_not_called()

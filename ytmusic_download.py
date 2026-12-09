@@ -3147,8 +3147,8 @@ class MusicGenreResolver:
         Already-resolved files are returned immediately; duplicate pending releases
         share one inference. Bound the number of waiting files for very large albums.
         """
-        if type(batch_size) is not int or not 1 <= batch_size <= 32:
-            raise DownloadError("Genre batch size must be between 1 and 32.")
+        if type(batch_size) is not int or not 1 <= batch_size <= 128:
+            raise DownloadError("Genre batch size must be between 1 and 128.")
         pending = {}
         waiting = 0
 
@@ -4939,7 +4939,8 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
 def select_genre_batch(results):
     """Select the fastest measured size without lower coverage or more row retries.
 
-    Each row contains (size, seconds, classified, agreement, retries, splits, calls).
+    Each row starts with (size, seconds, classified, agreement, retries, splits, calls);
+    any trailing diagnostic fields do not affect selection.
     The first row is the four-release baseline. Agreement is diagnostic, not accuracy.
     """
     base = results[0]
@@ -4970,7 +4971,7 @@ def benchmark_genres(model, args, *, root=None):
                 continue
             key = norm(artist), norm(album), tags.get("date", "")[:4]
             if key not in groups:
-                if len(groups) >= 48:
+                if len(groups) >= 128:
                     continue
                 groups[key] = {"title": album, "album": album, "artist": artist,
                     "classification_scope": "album", "release_year": tags.get("date", "")[:10],
@@ -4982,15 +4983,17 @@ def benchmark_genres(model, args, *, root=None):
     jobs = [(facts, []) for facts in groups.values()]
     if len(jobs) < 12:
         raise DownloadError("Benchmark requires at least 12 distinct tagged albums.")
-    sizes = [size for size in (4, 6, 8, 12, 16, 24, 32) if size <= len(jobs)]
+    sizes = [size for size in (4, 8, 16, 32, 64, 128) if size <= len(jobs)]
     print(f"Genre benchmark: {len(jobs)} distinct local albums; sizes {', '.join(map(str, sizes))}.")
     print("Local AI only; no Last.fm/MusicBrainz requests, audio edits or persistent genre-cache writes.")
     model.prepare()
     class CountedModel:
         def __init__(self):
             self.calls = 0
+            self.max_releases = 0
         def ask(self, instruction, data):
             self.calls += 1
+            self.max_releases = max(self.max_releases, len(data["releases"]) if "releases" in data else 1)
             return model.ask(instruction, data)
 
     counted = CountedModel()
@@ -5003,6 +5006,7 @@ def benchmark_genres(model, args, *, root=None):
         for size in sizes:
             stats = {"fallbacks": 0, "splits": 0}
             counted.calls = 0
+            counted.max_releases = 0
             started = time.monotonic()
             genres = []
             with Progress(f"Benchmark batch {size}", len(jobs)) as progress:
@@ -5016,14 +5020,15 @@ def benchmark_genres(model, args, *, root=None):
                 baseline = list(genres)
             nonempty = sum(bool(genre) for genre in genres)
             agreement = sum(a == b for a, b in zip(genres, baseline))
-            results.append((size, seconds, nonempty, agreement, stats["fallbacks"], stats["splits"], counted.calls))
+            results.append((size, seconds, nonempty, agreement, stats["fallbacks"], stats["splits"],
+                            counted.calls, counted.max_releases))
     finally:
         progress_note_rows([])
         resolver.close()
-    print("Batch   Seconds   Albums/min   Classified   Match vs 4   Retries   Splits   Calls")
-    for size, seconds, nonempty, agreement, retries, splits, calls in results:
+    print("Batch   Seconds   Albums/min   Classified   Exact vs 4   Retries   Splits   Calls   Max/request")
+    for size, seconds, nonempty, agreement, retries, splits, calls, max_releases in results:
         print(f"{size:5d}   {seconds:7.2f}   {60*len(jobs)/seconds:10.1f}   {nonempty:3}/{len(jobs):<3}"
-              f"       {agreement:3}/{len(jobs):<3}   {retries:7d}   {splits:6d}   {calls:5d}")
+              f"       {agreement:3}/{len(jobs):<3}   {retries:7d}   {splits:6d}   {calls:5d}   {max_releases:11d}")
     base = results[0]
     fastest = min(results, key=lambda row: (row[1], -row[2], row[4], row[0]))
     best = select_genre_batch(results)
@@ -5036,6 +5041,8 @@ def benchmark_genres(model, args, *, root=None):
             print("The fastest measured size had lower classification coverage or more row retries than batch 4.")
     else:
         print("No batch met the coverage and retry requirements with a nonempty classification; retain the default of 4.")
+    print("Exact vs 4: identical normalized genre strings (including order and empty results) versus the batch-4 run.")
+    print("Max/request: largest number of releases submitted in one model call, after prompt splitting.")
     print("Selection uses elapsed time, nonempty coverage and row retries; agreement is diagnostic only.")
     print("One warmed run per size; agreement and coverage are not genre accuracy. Rerun to check variability.")
 
