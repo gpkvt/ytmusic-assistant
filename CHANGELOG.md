@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Count intentionally preserved hard-linked audio files as nonfatal genre-refresh skips, not failures, in both previews and real runs; bypass genre classification for these paths and retain shared inodes and genuine failure reporting.
+
 - Use temperature zero for genre inference only and advance the classifier version. Extend the benchmark with a repeated batch-4 baseline, unordered/primary genre agreement and read-only cached album-level catalogue overlap alongside exact agreement. Keep all agreement measures diagnostic rather than accuracy or ranking guarantees.
 
 - Extend configurable genre batches to 128, benchmark doubling steps 4/8/16/32/64/128 on up to 128 local albums, clarify exact baseline agreement and report the maximum actual releases per model call after prompt splitting. Retain the existing context guard and default size four.

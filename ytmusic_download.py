@@ -4205,12 +4205,24 @@ def genre_stream_hash(path, ffmpeg):
     return result.stdout.strip()
 
 
+class GenreHardlinkSkipped(DownloadError):
+    """Expected safety skip, not a failed genre update."""
+
+
+def genre_refresh_stat(path):
+    import stat
+    info = Path(path).lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise DownloadError("Symbolic link, non-regular or non-owned file; left unchanged.")
+    if info.st_nlink > 1:
+        raise GenreHardlinkSkipped("Hard-linked file; preserved shared inode.")
+    return info
+
+
 def replace_genre_only(path, genre, original, ffmpeg, ffprobe):
     # No in-place edits: verify the staged replacement before publication.
     path = Path(path)
-    before = path.stat()
-    if path.is_symlink() or before.st_nlink != 1 or before.st_uid != os.getuid():
-        raise DownloadError("Symbolic link, hard-linked file or non-owned file; left unchanged.")
+    before = genre_refresh_stat(path)
     fd, name = tempfile.mkstemp(prefix=".ytmusic-genre-", suffix=path.suffix, dir=path.parent)
     os.close(fd)
     temporary = Path(name)
@@ -4264,7 +4276,7 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
         return
     resolver = MusicGenreResolver(model, preview=args.dry_run)
     resolver.overwrite_tags = True
-    counts = dict(updated=0, unchanged=0, unknown=0, failed=0, preview=0)
+    counts = dict(updated=0, unchanged=0, unknown=0, skipped_hardlinks=0, failed=0, preview=0)
     failures = []
     cache = AudioTagCache(root=root, preview=args.dry_run)
     try:
@@ -4290,6 +4302,8 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
                 for path in files:
                     progress.note(path.relative_to(root))
                     try:
+                        # Skip before inference in both real runs and previews.
+                        genre_refresh_stat(path)
                         tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
                         original_tags = dict(tags)
                         old = tags.pop("genre", "")
@@ -4300,6 +4314,11 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
                         artist = tags.get("artist") or tags.get("album_artist", "")
                         row = {"artists": [{"name": n.strip()} for n in artist.split(";") if n.strip()]}
                         progress.note(f"{artist} — {tags.get('album', '')} — {tags.get('title', path.name)}")
+                    except GenreHardlinkSkipped:
+                        counts["skipped_hardlinks"] += 1
+                        progress.note(f"Preserving hardlinks: {path.relative_to(root)}")
+                        progress.advance()
+                        continue
                     except Exception as exc:
                         counts["failed"] += 1
                         failures.append((path.relative_to(root), str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
@@ -4327,6 +4346,8 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
                             if args.dry_run:
                                 counts["preview"] += 1
                             else:
+                                # Recheck after classification, including changes to link count.
+                                genre_refresh_stat(path)
                                 # Verification must never rely on cached stream metadata.
                                 original = genre_probe(path, ffprobe)
                                 if genre_probe_tags(original) != original_tags:
@@ -4337,6 +4358,9 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
                                     cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
                                 except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
                                     cache.warn()
+                    except GenreHardlinkSkipped:
+                        counts["skipped_hardlinks"] += 1
+                        progress.note(f"Preserving hardlinks: {path.relative_to(root)}")
                     except Exception as exc:
                         counts["failed"] += 1
                         failures.append((path.relative_to(root), str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
