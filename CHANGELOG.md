@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add independent Wikidata artist-photo lookup corroborated by local album/performer evidence, reuse local parent artist images as attributed album display fallbacks, report separate cover/fallback/visual coverage, and identify active providers in progress rows.
+
 - Accept independently matched TheAudioDB album IDs without a MusicBrainz ID when eligible artwork exists, retain namespaced validated image caches, and report provider-specific logical lookup and publication counts including structured JSON artwork summaries.
 
 - Try independent TheAudioDB artwork on missing, failed or deferred primary requests, prioritize it on deferred retries, and resolve missing album IDs through its exact-name lookup before MusicBrainz. Preserve identity checks, attribution, provider pacing and cached artwork.
