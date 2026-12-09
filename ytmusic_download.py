@@ -4602,7 +4602,8 @@ def status_names(value):
 
 def status_artwork(folders, scope, root):
     """Check only cached canonical folder candidates, not the entire library."""
-    names = ({"cover", "folder", "front", "album"} if scope == "album" else
+    album_scope = scope in ("album", "visual", "fallback")
+    names = ({"cover", "folder", "front", "album"} if album_scope else
              {"artist", "artist-photo", "fanart", "photo", "portrait", "folder"})
     present = checked = unavailable = 0
     for folder in sorted(folders):
@@ -4610,10 +4611,15 @@ def status_artwork(folders, scope, root):
             if root.is_symlink() or folder.resolve(strict=True) != folder or not folder.is_dir():
                 unavailable += 1
                 continue
+            fallback = managed_artist_fallback(folder) if album_scope else None
             found = any(not path.is_symlink() and path.is_file() and path.stat().st_size > 0
-                        and path.stem.casefold() in names
+                        and path != fallback and path.stem.casefold() in names
                         and path.suffix.casefold() in ARTWORK_EXTENSIONS
                         for path in folder.iterdir())
+            if scope == "fallback":
+                found = not found and fallback is not None
+            elif scope == "visual":
+                found = found or fallback is not None
         except (OSError, RuntimeError, ValueError):
             unavailable += 1
             continue
@@ -4663,6 +4669,8 @@ def audio_catalogue_stats(db, technical):
         result["metadata"]["core_tags"] = status_coverage(complete, total)
         result["metadata"]["plausible_year_prefix"] = status_coverage(plausible_year, total)
         result["artwork"] = {"album_covers": status_artwork(album_folders, "album", root),
+                             "artist_fallbacks": status_artwork(album_folders, "fallback", root),
+                             "album_visual_coverage": status_artwork(album_folders, "visual", root),
                              "artist_photos": status_artwork(artist_folders, "artist", root)}
     return result
 
@@ -6002,7 +6010,7 @@ def audiodb_artwork(scope, mbid, row=None):
     return None
 
 
-def fetch_artwork_with_fallback(scope, mbid, *, row=None, alternate_first=False, stats=None):
+def fetch_artwork_with_fallback(scope, mbid, *, row=None, alternate_first=False, stats=None, label=""):
     """Try independent providers before declaring a target deferred or failed."""
     primary = ("Cover Art Archive", lambda: archive_cover(mbid)) if scope == "album" else (
         "Wikimedia Commons", lambda: commons_artist_photo(mbid))
@@ -6013,6 +6021,8 @@ def fetch_artwork_with_fallback(scope, mbid, *, row=None, alternate_first=False,
     errors = []
     for provider, fetch in order:
         try:
+            if label:
+                progress_note(f"{label} — {provider}: image")
             payload = stats.image(provider, fetch) if stats is not None else fetch()
             if payload is not None:
                 return payload
@@ -6280,12 +6290,87 @@ def cache_artwork(directory, scope, mbid, payload):
             staged.unlink(missing_ok=True)
 
 
+def local_artwork_bytes(path, limit):
+    """Bounded read of a user-owned regular file without following symlinks."""
+    import stat
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or not 0 < info.st_size <= limit:
+            raise DownloadError("Unsafe local artwork file.")
+        raw = stream.read(limit + 1)
+        if not 0 < len(raw) <= limit:
+            raise DownloadError("Invalid local artwork size.")
+        return raw
+
+
+def managed_artist_fallback(folder):
+    """Recognize only our intact, explicitly attributed display fallback."""
+    import hashlib
+    import json
+    try:
+        meta = json.loads(local_artwork_bytes(folder / "folder.source.json", 256 * 1024))
+        if (not isinstance(meta, dict) or meta.get("display_fallback") != "artist"
+                or meta.get("image") not in ("folder.jpg", "folder.png")):
+            return None
+        image = folder / meta["image"]
+        raw = local_artwork_bytes(image, ARTWORK_LIMIT)
+        if hashlib.sha256(raw).hexdigest() != meta.get("sha256"):
+            return None
+        artwork_extension(raw, "image/png" if image.suffix == ".png" else "image/jpeg")
+        return image
+    except (OSError, ValueError, TypeError, DownloadError):
+        return None
+
+
 def artwork_present(folder, scope):
-    return any(path.stem.casefold() in ARTWORK_NAMES and path.suffix.casefold() in ARTWORK_EXTENSIONS
+    fallback = managed_artist_fallback(folder) if scope in ("album", "fallback") else None
+    if scope == "fallback":
+        return (fallback is not None or artwork_present(folder, "album")
+                or os.path.lexists(folder / "folder.source.json"))
+    return any(path != fallback and path.stem.casefold() in ARTWORK_NAMES
+               and path.suffix.casefold() in ARTWORK_EXTENSIONS
                for path in folder.iterdir()) or os.path.lexists(folder / ("cover.source.json" if scope == "album" else "artist.source.json"))
 
 
-def artwork_targets(root, cache, ffprobe):
+def local_artist_payload(root, folder):
+    """Reuse a photo from the canonical parent artist folder, not another album."""
+    import json
+    hardlink_safe_path(root, folder / "placeholder")
+    options = []
+    stems = ("artist", "artist-photo", "portrait", "photo", "fanart", "folder")
+    for path in folder.iterdir():
+        if path.stem.casefold() in stems and path.suffix.casefold() in (".jpg", ".jpeg", ".png"):
+            options.append(path)
+    for path in sorted(options, key=lambda p: (stems.index(p.stem.casefold()), p.name)):
+        try:
+            raw = local_artwork_bytes(path, ARTWORK_LIMIT)
+            mime = "image/png" if path.suffix.casefold() == ".png" else "image/jpeg"
+            artwork_extension(raw, mime)
+        except (OSError, DownloadError):
+            continue
+        provenance = {"provider": "Local artist artwork", "source": str(path.relative_to(root))}
+        try:
+            original = json.loads(local_artwork_bytes(path.with_name(path.stem + ".source.json"), 256 * 1024))
+            if isinstance(original, dict):
+                provenance.update(original)
+        except (OSError, ValueError, DownloadError):
+            pass
+        return raw, mime, provenance
+    return None
+
+
+def publish_artist_fallback(root, folder, payload, ffmpeg):
+    import hashlib
+    raw, mime, provenance = payload
+    ext = artwork_extension(raw, mime)
+    meta = dict(provenance, display_fallback="artist", image="folder" + ext,
+                sha256=hashlib.sha256(raw).hexdigest(), display_scope="album",
+                scope="artist")
+    return publish_artwork(root, folder, "fallback", (raw, mime, meta), ffmpeg)
+
+
+def artwork_targets(root, cache, ffprobe, artist_albums=None):
     """Only existing canonical artist/album folders with consistent audio tags."""
     folders, artists = {}, {}
     paths = (path for path in local_audio_paths(root) if len(path.relative_to(root).parts) == 3)
@@ -6316,6 +6401,8 @@ def artwork_targets(root, cache, ffprobe):
         if len(ids) > 1:
             continue
         artist, album, _ = sorted(entries)[0]
+        if artist_albums is not None:
+            artist_albums.setdefault(folder.parent, []).append(album)
         if not artwork_present(folder, "album"):
             targets.append((folder, "album", album, artist, next(iter(ids), "")))
     for folder, entries in sorted(artists.items()):
@@ -6342,7 +6429,7 @@ def publish_artwork(root, folder, scope, payload, ffmpeg):
         raise DownloadError("Artwork destination is not a user-owned directory.")
     if artwork_present(folder, scope):
         return False
-    stem = "cover" if scope == "album" else "artist"
+    stem = "cover" if scope == "album" else "folder" if scope == "fallback" else "artist"
     target, sidecar = folder / (stem + ext), folder / (stem + ".source.json")
     with tempfile.TemporaryDirectory(prefix=".ytmusic-artwork-", dir=folder) as temp:
         image, meta = Path(temp) / ("image" + ext), Path(temp) / "source.json"
@@ -6376,8 +6463,9 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
         raise DownloadError("Artwork maintenance requires ffprobe and ffmpeg.")
     config = Path(config) if config is not None else Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant"
     directory = config / "artwork-cache"
+    artist_albums = {}
     with AudioTagCache(root=root, config=config, preview=True) as cache:
-        targets = artwork_targets(root, cache, ffprobe)
+        targets = artwork_targets(root, cache, ffprobe, artist_albums)
     print(f"Artwork: {len(targets)} missing album/artist images in recognized library folders.")
     if not targets:
         return
@@ -6397,6 +6485,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
     alternate_rows = {}
     failures = missing = saved = skipped = reused = shared = deferred = no_identity = 0
     pending = list(targets)
+    fallback_saved = fallback_existing = fallback_missing = fallback_failed = 0
     reasons = Counter()
     provider_stats = ArtworkProviderStats()
     saved_by_provider = Counter()
@@ -6413,6 +6502,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                 if not resolver.lastfm_key:
                     provider_stats.add("Last.fm", "identity", "disabled")
                 else:
+                    progress_note(f"{artist} — {title} — Last.fm: identity")
                     mbid = lastfm_artwork_identity(resolver, scope, title, artist)
                     if mbid:
                         outcome = "matched"
@@ -6431,6 +6521,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
             alternate_error = None
             if not mbid and scope == "album":
                 try:
+                    progress_note(f"{artist} — {title} — TheAudioDB: identity")
                     row = audiodb_entity(scope, title=title, artist=artist)
                     if row is not None:
                         mbid = artwork_mbid(row.get("strMusicBrainzID"))
@@ -6453,6 +6544,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
             musicbrainz_error = None
             if not mbid:
                 if (config / "musicbrainz-contact").is_file():
+                    progress_note(f"{artist} — {title} — MusicBrainz: identity")
                     mbid = artwork_mbid(resolver.search_entity(
                         "release-group" if scope == "album" else "artist", title, [artist]))
                     if mbid:
@@ -6472,14 +6564,14 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
             identities[key] = mbid
         return scope, identities[key]
 
-    def fetch(key, row, retry):
+    def fetch(key, row, retry, label):
         scope, mbid = key
         payload = read_cached_artwork(directory, scope, mbid)
         if payload is not None:
             return payload, True
         return fetch_artwork_with_fallback(scope, mbid, row=row,
                                            alternate_first=retry or row is not None,
-                                           stats=provider_stats), False
+                                           stats=provider_stats, label=label), False
 
     def failed(target, exc, pass_number):
         nonlocal failures, deferred
@@ -6584,7 +6676,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                                 if future is None:
                                     future = keys[key] = progress.submit(
                                         pool, f"{artist} — {title} — fetching {scope}", fetch, key,
-                                        alternate_rows.get(key), pass_number > 0)
+                                        alternate_rows.get(key), pass_number > 0, f"{artist} — {title}")
                                     jobs[future] = (key, [])
                                 jobs[future][1].append(target)
                                 queued = True
@@ -6603,10 +6695,45 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                         raise
                     finally:
                         progress.note("")
+        # Only after the exact-cover and artist-photo passes (including retries).
+        # Parent photos are reused once per artist; no audio or existing art changes.
+        album_targets = [target for target in targets if target[1] == "album"
+                         and len(target[0].relative_to(root).parts) == 2]
+        photos = {}
+        with Progress("Filling album display artwork", len(album_targets)) as progress:
+            for folder, _, title, artist, _ in album_targets:
+                progress.note(f"{artist} — {title} — local artist fallback")
+                try:
+                    hardlink_safe_path(root, folder / "placeholder")
+                    if artwork_present(folder, "album"):
+                        continue
+                    if managed_artist_fallback(folder) is not None:
+                        fallback_existing += 1
+                        continue
+                    if folder.parent not in photos:
+                        photos[folder.parent] = local_artist_payload(root, folder.parent)
+                    payload = photos[folder.parent]
+                    if payload is None:
+                        fallback_missing += 1
+                        continue
+                    if publish_artist_fallback(root, folder, payload, ffmpeg):
+                        fallback_saved += 1
+                        print(f"Saved artist display fallback: {summary_text(folder.relative_to(root))}")
+                    else:
+                        fallback_missing += 1
+                except expected_errors as exc:
+                    fallback_failed += 1
+                    progress_print(f"Artist fallback skipped: {summary_text(folder.relative_to(root))}: "
+                                   f"{summary_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__)}",
+                                   file=sys.stderr)
+                finally:
+                    progress.advance()
     finally:
         resolver.close()
         print(f"Artwork summary: {saved} saved ({reused} cache hits, {shared} shared images); {missing} no image; "
               f"{no_identity} no identity; {skipped} existing; {deferred} deferred; {failures} failed.")
+        print(f"Album display fallbacks: {fallback_saved} saved; {fallback_existing} existing; "
+              f"{fallback_missing} unavailable; {fallback_failed} failed.")
         breakdown = provider_stats.snapshot()
         print("Artwork provider outcomes (logical lookups; includes retries, not HTTP attempts):")
         for provider in ("Local tags", "Last.fm", "MusicBrainz", "TheAudioDB", "Cover Art Archive", "Wikimedia Commons"):
@@ -6623,12 +6750,14 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
             "saved": saved, "cache_hits": reused, "shared_images": shared, "no_image": missing,
             "no_identity": no_identity, "existing": skipped, "deferred": deferred, "failed": failures,
             "cache_warnings": cache_warnings, "deferred_reasons": dict(reasons),
+            "artist_fallback_saved": fallback_saved, "artist_fallback_existing": fallback_existing,
+            "artist_fallback_unavailable": fallback_missing, "artist_fallback_failed": fallback_failed,
             "provider_outcomes": breakdown, "saved_by_provider": dict(saved_by_provider)})
         for reason, count in sorted(reasons.items()):
             print(f"  {count} deferred: {summary_text(reason)}", file=sys.stderr)
         if cache_warnings:
             print(f"  {cache_warnings} saved images could not be cached.", file=sys.stderr)
-    if failures or deferred or cache_warnings:
+    if failures or deferred or cache_warnings or fallback_failed:
         raise DownloadError("Artwork maintenance incomplete; existing artwork and audio were preserved.")
 
 def benchmark_catalogue_genre(resolver, facts):
