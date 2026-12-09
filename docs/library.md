@@ -399,3 +399,19 @@ ytmusic-assistant --refresh-genres --genre-batch-size 8
 ```
 
 The local model's context and output limits still apply. The byte-size guard splits unusually long batch prompts conservatively; individual malformed or missing responses retain the established single-release fallback. Provider lookups and SQLite writes remain sequential.
+
+#### Use listening preferences for recommendations
+
+Refresh explicit Last.fm favorites, recent history and Limusic listening statistics independently:
+
+```bash
+ytmusic-assistant 'Refresh taste from all my loved tracks on Last.fm'
+ytmusic-assistant 'Refresh taste from the last 1000 Last.fm tracks'
+ytmusic-assistant 'Refresh Limusic taste'
+```
+
+```bash
+ytmusic-assistant --lastfm-file "$HOME/lastfm-loved.csv" 'Refresh taste from all my loved tracks on Last.fm'
+```
+
+Use a CSV containing only loved tracks for the loved import. Live history access retains the existing Last.fm authorization requirements. Cached aggregate taste profiles are now supplied as optional bounded hints to local playlist search-query generation and candidate ranking, including liked-song curation. Explicit Last.fm loved tracks are the strongest preference signal; playback is not an explicit like. The newest CSV or live snapshot for each Last.fm scope is used without adding overlapping counts. Limusic all-time and recent profiles stay separate. Only a small selection of artist, track, album and genre names enters the local model prompt; no raw events, counts, timestamps, account settings, paths or credentials. The requested artist, theme, era, source restrictions and catalogue verification remain authoritative. Refreshes are explicit; recommendations do not automatically query Last.fm or modify the taste cache. Missing or unreadable profiles do not prevent normal recommendations.

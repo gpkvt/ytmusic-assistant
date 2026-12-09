@@ -826,3 +826,13 @@ ytmusic-assistant --download-artwork --yes
 ```
 
 See [artwork maintenance](library.md#download-missing-artwork) for identity matching, persistent image caching and provider limitations.
+
+#### Personalize catalogue recommendations
+
+Refresh the loved/recent and Limusic taste profiles using the commands above, then use an ordinary themed playlist request:
+
+```bash
+ytmusic-assistant --dry-run 'Create a Top 30 Alternative Rock playlist'
+```
+
+The local model uses cached taste hints, with explicit Last.fm loved tracks prioritized over playback evidence. Explicit source and theme constraints still apply. No new history request occurs during curation.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use cached Last.fm loved/recent and Limusic aggregate taste profiles during local playlist discovery and ranking. Prioritize explicit favorites, select the newest Last.fm snapshot per scope, keep overlapping listening sources separate, preserve explicit request constraints and avoid implicit history refreshes.
+
 - Add private aggregate taste profiles, direct read-only Limusic playback statistics and Last.fm recent/loved refresh commands. Include taste in Music status and dedicated Taste status views, without merging overlapping sources or storing raw events.
 
 - Add explicit human-readable `Show Catalog status`, `Show Technical status` and `Show Music status` reports with formatted counts, coverage, source distributions and request performance. Preserve the existing JSON status commands unchanged.
