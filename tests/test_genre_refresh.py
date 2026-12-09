@@ -309,3 +309,88 @@ def test_large_batch_guard_splits_and_preserves_order(resolver):
     assert resolver.classify_batch(jobs, stats=stats) == ["Rock", "Jazz"] * 16
     assert stats["splits"] > 0
     assert stats["fallbacks"] == 0
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_refresh_hardlinks_are_nonfatal_skips(tmp_path, monkeypatch, capsys, preview):
+    root = tmp_path / "Music"
+    root.mkdir()
+    original = root / "One.webm"
+    linked = root / "Two.webm"
+    original.write_bytes(b"synthetic audio")
+    linked.hardlink_to(original)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    monkeypatch.setattr(dl, "genre_probe", Mock(return_value=fake_probe()))
+    resolver = Mock()
+    resolver.resolve_many.side_effect = lambda entries, **kwargs: (
+        (token, resolver.resolve(row, tags, context)) for token, row, tags, context in entries)
+    monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=resolver))
+    writer = Mock()
+    monkeypatch.setattr(dl, "replace_genre_only", writer)
+    before = original.stat()
+    dl.refresh_library_genres(Mock(), SimpleNamespace(dry_run=preview, yes=True), root=root)
+    output = capsys.readouterr().out
+    assert "2 skipped_hardlinks" in output
+    assert "0 failed" in output
+    resolver.resolve.assert_not_called()
+    writer.assert_not_called()
+    assert original.read_bytes() == linked.read_bytes() == b"synthetic audio"
+    assert original.stat().st_ino == linked.stat().st_ino == before.st_ino
+    assert original.stat().st_nlink == 2
+
+
+def test_genre_writer_refuses_new_hardlink(tmp_path, monkeypatch):
+    original = tmp_path / "One.webm"
+    linked = tmp_path / "Two.webm"
+    original.write_bytes(b"synthetic audio")
+    linked.hardlink_to(original)
+    remux = Mock()
+    monkeypatch.setattr(dl.subprocess, "run", remux)
+    with pytest.raises(dl.GenreHardlinkSkipped):
+        dl.replace_genre_only(original, "Rock", fake_probe(), "ffmpeg", "ffprobe")
+    remux.assert_not_called()
+
+
+def test_refresh_link_appearing_after_classification_is_nonfatal(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "Music"
+    root.mkdir()
+    track = root / "One.webm"
+    track.write_bytes(b"synthetic audio")
+    outside = tmp_path / "Two.webm"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    monkeypatch.setattr(dl, "genre_probe", Mock(return_value=fake_probe()))
+    resolver = Mock()
+    def results(entries, **kwargs):
+        for token, row, tags, context in entries:
+            outside.hardlink_to(track)
+            yield token, ("Rock", "manual")
+    resolver.resolve_many.side_effect = results
+    monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=resolver))
+    writer = Mock()
+    monkeypatch.setattr(dl, "replace_genre_only", writer)
+    dl.refresh_library_genres(Mock(), SimpleNamespace(dry_run=False, yes=True), root=root)
+    assert "1 skipped_hardlinks | 0 failed" in capsys.readouterr().out
+    writer.assert_not_called()
+    assert track.stat().st_ino == outside.stat().st_ino
+
+
+def test_refresh_real_failure_is_still_fatal(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "Music"
+    root.mkdir()
+    track = root / "One.webm"
+    track.write_bytes(b"synthetic audio")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    monkeypatch.setattr(dl, "genre_probe", Mock(return_value=fake_probe()))
+    resolver = Mock()
+    resolver.resolve_many.side_effect = lambda entries, **kwargs: (
+        (token, ("Rock", "manual")) for token, row, tags, context in entries)
+    monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=resolver))
+    monkeypatch.setattr(dl, "replace_genre_only", Mock(side_effect=dl.DownloadError("Media stream hashes differ.")))
+    with pytest.raises(dl.DownloadError, match="Genre refresh incomplete"):
+        dl.refresh_library_genres(Mock(), SimpleNamespace(dry_run=False, yes=True), root=root)
+    output = capsys.readouterr().out
+    assert "0 skipped_hardlinks | 1 failed" in output
+    assert "Media stream hashes differ." in output

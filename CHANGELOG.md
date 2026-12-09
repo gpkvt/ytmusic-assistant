@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Count intentionally preserved hard-linked audio files as nonfatal genre-refresh skips, not failures, in both previews and real runs; bypass genre classification for these paths and retain shared inodes and genuine failure reporting.
+
 - Fix genre benchmark recommendations to select the fastest batch with baseline-or-better nonempty coverage and no additional row retries, regardless of exact genre agreement. Report the absolute fastest size separately. Extend batch sizes to 32 and compare 4/6/8/12/16/24/32 on up to 48 albums with existing prompt splitting.
 
 - Fix artwork timeout cascades by replacing category-wide cooldowns with bounded retries, host-specific rate-limit/repeated-outage deferral and a final recovery pass. Add smaller archive covers, Wikimedia thumbnails, verified Wikidata Action API fallback and optional MusicBrainz identity fallback; distinguish missing identities, unavailable images, deferred targets and actual failures.
