@@ -6433,8 +6433,15 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                 try:
                     row = audiodb_entity(scope, title=title, artist=artist)
                     if row is not None:
-                        mbid = (artwork_mbid(row.get("strMusicBrainzID")) or
-                                audiodb_album_identity(row.get("idAlbum")))
+                        mbid = artwork_mbid(row.get("strMusicBrainzID"))
+                        # Without an MBID, this identity is useful only if it
+                        # has an eligible image candidate. Otherwise continue
+                        # to MusicBrainz rather than suppressing that lookup.
+                        if not mbid and any(
+                                isinstance(row.get(field), str)
+                                and artwork_url_allowed(row[field], AUDIODB_IMAGE_HOSTS)
+                                for field in ("strAlbumThumb", "strAlbumThumbHQ")):
+                            mbid = audiodb_album_identity(row.get("idAlbum"))
                         if mbid:
                             alternate_rows[(scope, mbid)] = row
                     provider_stats.add("TheAudioDB", "identity",
@@ -6601,13 +6608,15 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
         print(f"Artwork summary: {saved} saved ({reused} cache hits, {shared} shared images); {missing} no image; "
               f"{no_identity} no identity; {skipped} existing; {deferred} deferred; {failures} failed.")
         breakdown = provider_stats.snapshot()
-        print("Artwork provider outcomes (logical lookups; includes retries):")
+        print("Artwork provider outcomes (logical lookups; includes retries, not HTTP attempts):")
         for provider in ("Local tags", "Last.fm", "MusicBrainz", "TheAudioDB", "Cover Art Archive", "Wikimedia Commons"):
             stages = breakdown.get(provider, {})
             for stage in ("identity", "image"):
                 if stage in stages:
                     print(f"  {provider} {stage}: " + "; ".join(
                         f"{count} {outcome}" for outcome, count in stages[stage].items()))
+            if not stages:
+                print(f"  {provider}: not needed")
             if provider in saved_by_provider:
                 print(f"  {provider} saved: {saved_by_provider[provider]}")
         record_json_result("artwork_summary", {
