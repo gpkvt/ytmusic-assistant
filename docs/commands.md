@@ -556,6 +556,28 @@ ytmusic-assistant 'Inspect databases'
 ytmusic-assistant 'Inspect database audio_tags'
 ```
 
+#### Catalogue and technical status
+
+```bash
+ytmusic-assistant 'Catalog status'
+ytmusic-assistant 'Technical status'
+ytmusic-assistant 'Music status'
+```
+
+`Catalogue status` is an alias for `Catalog status`; `Database status` is an alias for `Music status`. Status commands emit JSON, require no authentication and do not accept pagination flags.
+
+```bash
+ytmusic-assistant 'Technical status' | jq '.tables[] | {table, status, stats}'
+```
+
+```bash
+ytmusic-assistant 'Technical status' | jq '.tables[] | select(.table == "request_metrics") | .stats'
+```
+
+```bash
+ytmusic-assistant 'Browse database request_metrics'
+```
+
 #### Browse cached audio metadata
 
 ```bash

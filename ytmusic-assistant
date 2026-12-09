@@ -21,6 +21,7 @@ CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'ytmus
 from ytmusic_download import open_sqlite_cache, sqlite_write, AudioTagCache, TAG_AUDIO_SUFFIXES, genre_probe, genre_probe_tags, application_version
 from ytmusic_download import Progress, progress_iter, progress_note, progress_status, timed_progress, progress_text
 from ytmusic_download import read_lastfm_config, MusicGenreResolver
+from ytmusic_download import begin_request_metrics, measured_request, finish_request_metrics
 from ytmusic_download import progress_print as print, progress_input as input
 
 class AssistantError(Exception):
@@ -216,7 +217,8 @@ class Model:
             if not a.model:
                 raise AssistantError('--model must point to a GGUF file for CLI mode.')
             cmd = ['llama', 'cli', '-m', a.model, '-p', prompt, '-n', '1024', '-c', '8192', '--single-turn', '--no-display-prompt', '--temp', str(temperature)]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout, check=False)
+            with measured_request('local_ai_cli'):
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout, check=False)
             if result.returncode:
                 raise AssistantError('llama cli failed; check model path and local CLI options.')
             return parse_json(result.stdout)
@@ -229,7 +231,7 @@ class Model:
         # No proxy or redirects to external services.
         req = Request(a.server.rstrip('/')+'/v1/chat/completions', data=json.dumps(payload).encode(), headers={'Content-Type':'application/json'})
         try:
-            with local_opener().open(req, timeout=a.timeout) as response:
+            with measured_request('local_ai_server'), local_opener().open(req, timeout=a.timeout) as response:
                 result = json.load(response)
         except HTTPError as e:
             raise AssistantError(f'Local AI HTTP error {e.code} at {a.server}') from None
@@ -242,7 +244,7 @@ class Model:
             payload['max_tokens'] = 4096
             payload['temperature'] = 0.0
             req = Request(a.server.rstrip('/')+'/v1/chat/completions', data=json.dumps(payload).encode(), headers={'Content-Type':'application/json'})
-            with local_opener().open(req, timeout=a.timeout) as response:
+            with measured_request('local_ai_server'), local_opener().open(req, timeout=a.timeout) as response:
                 choice = json.load(response)['choices'][0]
             try:
                 return parse_json(choice['message'].get('content'))
@@ -2002,7 +2004,7 @@ def lastfm_page(method, user, key, page, cutoff=None):
     request = Request("https://ws.audioscrobbler.com/2.0/?" + urlencode(params),
                       headers={"User-Agent": f"YTMusicAssistant/{application_version()}", "Accept": "application/json"})
     try:
-        with build_opener(NoRedirect()).open(request, timeout=15) as response:
+        with measured_request('lastfm_history'), build_opener(NoRedirect()).open(request, timeout=15) as response:
             raw = response.read(4 * 1024 * 1024 + 1)
             if len(raw) > 4 * 1024 * 1024:
                 raise ValueError("Oversized response")
@@ -2697,7 +2699,7 @@ def import_soundtrack_albums(yt, title, albums, args, confirm):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
-    parser.add_argument('command', nargs='*', help='Music request, or offline migration: Migrate latest playlist / Migrate playlist NAME')
+    parser.add_argument('command', nargs='*', help='Music request, offline migration, or local Catalog status / Technical status / Music status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
@@ -2764,6 +2766,7 @@ def main():
         if args.command:
             parser.error('--complete-albums cannot be combined with another music request')
         args.command = ['Download albums with at least', str(args.complete_albums), 'local songs']
+    begin_request_metrics(not args.dry_run and not args.benchmark_genres)
     try:
         command = ' '.join(args.command)
         if args.genre_batch_size is not None and not (args.refresh_genres or _genre_refresh_request(command)):
@@ -2802,6 +2805,8 @@ def main():
             return 0
         inspection = _database_request(command)
         if inspection:
+            if inspection[0] == 'status' and (args.db_limit is not None or args.db_offset is not None):
+                raise AssistantError('Status does not support pagination.')
             if args.refresh_tag_cache or args.refresh_genres or args.hardlink_identical or args.complete_albums is not None:
                 raise AssistantError('Database inspection cannot be combined with a maintenance action.')
             _inspect_database(inspection, CONFIG, limit=25 if args.db_limit is None else args.db_limit,
@@ -2858,6 +2863,8 @@ def main():
     except Exception as e:
         # Avoid dumping potentially sensitive API request details.
         print(f'Operation failed ({type(e).__name__}); check authentication, local model and network. If a write was attempted, inspect playlist before retrying.',file=sys.stderr)
+    finally:
+        finish_request_metrics(CONFIG)
     return 1
 
 
