@@ -123,7 +123,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--db-limit N` | `ytmusic-assistant --db-limit 10 'Browse database audio_tags'` |
 | `--db-offset N` | `ytmusic-assistant --db-offset 25 'Browse database audio_tags'` |
 
-`--refresh-genres`, `--hardlink-identical` (including `--hardlink`), `--complete-albums`, `--refresh-tag-cache` `--download-artwork` and `--benchmark-genres` are mutually exclusive. Maintenance flags do not need a positional music request. `--yes` skips supported confirmations, not ambiguity or safety checks. Explicit album selection can still prompt. Model/server options matter only when a command actually uses local AI. The server backend requires an already running local inference server. Examples containing `--dry-run` do not download audio or apply playlist/library changes.
+`--refresh-genres`, `--hardlink-identical` (including `--hardlink`), `--complete-albums`, `--refresh-tag-cache`, `--download-artwork` and `--benchmark-genres` are mutually exclusive. Maintenance flags do not need a positional music request. `--yes` skips supported confirmations, not ambiguity or safety checks. Explicit album selection can still prompt. Model/server options matter only when a command actually uses local AI. The server backend requires an already running local inference server. Examples containing `--dry-run` do not download audio or apply playlist/library changes.
 
 ### Interactive mode
 

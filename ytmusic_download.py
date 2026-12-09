@@ -3051,7 +3051,10 @@ class MusicGenreResolver:
         if not jobs:
             return []
         if len(jobs) == 1:
-            return [self.classify(*jobs[0])]
+            progress_note_rows([genre_progress_row(jobs[0][0], "classifying")])
+            genre = self.classify(*jobs[0])
+            progress_note_rows([genre_progress_row(jobs[0][0], genre or "unknown")])
+            return [genre]
         common = set(genre_vocabulary().values())
         items = []
         for index, (facts, evidence) in enumerate(jobs, 1):
@@ -3104,8 +3107,9 @@ class MusicGenreResolver:
             if index not in answers:
                 if stats is not None:
                     stats["fallbacks"] += 1
-                progress_note_rows([genre_progress_row(item, genres[i] or "unknown" if i < len(genres)
-                                    else "retrying" if i == index - 1 else "waiting")
+                progress_note_rows([genre_progress_row(item, (genres[i] or "unknown") if i < len(genres)
+                                    else "retrying" if i == index - 1 else (answers[i + 1] or "unknown")
+                                    if i + 1 in answers else "waiting")
                                     for i, item in enumerate(items)])
                 genres.append(self.classify(*job))
             else:
@@ -3140,9 +3144,12 @@ class MusicGenreResolver:
         def flush():
             jobs = list(pending.values())
             genres = self.classify_batch([job[1] for job in jobs])
-            progress_note_rows([genre_progress_row(job[1][0], genre or "unknown")
-                                for job, genre in zip(jobs, genres)])
-            for (steps, _, tokens), genre in zip(jobs, genres):
+            statuses = [genre or "unknown" for genre in genres]
+            def show_rows():
+                progress_note_rows([genre_progress_row(job[1][0], status)
+                                    for job, status in zip(jobs, statuses)])
+            show_rows()
+            for index, ((steps, _, tokens), genre) in enumerate(zip(jobs, genres)):
                 try:
                     steps.send(genre)
                     result = DownloadError("Unexpected genre resolution state.")
@@ -3152,6 +3159,8 @@ class MusicGenreResolver:
                     result = exc
                 finally:
                     steps.close()
+                statuses[index] = "failed" if isinstance(result, Exception) else result[0] or "unknown"
+                show_rows()
                 for token in tokens:
                     yield token, result
             pending.clear()
@@ -6124,7 +6133,9 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     def run_tracked_download(job):
         row, folder, filename = job.row, job.folder, job.filename
         with worker_lock:
-            active_jobs[id(job)] = label(row) + (f" — {row['genre']}" if isinstance(row.get("genre"), str) and row["genre"] else "")
+            active_jobs[id(job)] = ("; ".join(credits(row)) or "Unknown artist") + " — " + (row.get("title") or filename)
+            if isinstance(row.get("genre"), str) and row["genre"]:
+                active_jobs[id(job)] += " — " + row["genre"]
             active_workers = len(active_jobs)
             progress_note_rows(active_jobs.values())
             if globals().get('VERBOSE_DOWNLOADS', False):
