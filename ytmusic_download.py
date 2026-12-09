@@ -5025,7 +5025,7 @@ def benchmark_genres(model, args, *, root=None):
         print(f"{size:5d}   {seconds:7.2f}   {60*len(jobs)/seconds:10.1f}   {nonempty:3}/{len(jobs):<3}"
               f"       {agreement:3}/{len(jobs):<3}   {retries:7d}   {splits:6d}   {calls:5d}")
     base = results[0]
-    fastest = min(results, key=lambda row: (row[1], row[0]))
+    fastest = min(results, key=lambda row: (row[1], -row[2], row[4], row[0]))
     best = select_genre_batch(results)
     print(f"Fastest measured batch size: {fastest[0]} ({base[1]/fastest[1]:.2f}x baseline throughput).")
     if best is not None:

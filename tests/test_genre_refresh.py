@@ -214,9 +214,14 @@ def test_configurable_batch_size(resolver, size):
     resolver.model.ask.side_effect = ask
     entries = genre_entries([str(i) for i in range(size + 1)])
     assert len(dict(resolver.resolve_many(entries, batch_size=size))) == size + 1
-    assert resolver.model.ask.call_count == 2
-    if size > 1:
-        assert len(resolver.model.ask.call_args_list[0].args[1]["releases"]) == size
+    calls = [call.args[1] for call in resolver.model.ask.call_args_list]
+    assert sum(len(data.get("releases", [data])) for data in calls) == size + 1
+    assert len(calls[-1].get("releases", [calls[-1]])) == 1
+    assert all(len(data.get("releases", [data])) <= size for data in calls)
+    if size <= 12:
+        assert len(calls) == 2
+        if size > 1:
+            assert len(calls[0]["releases"]) == size
 
 
 def test_genre_benchmark_cli_without_auth(assistant, monkeypatch, tmp_path):
@@ -246,14 +251,26 @@ def test_benchmark_compares_equal_samples_without_writes(tmp_path, monkeypatch, 
         return ({"results": [{"id": row["id"], "genres": ["Rock"]} for row in data["releases"]]}
                 if "releases" in data else {"genres": ["Rock"]})
     model.ask.side_effect = ask
-    # Verify the equal-input schedule independently of the prompt-size guard.
+    # Record the outer requested chunks without bypassing real classification
+    # or the prompt guard's recursive splitting.
     sizes = []
+    depth = 0
+    original = dl.MusicGenreResolver.classify_batch
     def classify(self, jobs, *, stats=None):
-        sizes.append(len(jobs))
-        return ["Rock"] * len(jobs)
+        nonlocal depth
+        if depth == 0:
+            sizes.append(len(jobs))
+        depth += 1
+        try:
+            return original(self, jobs, stats=stats)
+        finally:
+            depth -= 1
     monkeypatch.setattr(dl.MusicGenreResolver, "classify_batch", classify)
     dl.benchmark_genres(model, SimpleNamespace(), root=root)
     assert sizes == [4] * 12 + [6] * 8 + [8] * 6 + [12] * 4 + [16] * 3 + [24] * 2 + [32, 16]
+    # One warmup plus the full 48 albums for each of the seven tested sizes.
+    assert sum(len(call.args[1].get("releases", [call.args[1]]))
+               for call in model.ask.call_args_list) == 1 + 48 * 7
     assert "Recommended batch size" in capsys.readouterr().out
     assert not (tmp_path / "config" / "ytmusic-assistant" / "genres.sqlite3").exists()
 
