@@ -384,6 +384,73 @@ def open_sqlite_cache(path, statements):
             raise
 
 
+# Aggregate fixed operation names and timings, never request contents.
+REQUEST_ACTIONS = (
+    "musicbrainz_metadata", "lastfm_tags", "lastfm_identity", "lastfm_history",
+    "artwork_http", "local_ai_cli", "local_ai_server",
+)
+REQUEST_METRICS_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS request_metrics ("
+    "action TEXT PRIMARY KEY, attempts INTEGER NOT NULL, observations INTEGER NOT NULL, "
+    "elapsed_seconds REAL NOT NULL, last_checked REAL NOT NULL)",
+)
+_request_metrics = None
+_request_metrics_lock = threading.Lock()
+
+
+def begin_request_metrics(enabled):
+    global _request_metrics
+    with _request_metrics_lock:
+        _request_metrics = {} if enabled and os.environ.get("YTMUSIC_METRICS") != "0" else None
+
+
+@contextmanager
+def measured_request(action):
+    """Count application-level attempts, including failed attempts, not redirects."""
+    with _request_metrics_lock:
+        enabled = _request_metrics is not None and action in REQUEST_ACTIONS
+    if not enabled:
+        yield
+        return
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        ended = time.monotonic()
+        with _request_metrics_lock:
+            if _request_metrics is not None and action in REQUEST_ACTIONS:
+                row = _request_metrics.setdefault(action, [0, started, ended])
+                row[0] += 1
+                row[1] = min(row[1], started)
+                row[2] = max(row[2], ended)
+
+
+def finish_request_metrics(config):
+    """Flush once per invocation, outside network work."""
+    import sqlite3
+    global _request_metrics
+    with _request_metrics_lock:
+        metrics, _request_metrics = _request_metrics, None
+    if not metrics:
+        return
+    try:
+        db = open_sqlite_cache(Path(config) / "request-metrics.sqlite3", REQUEST_METRICS_SCHEMA)
+        try:
+            with sqlite_write(db, Path(config)):
+                db.executemany(
+                    "INSERT INTO request_metrics VALUES (?, ?, 1, ?, ?) "
+                    "ON CONFLICT(action) DO UPDATE SET "
+                    "attempts=attempts+excluded.attempts, observations=observations+1, "
+                    "elapsed_seconds=elapsed_seconds+excluded.elapsed_seconds, "
+                    "last_checked=excluded.last_checked",
+                    [(action, count, max(0.0, end - start), time.time())
+                     for action, (count, start, end) in metrics.items()])
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error, DownloadError):
+        progress_print("Request metrics could not be saved.", file=sys.stderr)
+
+
 def is_download_request(command):
     return bool(re.match(
         r"^\s*(?:(?:please|could you|can you|would you|i want to)\s+)*"
@@ -2722,7 +2789,7 @@ class MusicGenreResolver:
         try:
             self.last_request = time.monotonic()
 
-            with urllib.request.urlopen(
+            with measured_request("musicbrainz_metadata"), urllib.request.urlopen(
                 request, timeout=5
             ) as response:
                 data = json.loads(response.read(8_000_000))
@@ -2934,7 +3001,7 @@ class MusicGenreResolver:
             time.sleep(max(0, 1.2 - (time.monotonic() - self.lastfm_last_request)))
         try:
             self.lastfm_last_request = time.monotonic()
-            with build_opener(NoRedirect()).open(request, timeout=5) as response:
+            with measured_request("lastfm_identity" if info else "lastfm_tags"), build_opener(NoRedirect()).open(request, timeout=5) as response:
                 raw = response.read(1024 * 1024 + 1)
             if len(raw) > 1024 * 1024:
                 raise ValueError
@@ -3971,12 +4038,18 @@ INSPECT_TABLES = {
     "genres": ("genres.sqlite3", ("key", "genre", "source", "checked"), ("key",)),
     "genre_evidence": ("genres.sqlite3", ("key", "model", "classifier", "confidence", "evidence"), ("key",)),
     "release_years": ("release-years.sqlite3", ("id", "year", "checked"), ("id",)),
+    "request_metrics": ("request-metrics.sqlite3", ("action", "attempts", "observations", "elapsed_seconds", "last_checked"), ("action",)),
 }
 
 
 def database_request(command):
     """Recognize local database operations without calling the language model."""
     command = command.strip()
+    match = re.fullmatch(r"(catalog(?:ue)?|music|database|technical)\s+status", command, re.I)
+    if match:
+        section = match[1].lower()
+        return "status", ("catalogue" if section.startswith("catalog") else
+                          "technical" if section == "technical" else "all"), None, None
     if re.fullmatch(r"inspect\s+databases?", command, re.I):
         return "inspect", "all", None, None
     match = re.fullmatch(r"(inspect|browse|search)\s+database\s+(.+)", command, re.I)
@@ -3988,7 +4061,7 @@ def database_request(command):
     parts = rest.split(maxsplit=1)
     table = parts[0].lower().replace("-", "_")
     if table not in INSPECT_TABLES and not (table == "all" and action == "inspect"):
-        raise DownloadError("Database table must be audio_tags, genres, genre_evidence or release_years.")
+        raise DownloadError("Database table must be audio_tags, genres, genre_evidence, release_years or request_metrics.")
     if action != "search":
         if len(parts) != 1:
             raise DownloadError("Inspect and Browse database take only a table name.")
@@ -4047,6 +4120,140 @@ def cache_json_value(value):
     return value
 
 
+def status_coverage(present, total):
+    return {"present": present, "total": total, "missing": total - present,
+            "percent": round(100 * present / total, 2) if total else None}
+
+
+def status_names(value):
+    return {norm(name) for name in str(value or "").split(";") if norm(name)}
+
+
+def status_artwork(folders, scope, root):
+    """Check only cached canonical folder candidates, not the entire library."""
+    names = ({"cover", "folder", "front", "album"} if scope == "album" else
+             {"artist", "artist-photo", "fanart", "photo", "portrait", "folder"})
+    present = checked = unavailable = 0
+    for folder in sorted(folders):
+        try:
+            if root.is_symlink() or folder.resolve(strict=True) != folder or not folder.is_dir():
+                unavailable += 1
+                continue
+            found = any(not path.is_symlink() and path.is_file() and path.stat().st_size > 0
+                        and path.stem.casefold() in names
+                        and path.suffix.casefold() in ARTWORK_EXTENSIONS
+                        for path in folder.iterdir())
+        except (OSError, RuntimeError, ValueError):
+            unavailable += 1
+            continue
+        checked += 1
+        present += found
+    return {**status_coverage(present, checked), "unavailable_folders": unavailable,
+            "basis": "existing cached canonical folders; nonempty image filenames, not decoded images"}
+
+
+def audio_catalogue_stats(db, technical):
+    fields = ("title", "artist", "album_artist", "album", "genre", "date", "track", "disc")
+    counts = dict.fromkeys(fields, 0)
+    artists, songs, albums, genres = set(), set(), set(), set()
+    album_folders, artist_folders = set(), set()
+    root = Path.home() / "Music"
+    total = complete = plausible_year = 0
+    for row in db.execute("SELECT title, artist, album_artist, album, genre, date, track, disc, root, path FROM audio_tags"):
+        total += 1
+        values = {name: norm(row[name]) for name in fields}
+        for name in fields:
+            counts[name] += bool(values[name])
+        artist = values["album_artist"] or values["artist"]
+        artists.update(status_names(row["artist"]))
+        artists.update(status_names(row["album_artist"]))
+        genres.update(status_names(row["genre"]))
+        year = values["date"][:4]
+        valid_year = bool(re.fullmatch(r"[0-9]{4}", year) and 1000 <= int(year) <= 9999)
+        plausible_year += valid_year
+        if status_names(row["artist"]) and values["title"]:
+            songs.add((tuple(sorted(status_names(row["artist"]))), values["title"]))
+        if artist and values["album"]:
+            albums.add((artist, values["album"], year if valid_year else ""))
+        complete += all(values[name] for name in ("title", "artist", "album", "genre", "date", "track"))
+        if technical and row["root"] == str(root) and artist and values["album"]:
+            relative = Path(row["path"])
+            if (not relative.is_absolute() and len(relative.parts) == 3
+                    and not any(part.startswith(".") for part in relative.parts)
+                    and relative.parts[0] == clean(row["album_artist"] or row["artist"])
+                    and relative.parts[1] == clean(row["album"])):
+                album_folders.add(root / relative.parent)
+                artist_folders.add(root / relative.parts[0])
+    result = {"cached_audio_records": total, "artist_names": len(artists),
+              "song_title_credit_pairs": len(songs), "album_credit_title_year_groups": len(albums),
+              "distinct_genres": len(genres)}
+    if technical:
+        result["metadata"] = {name: status_coverage(counts[name], total) for name in fields}
+        result["metadata"]["core_tags"] = status_coverage(complete, total)
+        result["metadata"]["plausible_year_prefix"] = status_coverage(plausible_year, total)
+        result["artwork"] = {"album_covers": status_artwork(album_folders, "album", root),
+                             "artist_photos": status_artwork(artist_folders, "artist", root)}
+    return result
+
+
+def genre_catalogue_stats(db):
+    import json
+    from collections import Counter
+
+    genres, artists, albums = set(), set(), set()
+    sources = Counter()
+    empty = unrecognized_keys = 0
+    for row in db.execute("SELECT key, genre, source FROM genres"):
+        tags = status_names(row["genre"])
+        genres.update(tags)
+        sources[row["source"]] += 1
+        empty += not bool(tags)
+        try:
+            key = json.loads(row["key"])
+            if not isinstance(key, list):
+                raise ValueError
+            # IDs and text identities cannot reliably be merged across providers.
+            if len(key) == 4 and key[0] == "lastfm-tags" and key[1] in ("album", "artist"):
+                target = albums if key[1] == "album" else artists
+            elif len(key) == 4 and key[0] == "album-genre-v3":
+                target = albums
+            elif len(key) == 2 and key[0] == "artist-genre-v3":
+                target = artists
+            else:
+                raise ValueError
+            if tags:
+                target.add(row["key"])
+        except (TypeError, ValueError):
+            unrecognized_keys += 1
+    return {"distinct_genres": len(genres), "classified_artist_keys": len(artists),
+            "classified_album_keys": len(albums), "empty_records": empty,
+            "unrecognized_keys": unrecognized_keys, "records_by_source": dict(sorted(sources.items()))}
+
+
+def database_status_stats(db, table, technical):
+    if table == "audio_tags":
+        return audio_catalogue_stats(db, technical)
+    if table == "genres":
+        return genre_catalogue_stats(db)
+    if table == "genre_evidence":
+        return {"records_by_confidence": dict(db.execute(
+            "SELECT confidence, COUNT(*) FROM genre_evidence GROUP BY confidence ORDER BY confidence"))}
+    if table == "release_years":
+        return {"identifiers_with_year": db.execute(
+            "SELECT COUNT(*) FROM release_years WHERE year BETWEEN 1000 AND 9999").fetchone()[0]}
+    if table == "request_metrics":
+        rows = []
+        for row in db.execute("SELECT action, attempts, observations, elapsed_seconds, last_checked FROM request_metrics ORDER BY action"):
+            if row["action"] not in REQUEST_ACTIONS:
+                continue
+            record = dict(row)
+            seconds = record["elapsed_seconds"]
+            record["attempts_per_minute"] = round(60 * record["attempts"] / seconds, 2) if seconds > 0 else None
+            rows.append(record)
+        return {"actions": rows, "basis": "sum of first-attempt-start to last-attempt-end spans per invocation"}
+    raise DownloadError("Unsupported status table.")
+
+
 @timed_progress("Reading SQLite cache")
 def inspect_database(request, config, *, limit=25, offset=0):
     """Emit one JSON document describing cached snapshots, never live state."""
@@ -4056,13 +4263,20 @@ def inspect_database(request, config, *, limit=25, offset=0):
     if not 1 <= limit <= 200 or not 0 <= offset <= 10000000:
         raise DownloadError("Database limit must be 1–200 and offset 0–10000000.")
     action, selected, field, query = request
-    tables = INSPECT_TABLES if selected == "all" else (selected,)
+    if action == "status":
+        if limit != 25 or offset:
+            raise DownloadError("Status does not support pagination.")
+        tables = ("audio_tags", "genres", "release_years") if selected == "catalogue" else INSPECT_TABLES
+    else:
+        tables = INSPECT_TABLES if selected == "all" else (selected,)
     results = []
     for table in progress_iter(tables, "Reading SQLite tables", str):
         filename, columns, ordering = INSPECT_TABLES[table]
         result = {"table": table, "database": filename, "status": "ok"}
-        if action == "inspect":
+        if action in ("inspect", "status"):
             result.update(columns=list(columns), row_count=None)
+            if action == "status":
+                result["stats"] = None
         else:
             result.update(rows=[], count=0, limit=limit, offset=offset,
                           has_more=False, next_offset=None)
@@ -4083,8 +4297,11 @@ def inspect_database(request, config, *, limit=25, offset=0):
                 available = tuple(row["name"] for row in db.execute(f'PRAGMA table_info("{table}")'))
                 if not set(columns).issubset(available):
                     raise DownloadError("Unsupported cache schema; expected columns missing.")
-                if action == "inspect":
+                if action in ("inspect", "status"):
+                    db.execute("BEGIN")
                     result["row_count"] = db.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+                    if action == "status":
+                        result["stats"] = database_status_stats(db, table, selected != "catalogue")
                     continue
                 where = ""
                 params = []
@@ -4115,8 +4332,13 @@ def inspect_database(request, config, *, limit=25, offset=0):
         except (OSError, sqlite3.Error) as exc:
             raise DownloadError(f"Cannot inspect {filename} ({type(exc).__name__}); check the local cache.") from exc
     payload = {"action": action, "cached": True, "read_only": True}
-    if action == "inspect":
+    if action in ("inspect", "status"):
         payload["tables"] = results
+        if action == "status":
+            payload["section"] = selected
+            payload["scope"] = "local cache snapshots; artwork checks only cached canonical folders"
+            if selected != "catalogue":
+                payload["configured_minimum_spacing_seconds"] = {"musicbrainz_metadata": 1.2, "lastfm_metadata": 1.2, "lastfm_history": 1.2}
     else:
         payload.update(results[0])
         if action == "search":
@@ -4472,7 +4694,7 @@ def artwork_fetch(url, hosts, limit, *, accept, redirects=False):
         raise ArtworkDeferred(f"{host}: recovering from repeated request failures.")
     for attempt in range(2):
         try:
-            with build_opener(RestrictedRedirect()).open(request, timeout=15 if attempt == 0 else 25) as response:
+            with measured_request("artwork_http"), build_opener(RestrictedRedirect()).open(request, timeout=15 if attempt == 0 else 25) as response:
                 if not allowed(response.geturl()):
                     raise DownloadError("Unexpected artwork response origin.")
                 mime = response.headers.get_content_type()

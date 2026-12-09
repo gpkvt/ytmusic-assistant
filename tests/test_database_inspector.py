@@ -156,3 +156,113 @@ def test_cli_emits_only_json(assistant, monkeypatch, config, capsys):
     captured = capsys.readouterr()
     assert captured.err == ""
     assert len(json.loads(captured.out)["rows"]) == 4
+
+
+def test_catalogue_status_counts(config, capsys):
+    before = {p.name: p.read_bytes() for p in config.iterdir()}
+    result = run(config, "Catalog status", capsys)
+    assert result["section"] == "catalogue"
+    tables = {row["table"]: row for row in result["tables"]}
+    assert tables["audio_tags"]["stats"] == {
+        "cached_audio_records": 4, "artist_names": 3,
+        "song_title_credit_pairs": 4, "album_credit_title_year_groups": 3,
+        "distinct_genres": 3,
+    }
+    assert tables["genres"]["stats"] is None
+    assert {p.name: p.read_bytes() for p in config.iterdir()} == before
+
+
+def test_technical_status_metadata_and_artwork(config, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dl.Path, "home", lambda: tmp_path)
+    folder = tmp_path / "Music" / "Muse" / "Album"
+    folder.mkdir(parents=True)
+    (folder / "cover.jpg").write_bytes(b"presence only")
+    (folder.parent / "artist.source.json").write_text("{}")
+    with sqlite3.connect(config / "audio-tags.sqlite3") as db:
+        db.execute("UPDATE audio_tags SET path='Muse/Album/Sunburn.mp3' WHERE title='Sunburn'")
+    result = run(config, "Technical status", capsys)
+    stats = next(row["stats"] for row in result["tables"] if row["table"] == "audio_tags")
+    assert stats["metadata"]["title"]["percent"] == 100
+    assert stats["metadata"]["date"]["percent"] == 0
+    assert stats["artwork"]["album_covers"]["present"] == 1
+    assert stats["artwork"]["artist_photos"]["missing"] == 1
+    assert not (config / "request-metrics.sqlite3").exists()
+
+
+def test_status_missing_caches(tmp_path, capsys):
+    config = tmp_path / "absent"
+    result = run(config, "Music status", capsys)
+    assert all(row["status"] == "missing_database" and row["stats"] is None
+               for row in result["tables"])
+    assert not config.exists()
+
+
+def test_request_metrics_aggregate(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("YTMUSIC_METRICS", raising=False)
+    clock = iter([0, 1, 3, 5, 10, 12])
+    with monkeypatch.context() as patch:
+        patch.setattr(dl.time, "monotonic", lambda: next(clock))
+        dl.begin_request_metrics(True)
+        with dl.measured_request("lastfm_tags"):
+            pass
+        with pytest.raises(ValueError):
+            with dl.measured_request("lastfm_tags"):
+                raise ValueError
+    dl.finish_request_metrics(tmp_path)
+    dl.begin_request_metrics(True)
+    with monkeypatch.context() as patch:
+        patch.setattr(dl.time, "monotonic", lambda: next(clock))
+        with dl.measured_request("lastfm_tags"):
+            pass
+    dl.finish_request_metrics(tmp_path)
+    result = run(tmp_path, "Technical status", capsys)
+    rows = next(row["stats"]["actions"] for row in result["tables"] if row["table"] == "request_metrics")
+    assert rows[0]["attempts"] == 3 and rows[0]["observations"] == 2
+    assert rows[0]["elapsed_seconds"] == 7
+    assert rows[0]["attempts_per_minute"] == 25.71
+
+
+def test_request_metrics_disabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("YTMUSIC_METRICS", "0")
+    dl.begin_request_metrics(True)
+    with dl.measured_request("lastfm_tags"):
+        pass
+    dl.finish_request_metrics(tmp_path)
+    assert not (tmp_path / "request-metrics.sqlite3").exists()
+    monkeypatch.delenv("YTMUSIC_METRICS")
+    dl.begin_request_metrics(False)
+    with dl.measured_request("local_ai_cli"):
+        pass
+    dl.finish_request_metrics(tmp_path)
+    assert not (tmp_path / "request-metrics.sqlite3").exists()
+
+
+def test_cli_status_without_auth(assistant, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path / "missing")
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--auth", str(tmp_path / "missing.json"), "Music status"])
+    assert assistant.main() == 0
+    assert json.loads(capsys.readouterr().out)["action"] == "status"
+
+
+def test_genre_status_sources_and_distinct_tags(config, capsys):
+    with sqlite3.connect(config / "genres.sqlite3") as db:
+        db.execute("CREATE TABLE genres (key TEXT PRIMARY KEY, genre TEXT NOT NULL, source TEXT NOT NULL, checked REAL NOT NULL)")
+        db.executemany("INSERT INTO genres VALUES (?, ?, ?, 0)", [
+            (json.dumps(["lastfm-tags", "artist", "muse", "muse"]), "Rock; Alternative Rock", "lastfm-artist"),
+            (json.dumps(["album-genre-v3", "album", ["muse"], "1999"]), "rock; Electronic", "local-ai"),
+            (json.dumps(["lastfm-tags", "album", "unknown", "muse"]), "", "lastfm-no-tags"),
+            ("malformed", "Rock", "unknown"),
+        ])
+    result = run(config, "Catalog status", capsys)
+    stats = next(row["stats"] for row in result["tables"] if row["table"] == "genres")
+    assert stats["distinct_genres"] == 3
+    assert stats["classified_artist_keys"] == stats["classified_album_keys"] == 1
+    assert stats["empty_records"] == stats["unrecognized_keys"] == 1
+    assert stats["records_by_source"]["local-ai"] == 1
+
+
+def test_cli_status_pagination_rejected(assistant, monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--db-limit", "25", "Music status"])
+    assert assistant.main() == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "Status does not support pagination" in captured.err

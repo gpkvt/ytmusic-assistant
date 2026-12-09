@@ -32,6 +32,7 @@ Debian installations keep application code and `VERSION` under `/usr/share/ytmus
 ├── sqlite-write.lock        # Shared advisory SQLite writer lock
 ├── genres.sqlite3
 ├── release-years.sqlite3
+├── request-metrics.sqlite3   # Aggregate request counts and timing, no payloads
 ├── llama-server.log         # Auto-started model server log
 └── yt-dlp-venv-last-update   # Update timestamp
 ```
@@ -53,6 +54,7 @@ Not every optional file is necessarily present.
 | `sqlite-write.lock` | Shared advisory lock for SQLite writers; do not remove while the assistant runs |
 | `genres.sqlite3` | Cached genre information |
 | `release-years.sqlite3` | Cached catalogue release years |
+| `request-metrics.sqlite3` | Local aggregate attempt counts and observation times; set `YTMUSIC_METRICS=0` to disable collection |
 | `llama-server.log` | Log from automatically started local inference server |
 | `yt-dlp-venv-last-update` | Dependency update timestamp |
 

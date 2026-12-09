@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add JSON-only Catalog status, Technical status and Music status commands for local catalogue counts, metadata completeness, cached-folder artwork coverage, genre sources and evidence, and aggregate observed request/inference rates. Persist only fixed action names, counts and timing under the shared SQLite writer lock; exclude previews and genre benchmarks and support YTMUSIC_METRICS=0.
+
 - Count intentionally preserved hard-linked audio files as nonfatal genre-refresh skips, not failures, in both previews and real runs; bypass genre classification for these paths and retain shared inodes and genuine failure reporting.
 
 - Use temperature zero for genre inference only and advance the classifier version. Extend the benchmark with a repeated batch-4 baseline, unordered/primary genre agreement and read-only cached album-level catalogue overlap alongside exact agreement. Keep all agreement measures diagnostic rather than accuracy or ranking guarantees.
