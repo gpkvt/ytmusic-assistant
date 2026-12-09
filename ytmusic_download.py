@@ -3382,8 +3382,21 @@ def inspect_connection(config, filename):
         db.close()
 
 
+def cache_json_value(value):
+    """Ensure cached values, including nonfinite numbers, are strict JSON."""
+    import math
+
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: cache_json_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [cache_json_value(item) for item in value]
+    return value
+
+
 def inspect_database(request, config, *, limit=25, offset=0):
-    """Inspect cached snapshots, not the current filesystem or a live catalogue."""
+    """Emit one JSON document describing cached snapshots, never live state."""
     import json
     import sqlite3
 
@@ -3391,18 +3404,25 @@ def inspect_database(request, config, *, limit=25, offset=0):
         raise DownloadError("Database limit must be 1–200 and offset 0–10000000.")
     action, selected, field, query = request
     tables = INSPECT_TABLES if selected == "all" else (selected,)
-    print("Local SQLite cache (read-only; rows may be stale).")
+    results = []
     for table in tables:
         filename, columns, ordering = INSPECT_TABLES[table]
+        result = {"table": table, "database": filename, "status": "ok"}
+        if action == "inspect":
+            result.update(columns=list(columns), row_count=None)
+        else:
+            result.update(rows=[], count=0, limit=limit, offset=offset,
+                          has_more=False, next_offset=None)
+        results.append(result)
         try:
             with inspect_connection(config, filename) as db:
                 if db is None:
-                    print(f"{table}: database not created ({filename}).")
+                    result["status"] = "missing_database"
                     continue
                 actual = db.execute(
                     "SELECT type FROM sqlite_schema WHERE name=?", (table,)).fetchone()
                 if actual is None:
-                    print(f"{table}: table not available ({filename}).")
+                    result["status"] = "missing_table"
                     continue
                 if actual["type"] != "table":
                     raise DownloadError("Expected an ordinary cache table.")
@@ -3411,9 +3431,7 @@ def inspect_database(request, config, *, limit=25, offset=0):
                 if not set(columns).issubset(available):
                     raise DownloadError("Unsupported cache schema; expected columns missing.")
                 if action == "inspect":
-                    count = db.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
-                    print(f"{table} ({filename}): {count} rows")
-                    print("  Columns: " + ", ".join(columns))
+                    result["row_count"] = db.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
                     continue
                 where = ""
                 params = []
@@ -3428,7 +3446,6 @@ def inspect_database(request, config, *, limit=25, offset=0):
                 rows = db.execute(
                     f'SELECT {select} FROM "{table}"{where} ORDER BY {order} LIMIT ? OFFSET ?',
                     (*params, limit + 1, offset)).fetchall()
-                print(f"{table} ({filename}):")
                 for row in rows[:limit]:
                     record = dict(row)
                     for name in ("tags_json", "evidence"):
@@ -3437,13 +3454,22 @@ def inspect_database(request, config, *, limit=25, offset=0):
                                 record[name] = json.loads(record[name])
                             except (ValueError, TypeError):
                                 pass
-                    # JSON escaping prevents terminal control sequences from cached tags.
-                    print(json.dumps(record, ensure_ascii=True, default=str))
-                print(f"Displayed {min(len(rows), limit)} rows (offset {offset}).")
-                if len(rows) > limit:
-                    print(f"More results: repeat with --db-offset {offset + limit}.")
+                    result["rows"].append(record)
+                result["count"] = len(result["rows"])
+                result["has_more"] = len(rows) > limit
+                if result["has_more"]:
+                    result["next_offset"] = offset + limit
         except (OSError, sqlite3.Error) as exc:
             raise DownloadError(f"Cannot inspect {filename} ({type(exc).__name__}); check the local cache.") from exc
+    payload = {"action": action, "cached": True, "read_only": True}
+    if action == "inspect":
+        payload["tables"] = results
+    else:
+        payload.update(results[0])
+        if action == "search":
+            payload.update(field=field, query=query)
+    # Serialize completely before writing stdout, including escaping terminal controls.
+    print(json.dumps(cache_json_value(payload), ensure_ascii=True, default=str, allow_nan=False))
 
 
 def tag_cache_request(command):
