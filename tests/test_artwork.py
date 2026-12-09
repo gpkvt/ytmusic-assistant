@@ -545,3 +545,108 @@ def test_provider_outcome_counts_include_alternative(monkeypatch):
     assert dl.fetch_artwork_with_fallback("album", MBID, stats=stats) == PAYLOAD
     assert stats.snapshot() == {"Cover Art Archive": {"image": {"deferred": 1}},
                                 "TheAudioDB": {"image": {"received": 1}}}
+
+
+def test_artist_display_fallback_does_not_block_real_cover(tmp_path, monkeypatch):
+    folder = tmp_path / "Artist" / "Album"
+    folder.mkdir(parents=True)
+    (folder.parent / "artist.jpg").write_bytes(JPEG)
+    monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
+    payload = dl.local_artist_payload(tmp_path, folder.parent)
+    assert payload[:2] == (JPEG, "image/jpeg")
+    assert dl.publish_artist_fallback(tmp_path, folder, payload, "ffmpeg")
+    assert (folder / "folder.jpg").read_bytes() == JPEG
+    assert dl.managed_artist_fallback(folder) == folder / "folder.jpg"
+    assert not dl.artwork_present(folder, "album")
+    assert dl.artwork_present(folder, "fallback")
+    assert not dl.publish_artist_fallback(tmp_path, folder, payload, "ffmpeg")
+    assert dl.status_artwork({folder}, "album", tmp_path)["present"] == 0
+    assert dl.status_artwork({folder}, "fallback", tmp_path)["present"] == 1
+    assert dl.status_artwork({folder}, "visual", tmp_path)["present"] == 1
+    assert dl.publish_artwork(tmp_path, folder, "album", PAYLOAD, "ffmpeg")
+    assert (folder / "cover.jpg").read_bytes() == JPEG
+    assert dl.status_artwork({folder}, "album", tmp_path)["present"] == 1
+    assert dl.status_artwork({folder}, "fallback", tmp_path)["present"] == 0
+    assert dl.status_artwork({folder}, "visual", tmp_path)["present"] == 1
+
+
+def test_modified_fallback_is_preserved_as_user_artwork(tmp_path, monkeypatch):
+    folder = tmp_path / "Artist" / "Album"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
+    assert dl.publish_artist_fallback(tmp_path, folder, PAYLOAD, "ffmpeg")
+    (folder / "folder.jpg").write_bytes(b"edited")
+    assert dl.managed_artist_fallback(folder) is None
+    assert dl.artwork_present(folder, "album")
+    assert not dl.publish_artwork(tmp_path, folder, "album", PAYLOAD, "ffmpeg")
+    assert (folder / "folder.jpg").read_bytes() == b"edited"
+
+
+def test_local_artist_photo_preserves_provenance_and_rejects_symlink(tmp_path):
+    folder = tmp_path / "Artist"
+    folder.mkdir()
+    external = tmp_path / "external.jpg"
+    external.write_bytes(JPEG)
+    (folder / "artist.jpg").symlink_to(external)
+    assert dl.local_artist_payload(tmp_path, folder) is None
+    (folder / "artist.jpg").unlink()
+    (folder / "artist.jpg").write_bytes(JPEG)
+    (folder / "artist.source.json").write_text(json.dumps({"provider": "Wikimedia Commons", "license": "CC BY 4.0", "creator": "Example"}))
+    assert dl.local_artist_payload(tmp_path, folder)[2]["creator"] == "Example"
+
+
+def test_album_fallback_after_provider_search(tmp_path, monkeypatch, capsys):
+    root, config = tmp_path / "Music", tmp_path / "config"
+    folder = root / "Artist" / "Album"
+    folder.mkdir(parents=True)
+    (folder.parent / "artist.jpg").write_bytes(JPEG)
+    def targets(root, cache, ffprobe, evidence):
+        evidence[folder.parent] = ["Album"]
+        return [(folder, "album", "Album", "Artist", MBID)]
+    monkeypatch.setattr(dl, "artwork_targets", targets)
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    monkeypatch.setattr(dl, "archive_cover", Mock(return_value=None))
+    monkeypatch.setattr(dl, "audiodb_artwork", Mock(return_value=None))
+    monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=Mock(lastfm_key=None)))
+    monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
+    args = SimpleNamespace(dry_run=False, yes=True)
+    dl.download_library_artwork(args, root=root, config=config)
+    assert (folder / "folder.jpg").read_bytes() == JPEG
+    assert "Album display fallbacks: 1 saved" in capsys.readouterr().out
+    dl.download_library_artwork(args, root=root, config=config)
+    assert "Album display fallbacks: 0 saved; 1 existing" in capsys.readouterr().out
+
+
+def wikidata_test_claim(value):
+    return {"rank": "normal", "mainsnak": {"snaktype": "value", "datavalue": {"value": value}}}
+
+
+def test_wikidata_artist_requires_linked_album_and_matching_name(monkeypatch, tmp_path):
+    album = {"id": "Q100", "labels": {"en": {"value": "Album"}},
+             "claims": {"P175": [wikidata_test_claim({"id": "Q200"})]}}
+    artist = {"id": "Q200", "labels": {"en": {"value": "Artist"}},
+              "claims": {"P18": [wikidata_test_claim("Photo.jpg")]}}
+    responses = [{"search": [{"id": "Q100"}]}, {"entities": {"Q100": album}}, {"entities": {"Q200": artist}}]
+    monkeypatch.setattr(dl, "artwork_json", Mock(side_effect=responses))
+    assert dl.wikidata_artist_from_albums("Artist", ["Album"]) == ("Q200", ["Photo.jpg"])
+    monkeypatch.setattr(dl, "artwork_json", Mock(side_effect=responses))
+    assert dl.wikidata_artist_from_albums("Other Artist", ["Album"]) == ("", [])
+    payload = (JPEG, "image/jpeg", {"provider": "Wikimedia Commons", "scope": "artist",
+               "mbid": "", "wikidata": "https://www.wikidata.org/entity/Q200", "license": "CC BY 4.0"})
+    monkeypatch.setattr(dl, "commons_file_photo", Mock(return_value=payload))
+    assert dl.commons_artist_photo("wikidata-Q200", ["Photo.jpg"]) == payload
+    dl.cache_artwork(tmp_path / "cache", "artist", "wikidata-Q200", payload)
+    assert dl.read_cached_artwork(tmp_path / "cache", "artist", "wikidata-Q200") == payload
+    assert dl.read_cached_artwork(tmp_path / "cache", "artist", MBID) is None
+
+
+def test_wikidata_rejects_multiple_corroborated_artists(monkeypatch):
+    album = {"id": "Q100", "labels": {"en": {"value": "Album"}},
+             "claims": {"P175": [wikidata_test_claim({"id": "Q200"}), wikidata_test_claim({"id": "Q300"})]}}
+    artist = {"id": "Q200", "labels": {"en": {"value": "Artist"}},
+              "claims": {"P18": [wikidata_test_claim("Photo.jpg")]}}
+    other = {"id": "Q300", "labels": {"en": {"value": "Artist"}}, "claims": {}}
+    monkeypatch.setattr(dl, "artwork_json", Mock(side_effect=[
+        {"search": [{"id": "Q100"}]}, {"entities": {"Q100": album}},
+        {"entities": {"Q200": artist, "Q300": other}}]))
+    assert dl.wikidata_artist_from_albums("Artist", ["Album"]) == ("", [])
