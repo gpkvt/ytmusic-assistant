@@ -98,17 +98,29 @@ def test_json_interruption(assistant, monkeypatch, tmp_path, capsys):
     assert not payload["ok"]
 
 
-def test_json_native_stdout_cannot_pollute_document(assistant, monkeypatch, capfd, tmp_path):
-    import os
+def test_json_native_stdout_cannot_pollute_document():
+    import subprocess
+    import sys
+    from pathlib import Path
 
-    monkeypatch.setattr(assistant, "CONFIG", tmp_path)
-
-    def refresh(args, *, config):
-        os.write(1, b"native diagnostic\n")
-        dl.progress_print("Finished")
-
-    monkeypatch.setattr(assistant, "_refresh_tag_cache", refresh)
-    code, payload, err = invoke(assistant, monkeypatch, capfd, "--json", "--refresh-tag-cache")
-    assert code == 0
+    root = Path(__file__).resolve().parents[1]
+    # Run with real process stdout/stderr descriptors, not pytest's Python streams.
+    script = """
+import os
+import runpy
+import sys
+import ytmusic_download as dl
+app = runpy.run_path("ytmusic-assistant")
+def refresh(args, *, config):
+    os.write(1, b"native diagnostic\\n")
+    dl.progress_print("Finished")
+app["main"].__globals__["_refresh_tag_cache"] = refresh
+sys.argv = ["ytmusic-assistant", "--json", "--refresh-tag-cache", "--dry-run"]
+raise SystemExit(app["main"]())
+"""
+    result = subprocess.run([sys.executable, "-c", script], cwd=root,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0
+    payload = json.loads(result.stdout)
     assert payload["messages"] == ["Finished"]
-    assert "native diagnostic" in err
+    assert "native diagnostic" in result.stderr
