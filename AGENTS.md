@@ -56,6 +56,7 @@
 - Preserve existing files until replacements are validated.
 - Do not delete valid files merely because an alternative recording exists.
 - Respect service restrictions and rate limits.
+- External film/game soundtrack discovery must read only explicit local sources or authorized read-only APIs, preserve source identities, distinguish curated favorites from liked/rated/owned/played entries, and use real catalogue album IDs. Soundtrack title matches are candidates, not proof of identity or official status: require explicit album selection even for a single candidate or `--yes`, support read-only candidate previews, skip unresolved entries and reuse the ordinary download pipeline. Never scrape private accounts, extract arbitrary ZIP members, or persist source histories/credentials.
 - Keep download output compact by default. End confirmed download runs with unique-destination outcome counts, separate recovery/post-processing metrics, and concise sanitized failure reasons. Do not equate observed resume candidates with confirmed resumed bytes or duration warnings with failures. Preserve dry-run safety.
 - Preserve native audio formats when requested; avoid unnecessary transcoding.
 - Ensure parallel downloads remain thread-safe and support graceful cancellation and recovery.
