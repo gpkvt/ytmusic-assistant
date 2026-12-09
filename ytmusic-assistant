@@ -2003,7 +2003,10 @@ def lastfm_page(method, user, key, page, cutoff=None):
                       headers={"User-Agent": f"YTMusicAssistant/{application_version()}", "Accept": "application/json"})
     try:
         with build_opener(NoRedirect()).open(request, timeout=15) as response:
-            data = json.loads(response.read(4 * 1024 * 1024 + 1))
+            raw = response.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise ValueError("Oversized response")
+            data = json.loads(raw)
     except HTTPError as exc:
         status = exc.code
         exc.close()
@@ -2011,7 +2014,7 @@ def lastfm_page(method, user, key, page, cutoff=None):
     except (OSError, ValueError):
         raise AssistantError("Last.fm request failed; use --lastfm-file for local data or retry later.") from None
     if not isinstance(data, dict) or "error" in data:
-        raise AssistantError("Last.fm API rejected the request; check Pro access and API key, or use --lastfm-file.") 
+        raise AssistantError("Last.fm API rejected the request; check Pro access and API key, or use --lastfm-file.")
     return data
 
 
@@ -2038,6 +2041,8 @@ def lastfm_live(count):
                 if not isinstance(rows, list) or not 0 <= pages <= 100000 or int(metadata["page"]) != page:
                     raise ValueError
                 if not rows and page < pages:
+                    raise ValueError
+                if pages == 0 and rows:
                     raise ValueError
                 for row in rows:
                     if row.get("@attr", {}).get("nowplaying") == "true":
@@ -2134,7 +2139,9 @@ def execute_lastfm(yt, model, plan, args, confirm):
             continue
         ident = matches[0]["videoId"]
         targets.append({"kind": "song", "id": ident})
-    print(f"Last.fm: {len(targets)} matched tracks, {len(missing)} unmatched.")
+    # Separate editions may resolve to the same catalogue ID; only download it once.
+    targets = list({target["id"]: target for target in targets}.values())
+    print(f"Last.fm: {len(targets)} unique matched tracks, {len(missing)} unmatched.")
     for name in missing:
         print("  Unmatched: " + progress_text(name))
     if not targets:
