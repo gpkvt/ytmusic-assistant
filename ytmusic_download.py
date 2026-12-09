@@ -2892,6 +2892,7 @@ class MusicGenreResolver:
                 self.lastfm_cooldown = time.monotonic() + 300
                 return None
             if info and data.get("error") in (10, 26, 29):
+                progress_print(f"Last.fm: authorization or rate-limit error {data['error']}; deferring identity lookup.", file=sys.stderr)
                 self.lastfm_outcome = "request failed"
                 self.lastfm_cooldown = time.monotonic() + 300
                 return None
@@ -2908,7 +2909,8 @@ class MusicGenreResolver:
                 return None
             reason = f"HTTP {status}"
             if info and status in (401, 403, 429):
-                self.lastfm_cooldown = time.monotonic() + 300
+                delay = artwork_retry_delay(exc.headers.get("Retry-After") if exc.headers else None) if status == 429 else 300
+                self.lastfm_cooldown = time.monotonic() + delay
         except (OSError, ValueError) as exc:
             reason = type(exc).__name__
         progress_print(f"Last.fm: {reason}; skipping unavailable lookup.", file=sys.stderr)
@@ -4255,9 +4257,11 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
 
 ARTWORK_LIMIT = 12 * 1024 * 1024
 
-# Only explicit provider throttling stops other requests. Ordinary timeouts
-# belong to one request, not the entire album/artist category.
+# Respect explicit provider throttling and briefly pause a host after repeated
+# exhausted requests. One timeout never disables the album/artist category.
 _artwork_retry_after = {}
+_artwork_recovery_after = {}
+_artwork_error_streak = {}
 
 
 class ArtworkDeferred(DownloadError):
@@ -4341,7 +4345,9 @@ def artwork_fetch(url, hosts, limit, *, accept, redirects=False):
                                     "Accept": accept})
     host = urlsplit(url).hostname
     if time.monotonic() < _artwork_retry_after.get(host, 0):
-        raise ArtworkDeferred("Artwork provider rate-limited; retry later.")
+        raise ArtworkDeferred(f"{host}: rate-limited; retry later.")
+    if time.monotonic() < _artwork_recovery_after.get(host, 0):
+        raise ArtworkDeferred(f"{host}: recovering from repeated request failures.")
     for attempt in range(2):
         try:
             with build_opener(RestrictedRedirect()).open(request, timeout=15 if attempt == 0 else 25) as response:
@@ -4349,6 +4355,8 @@ def artwork_fetch(url, hosts, limit, *, accept, redirects=False):
                     raise DownloadError("Unexpected artwork response origin.")
                 mime = response.headers.get_content_type()
                 raw = response.read(limit + 1)
+            _artwork_error_streak.pop(host, None)
+            _artwork_recovery_after.pop(host, None)
             if len(raw) > limit:
                 raise DownloadError("Artwork provider response too large.")
             return raw, mime
@@ -4357,6 +4365,8 @@ def artwork_fetch(url, hosts, limit, *, accept, redirects=False):
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
             exc.close()
             if status == 404:
+                _artwork_error_streak.pop(host, None)
+                _artwork_recovery_after.pop(host, None)
                 return None, ""
             if status == 429 or (status == 503 and retry_after):
                 delay = artwork_retry_delay(retry_after)
@@ -4364,7 +4374,7 @@ def artwork_fetch(url, hosts, limit, *, accept, redirects=False):
                 if attempt == 0 and delay <= 5:
                     time.sleep(delay)
                     continue
-                raise ArtworkDeferred(f"Artwork provider HTTP {status}; retry after {delay}s.") from None
+                raise ArtworkDeferred(f"{host}: HTTP {status}; retry after {delay}s.") from None
             if status not in (408, 500, 502, 503, 504):
                 raise DownloadError(f"Artwork provider HTTP {status}.") from None
             reason = f"HTTP {status}"
@@ -4373,7 +4383,12 @@ def artwork_fetch(url, hosts, limit, *, accept, redirects=False):
         if attempt == 0:
             progress_note(f"Retrying artwork request ({reason})")
             time.sleep(1)
-    raise ArtworkTransient(f"Artwork request failed after two attempts ({reason}).") from None
+    streak = _artwork_error_streak.get(host, 0) + 1
+    if streak >= 3:
+        _artwork_recovery_after[host] = time.monotonic() + 30
+        streak = 0
+    _artwork_error_streak[host] = streak
+    raise ArtworkTransient(f"{host}: artwork request failed after two attempts ({reason}).") from None
 
 
 def artwork_json(url, host):
@@ -4742,64 +4757,86 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
     resolver = MusicGenreResolver(None, preview=True, config=config)
     identities, unavailable = {}, set()
     failures = missing = saved = skipped = reused = deferred = no_identity = 0
+    from collections import Counter
+    pending = list(targets)
+    reasons = Counter()
+    cache_warnings = 0
     try:
-        for folder, scope, title, artist, ident in progress_iter(targets, "Fetching missing artwork", lambda item: f"{item[3]} — {item[2]}"):
-            try:
-                if artwork_present(folder, scope):
-                    skipped += 1
-                    continue
-                key = (scope, norm(title), norm(artist), ident)
-                if key not in identities:
-                    mbid = ident or lastfm_artwork_identity(resolver, scope, title, artist)
-                    # Only use the optional MusicBrainz search when the user has
-                    # configured contact details. Its existing cooldown is retained.
-                    if not mbid and (config / "musicbrainz-contact").is_file():
-                        mbid = artwork_mbid(resolver.search_entity(
-                            "release-group" if scope == "album" else "artist", title, [artist]))
+        for pass_number in range(2):
+            if not pending:
+                break
+            batch, pending = pending, []
+            phase = "Fetching missing artwork" if pass_number == 0 else "Retrying deferred artwork"
+            for folder, scope, title, artist, ident in progress_iter(batch, phase, lambda item: f"{item[3]} — {item[2]}"):
+                try:
+                    if artwork_present(folder, scope):
+                        skipped += 1
+                        continue
+                    key = (scope, norm(title), norm(artist), ident)
+                    if key not in identities:
+                        mbid = ident or lastfm_artwork_identity(resolver, scope, title, artist)
+                        # Only use the optional MusicBrainz search when the user has
+                        # configured contact details. Its existing cooldown is retained.
+                        if not mbid and (config / "musicbrainz-contact").is_file():
+                            mbid = artwork_mbid(resolver.search_entity(
+                                "release-group" if scope == "album" else "artist", title, [artist]))
+                        if not mbid:
+                            if resolver.lastfm_key and resolver.lastfm_outcome in ("request failed", "skipped (cooldown)"):
+                                if time.monotonic() < resolver.lastfm_cooldown:
+                                    raise ArtworkDeferred("Last.fm identity lookup deferred.")
+                                raise ArtworkTransient("Last.fm identity lookup failed.")
+                            if getattr(resolver, "offline", False):
+                                raise ArtworkDeferred("MusicBrainz identity lookup unavailable.")
+                        identities[key] = mbid
+                    mbid = identities[key]
                     if not mbid:
-                        if resolver.lastfm_key and resolver.lastfm_outcome in ("request failed", "skipped (cooldown)"):
-                            if time.monotonic() < resolver.lastfm_cooldown:
-                                raise ArtworkDeferred("Last.fm identity lookup deferred.")
-                            raise ArtworkTransient("Last.fm identity lookup failed.")
-                        if getattr(resolver, "offline", False):
-                            raise ArtworkDeferred("MusicBrainz identity lookup unavailable.")
-                    identities[key] = mbid
-                mbid = identities[key]
-                if not mbid:
-                    no_identity += 1
-                    continue
-                if (scope, mbid) in unavailable:
-                    missing += 1
-                    continue
-                payload = read_cached_artwork(directory, scope, mbid)
-                hit = payload is not None
-                if not hit:
-                    payload = archive_cover(mbid) if scope == "album" else commons_artist_photo(mbid)
-                    if payload is None:
-                        unavailable.add((scope, mbid))
+                        no_identity += 1
+                        continue
+                    if (scope, mbid) in unavailable:
                         missing += 1
                         continue
-                if publish_artwork(root, folder, scope, payload, ffmpeg):
-                    saved += 1
-                    if hit:
-                        reused += 1
+                    payload = read_cached_artwork(directory, scope, mbid)
+                    hit = payload is not None
+                    if not hit:
+                        payload = archive_cover(mbid) if scope == "album" else commons_artist_photo(mbid)
+                        if payload is None:
+                            unavailable.add((scope, mbid))
+                            missing += 1
+                            continue
+                    if publish_artwork(root, folder, scope, payload, ffmpeg):
+                        saved += 1
+                        if hit:
+                            reused += 1
+                        else:
+                            try:
+                                cache_artwork(directory, scope, mbid, payload)
+                            except (OSError, ValueError, DownloadError) as exc:
+                                cache_warnings += 1
+                                print(f"Artwork saved, cache write failed: {summary_text(folder.relative_to(root))}: "
+                                      f"{summary_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__)}", file=sys.stderr)
+                        print(f"Saved {scope} artwork ({'cache' if hit else 'provider'}): {summary_text(folder.relative_to(root))}")
                     else:
-                        cache_artwork(directory, scope, mbid, payload)
-                    print(f"Saved {scope} artwork ({'cache' if hit else 'provider'}): {summary_text(folder.relative_to(root))}")
-                else:
-                    skipped += 1
-            except ArtworkDeferred as exc:
-                deferred += 1
-                progress_status(f"Artwork deferred: {summary_text(folder.relative_to(root))}: {summary_text(exc)}", file=sys.stderr)
-            except (OSError, ValueError, DownloadError, subprocess.SubprocessError) as exc:
-                failures += 1
-                print(f"Artwork skipped: {summary_text(folder.relative_to(root))}: "
-                      f"{summary_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__)}", file=sys.stderr)
+                        skipped += 1
+                except ArtworkDeferred as exc:
+                    if pass_number == 0:
+                        pending.append((folder, scope, title, artist, ident))
+                    else:
+                        deferred += 1
+                        reasons[str(exc)] += 1
+                    progress_status(f"Artwork deferred: {summary_text(folder.relative_to(root))}: {summary_text(exc)}", file=sys.stderr)
+                except (OSError, ValueError, DownloadError, subprocess.SubprocessError) as exc:
+                    failures += 1
+                    print(f"Artwork skipped: {summary_text(folder.relative_to(root))}: "
+                          f"{summary_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__)}", file=sys.stderr)
     finally:
         resolver.close()
         print(f"Artwork summary: {saved} saved ({reused} cache hits); {missing} no image; "
               f"{no_identity} no identity; {skipped} existing; {deferred} deferred; {failures} failed.")
-    if failures or deferred:
+        for reason, count in sorted(reasons.items()):
+            print(f"  {count} deferred: {summary_text(reason)}", file=sys.stderr)
+        if cache_warnings:
+            print(f"  {cache_warnings} saved images could not be cached.", file=sys.stderr)
+    if failures or deferred or cache_warnings:
         raise DownloadError("Artwork maintenance incomplete; existing artwork and audio were preserved.")
 
 

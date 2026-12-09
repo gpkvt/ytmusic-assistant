@@ -242,3 +242,40 @@ def test_one_failed_album_does_not_skip_next(tmp_path, monkeypatch, capsys):
     assert fetch.call_count == 2
     assert (second / "cover.jpg").read_bytes() == JPEG
     assert "1 saved" in capsys.readouterr().out
+
+
+def test_repeated_outages_open_only_short_host_circuit(monkeypatch):
+    opener = Mock()
+    opener.open.side_effect = TimeoutError()
+    monkeypatch.setattr("urllib.request.build_opener", Mock(return_value=opener))
+    monkeypatch.setattr(dl.time, "sleep", Mock())
+    monkeypatch.setattr(dl, "_artwork_retry_after", {})
+    monkeypatch.setattr(dl, "_artwork_recovery_after", {})
+    monkeypatch.setattr(dl, "_artwork_error_streak", {})
+    for _ in range(3):
+        with pytest.raises(dl.ArtworkTransient):
+            dl.artwork_fetch("https://upload.wikimedia.org/image.jpg", {"upload.wikimedia.org"}, 100, accept="image/jpeg")
+    with pytest.raises(dl.ArtworkDeferred):
+        dl.artwork_fetch("https://upload.wikimedia.org/image.jpg", {"upload.wikimedia.org"}, 100, accept="image/jpeg")
+    assert opener.open.call_count == 6
+    assert "coverartarchive.org" not in dl._artwork_recovery_after
+
+
+def test_deferred_targets_retried_after_other_targets(tmp_path, monkeypatch, capsys):
+    root, config = tmp_path / "Music", tmp_path / "config"
+    first, second = root / "Artist" / "One", root / "Artist" / "Two"
+    first.mkdir(parents=True)
+    second.mkdir()
+    second_payload = (JPEG, "image/jpeg", {"provider": "Cover Art Archive", "mbid": OTHER})
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    monkeypatch.setattr(dl, "artwork_targets", lambda *args: [
+        (first, "album", "One", "Artist", MBID), (second, "album", "Two", "Artist", OTHER)])
+    fetch = Mock(side_effect=[dl.ArtworkDeferred("cooldown"), second_payload, PAYLOAD])
+    monkeypatch.setattr(dl, "archive_cover", fetch)
+    monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
+    monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=Mock(lastfm_key=None)))
+    dl.download_library_artwork(SimpleNamespace(dry_run=False, yes=True), root=root, config=config)
+    assert [call.args[0] for call in fetch.call_args_list] == [MBID, OTHER, MBID]
+    assert (first / "cover.jpg").exists()
+    assert (second / "cover.jpg").exists()
+    assert "2 saved" in capsys.readouterr().out
