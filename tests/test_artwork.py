@@ -239,6 +239,7 @@ def test_one_failed_album_does_not_skip_next(tmp_path, monkeypatch, capsys):
         return PAYLOAD
     fetch = Mock(side_effect=response)
     monkeypatch.setattr(dl, "archive_cover", fetch)
+    monkeypatch.setattr(dl, "audiodb_artwork", Mock(return_value=None))
     monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
     monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=Mock(lastfm_key=None)))
     with pytest.raises(dl.DownloadError, match="incomplete"):
@@ -282,6 +283,7 @@ def test_deferred_targets_retried_after_other_targets(tmp_path, monkeypatch, cap
         return PAYLOAD if ident == MBID else second_payload
     fetch = Mock(side_effect=response)
     monkeypatch.setattr(dl, "archive_cover", fetch)
+    monkeypatch.setattr(dl, "audiodb_artwork", Mock(return_value=None))
     monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
     monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=Mock(lastfm_key=None)))
     dl.download_library_artwork(SimpleNamespace(dry_run=False, yes=True), root=root, config=config)
@@ -371,3 +373,80 @@ def test_artwork_host_cooldown_blocks_new_attempts(monkeypatch):
         dl.artwork_fetch("https://coverartarchive.org/release/example/front-500",
                          {"coverartarchive.org"}, 100, accept="image/jpeg", redirects=True)
     opener.assert_not_called()
+
+
+def audiodb_album():
+    return {"idAlbum": "123", "strAlbum": "Album", "strArtist": "Artist",
+            "strMusicBrainzID": MBID,
+            "strAlbumThumb": "https://www.theaudiodb.com/images/cover.jpg"}
+
+
+def test_audiodb_identity_and_image_validation(monkeypatch, tmp_path):
+    row = audiodb_album()
+    lookup = Mock(return_value={"album": [row]})
+    monkeypatch.setattr(dl, "artwork_json", lookup)
+    fetch = Mock(return_value=(JPEG, "image/jpeg"))
+    monkeypatch.setattr(dl, "artwork_fetch", fetch)
+    assert dl.audiodb_entity("album", title="ALBUM", artist="artist") == row
+    assert dl.audiodb_entity("album", title="Different edition", artist="artist") is None
+    assert dl.audiodb_entity("album", mbid=OTHER) is None
+    result = dl.audiodb_artwork("album", MBID)
+    assert result[2]["provider"] == "TheAudioDB"
+    assert result[2]["identity_type"] == "release-group"
+    assert "album-mb.php?i=" + MBID in lookup.call_args.args[0]
+    dl.cache_artwork(tmp_path / "cache", "album", MBID, result)
+    assert dl.read_cached_artwork(tmp_path / "cache", "album", MBID) == result
+    row["strAlbumThumb"] = "https://last.fm/image.jpg"
+    fetch.reset_mock()
+    assert dl.audiodb_artwork("album", MBID, row) is None
+    fetch.assert_not_called()
+
+
+def test_audiodb_rejects_ambiguous_names(monkeypatch):
+    row = audiodb_album()
+    monkeypatch.setattr(dl, "artwork_json", Mock(return_value={"album": [
+        row, dict(row, strMusicBrainzID=OTHER, idAlbum="124")]}))
+    assert dl.audiodb_entity("album", title="Album", artist="Artist") is None
+
+
+@pytest.mark.parametrize("scope,primary", [("album", "archive_cover"), ("artist", "commons_artist_photo")])
+def test_alternative_before_deferring(scope, primary, monkeypatch):
+    unavailable = Mock(side_effect=dl.ArtworkDeferred("cooldown"))
+    monkeypatch.setattr(dl, primary, unavailable)
+    alternative = Mock(return_value=PAYLOAD)
+    monkeypatch.setattr(dl, "audiodb_artwork", alternative)
+    assert dl.fetch_artwork_with_fallback(scope, MBID) == PAYLOAD
+    unavailable.assert_called_once_with(MBID)
+    alternative.assert_called_once_with(scope, MBID, None)
+    unavailable.reset_mock()
+    assert dl.fetch_artwork_with_fallback(scope, MBID, alternate_first=True) == PAYLOAD
+    unavailable.assert_not_called()
+    alternative.return_value = None
+    with pytest.raises(dl.ArtworkDeferred, match="cooldown"):
+        dl.fetch_artwork_with_fallback(scope, MBID)
+
+
+def test_missing_identity_uses_independent_album_search(tmp_path, monkeypatch):
+    root, config = tmp_path / "Music", tmp_path / "config"
+    folder = root / "Artist" / "Album"
+    folder.mkdir(parents=True)
+    config.mkdir()
+    (config / "musicbrainz-contact").touch()
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    monkeypatch.setattr(dl, "artwork_targets", lambda *args: [(folder, "album", "Album", "Artist", "")])
+    resolver = Mock(lastfm_key=None, offline=True)
+    monkeypatch.setattr(dl, "MusicGenreResolver", Mock(return_value=resolver))
+    row = audiodb_album()
+    search = Mock(return_value=row)
+    monkeypatch.setattr(dl, "audiodb_entity", search)
+    alternative = Mock(return_value=PAYLOAD)
+    monkeypatch.setattr(dl, "audiodb_artwork", alternative)
+    primary = Mock(side_effect=AssertionError("unnecessary archive request"))
+    monkeypatch.setattr(dl, "archive_cover", primary)
+    monkeypatch.setattr(dl.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
+    dl.download_library_artwork(SimpleNamespace(dry_run=False, yes=True), root=root, config=config)
+    search.assert_called_once_with("album", title="Album", artist="Artist")
+    alternative.assert_called_once_with("album", MBID, row)
+    resolver.search_entity.assert_not_called()
+    primary.assert_not_called()
+    assert (folder / "cover.jpg").exists()
