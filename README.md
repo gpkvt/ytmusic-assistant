@@ -29,6 +29,8 @@ ytmusic-assistant 'Show Taste status'
 ytmusic-assistant 'Export monthly stats website from Limusic'
 ```
 
+For scripting, use `--json` to keep stdout machine-readable while progress and prompts stay on stderr. See [JSON output](docs/commands.md#json-output) for the result format.
+
 Update an existing installation with `git pull --ff-only` followed by `make update`. Use `make check` for development validation.
 
 ## Releases

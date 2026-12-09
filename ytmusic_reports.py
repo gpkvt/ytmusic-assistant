@@ -15,7 +15,8 @@ import tempfile
 
 from ytmusic_download import (DownloadError, Progress, progress_print as print,
                               inspect_connection, limusic_database_path, limusic_music_metadata,
-                              validate_limusic_schema, norm, taste_genre_lookup, progress_text)
+                              validate_limusic_schema, norm, taste_genre_lookup, progress_text,
+                              record_json_result)
 
 
 def report_plan(command):
@@ -402,8 +403,12 @@ def export_report(config, plan, args, live_events):
     with closing(events):
         before, current = summarize_periods(events, zone, split, lookup)
     html = render_report(kind, label, source_name, zone_name, previous, start, end, partial, before, current)
+    result = {"source": source_name, "period": label, "period_type": kind,
+              "timezone": zone_name, "partial": partial, "music_plays": current.plays,
+              "path": str(output), "preview": args.dry_run}
     if args.dry_run:
         print(f"Preview: {current.plays:,} music plays in {label}; would export {progress_text(output)}.")
+        record_json_result("listening_report", result)
         return
     temporary = None
     try:
@@ -419,3 +424,4 @@ def export_report(config, plan, args, live_events):
         if temporary is not None:
             temporary.unlink(missing_ok=True)
     print(f"Saved listening report: {progress_text(output)}")
+    record_json_result("listening_report", result)

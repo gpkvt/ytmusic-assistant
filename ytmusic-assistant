@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Local natural-language YouTube Music playlist assistant."""
 import argparse
+import builtins
+import io
+from contextlib import contextmanager, redirect_stdout
 import json
 import os
 import re
@@ -25,6 +28,7 @@ from ytmusic_download import begin_request_metrics, measured_request, finish_req
 from ytmusic_download import refresh_lastfm_taste, refresh_lastfm_loved_taste, refresh_limusic_taste, taste_context
 from ytmusic_reports import report_plan, export_report
 from ytmusic_download import progress_print as print, progress_input as input
+from ytmusic_download import record_json_result, cache_json_value
 
 class AssistantError(Exception):
     pass
@@ -1722,6 +1726,9 @@ def import_spotify_export(yt, plan, args, confirm):
     if operation == 'list':
         for title, tracks in playlists:
             print(f'{title} ({len(tracks)} entries)')
+        record_json_result("spotify_export_playlists", {
+            "count": len(playlists),
+            "playlists": [{"title": title, "entries": len(tracks)} for title, tracks in playlists]})
         return
     if operation == 'single':
         playlists = [(title, tracks) for title, tracks in playlists if norm(title) == norm(name)]
@@ -1920,6 +1927,8 @@ def list_library_playlists(yt):
         title = ''.join(ch if ch.isprintable() else ' ' for ch in playlist['title'])
         print(title)
     print(f'Total playlists: {len(playlists)}')
+    record_json_result("playlists", {"count": len(playlists),
+                                     "playlists": [{"title": p["title"]} for p in playlists]})
 
 
 @dynamic_music_scope
@@ -2322,6 +2331,12 @@ def execute_lastfm(yt, model, plan, args, confirm):
         for name, credit, album in tracks:
             print(progress_text(" — ".join([", ".join(credit), album, name])))
         print(f"Total Last.fm tracks: {len(tracks)}")
+        record_json_result("lastfm_tracks", {
+            "source": "lastfm-csv" if path is not None else "lastfm-live",
+            "scope": "loved" if count is None else "recent",
+            "count": len(tracks),
+            "tracks": [{"title": name, "artists": credit, "album": album}
+                       for name, credit, album in tracks]})
         return
     if not tracks:
         raise AssistantError("No Last.fm tracks found; nothing changed.")
@@ -2870,8 +2885,98 @@ def import_soundtrack_albums(yt, title, albums, args, confirm):
                                missing=missing, source_count=source_count)
 
 
+class JsonOutput(io.StringIO):
+    """Buffer application output and keep terminal prompts usable."""
+
+    def __init__(self):
+        super().__init__()
+        self.diagnostics = io.StringIO()
+        self.results = []
+        self.preview_position = 0
+
+    def record_result(self, kind, data):
+        self.results.append({"type": kind, "data": data})
+
+    def record_diagnostic(self, *args, **kwargs):
+        builtins.print(*args, file=self.diagnostics, **kwargs)
+
+    def show_prompt(self, prompt):
+        pending = self.getvalue()[self.preview_position:]
+        if pending:
+            sys.stderr.write(pending)
+        self.preview_position = self.tell()
+        sys.stderr.write(prompt)
+        sys.stderr.flush()
+
+    def payload(self, code):
+        if code == 0 and not self.getvalue().strip() and len(self.results) == 1:
+            result = self.results[0]
+            if result["type"] == "database":
+                # Keep the existing jq contract for native database objects.
+                return result["data"]
+        return {"ok": code == 0, "exit_code": code,
+                "messages": self.getvalue().splitlines(),
+                "diagnostics": self.diagnostics.getvalue().splitlines(),
+                "results": self.results}
+
+
+@contextmanager
+def capture_json_stdout(output):
+    """Keep inherited/native stdout off the JSON stream, too."""
+    sys.stdout.flush()
+    saved_fd = None
+    try:
+        try:
+            stdout_fd, stderr_fd = sys.stdout.fileno(), sys.stderr.fileno()
+        except (AttributeError, OSError, ValueError):
+            stdout_fd = None
+        if stdout_fd == 1:
+            saved_fd = os.dup(1)
+            os.dup2(stderr_fd, 1)
+        with redirect_stdout(output):
+            yield
+    finally:
+        if saved_fd is not None:
+            try:
+                os.dup2(saved_fd, 1)
+            finally:
+                os.close(saved_fd)
+
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        print(f"Error: {message}", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    # Detect the option before argparse can print help or reject arguments.
+    # Honor argparse's unambiguous option abbreviations and the -- separator.
+    options = []
+    for arg in sys.argv[1:]:
+        if arg == "--":
+            break
+        options.append(arg.split("=", 1)[0])
+    if not any(arg.startswith("--j") and "--json".startswith(arg) for arg in options):
+        return _main()
+    output = JsonOutput()
+    with capture_json_stdout(output):
+        try:
+            code = _main(json_output=True)
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1 if exc.code else 0
+        except KeyboardInterrupt:
+            code = 130
+        except Exception as exc:
+            print(f"Operation failed ({type(exc).__name__}).", file=sys.stderr)
+            code = 1
+    print(json.dumps(cache_json_value(output.payload(code)), ensure_ascii=True,
+                     allow_nan=False, default=str))
+    return code
+
+
+def _main(*, json_output=False):
+    parser = (JsonArgumentParser if json_output else argparse.ArgumentParser)(description=__doc__)
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
     parser.add_argument('command', nargs='*', help='Music request, offline migration, or local [Show] Catalog status / Technical status / Music status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
@@ -2886,6 +2991,7 @@ def main():
                         help='Local AI startup and per-request timeout in seconds (default: %(default)s)')
     parser.add_argument('--dry-run',action='store_true')
     parser.add_argument('--no-progress',action='store_true',help='Disable live terminal progress and retain ordinary logs')
+    parser.add_argument('--json', action='store_true', help='Emit one JSON object on stdout; progress and prompts remain on stderr')
     parser.add_argument('--genre-batch-size', type=int, choices=range(1, 129), default=None, metavar='N', help='Local AI release batch size for genre refresh (1–128; default 4)')
     parser.add_argument('--lastfm-file', type=Path, help='Use a local Last.fm CSV instead of the live history API')
     parser.add_argument('--limusic-db', type=Path, help='Explicit Limusic SQLite path for taste or listening reports')
@@ -2936,6 +3042,10 @@ def main():
         help="Show complete yt-dlp download output"
     )
     args=parser.parse_args()
+    if args.json and not args.command and not any((
+            args.refresh_genres, args.benchmark_genres, args.hardlink_identical,
+            args.complete_albums is not None, args.refresh_tag_cache, args.download_artwork)):
+        parser.error("--json requires a single command or maintenance action; use the interactive shell without --json")
     Progress.enabled = not args.no_progress
     if args.complete_albums is not None:
         if not 1 <= args.complete_albums <= 999999:

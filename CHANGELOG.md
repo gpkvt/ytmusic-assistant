@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add global `--json` mode for single commands and maintenance actions, preserve native database JSON, provide structured results for common lists, taste refreshes, reports and download summaries, retain other output as message lines, and keep progress, confirmations and diagnostics on stderr.
+
 - Rank all live Last.fm loved tracks by observed scrobbles during an explicit loved refresh, atomically update independent loved and all-time profiles, and reserve bounded preference hints for favorites without observed plays. Preserve membership counts, offline CSV behavior and read-only status.
 
 - Distinguish Last.fm loved-track membership from actual scrobble counts in human-readable taste status, flag history snapshots without repeated song identities, and test that repeated scrobbles accumulate across album and case variations. Preserve JSON and cached snapshots.

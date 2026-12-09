@@ -447,7 +447,20 @@ def progress_print(*args, **kwargs):
         Progress.clear()
         if Progress._current is not None:
             kwargs.setdefault("flush", True)
+        diagnostic = getattr(sys.stdout, "record_diagnostic", None)
+        if diagnostic is not None and kwargs.get("file") is sys.stderr:
+            diagnostic(*args, sep=kwargs.get("sep"), end=kwargs.get("end"))
         return builtins.print(*args, **kwargs)
+
+
+def record_json_result(kind, data):
+    """Publish structured data to the CLI's optional JSON capture, not ordinary output."""
+    recorder = getattr(sys.stdout, "record_result", None)
+    if recorder is None:
+        return False
+    with Progress._lock:
+        recorder(kind, data)
+    return True
 
 
 def progress_input(prompt=""):
@@ -455,6 +468,11 @@ def progress_input(prompt=""):
         Progress.clear()
         Progress._paused += 1
     try:
+        show_prompt = getattr(sys.stdout, "show_prompt", None)
+        if show_prompt is not None:
+            with Progress._lock:
+                show_prompt(prompt)
+            return builtins.input()
         return builtins.input(prompt)
     finally:
         with Progress._lock:
@@ -4867,6 +4885,9 @@ def save_taste_profiles(config, profiles, *, preview=False):
     for source, scope, count, summary in profiles:
         print(f"{'Preview' if preview else 'Saved'} taste: {source} / {scope}: "
               f"{summary['music_entries']:,} music entries; {summary['distinct_artists']:,} artists.")
+    record_json_result("taste_profiles", {"preview": preview, "profiles": [
+        {"source": source, "scope": scope, "requested_count": count, "summary": summary}
+        for source, scope, count, summary in profiles]})
 
 
 @timed_progress("Summarizing Last.fm taste")
@@ -5385,6 +5406,8 @@ def inspect_database(request, config, *, limit=25, offset=0):
             payload.update(field=field, query=query)
     # Serialize completely before writing stdout, including escaping terminal controls.
     payload = cache_json_value(payload)
+    if record_json_result("database", payload):
+        return
     if human:
         print(format_status_report(payload))
     else:
@@ -7527,6 +7550,7 @@ def print_download_summary(jobs, unavailable, interrupted=False):
     print(f"  Files: {counts['downloaded']} downloaded | {counts['skipped']} skipped | {counts['failed']} failed | {counts['pending']} not completed")
     print(f"  Recovery: {len(partial_keys)} with partial data retained | {resumed} resume candidates | {retried} retried | {mismatches} duration warnings | {counts['recovered']} recovered from staging")
     print(f"  Other: {len(unavailable)} unavailable catalogue entries | {post_failed} post-processing failures")
+    issues = []
     for key, job in jobs.items():
         reasons = []
         if job.status in ("failed", "pending"):
@@ -7535,9 +7559,21 @@ def print_download_summary(jobs, unavailable, interrupted=False):
                 reasons.append("partial data retained")
         reasons.extend(sorted(job.post_errors))
         if reasons:
-            print(f"  - {summary_text(label(job.row))} [{summary_text(job.folder.name)}]: {summary_text('; '.join(reasons))}")
+            issue = {"track": summary_text(label(job.row)), "collection": summary_text(job.folder.name),
+                     "reason": summary_text("; ".join(reasons))}
+            issues.append(issue)
+            print(f"  - {issue['track']} [{issue['collection']}]: {issue['reason']}")
     for title, track in unavailable:
-        print(f"  - {summary_text(track)} [{summary_text(title)}]: unavailable in catalogue")
+        issue = {"track": summary_text(track), "collection": summary_text(title),
+                 "reason": "unavailable in catalogue"}
+        issues.append(issue)
+        print(f"  - {issue['track']} [{issue['collection']}]: {issue['reason']}")
+    record_json_result("download_summary", {
+        "interrupted": interrupted,
+        "files": {status: counts[status] for status in ("downloaded", "skipped", "failed", "pending", "recovered")},
+        "recovery": {"partial_data_retained": len(partial_keys), "resume_candidates": resumed,
+                     "retried": retried, "duration_warnings": mismatches},
+        "unavailable": len(unavailable), "post_processing_failures": post_failed, "issues": issues})
     return bool(counts["failed"] or counts["pending"] or unavailable or post_failed)
 
 

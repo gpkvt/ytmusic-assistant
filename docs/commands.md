@@ -30,6 +30,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--version` | Display the installed semantic version without authentication |
 | `--dry-run` | Preview planned actions |
 | `--no-progress` | Disable the live terminal status display; retain ordinary logs |
+| `--json` | Emit a single strict JSON object on stdout for a command or maintenance action |
 | `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, batching distinct uncached releases per local AI request, without downloads or other tag edits |
 | `--genre-batch-size N` | Set genre refresh batch size to 1–128 (default 4) |
 | `--benchmark-genres` | Compare local inference batch sizes 4, 8, 16, 32, 64 and 128, repeat the baseline, and report agreement and available cached catalogue overlap |
@@ -82,6 +83,24 @@ YTMUSIC_PROGRESS=0 ytmusic-assistant --complete-albums 3 --dry-run
 
 Live progress is automatically disabled when stderr is not a terminal or `TERM=dumb`. Database stdout remains JSON-only, even when stderr is a terminal. `--verbose-downloads` still shows detailed downloader output. The installer and external build tools retain their own native progress output.
 
+## JSON output
+
+Use `--json` with any single command or maintenance action, including dry runs, help and version. Stdout is one strict JSON object written at completion, suitable for jq or another program. Database inspection, search, browse and status (including `Show ... status`) keep their native structured object on success. Other commands return an object with `ok` (exit code is zero), `exit_code`, `messages` (ordinary output lines), `diagnostics` (application stderr messages) and `results` (structured entries with `type` and `data`). Structured entries are provided for playlist lists, Last.fm track lists, taste refreshes, listening report exports and download summaries; other operations retain their original text as message lines rather than inferring fields from it. Existing process exit codes are unchanged; a cancellation or preview with exit code zero does not mean changes were applied.
+
+```bash
+ytmusic-assistant --json 'Show Taste status' | jq '.tables[].stats'
+```
+
+```bash
+ytmusic-assistant --json 'List all my loved tracks on Last.fm' | jq '.results[] | select(.type == "lastfm_tracks") | .data.tracks'
+```
+
+```bash
+ytmusic-assistant --json --dry-run 'Download album Showbiz by Muse' > result.json
+```
+
+Progress continues on stderr, including when stdout is piped; diagnostics and prompts remain live on stderr. Any buffered preview is shown on stderr before input, so confirmations and required selections are unchanged. Output inherited from external subprocesses is directed to stderr rather than mixed into the JSON. Do not merge stderr into stdout when parsing the result. Combine with `--no-progress` to disable live redraws. The interactive command shell is not supported with `--json`; use one invocation per request. Output is buffered in memory, and JSON mode creates no additional persistent logs. Files such as downloaded audio and HTML reports retain their original formats. Without this flag all previous output formats remain unchanged.
+
 ## Complete command and option examples
 
 All examples are for Linux. Commands are shown individually, not as a script to execute in full. Replace sample playlist names, local paths, model identifiers and uppercase URL identifiers with your own values. Preview operations with `--dry-run` before applying them. Catalogue operations require configured YouTube Music authentication; direct Spotify imports also require authorized Spotify API access. Natural-language examples cover supported operation families, not every possible phrasing. Local AI interpretation, search results and ranking may vary.
@@ -95,6 +114,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--version` | `ytmusic-assistant --version` |
 | `--dry-run` | `ytmusic-assistant --dry-run 'Download album Showbiz by Muse'` |
 | `--no-progress` | `ytmusic-assistant --no-progress --refresh-tag-cache` |
+| `--json` | `ytmusic-assistant --json 'Show Taste status'` |
 | `--yes` | `ytmusic-assistant --yes 'Download album Showbiz by Muse'` |
 | `--backend auto` | `ytmusic-assistant --backend auto --dry-run 'Create a Top 20 Indie Rock playlist'` |
 | `--backend server` | `ytmusic-assistant --backend server --dry-run 'Create a Top 20 Indie Rock playlist'` |
