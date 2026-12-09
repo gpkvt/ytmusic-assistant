@@ -2481,6 +2481,7 @@ class MusicGenreResolver:
         self.lastfm_last_request = None
         self.lastfm_cooldown = 0
         self.lastfm_results = {}
+        self.lastfm_outcome = "not requested"
         try:
             lastfm = read_lastfm_config(config)
             if lastfm.get("metadata", True):
@@ -2859,6 +2860,7 @@ class MusicGenreResolver:
 
         if time.monotonic() < self.lastfm_cooldown:
             self.lastfm_offline = True
+            self.lastfm_outcome = "skipped (cooldown)"
             return None
         params = dict(method="album.getTopTags" if scope == "album" else "artist.getTopTags",
                       artist=artist, api_key=self.lastfm_key, format="json")
@@ -2879,8 +2881,10 @@ class MusicGenreResolver:
             if not isinstance(data, dict):
                 raise ValueError
             if data.get("error") in (6, 7):
+                self.lastfm_outcome = "entity unavailable"
                 return None  # Unknown entity, not a service-wide failure.
             if data.get("error") == 33:
+                self.lastfm_outcome = "request failed"
                 progress_print("Last.fm: Pro access required for the API key owner; using genre fallback.", file=sys.stderr)
                 self.lastfm_offline = True
                 self.lastfm_cooldown = time.monotonic() + 300
@@ -2892,11 +2896,13 @@ class MusicGenreResolver:
             status = exc.code
             exc.close()
             if status == 404:
+                self.lastfm_outcome = "entity unavailable"
                 return None
             reason = f"HTTP {status}"
         except (OSError, ValueError) as exc:
             reason = type(exc).__name__
         progress_print(f"Last.fm: {reason}; using genre fallback.", file=sys.stderr)
+        self.lastfm_outcome = "request failed"
         self.lastfm_offline = True
         self.lastfm_cooldown = time.monotonic() + 300
         return None
@@ -2905,32 +2911,39 @@ class MusicGenreResolver:
         """Cache only recognized community genre labels for exact artist/album names."""
         import json
 
+        self.lastfm_outcome = "not requested"
         if scope not in ("album", "artist") or not artist or not title:
             return ""
         key = json.dumps(["lastfm-tags", scope, norm(title), norm(artist)], ensure_ascii=False)
         if key in self.lastfm_results:
-            return self.lastfm_results[key]
+            genre, outcome = self.lastfm_results[key]
+            self.lastfm_outcome = outcome
+            return genre
         cached = self.cached(key)
         if cached is not None:
-            self.lastfm_results[key] = cached[0]
+            self.lastfm_outcome = "cached genres" if cached[0] else "cached without genres"
+            self.lastfm_results[key] = (cached[0], self.lastfm_outcome)
             return cached[0]
         if not self.lastfm_key:
             return ""
+        self.lastfm_outcome = "request failed"
         data = self.lastfm_request(scope, title, artist)
         if data is None:
-            self.lastfm_results[key] = ""
+            self.lastfm_results[key] = ("", self.lastfm_outcome)
             return ""
         payload = data.get("toptags") if isinstance(data, dict) else None
         attrs = payload.get("@attr") if isinstance(payload, dict) else None
         rows = payload.get("tag") if isinstance(payload, dict) else None
         if not isinstance(attrs, dict) or not isinstance(rows, list):
             self.lastfm_incomplete = True
-            self.lastfm_results[key] = ""
+            self.lastfm_outcome = "malformed response"
+            self.lastfm_results[key] = ("", self.lastfm_outcome)
             return ""
         if (norm(attrs.get("artist")) != norm(artist)
                 or (scope == "album" and norm(attrs.get("album")) != norm(title))):
             self.lastfm_incomplete = True
-            self.lastfm_results[key] = ""
+            self.lastfm_outcome = "identity mismatch"
+            self.lastfm_results[key] = ("", self.lastfm_outcome)
             return ""
         names = []
         for row in rows:
@@ -2946,7 +2959,8 @@ class MusicGenreResolver:
         # Last.fm tags include moods, places, usernames and arbitrary text.
         # Unlike verified MusicBrainz genres, they cannot expand the vocabulary.
         genre = normalized_genres(names)
-        self.lastfm_results[key] = genre
+        self.lastfm_outcome = "recognized genres" if genre else "no recognized genres"
+        self.lastfm_results[key] = (genre, self.lastfm_outcome)
         source = "lastfm-" + scope if genre else "lastfm-no-tags"
         self.remember(key, genre, source, {"provider": "Last.fm", "scope": scope,
                                           "title": title, "artist": artist,
