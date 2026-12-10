@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add an automatically refreshed private HTML listening-report overview with legacy report discovery, linked period groups and side-by-side aggregate comparisons; provide an explicit rebuild command.
+
 - Make ListenBrainz all-month reports work without a ZIP using a bounded recent live sample with existing credentials, distinct coverage labels and no unbounded history pagination.
 
 - Support all-month ListenBrainz HTML report batches from one local history ZIP pass, with timezone-aware observed months, previous-month comparisons, resumable no-overwrite publication and dry-run summaries.
