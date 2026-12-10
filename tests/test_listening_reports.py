@@ -448,6 +448,15 @@ def test_overview_indexes_legacy_and_current_reports(tmp_path, monkeypatch):
     reports.export_report(tmp_path, plan, args, None)
     page = output.read_text()
     assert "2 exported reports" in page
+    assert 'role="region" aria-labelledby="monthly-heading" tabindex="0"' in page
+    assert page.count('scope="col"') == 10
+    assert 'scope="col" class="num">Plays</th>' in page
+    assert "thead th{position:sticky;top:0;" in page
+    assert ".scroll{overflow:auto;max-height:70vh;" in page
+    assert "border-collapse:separate;border-spacing:0" in page
+    assert "border-right:1px solid #405052" in page
+    assert ".report-row>*:nth-child(even)" in page
+    assert page.count('<tr class="report-row">') == 2
     assert 'href="./old%20%26%20report.html"' in page
     assert 'href="./new.html"' in page
     assert "Last.fm CSV" in page and "ListenBrainz live sample" in page

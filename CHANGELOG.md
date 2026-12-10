@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Improve report overview comparison tables with distinct column backgrounds and dividers, sticky headers, aligned numeric labels and keyboard-accessible scrolling.
+
 - Add an automatically refreshed private HTML listening-report overview with legacy report discovery, linked period groups and side-by-side aggregate comparisons; provide an explicit rebuild command.
 
 - Make ListenBrainz all-month reports work without a ZIP using a bounded recent live sample with existing credentials, distinct coverage labels and no unbounded history pagination.
