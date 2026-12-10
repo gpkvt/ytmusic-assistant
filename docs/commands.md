@@ -53,7 +53,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--listenbrainz-file PATH` | Read a local ListenBrainz history ZIP for taste refresh or listening reports |
 | `--limusic-db PATH` | Read an explicitly selected Limusic SQLite database for taste refresh or listening reports |
 | `--stats-timezone ZONE` | IANA timezone for calendar reports; defaults to system timezone |
-| `--stats-output PATH` | Explicit new HTML report filename |
+| `--stats-output PATH` | Explicit new HTML report filename, or directory for all-month exports |
 | `--db-limit N` | Rows per database browse/search page (1–200, default 25) |
 | `--db-offset N` | Skip matching database rows (0–10000000, default 0) |
 | `--prefer-m4a` | Prefer native M4A over other audio formats |
@@ -901,5 +901,12 @@ ytmusic-assistant --listenbrainz-file "$HOME/listenbrainz-history.zip" 'Export y
 ```
 
 Live weekly and monthly ListenBrainz reports read the selected and preceding calendar periods using the existing private credentials and shared pacing, with at most ten 1,000-row API requests. If that limit is insufficient or a timestamp boundary cannot be safely traversed, the command fails without publishing a partial report. Yearly reports require a local history ZIP; the ZIP is also accepted for weekly and monthly reports, including larger histories. Include both periods in the export for meaningful comparisons. ListenBrainz recommends [history exports](https://listenbrainz.readthedocs.io/en/latest/users/api/export.html) for long histories. Counts describe submitted listens, not actual listening duration; no estimated hours, raw history or account comparisons are added.
+
+
+```bash
+ytmusic-assistant --listenbrainz-file "$HOME/listenbrainz-history.zip" 'Export monthly stats website from ListenBrainz for all months'
+```
+
+All-month ListenBrainz export reads the ZIP once, aggregates by local calendar month and generates a separate report for every observed month (including an observed partial current month). Months without recorded listens are not generated; a missing previous month is not evidence of zero listening. A ZIP is required instead of unbounded live history requests. Existing reports are skipped, not overwritten, so reruns create missing reports only. Use `--stats-output DIRECTORY` to choose another output directory and `--dry-run` to preview without writing. Default output is the private configuration stats directory; JSON output includes per-month paths, listen counts and publication statuses. A malformed ZIP fails before any reports are published.
 
 Omit the period for the last completed calendar week, month or year. HTML reports read the selected period and preceding period directly, need no YouTube Music authentication or local AI, and are private offline files. Use `--dry-run` to read and summarize without creating output. See [calendar listening reports](library.md#calendar-listening-reports).
