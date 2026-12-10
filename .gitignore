@@ -95,3 +95,6 @@ yt-dlp-venv-last-update
 
 # Private artwork cache
 artwork-cache/
+
+# Private ListenBrainz history exports
+listenbrainz*.zip
