@@ -405,7 +405,7 @@ details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-ch
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>{safe(label)} · Listening report</title><style>{css}</style></head><body><main>
 <header><nav><a href="index.html">All listening reports</a></nav><div class="eyebrow">YTMusic Assistant · {safe(source)}</div><h1>Your {safe(kind)} in music</h1>
-<p>{start.isoformat()} — {(end-timedelta(days=1)).isoformat()} · {safe(zone_name)}{safe(note)}</p>
+<p>{start.isoformat()} — {(end-timedelta(days=1)).isoformat()} · {safe(zone_name)}{note}</p>
 {f"<p>{safe(coverage_note)}</p>" if coverage_note else ""}
 <div class="hero">{number(current.plays)}</div><div>{headline} · {safe(delta(current.plays, previous.plays))}</div>
 <p>Previous period: {previous_day.isoformat()} — {(start-timedelta(days=1)).isoformat()} · {number(previous.plays)} recorded music plays</p>
@@ -640,8 +640,8 @@ def overview_report(path):
         plays = int(hero.group(1).replace(",", ""))
     except ValueError:
         return None
-    partial = " · Partial current period;" in zone
-    zone = zone.split(" · Partial current period;", 1)[0]
+    zone, partial_marker, _ = zone.partition("· Partial current period;")
+    zone = zone.rstrip()
     tiles = dict(re.findall(r'<div class="tile"><span>([^<]+)</span><strong>([^<]+)</strong>', html))
     def metric(name):
         value = tiles.get(name, "")
@@ -654,7 +654,7 @@ def overview_report(path):
     overlap = tiles.get("Artist overlap", "")
     return {"filename": path.name, "source": source, "kind": kind, "label": label,
             "start": start, "end": end, "zone": zone, "plays": plays,
-            "partial": partial, "sample": source == "ListenBrainz live sample",
+            "partial": bool(partial_marker), "sample": source == "ListenBrainz live sample",
             "duration": duration if source == "Limusic" and re.fullmatch(r"[0-9,]+\.[0-9] h", duration) else "n/a",
             "overlap": unescape(overlap) if re.fullmatch(r"(?:[0-9.]+|&lt;0\.1)%", overlap) else "n/a",
             **metrics}

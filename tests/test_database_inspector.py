@@ -55,7 +55,7 @@ def test_inspect_counts_columns_and_missing_tables(config, capsys):
 
 def test_search_unicode_and_field_filter(config, capsys):
     assert [row["title"] for row in records(run(config, "Search database audio-tags artist:BJÖRK", capsys))] == ["Jóga"]
-    assert records(run(config, "Search database audio_tags title:Muse", capsys)) == []
+    assert [row["title"] for row in records(run(config, "Search database audio_tags title:Muse", capsys))] == ["Muscle Museum"]
     assert len(records(run(config, "Search database audio_tags artist:MUSE", capsys))) == 2
 
 

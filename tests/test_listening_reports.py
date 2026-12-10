@@ -292,9 +292,10 @@ def test_listenbrainz_monthly_live_report(tmp_path, monkeypatch):
     since = int(datetime(2024, 10, 1, tzinfo=timezone.utc).timestamp())
     split = int(datetime(2024, 11, 1, tzinfo=timezone.utc).timestamp())
     until = int(datetime(2024, 12, 1, tzinfo=timezone.utc).timestamp())
-    live = Mock(side_effect=lambda config, start, end: iter([
-        (split - 1, "Song", ["Artist"], "Album", None),
-        (split, "Song", ["Artist"], "Album", None)]))
+    def events(config, start, end):
+        yield split - 1, "Song", ["Artist"], "Album", None
+        yield split, "Song", ["Artist"], "Album", None
+    live = Mock(side_effect=events)
     monkeypatch.setattr(reports, "listenbrainz_window", live)
     args = SimpleNamespace(stats_timezone="UTC", stats_output=tmp_path / "report.html", dry_run=False)
     reports.export_report(tmp_path, ("monthly", "2024-11", "listenbrainz"), args, None)
@@ -419,7 +420,8 @@ def test_all_listenbrainz_months_invalid_zip_publishes_nothing(tmp_path):
     assert not (tmp_path / "config").exists()
 
 
-def test_overview_indexes_legacy_and_current_reports(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_partial_spacing", [False, True])
+def test_overview_indexes_legacy_and_current_reports(tmp_path, monkeypatch, legacy_partial_spacing):
     from unittest.mock import Mock
     directory = tmp_path / "stats"
     directory.mkdir()
@@ -433,8 +435,12 @@ def test_overview_indexes_legacy_and_current_reports(tmp_path, monkeypatch):
     old = directory / "old & report.html"
     old.write_text(legacy)
     new = directory / "new.html"
-    new.write_text(reports.render_report("monthly", "2024-01", "ListenBrainz live sample", "UTC",
-                                        previous, start, end, True, before, current))
+    partial_page = reports.render_report("monthly", "2024-01", "ListenBrainz live sample", "UTC",
+                                         previous, start, end, True, before, current)
+    assert "UTC · Partial current period;" in partial_page
+    if legacy_partial_spacing:
+        partial_page = partial_page.replace("UTC · Partial current period;", "UTC· Partial current period;")
+    new.write_text(partial_page)
     (directory / "unrelated.html").write_text("<html>Unrelated</html>")
     (directory / "linked.html").symlink_to(old)
     original = old.read_bytes()
@@ -460,7 +466,7 @@ def test_overview_indexes_legacy_and_current_reports(tmp_path, monkeypatch):
     assert 'href="./old%20%26%20report.html"' in page
     assert 'href="./new.html"' in page
     assert "Last.fm CSV" in page and "ListenBrainz live sample" in page
-    assert "Partial period, Bounded sample" in page
+    assert "<td>UTC<small>Partial period, Bounded sample</small></td>" in page
     assert "unrelated.html" not in page and "linked.html" not in page
     assert "<td class=\"num\">1</td>" in page
     assert old.read_bytes() == original
@@ -506,10 +512,10 @@ def test_all_lastfm_months_live_cli(assistant, monkeypatch, tmp_path):
     monkeypatch.setattr(assistant, "Model", Mock(side_effect=AssertionError("no model")))
     def stamp(month):
         return int(datetime(2024, month, 5, tzinfo=timezone.utc).timestamp())
-    fetch = Mock(side_effect=lambda *args, **kwargs: iter([
-        (stamp(4), "Song", ["Artist"], "Album", None),
-        (stamp(2), "Song", ["Artist"], "Album", None),
-        (stamp(1), "Song", ["Artist"], "Album", None)]))
+    def events(*args, **kwargs):
+        for month in (4, 2, 1):
+            yield stamp(month), "Song", ["Artist"], "Album", None
+    fetch = Mock(side_effect=events)
     monkeypatch.setattr(assistant, "iter_lastfm_live", fetch)
     args = ["ytmusic-assistant", "--stats-timezone", "UTC", "--stats-output", str(output),
             "Export monthly stats website from last.fm for all months"]

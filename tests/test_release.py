@@ -27,7 +27,7 @@ def test_release_artifacts(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     for name in ("VERSION", "README.md", "AGENTS.md", "CHANGELOG.md", "Makefile",
-                 "install.sh", "ytmusic-assistant", "ytmusic_download.py", "requirements.txt",
+                 "install.sh", "ytmusic-assistant", "ytmusic_download.py", "ytmusic_reports.py", "requirements.txt",
                  "requirements-docs.txt", "mkdocs.yml", ".gitignore",
                  "docs/index.md", "scripts/build-release.sh", ".github/workflows/release.yml",
                  "tests/test_release.py"):
@@ -53,11 +53,13 @@ def test_release_artifacts(tmp_path):
     run("dpkg-deb", "-x", str(deb), str(extracted))
     share = extracted / "usr/share/ytmusic-assistant"
     assert (share / "VERSION").read_text().strip() == version
+    assert (share / "ytmusic_reports.py").read_bytes() == (repo / "ytmusic_reports.py").read_bytes()
     assert (extracted / "usr/bin/ytmusic-assistant-setup").is_file()
     assert run(sys.executable, str(share / "ytmusic-assistant"), "--version").stdout.strip() == "ytmusic-assistant " + version
     with tarfile.open(archive, "r:gz") as tar:
         names = tar.getnames()
         assert f"ytmusic-assistant-{version}/VERSION" in names
+        assert f"ytmusic-assistant-{version}/ytmusic_reports.py" in names
         assert not any(name.endswith("/browser.json") for name in names)
     run("bash", "-c", "cd dist && sha256sum -c SHA256SUMS")
     (repo / "VERSION").write_text("invalid\n")

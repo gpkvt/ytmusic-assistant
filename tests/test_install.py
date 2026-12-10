@@ -59,6 +59,7 @@ def test_install_and_reinstall_preserve_config(tmp_path, env):
     shutil.copyfile(INSTALLER, script)
     (repo / "ytmusic-assistant").write_text('print("help")\n')
     (repo / "ytmusic_download.py").write_text("# mocked application\n")
+    (repo / "ytmusic_reports.py").write_text("# mocked reports\n")
     (repo / "requirements.txt").write_text("")
     shutil.copyfile(INSTALLER.parent / "VERSION", repo / "VERSION")
     config = Path(env["XDG_CONFIG_HOME"]) / "ytmusic-assistant"
@@ -103,6 +104,7 @@ exec "$TEST_REAL_PYTHON" "$@"
         launcher = Path(env["HOME"]) / ".local/bin/ytmusic-assistant"
         assert os.access(launcher, os.X_OK)
         assert (Path(env["HOME"]) / ".local/share/ytmusic-assistant/VERSION").read_text() == (repo / "VERSION").read_text()
+        assert (Path(env["HOME"]) / ".local/share/ytmusic-assistant/ytmusic_reports.py").read_text() == "# mocked reports\n"
 
 
 

@@ -1,6 +1,7 @@
 """Terminal progress stays optional, multiline and separate from stdout."""
 import io
 import threading
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -16,7 +17,8 @@ class Terminal(io.StringIO):
 @pytest.fixture
 def terminal(monkeypatch):
     stream = Terminal()
-    monkeypatch.setattr(dl.sys, "stderr", stream)
+    # Keep pytest's own stderr capture independent of the simulated terminal.
+    monkeypatch.setattr(dl, "sys", SimpleNamespace(stderr=stream, stdout=dl.sys.stdout))
     monkeypatch.setattr(dl.Progress, "enabled", True)
     monkeypatch.delenv("YTMUSIC_PROGRESS", raising=False)
     monkeypatch.setenv("TERM", "xterm")

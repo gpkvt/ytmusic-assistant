@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Restore partial-period flags and clean timezone labels in listening-report overviews, including for previously exported reports.
+
 - Replace CSS-sized listening report bar fills with explicit inline SVG geometry across all services and report periods, preserving aligned labels and exact counts.
 
 - Extend all-month HTML report exports to Last.fm (live or CSV) and Limusic (local database), retaining ListenBrainz coverage limits, independent adjacent-period artist reconciliation, safe reruns and overview updates. Require feature parity across applicable services in AGENTS.md.
