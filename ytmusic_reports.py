@@ -643,7 +643,7 @@ def render_overview(rows):
             href = "./" + quote(row["filename"], safe="")
             flags = ", ".join(filter(None, ("Partial period" if row["partial"] else "",
                                            "Bounded sample" if row["sample"] else ""))) or "Coverage unverified"
-            body.append(f'<tr><th scope="row"><a href="{escape(href, quote=True)}">{safe(row["source"])}</a>'
+            body.append(f'<tr class="report-row"><th scope="row"><a href="{escape(href, quote=True)}">{safe(row["source"])}</a>'
                         f'<small>{safe(row["filename"])}</small></th>'
                         f'<td>{safe(row["zone"])}<small>{safe(flags)}</small></td>'
                         f'<td class="num">{number(row["plays"])}</td>'
@@ -652,10 +652,13 @@ def render_overview(rows):
                         + f'<td class="num">{safe(row["duration"])}</td>'
                         f'<td class="num">{safe(row["overlap"])}</td>'
                         f'<td><a href="{escape(href, quote=True)}" target="_blank" rel="noopener">Open ↗</a></td></tr>')
-        sections.append(f'<section><h2>{kind.title()} reports · {len(items)}</h2><div class="scroll"><table>'
-                        '<thead><tr><th>Report / source</th><th>Timezone / coverage</th><th>Plays</th>'
-                        '<th>Artists</th><th>Albums</th><th>Tracks</th><th>Active days</th>'
-                        '<th>Recorded time</th><th>Artist overlap*</th><th>Open</th></tr></thead><tbody>'
+        sections.append(f'<section><h2 id="{kind}-heading">{kind.title()} reports · {len(items)}</h2>'
+                        f'<div class="scroll" role="region" aria-labelledby="{kind}-heading" tabindex="0"><table>'
+                        '<thead><tr><th scope="col">Report / source</th><th scope="col">Timezone / coverage</th>'
+                        '<th scope="col" class="num">Plays</th><th scope="col" class="num">Artists</th>'
+                        '<th scope="col" class="num">Albums</th><th scope="col" class="num">Tracks</th>'
+                        '<th scope="col" class="num">Active days</th><th scope="col" class="num">Recorded time</th>'
+                        '<th scope="col" class="num">Artist overlap*</th><th scope="col">Open</th></tr></thead><tbody>'
                         + "".join(body) + "</tbody></table></div></section>")
     content = "".join(sections) or "<p>No exported listening reports found in this directory.</p>"
     return f"""<!doctype html>
@@ -668,10 +671,22 @@ main{{max-width:1450px;margin:auto;padding:32px 24px 60px}}header{{border-top:5p
 h1{{font-size:clamp(28px,5vw,54px);line-height:1.1;margin:8px 0}}h2{{font-size:20px;margin:0 0 16px}}
 small,p{{color:#a5b7b2}}small{{display:block;font-size:12px;overflow-wrap:anywhere}}a{{color:#74e0bd}}
 section{{background:#1c2528;border:1px solid #334346;border-radius:12px;padding:20px;margin:16px 0}}
-.scroll{{overflow-x:auto}}table{{border-collapse:collapse;width:100%;min-width:880px}}
-th,td{{padding:10px 12px;border-bottom:1px solid #334346;text-align:left;vertical-align:top}}
-thead th{{color:#a5b7b2;font-size:12px}}.num{{text-align:right;font-variant-numeric:tabular-nums}}
-.period th{{background:#29393b;color:#92e0c8;font-size:16px}}tbody th{{font-weight:600}}footer{{color:#a5b7b2;font-size:13px}}
+.scroll{{overflow:auto;max-height:70vh;max-height:70dvh;border:1px solid #485b5d;border-radius:8px;scrollbar-color:#607b76 #182124}}
+.scroll:focus-visible{{outline:2px solid #74e0bd;outline-offset:3px}}
+table{{border-collapse:separate;border-spacing:0;width:100%;min-width:1020px}}
+th,td{{padding:12px 14px;border-bottom:1px solid #405052;border-right:1px solid #405052;text-align:left;vertical-align:top}}
+th:last-child,td:last-child{{border-right:0}}
+thead th{{position:sticky;top:0;z-index:2;background:#34494a;color:#edf4f1;font-size:13px;font-weight:700;vertical-align:middle;border-bottom:2px solid #74e0bd}}
+.num{{text-align:right;font-variant-numeric:tabular-nums}}
+td.num{{white-space:nowrap;vertical-align:middle}}
+.report-row>*{{background:#202b2e}}.report-row>*:nth-child(even){{background:#263437}}
+.report-row>:nth-child(3){{font-weight:700;color:#edf4f1}}
+.report-row:hover>*{{background:#314548}}
+.report-row>th{{min-width:190px;max-width:270px}}.report-row>td:nth-child(2){{min-width:145px}}
+.period th{{background:#29393b;color:#92e0c8;font-size:16px;border-top:2px solid #607b76}}
+tbody th{{font-weight:600}}footer{{color:#a5b7b2;font-size:13px}}
+@media(max-width:600px){{main{{padding:20px 10px 36px}}section{{padding:12px}}th,td{{padding:10px 12px}}}}
+@media print{{.scroll{{overflow:visible;max-height:none;border:0}}table{{min-width:0}}thead{{display:table-header-group}}thead th{{position:static}}th,td{{padding:5px;font-size:9pt}}}}
 </style></head><body><main><header><small>YTMusic Assistant · Private local index</small>
 <h1>Listening reports</h1><p>{len(rows):,} exported reports · newest periods first</p>
 <p>Compare reports within the same calendar period and timezone, or open them in separate tabs.
