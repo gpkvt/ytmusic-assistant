@@ -4994,6 +4994,45 @@ def listenbrainz_plan(command):
     return None
 
 
+def read_listenbrainz_config(config):
+    """Read optional private credentials; never modify the file or reveal its contents."""
+    import json
+    import stat
+
+    path = Path(config) / "listenbrainz.json"
+    data = {}
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1):
+                raise DownloadError("ListenBrainz configuration must be a private, user-owned regular file (chmod 600).")
+            raw = stream.read(16385)
+            if len(raw) > 16384:
+                raise ValueError
+        data = json.loads(raw.decode("utf-8"))
+        if (not isinstance(data, dict) or not isinstance(data.get("username"), str)
+                or not isinstance(data.get("token", ""), str)):
+            raise ValueError
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError):
+        raise DownloadError("Invalid ListenBrainz configuration; check listenbrainz.json and its permissions.") from None
+
+    file_user = data.get("username", "").strip()
+    user = os.environ.get("LISTENBRAINZ_USER", file_user).strip()
+    # Do not silently use one account's saved token for a different username.
+    file_token = data.get("token", "") if user.casefold() == file_user.casefold() else ""
+    token = os.environ.get("LISTENBRAINZ_TOKEN", file_token).strip() or None
+    if (not user or len(user) > 255 or not user.isprintable() or user in (".", "..")
+            or "/" in user or "\\" in user
+            or (token and (len(token) > 512 or not token.isascii() or not token.isprintable()
+                           or any(c.isspace() for c in token)))):
+        raise DownloadError("Configure listenbrainz.json with a valid username and optional token, or set LISTENBRAINZ_USER and LISTENBRAINZ_TOKEN.")
+    return user, token
+
+
 def listenbrainz_get(endpoint, params, token=None):
     """Bounded, read-only requests to the official API, with no redirects."""
     import json
@@ -5183,12 +5222,7 @@ def refresh_listenbrainz_taste(config, plan, path=None, *, preview=False):
     else:
         if path is not None:
             raise DownloadError("--listenbrainz-file requires Refresh taste from ListenBrainz export.")
-        user = os.environ.get("LISTENBRAINZ_USER", "").strip()
-        token = os.environ.get("LISTENBRAINZ_TOKEN", "").strip() or None
-        if (not user or len(user) > 255 or not user.isprintable() or user in (".", "..")
-                or "/" in user or "\\" in user
-                or (token and (len(token) > 512 or not token.isascii() or not token.isprintable() or any(c.isspace() for c in token)))):
-            raise DownloadError("Set LISTENBRAINZ_USER to your username and, optionally, LISTENBRAINZ_TOKEN to your private token.")
+        user, token = read_listenbrainz_config(config)
         if scope in ("combined", "recent"):
             with Progress("Fetching recent ListenBrainz listens", count) as progress:
                 def entries():
