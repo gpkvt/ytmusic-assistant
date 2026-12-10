@@ -108,7 +108,7 @@ Enter your own values (illustrative placeholders below):
 {"username":"YOUR_USERNAME","token":"YOUR_USER_TOKEN"}
 ```
 
-The token is optional; omit it or use an empty string for public access. The file must be a private, user-owned regular file with no symlinks or additional hardlinks. The existing `LISTENBRAINZ_USER` and `LISTENBRAINZ_TOKEN` environment variables remain optional overrides; changing the username to a different account does not reuse the saved token unless an explicit environment token is supplied. Configuration is read only during live refreshes; local export imports need no credentials.
+The token is optional; omit it or use an empty string for public access. The file must be a private, user-owned regular file with no symlinks or additional hardlinks. The existing `LISTENBRAINZ_USER` and `LISTENBRAINZ_TOKEN` environment variables remain optional overrides; changing the username to a different account does not reuse the saved token unless an explicit environment token is supplied. Configuration is read only during explicit live taste refreshes or live listening reports; local export imports and ZIP-based reports need no credentials.
 
 Requests use the official read-only API and never submit listens or change feedback. The token is not copied into the taste database, metrics or logs. Keep the file and exports outside Git. See [taste refresh commands](commands.md#refresh-and-inspect-personal-taste).
 
