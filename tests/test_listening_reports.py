@@ -488,3 +488,108 @@ def test_overview_cli_bypasses_model_and_auth(assistant, monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "Export stats overview website"])
     assert assistant.main() == 0
     assert (tmp_path / "config" / "stats" / "index.html").is_file()
+
+
+@pytest.mark.parametrize("source,normalized", [("Last.fm", "lastfm"), ("lastfm", "lastfm"),
+                                               ("Limusic", "limusic"), ("ListenBrainz", "listenbrainz")])
+@pytest.mark.parametrize("template", ["Export monthly stats website from {} for all months",
+                                     "Generate monthly stats HTML for all months from {}"])
+def test_all_months_service_parity(source, normalized, template):
+    assert reports.report_plan(template.format(source)) == ("monthly", "all", normalized)
+
+
+def test_all_lastfm_months_live_cli(assistant, monkeypatch, tmp_path):
+    from unittest.mock import Mock
+    config = tmp_path / "config"
+    output = tmp_path / "reports"
+    monkeypatch.setattr(assistant, "CONFIG", config)
+    monkeypatch.setattr(assistant, "Model", Mock(side_effect=AssertionError("no model")))
+    def stamp(month):
+        return int(datetime(2024, month, 5, tzinfo=timezone.utc).timestamp())
+    fetch = Mock(side_effect=lambda *args, **kwargs: iter([
+        (stamp(4), "Song", ["Artist"], "Album", None),
+        (stamp(2), "Song", ["Artist"], "Album", None),
+        (stamp(1), "Song", ["Artist"], "Album", None)]))
+    monkeypatch.setattr(assistant, "iter_lastfm_live", fetch)
+    args = ["ytmusic-assistant", "--stats-timezone", "UTC", "--stats-output", str(output),
+            "Export monthly stats website from last.fm for all months"]
+    monkeypatch.setattr("sys.argv", [args[0], "--dry-run", *args[1:]])
+    assert assistant.main() == 0
+    assert not output.exists()
+    assert fetch.call_count == 1
+    monkeypatch.setattr("sys.argv", args)
+    assert assistant.main() == 0
+    assert fetch.call_count == 2
+    assert all(call.args == ("all",) and call.kwargs["window"][0] == 1
+               for call in fetch.call_args_list)
+    assert sorted(p.name for p in output.glob("lastfm-*.html")) == [
+        "lastfm-monthly-2024-01.html", "lastfm-monthly-2024-02.html", "lastfm-monthly-2024-04.html"]
+    feb = output / "lastfm-monthly-2024-02.html"
+    assert '<span>Artist overlap</span><strong>100.0%</strong>' in feb.read_text()
+    assert "No comparable previous-period entries" in (output / "lastfm-monthly-2024-04.html").read_text()
+    assert "3 exported reports" in (output / "index.html").read_text()
+    feb.write_text("preserved")
+    assert assistant.main() == 0
+    assert feb.read_text() == "preserved"
+
+
+def test_all_lastfm_months_csv_without_network(tmp_path):
+    source = tmp_path / "history.csv"
+    source.write_text("artist,title,timestamp\nArtist,Song,2024-01-31T23:59:00Z\n"
+                      "Artist,Song,2024-02-01T00:00:00Z\n")
+    args = SimpleNamespace(stats_timezone="Europe/Amsterdam", lastfm_file=source, dry_run=False)
+    def forbidden(*args):
+        pytest.fail("No network")
+    config = tmp_path / "config"
+    reports.export_report(config, ("monthly", "all", "lastfm"), args, forbidden)
+    directory = config / "stats"
+    assert sorted(p.name for p in directory.glob("lastfm-*.html")) == ["lastfm-csv-monthly-2024-02.html"]
+    assert '<div class="hero">2</div>' in (directory / "lastfm-csv-monthly-2024-02.html").read_text()
+
+
+def test_all_limusic_months_reconcile_each_pair_without_double_counts(tmp_path):
+    path = tmp_path / "limusic.sqlite"
+    def stamp(month):
+        return int(datetime(2024, month, 5, tzinfo=timezone.utc).timestamp())
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE listens(video_id TEXT, played_at INTEGER, secs INTEGER)")
+        db.execute("CREATE TABLE listen_songs(video_id TEXT PRIMARY KEY, song_json TEXT)")
+        for i, name in enumerate(("Old name", "New name", "New name"), 1):
+            ident = str(i)
+            song = {"title": "Song", "artists": name,
+                    "artist_runs": [{"text": name, "id": "UCsame"}]}
+            db.execute("INSERT INTO listen_songs VALUES (?,?)", (ident, json.dumps(song)))
+            db.execute("INSERT INTO listens VALUES (?,?,?)", (ident, stamp(i), 3600))
+    original = path.read_bytes()
+    args = SimpleNamespace(stats_timezone="UTC", limusic_db=path, dry_run=False)
+    def forbidden(*args):
+        pytest.fail("No network")
+    config = tmp_path / "config"
+    reports.export_report(config, ("monthly", "all", "limusic"), args, forbidden)
+    directory = config / "stats"
+    for month in (2, 3):
+        page = (directory / f"limusic-monthly-2024-{month:02d}.html").read_text()
+        assert '<span>Artist overlap</span><strong>100.0%</strong>' in page
+        assert '<span>Artists</span><strong>1</strong>' in page
+        assert '<span>Listening time</span><strong>1.0 h</strong>' in page
+        assert '<div class="hero">1</div>' in page
+    assert path.read_bytes() == original
+
+
+def test_all_months_failed_history_does_not_publish(tmp_path):
+    def interrupted(*args):
+        yield (1704067200, "Song", ["Artist"], "", None)
+        raise DownloadError("history failed")
+    args = SimpleNamespace(stats_timezone="UTC", dry_run=False)
+    with pytest.raises(DownloadError, match="history failed"):
+        reports.export_report(tmp_path, ("monthly", "all", "lastfm"), args, interrupted)
+    assert not (tmp_path / "stats").exists()
+
+
+@pytest.mark.parametrize("source,flag", [("lastfm", "limusic_db"), ("limusic", "lastfm_file"),
+                                         ("listenbrainz", "lastfm_file")])
+def test_all_months_reject_wrong_source_file(tmp_path, source, flag):
+    args = SimpleNamespace(stats_timezone="UTC", dry_run=False, **{flag: tmp_path / "wrong"})
+    with pytest.raises(DownloadError, match="source matching"):
+        reports.export_report(tmp_path, ("monthly", "all", source), args, None)
+    assert not (tmp_path / "stats").exists()
