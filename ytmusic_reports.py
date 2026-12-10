@@ -302,16 +302,32 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
         subtitle = detail if detail is not None else delta(value, old)
         return f'<div class="tile"><span>{safe(title)}</span><strong>{safe(number(value) if isinstance(value, int) else value)}</strong><small>{safe(subtitle)}</small></div>'
 
+    def bar_svg(value, maximum, *, vertical=False):
+        # Explicit SVG geometry avoids percentage-sized empty CSS boxes.
+        # Zero is empty; positive values remain visible even at very small ratios.
+        extent = max(0.5, 100 * value / maximum) if value > 0 else 0
+        if vertical:
+            geometry = f'x="0" y="{100 - extent:.4f}" width="100" height="{extent:.4f}"'
+            rail = ""
+            width, height = "100%", "132"
+        else:
+            geometry = f'x="0" y="0" width="{extent:.4f}" height="100"'
+            rail = '<rect width="100" height="100" fill="#344448"/>'
+            width, height = "100%", "8"
+        return (f'<svg class="bar-svg" xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+                'viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" focusable="false">'
+                f'{rail}<rect {geometry} fill="#74e0bd"/></svg>')
+
     def bars(title, rows):
         maximum = max((value for _, value in rows), default=0) or 1
-        content = "".join(f'<div class="barrow"><span>{safe(name)}</span><div class="rail"><i style="width:{100 * value / maximum:.2f}%"></i></div><b>{number(value)}</b></div>'
+        content = "".join(f'<div class="barrow"><span>{safe(name)}</span><div class="rail">{bar_svg(value, maximum)}</div><b>{number(value)}</b></div>'
                           for name, value in rows)
         return f'<section><h2>{safe(title)}</h2><div class="barlist">{content}</div></section>' if content else f'<section><h2>{safe(title)}</h2><p>No data in this period.</p></section>'
 
     def columns(title, rows):
         maximum = max((value for _, value in rows), default=0) or 1
         # Labels live in an accessible table as well as native browser tooltips.
-        cells = "".join(f'<div title="{safe(name)}: {number(value)}"><i style="height:{100 * value / maximum:.2f}%"></i></div>' for name, value in rows)
+        cells = "".join(f'<div title="{safe(name)}: {number(value)}">{bar_svg(value, maximum, vertical=True)}</div>' for name, value in rows)
         step = max(1, (len(rows) + 7) // 8)
         ticks = "".join(f'<span>{safe(name) if index % step == 0 else ""}</span>' for index, (name, _) in enumerate(rows))
         table = "".join(f"<tr><td>{safe(name)}</td><td>{number(value)}</td></tr>" for name, value in rows)
@@ -376,9 +392,10 @@ a{color:#74e0bd}p,small{color:#a5b7b2}small{display:block;font-size:13px}.eyebro
 .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:12px}
 .barlist{display:grid;grid-template-columns:minmax(0,2fr) minmax(36px,1fr) max-content;gap:10px 12px;align-items:center;font-size:13px}
 .barrow{display:contents}.barrow b{text-align:right;font-variant-numeric:tabular-nums}
-.barrow span{overflow-wrap:anywhere}.rail{background:#344448;height:7px;border-radius:6px;overflow:hidden}.rail i,.columns i{display:block;background:#74e0bd;border-radius:4px 4px 0 0}.rail i{height:100%;border-radius:6px}
+.barrow span{overflow-wrap:anywhere}.rail{height:8px;min-width:0;border-radius:6px;overflow:hidden}
+.bar-svg{display:block;width:100%}.rail .bar-svg{height:8px}
 .columns{height:136px;display:flex;align-items:stretch;gap:3px;border-bottom:1px solid #49635e;padding-bottom:3px}
-.columns div{flex:1;display:flex;align-items:flex-end;min-width:0}.columns i{width:100%;min-height:0}
+.columns div{flex:1 1 0;min-width:0}.columns .bar-svg{height:132px}
 .ticks{display:flex;gap:3px;height:20px;margin-top:6px;color:#a5b7b2;font-size:10px}.ticks span{flex:1;min-width:0;white-space:nowrap}
 details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-child{text-align:right}footer{margin-top:24px;color:#a5b7b2;font-size:13px}
 @media print{body{background:#fff;color:#111}.tile,section{background:#f4f4f4;border-color:#ccc;break-inside:avoid}p,small,footer,.tile span{color:#444}.hero,.eyebrow,h3{color:#17634f}}
