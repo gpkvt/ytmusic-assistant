@@ -569,9 +569,9 @@ def open_sqlite_cache(path, statements):
 # Aggregate fixed operation names and timings, never request contents.
 REQUEST_ACTIONS = (
     "musicbrainz_metadata", "lastfm_tags", "lastfm_identity", "lastfm_history",
-    "artwork_http", "local_ai_cli", "local_ai_server",
+    "artwork_http", "local_ai_cli", "local_ai_server", "listenbrainz_history",
 )
-PROVIDER_SPACING = {"musicbrainz": 2.0, "lastfm": 1.2, "theaudiodb": 2.1}
+PROVIDER_SPACING = {"musicbrainz": 2.0, "lastfm": 1.2, "theaudiodb": 2.1, "listenbrainz": 1.2}
 REQUEST_METRICS_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS request_metrics ("
     "action TEXT PRIMARY KEY, attempts INTEGER NOT NULL, observations INTEGER NOT NULL, "
@@ -4829,6 +4829,8 @@ def taste_context(config):
                 source, scope = row["source"], row["scope"]
                 if source in ("lastfm-live", "lastfm-csv") and scope in ("loved", "recent", "all-time"):
                     group = "lastfm_" + scope.replace("-", "_")
+                elif source == "listenbrainz" and scope in ("recent", "loved", "hated", "export-history"):
+                    group = "listenbrainz_" + scope.replace("-", "_")
                 elif source == "limusic" and scope in ("all-time", "last-30-days"):
                     group = "limusic_" + scope.replace("-", "_")
                 else:
@@ -4842,6 +4844,8 @@ def taste_context(config):
                     profile = {}
                     for category, maximum in (("top_artists", 10), ("top_songs", 10),
                                               ("top_albums", 6), ("top_genres", 6)):
+                        if group == "listenbrainz_hated" and category != "top_songs":
+                            continue
                         items = summary.get(category)
                         if not isinstance(items, list):
                             continue
@@ -4873,8 +4877,9 @@ def taste_context(config):
     except (OSError, sqlite3.Error, DownloadError):
         print("Taste profile unavailable; continuing without personal hints.", file=sys.stderr)
         return {}
-    return {key: profiles[key] for key in ("lastfm_loved", "limusic_last_30_days",
-            "lastfm_recent", "lastfm_all_time", "limusic_all_time") if key in profiles}
+    return {key: profiles[key] for key in ("lastfm_loved", "listenbrainz_loved", "listenbrainz_hated",
+            "limusic_last_30_days", "lastfm_recent", "listenbrainz_recent", "lastfm_all_time",
+            "listenbrainz_export_history", "limusic_all_time") if key in profiles}
 
 
 def save_taste_profiles(config, profiles, *, preview=False):
@@ -4964,6 +4969,232 @@ def refresh_lastfm_loved_taste(config, loved_tracks, history, *, preview=False):
         profiles.append(("lastfm-live", "all-time", None, overall))
     else:
         print("No Last.fm scrobbles available; previous all-time taste preserved.", file=sys.stderr)
+    save_taste_profiles(config, profiles, preview=preview)
+
+
+def listenbrainz_plan(command):
+    """Recognize explicit taste refreshes without inference or account login."""
+    text = command.strip().rstrip(".!")
+    if re.fullmatch(r"refresh\s+listenbrainz\s+taste", text, re.I):
+        return "combined", 1000
+    if re.fullmatch(r"refresh taste from (?:my )?listenbrainz export", text, re.I):
+        return "export-history", None
+    match = re.fullmatch(r"refresh taste from (?:the )?last ([0-9]+) listenbrainz (?:tracks|songs|listens)", text, re.I)
+    if match:
+        count = int(match[1]) if len(match[1]) <= 4 else 0
+        if not 1 <= count <= 1000:
+            raise DownloadError("ListenBrainz recent count must be between 1 and 1000; use a history export for larger imports.")
+        return "recent", count
+    match = re.fullmatch(r"refresh taste from (?:all )?(?:my )?(loved|hated) (?:tracks|songs) (?:on|from) listenbrainz", text, re.I)
+    if match:
+        return match[1].lower(), None
+    if re.match(r"refresh\b", text, re.I) and re.search(r"\blistenbrainz\b", text, re.I):
+        raise DownloadError("Use Refresh ListenBrainz taste, Refresh taste from the last N ListenBrainz tracks, "
+                            "Refresh taste from all my loved/hated tracks on ListenBrainz, or Refresh taste from ListenBrainz export.")
+    return None
+
+
+def listenbrainz_get(endpoint, params, token=None):
+    """Bounded, read-only requests to the official API, with no redirects."""
+    import json
+    from urllib.error import HTTPError
+    from urllib.parse import urlencode
+    from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    headers = {"User-Agent": f"YTMusicAssistant/{application_version()} (https://github.com/gpkvt/ytmusic-assistant)",
+               "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Token " + token
+    request = Request("https://api.listenbrainz.org/1/" + endpoint + "?" + urlencode(params), headers=headers)
+
+    def respect_limit(response_headers, defer, *, exhausted=False):
+        if exhausted or response_headers.get("X-RateLimit-Remaining") == "0":
+            delay = response_headers.get("X-RateLimit-Reset-In", "")
+            if delay.isascii() and delay.isdigit() and len(delay) <= 8:
+                defer(max(1, int(delay)))
+            else:
+                defer(60)
+
+    try:
+        with provider_request_slot("listenbrainz") as defer, measured_request("listenbrainz_history"):
+            try:
+                with build_opener(NoRedirect()).open(request, timeout=15) as response:
+                    respect_limit(response.headers, defer)
+                    raw = response.read(16 * 1024 * 1024 + 1)
+            except HTTPError as exc:
+                if exc.code == 429 and exc.headers is not None:
+                    respect_limit(exc.headers, defer, exhausted=True)
+                raise
+            if len(raw) > 16 * 1024 * 1024:
+                raise ValueError
+            result = json.loads(raw)
+            if not isinstance(result, dict):
+                raise ValueError
+            return result
+    except HTTPError as exc:
+        status = exc.code
+        exc.close()
+        raise DownloadError(f"ListenBrainz HTTP {status}; previous taste profiles preserved.") from None
+    except ProviderDeferred:
+        raise DownloadError("ListenBrainz busy or cooling down; retry later.") from None
+    except (OSError, ValueError):
+        raise DownloadError("ListenBrainz request failed or returned invalid data; previous taste profiles preserved.") from None
+
+
+def listenbrainz_metadata(row):
+    """Use submitted credit text and optional album; do not guess identities."""
+    data = row.get("track_metadata")
+    if not isinstance(data, dict):
+        raise ValueError
+    title, artist = data.get("track_name"), data.get("artist_name")
+    album = data.get("release_name") or ""
+    if not all(isinstance(value, str) for value in (title, artist, album)):
+        raise ValueError
+    if not title.strip() or not artist.strip():
+        raise ValueError
+    return title, [artist], album, 1, None
+
+
+def listenbrainz_recent(user, token, count):
+    from urllib.parse import quote
+
+    cutoff = int(time.time()) + 1
+    data = listenbrainz_get(f"user/{quote(user, safe='')}/listens", {"count": count, "max_ts": cutoff}, token)
+    try:
+        payload = data["payload"]
+        rows = payload["listens"]
+        if (not isinstance(rows, list) or type(payload["count"]) is not int
+                or len(rows) != payload["count"] or len(rows) > count
+                or payload["user_id"].casefold() != user.casefold()
+                or payload.get("playing_now")):
+            raise ValueError
+        previous = cutoff
+        for row in rows:
+            stamp = row["listened_at"]
+            if type(stamp) is not int or not 0 < stamp < cutoff or stamp > previous:
+                raise ValueError
+            previous = stamp
+            yield listenbrainz_metadata(row)
+    except (KeyError, AttributeError, TypeError, ValueError):
+        raise DownloadError("Malformed ListenBrainz listening history; previous taste profiles preserved.") from None
+
+
+def listenbrainz_feedback(user, token, score, lookup):
+    """Read the entire explicit feedback collection; never interpret it as plays."""
+    from urllib.parse import quote
+
+    offset, expected, missing = 0, None, 0
+    seen = set()
+
+    def entries():
+        nonlocal offset, expected, missing
+        with Progress("Fetching ListenBrainz feedback") as progress:
+            while True:
+                data = listenbrainz_get(f"feedback/user/{quote(user, safe='')}/get-feedback",
+                                        {"score": score, "count": 100, "offset": offset, "metadata": "true"}, token)
+                try:
+                    rows, total = data["feedback"], data["total_count"]
+                    if (not isinstance(rows, list) or type(total) is not int or not 0 <= total <= 100000
+                            or data["offset"] != offset or data["count"] != len(rows)
+                            or len(rows) > 100 or offset + len(rows) > total
+                            or (expected is not None and total != expected)
+                            or (not rows and offset < total)):
+                        raise ValueError
+                    expected = total
+                    for row in rows:
+                        identity = row.get("recording_msid") or row.get("recording_mbid")
+                        if (not isinstance(identity, str) or not identity or identity in seen
+                                or type(row["score"]) is not int or row["score"] != score
+                                or row["user_id"].casefold() != user.casefold()):
+                            raise ValueError
+                        seen.add(identity)
+                        progress.advance()
+                        if not row.get("track_metadata"):
+                            missing += 1
+                            continue
+                        entry = listenbrainz_metadata(row)
+                        progress.note(f"{entry[1][0]} — {entry[0]}")
+                        yield entry
+                    offset += len(rows)
+                except (KeyError, TypeError, AttributeError, ValueError):
+                    raise DownloadError("Malformed or changing ListenBrainz feedback; previous taste profiles preserved.") from None
+                if offset == expected:
+                    return
+
+    summary = summarize_taste(entries(), lookup)
+    summary.update(feedback_entries=offset, feedback_without_metadata=missing)
+    return summary
+
+
+def listenbrainz_export_entries(path):
+    """Stream only documented monthly listen JSONL members; never extract the ZIP."""
+    import json
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(Path(path).expanduser()) as archive:
+            members = [info for info in archive.infolist()
+                       if re.fullmatch(r"listens/[0-9]{4}/(?:0?[1-9]|1[0-2])\.jsonl", info.filename)]
+            if (not members or len({info.filename for info in members}) != len(members)
+                    or sum(info.file_size for info in members) > 4 * 1024**3):
+                raise ValueError
+            for info in sorted(members, key=lambda member: member.filename):
+                with archive.open(info) as stream:
+                    while True:
+                        raw = stream.readline(1024 * 1024 + 1)
+                        if not raw:
+                            break
+                        if len(raw) > 1024 * 1024:
+                            raise ValueError
+                        row = json.loads(raw)
+                        if type(row["listened_at"]) is not int or row["listened_at"] <= 0:
+                            raise ValueError
+                        yield listenbrainz_metadata(row)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError,
+            NotImplementedError, zipfile.BadZipFile):
+        raise DownloadError("Invalid or oversized ListenBrainz history ZIP; previous taste profiles preserved.") from None
+
+
+@timed_progress("Refreshing ListenBrainz taste")
+def refresh_listenbrainz_taste(config, plan, path=None, *, preview=False):
+    """Publish only complete aggregate snapshots; never retain raw listening events."""
+    scope, count = plan
+    lookup = taste_genre_lookup(config)
+    profiles = []
+    if scope == "export-history":
+        if path is None:
+            raise DownloadError("ListenBrainz history import requires --listenbrainz-file PATH.")
+        summary = summarize_taste(listenbrainz_export_entries(path), lookup)
+        if not summary["music_entries"]:
+            raise DownloadError("No ListenBrainz export entries; previous taste profile preserved.")
+        profiles.append(("listenbrainz", scope, None, summary))
+    else:
+        if path is not None:
+            raise DownloadError("--listenbrainz-file requires Refresh taste from ListenBrainz export.")
+        user = os.environ.get("LISTENBRAINZ_USER", "").strip()
+        token = os.environ.get("LISTENBRAINZ_TOKEN", "").strip() or None
+        if (not user or len(user) > 255 or not user.isprintable() or user in (".", "..")
+                or "/" in user or "\\" in user
+                or (token and (len(token) > 512 or not token.isascii() or not token.isprintable() or any(c.isspace() for c in token)))):
+            raise DownloadError("Set LISTENBRAINZ_USER to your username and, optionally, LISTENBRAINZ_TOKEN to your private token.")
+        if scope in ("combined", "recent"):
+            with Progress("Fetching recent ListenBrainz listens", count) as progress:
+                def entries():
+                    for entry in listenbrainz_recent(user, token, count):
+                        progress.note(f"{entry[1][0]} — {entry[0]}")
+                        progress.advance()
+                        yield entry
+
+                summary = summarize_taste(entries(), lookup)
+            profiles.append(("listenbrainz", "recent", count, summary))
+        for feedback_scope, score in (("loved", 1), ("hated", -1)):
+            if scope in ("combined", feedback_scope):
+                summary = listenbrainz_feedback(user, token, score, lookup)
+                profiles.append(("listenbrainz", feedback_scope, None, summary))
     save_taste_profiles(config, profiles, preview=preview)
 
 
@@ -5111,7 +5342,8 @@ def database_status_stats(db, table, technical):
                 outcomes=metric_outcomes(detail.get("outcomes", "{}")),
             )
             provider = ("musicbrainz" if row["action"] == "musicbrainz_metadata" else
-                        "lastfm" if row["action"].startswith("lastfm_") else None)
+                        "lastfm" if row["action"].startswith("lastfm_") else
+                        "listenbrainz" if row["action"] == "listenbrainz_history" else None)
             spacing = PROVIDER_SPACING.get(provider)
             record["configured_minimum_spacing_seconds"] = spacing
             record["configured_maximum_attempts_per_minute"] = 60 / spacing if spacing else None
@@ -5219,7 +5451,10 @@ def format_status_report(payload):
                 lines.extend(("", "  " + progress_text(profile["source"] + " / " + profile["scope"], 70)))
                 data = profile["summary"]
                 lastfm = profile["source"] in ("lastfm-live", "lastfm-csv")
-                loved = lastfm and profile["scope"] == "loved"
+                listenbrainz = profile["source"] == "listenbrainz"
+                loved = (lastfm or listenbrainz) and profile["scope"] == "loved"
+                hated = listenbrainz and profile["scope"] == "hated"
+                listens = listenbrainz and profile["scope"] in ("recent", "export-history")
                 scrobbles = lastfm and profile["scope"] in ("all-time", "recent")
                 ranked_loved = loved and isinstance(data.get("loved_history_entries"), int)
                 if loved:
@@ -5230,8 +5465,18 @@ def format_status_report(payload):
                         metric("Loved songs with observed plays", number(data.get("loved_songs_with_observed_scrobbles")))
                         metric("Loved songs without observed plays", number(data.get("loved_songs_without_observed_scrobbles")))
                         lines.append("  Zero observed scrobbles does not establish that a song was never played.")
+                elif hated:
+                    metric("Count basis", "Hated-track entries, not plays")
+                    lines.append("  Negative feedback applies to songs, not entire artists or genres.")
+                elif listens:
+                    metric("Count basis", "Listens in imported sample")
+                    if profile["scope"] == "export-history":
+                        lines.append("  Export coverage may be partial; not verified all-time history.")
                 elif scrobbles:
                     metric("Count basis", "Scrobbles in imported history")
+                if listenbrainz and (loved or hated):
+                    metric("Feedback entries", number(data.get("feedback_entries")))
+                    metric("Feedback without metadata", number(data.get("feedback_without_metadata")))
                 metric("Music entries", number(data["music_entries"]))
                 counts(data, (("distinct_artists", "Distinct artists"),
                               ("distinct_songs", "Distinct songs"),
@@ -5255,6 +5500,10 @@ def format_status_report(payload):
                             label = "Most-played loved songs (observed scrobbles)" if ranked_loved else "Loved songs (sample)"
                         else:
                             label += " (loved-track entries)"
+                    elif hated:
+                        label += " (hated-track entries)"
+                    elif listens:
+                        label += " (listens)"
                     elif scrobbles:
                         label += " (scrobbles)"
                     lines.append("  " + label + ":")
@@ -5267,7 +5516,7 @@ def format_status_report(payload):
                         metric(label, value, indent=2)
                     if not data[key]:
                         lines.append("    No known entries.")
-                if scrobbles and data["music_entries"] > 1 and data["music_entries"] == data["distinct_songs"]:
+                if (scrobbles or listens) and data["music_entries"] > 1 and data["music_entries"] == data["distinct_songs"]:
                     lines.append("  No repeated song identities in this snapshot; check source coverage if unexpected.")
             lines.append("  Separate snapshots; do not sum overlapping sources or windows.")
         elif name == "request_metrics":
@@ -5407,7 +5656,7 @@ def inspect_database(request, config, *, limit=25, offset=0):
             payload["section"] = selected
             payload["scope"] = "local cache snapshots; artwork checks only cached canonical folders"
             if selected in ("all", "technical"):
-                payload["configured_minimum_spacing_seconds"] = {"musicbrainz_metadata": PROVIDER_SPACING["musicbrainz"], "lastfm_metadata": PROVIDER_SPACING["lastfm"], "lastfm_history": PROVIDER_SPACING["lastfm"]}
+                payload["configured_minimum_spacing_seconds"] = {"musicbrainz_metadata": PROVIDER_SPACING["musicbrainz"], "lastfm_metadata": PROVIDER_SPACING["lastfm"], "lastfm_history": PROVIDER_SPACING["lastfm"], "listenbrainz_history": PROVIDER_SPACING["listenbrainz"]}
     else:
         payload.update(results[0])
         if action == "search":
