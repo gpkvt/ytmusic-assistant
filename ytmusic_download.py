@@ -5130,8 +5130,8 @@ def listenbrainz_recent(user, token, count):
         yield title, credits, album, 1, None
 
 
-def listenbrainz_window(config, since, until):
-    """Read a small explicit date window, never an unbounded full history.
+def listenbrainz_window(config, since, until, *, recent_sample=False):
+    """Read a bounded date window or explicitly requested recent sample.
 
     An exclusive timestamp cursor can otherwise lose plays at a page boundary.
     Defer the oldest second of full pages and read it again on the next page.
@@ -5167,7 +5167,9 @@ def listenbrainz_window(config, since, until):
             if event[0] > oldest and event[0] >= since:
                 yield event
         cutoff = oldest + 1
-    raise DownloadError("ListenBrainz report exceeds the ten-page live query limit; use --listenbrainz-file with a history ZIP.")
+    if not recent_sample:
+        raise DownloadError("ListenBrainz report exceeds the ten-page live query limit; use --listenbrainz-file with a history ZIP.")
+    # The final deferred second may be incomplete. Never publish it in a sample.
 
 
 def listenbrainz_feedback(user, token, score, lookup):

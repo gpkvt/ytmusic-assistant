@@ -271,7 +271,8 @@ def period_overlap(current, previous):
     return percent, f"{shared:,} shared / {combined:,} combined; {len(current):,} current, {len(previous):,} previous"
 
 
-def render_report(kind, label, source, zone_name, previous_day, start, end, partial, previous, current):
+def render_report(kind, label, source, zone_name, previous_day, start, end, partial, previous, current,
+                  *, coverage_note="", comparison_limited=False):
     def safe(value):
         return escape(progress_text(value, 220), quote=True)
 
@@ -281,6 +282,8 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
     def delta(value, old):
         if not previous.plays:
             return "No previous-period music data"
+        if comparison_limited:
+            return "Previous observed: " + number(old) + " (coverage limited)"
         if partial:
             return "Previous: " + number(old) + " (full period)"
         change = value - old
@@ -378,6 +381,7 @@ details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-ch
 <title>{safe(label)} · Listening report</title><style>{css}</style></head><body><main>
 <header><div class="eyebrow">YTMusic Assistant · {safe(source)}</div><h1>Your {safe(kind)} in music</h1>
 <p>{start.isoformat()} — {(end-timedelta(days=1)).isoformat()} · {safe(zone_name)}{safe(note)}</p>
+{f"<p>{safe(coverage_note)}</p>" if coverage_note else ""}
 <div class="hero">{number(current.plays)}</div><div>{headline} · {safe(delta(current.plays, previous.plays))}</div>
 <p>Previous period: {previous_day.isoformat()} — {(start-timedelta(days=1)).isoformat()} · {number(previous.plays)} recorded music plays</p>
 <p>{safe(f"Previous-period observed music dates: {min(previous.days).isoformat()} — {max(previous.days).isoformat()}" if previous.days else "No usable music records in the previous period. Comparisons are unavailable; missing data does not establish that you did not listen.")}</p><p>{number(previous.events)} previous-period source events · {number(previous.events - previous.plays)} excluded from music counts</p></header>
@@ -458,12 +462,13 @@ def publish_report(output, html):
             temporary.unlink(missing_ok=True)
 
 def export_all_listenbrainz_months(config, args, zone, zone_name):
-    """Read an explicit ZIP once; retain only per-month aggregate statistics."""
+    """Aggregate a ZIP or bounded live sample once; never persist raw events."""
     path = getattr(args, "listenbrainz_file", None)
     if getattr(args, "lastfm_file", None) is not None or getattr(args, "limusic_db", None) is not None:
         raise DownloadError("Select the source matching the report command.")
-    if path is None:
-        raise DownloadError("All-month ListenBrainz reports require --listenbrainz-file PATH with a history ZIP export.")
+    live = path is None
+    source_name = "ListenBrainz live sample" if live else "ListenBrainz ZIP"
+    prefix = "listenbrainz-live" if live else "listenbrainz-zip"
     requested = getattr(args, "stats_output", None)
     directory = Path(requested).expanduser() if requested else Path(config) / "stats"
     if directory.suffix.lower() in (".html", ".htm") or (directory.exists() and not directory.is_dir()):
@@ -472,7 +477,9 @@ def export_all_listenbrainz_months(config, args, zone, zone_name):
     cutoff = int(now.timestamp()) + 1
     months = {}
     lookup = taste_genre_lookup(config)
-    with closing(listenbrainz_export_events(path)) as events, Progress("Aggregating monthly ListenBrainz statistics") as progress:
+    source_events = (listenbrainz_window(config, 1, cutoff, recent_sample=True) if live else
+                     listenbrainz_export_events(path))
+    with closing(source_events) as events, Progress("Aggregating monthly ListenBrainz statistics") as progress:
         for event in events:
             if event[0] < cutoff:
                 day = datetime.fromtimestamp(event[0], zone).date().replace(day=1)
@@ -482,7 +489,10 @@ def export_all_listenbrainz_months(config, args, zone, zone_name):
             progress.note(" — ".join([", ".join(event[2]), event[1]]))
             progress.advance()
     if not months:
-        raise DownloadError("No timestamped ListenBrainz listens in the selected export before the current cutoff.")
+        raise DownloadError("No timestamped ListenBrainz listens available before the current cutoff.")
+    oldest = min(months)
+    if live:
+        print("Using a bounded recent ListenBrainz sample (up to 10,000 listens); older months may be missing.")
     results = []
     with Progress("Exporting monthly ListenBrainz reports", len(months)) as progress:
         for month in sorted(months):
@@ -490,21 +500,30 @@ def export_all_listenbrainz_months(config, args, zone, zone_name):
                 "monthly", month.strftime("%Y-%m"), zone, now)
             current = months[month]
             before = months.get(previous) or PeriodStats()
-            output = directory / f"listenbrainz-zip-monthly-{label}.html"
+            output = directory / f"{prefix}-monthly-{label}.html"
+            comparison_limited = live and (month == oldest or previous == oldest)
+            coverage_note = ""
+            if live:
+                coverage_note = ("Recent live sample (at most ten API pages); older history may be missing. "
+                                 "The earliest observed month may be incomplete. "
+                                 "Overlap uses observed entries only.")
             progress.note(label)
             exists = output.exists() or output.is_symlink()
             status = "skipped-existing" if exists else "preview" if args.dry_run else "saved"
             if not exists and not args.dry_run:
-                html = render_report("monthly", label, "ListenBrainz ZIP", zone_name,
-                                     previous, start, end, partial, before, current)
+                html = render_report("monthly", label, source_name, zone_name,
+                                     previous, start, end, partial, before, current,
+                                     coverage_note=coverage_note, comparison_limited=comparison_limited)
                 publish_report(output, html)
             results.append({"period": label, "music_plays": current.plays, "partial": partial,
-                            "path": str(output), "status": status})
+                            "path": str(output), "status": status,
+                            "coverage_limited": comparison_limited})
             progress.advance()
     counts = Counter(item["status"] for item in results)
     print(f"ListenBrainz monthly reports: {counts['saved']} saved, {counts['preview']} planned, "
           f"{counts['skipped-existing']} existing skipped; {progress_text(directory)}")
-    record_json_result("listening_reports", {"source": "ListenBrainz ZIP", "period_type": "monthly",
+    record_json_result("listening_reports", {"source": source_name, "period_type": "monthly",
+                       "coverage": "bounded_recent_sample" if live else "supplied_export",
                        "timezone": zone_name, "preview": args.dry_run, "reports": results,
                        "saved": counts["saved"], "planned": counts["preview"],
                        "skipped_existing": counts["skipped-existing"]})

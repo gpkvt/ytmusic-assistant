@@ -309,11 +309,60 @@ def test_all_listenbrainz_months_plan(command):
     assert reports.report_plan(command) == ("monthly", "all", "listenbrainz")
 
 
-def test_all_listenbrainz_months_requires_export(tmp_path):
-    args = SimpleNamespace(stats_timezone="UTC", dry_run=False)
-    with pytest.raises(DownloadError, match="require --listenbrainz-file"):
-        reports.export_report(tmp_path, ("monthly", "all", "listenbrainz"), args, None)
-    assert not (tmp_path / "stats").exists()
+def test_all_listenbrainz_months_without_zip(assistant, monkeypatch, tmp_path):
+    import ytmusic_download as dl
+    from unittest.mock import Mock
+    config = tmp_path / "config"
+    output = tmp_path / "reports"
+    config.mkdir()
+    credentials = config / "listenbrainz.json"
+    credentials.write_text(json.dumps({"username": "test-user", "token": "synthetic-token"}))
+    credentials.chmod(0o600)
+    monkeypatch.delenv("LISTENBRAINZ_USER", raising=False)
+    monkeypatch.delenv("LISTENBRAINZ_TOKEN", raising=False)
+    def stamp(month):
+        return int(datetime(2024, month, 5, tzinfo=timezone.utc).timestamp())
+    fetch = Mock(return_value=lb_page([lb_listen(stamp(2)), lb_listen(stamp(1))]))
+    monkeypatch.setattr(dl, "listenbrainz_get", fetch)
+    monkeypatch.setattr(assistant, "CONFIG", config)
+    monkeypatch.setattr(assistant, "Model", Mock(side_effect=AssertionError("no model")))
+    monkeypatch.setattr(reports, "listenbrainz_export_events", Mock(side_effect=AssertionError("no ZIP")))
+    args = ["ytmusic-assistant", "--stats-timezone", "UTC", "--stats-output", str(output),
+            "Export monthly stats website from listenbrainz for all months"]
+    monkeypatch.setattr("sys.argv", [args[0], "--dry-run", *args[1:]])
+    assert assistant.main() == 0
+    assert not output.exists()
+    monkeypatch.setattr("sys.argv", args)
+    assert assistant.main() == 0
+    assert fetch.call_count == 2
+    assert all(call.args[2] == "synthetic-token" for call in fetch.call_args_list)
+    jan = output / "listenbrainz-live-monthly-2024-01.html"
+    feb = output / "listenbrainz-live-monthly-2024-02.html"
+    assert sorted(output.glob("*.html")) == [jan, feb]
+    assert "earliest observed month may be incomplete" in jan.read_text()
+    assert "Previous observed: 1 (coverage limited)" in feb.read_text()
+    assert '<div class="hero">1</div>' in feb.read_text()
+    assert "synthetic-token" not in feb.read_text()
+    assert feb.stat().st_mode & 0o777 == 0o600
+
+
+def test_listenbrainz_recent_sample_stops_at_page_cap(monkeypatch, tmp_path):
+    import ytmusic_download as dl
+    from unittest.mock import Mock
+    monkeypatch.setattr(dl, "read_listenbrainz_config", lambda _: ("test-user", None))
+    def descending(endpoint, params, token):
+        cutoff = params["max_ts"]
+        return lb_page([lb_listen(cutoff - i) for i in range(1, 1001)])
+    fetch = Mock(side_effect=descending)
+    monkeypatch.setattr(dl, "listenbrainz_get", fetch)
+    events = list(dl.listenbrainz_window(tmp_path, 1, 20000, recent_sample=True))
+    assert fetch.call_count == 10
+    assert len(events) == 9990
+    assert [row[0] for row in events] == list(range(19999, 10009, -1))
+    # The final deferred second is excluded rather than counted as complete.
+    fetch.reset_mock()
+    with pytest.raises(DownloadError, match="ten-page"):
+        list(dl.listenbrainz_window(tmp_path, 1, 20000))
 
 
 def test_all_listenbrainz_months_one_pass_private_and_resumable(assistant, monkeypatch, tmp_path):
