@@ -56,7 +56,7 @@ Not every optional file is necessarily present.
 | `genres.sqlite3` | Cached genre information |
 | `release-years.sqlite3` | Cached catalogue release years |
 | `request-metrics.sqlite3` | Local aggregate attempt counts and observation times; set `YTMUSIC_METRICS=0` to disable collection |
-| `taste.sqlite3` | Private aggregate Last.fm and Limusic taste snapshots; no raw events or credentials |
+| `taste.sqlite3` | Private aggregate Last.fm, ListenBrainz and Limusic taste snapshots; no raw events or credentials |
 | `llama-server.log` | Log from automatically started local inference server |
 | `yt-dlp-venv-last-update` | Dependency update timestamp |
 
@@ -86,6 +86,18 @@ Enter your username and your own 32-character API key using the following JSON s
 ```
 
 The optional boolean `metadata` defaults to true. Set it to false to disable new Last.fm community genre requests while retaining live history access. Existing local genre cache entries can still be reused. No Last.fm credentials are needed to list a local CSV; explicitly warming the genre cache from a CSV still needs API access. Keep the CSV outside the repository. See [Last.fm history](playlists.md#lastfm-history) and [Last.fm genre cache](library.md#lastfm-genre-cache).
+
+## ListenBrainz setup
+
+Set your ListenBrainz username for live taste refreshes. The optional user token from [ListenBrainz settings](https://listenbrainz.org/settings/) may increase the API rate limit. Enter it without echoing or placing it in shell history:
+
+```bash
+export LISTENBRAINZ_USER='your-username'
+read -rsp 'ListenBrainz token: ' LISTENBRAINZ_TOKEN; echo
+export LISTENBRAINZ_TOKEN
+```
+
+No token is needed for an accessible public account or a local history ZIP. Requests use the official read-only API and never submit listens or change feedback. The token is not stored by the assistant. Keep exports outside Git. See [taste refresh commands](commands.md#refresh-and-inspect-personal-taste).
 
 ## Steam setup
 
