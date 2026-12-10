@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Support all-month ListenBrainz HTML report batches from one local history ZIP pass, with timezone-aware observed months, previous-month comparisons, resumable no-overwrite publication and dry-run summaries.
+
 - Add ListenBrainz weekly, monthly and yearly HTML listening reports, bounded live weekly/monthly queries and offline history ZIP support for all periods, including previous-period overlap comparisons. Preserve repeated listens across timestamp page boundaries and reject incomplete bounded fetches without publishing.
 
 - Add read-only ListenBrainz taste refreshes for recent listens, loved/hated feedback and local monthly JSONL history ZIP exports. Keep sources separate, use shared pacing and progress, and supply bounded positive and negative song preferences to local recommendations. Read live credentials from private `listenbrainz.json` with optional environment overrides.
