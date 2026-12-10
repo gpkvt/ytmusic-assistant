@@ -142,3 +142,54 @@ def test_malformed_live_history_fails(tmp_path, monkeypatch, account):
     with pytest.raises(dl.DownloadError, match="Malformed"):
         dl.refresh_listenbrainz_taste(tmp_path, ("recent", 1))
     assert not (tmp_path / "taste.sqlite3").exists()
+
+
+def test_private_config_persists_live_credentials(tmp_path, monkeypatch):
+    monkeypatch.delenv("LISTENBRAINZ_USER", raising=False)
+    monkeypatch.delenv("LISTENBRAINZ_TOKEN", raising=False)
+    path = tmp_path / "listenbrainz.json"
+    original = json.dumps({"username": "test-user", "token": "synthetic-token"})
+    path.write_text(original)
+    path.chmod(0o600)
+    fetch = Mock(return_value=page([]))
+    monkeypatch.setattr(dl, "listenbrainz_get", fetch)
+    dl.refresh_listenbrainz_taste(tmp_path, ("loved", None), preview=True)
+    assert fetch.call_args.args[2] == "synthetic-token"
+    assert path.read_text() == original
+    assert not (tmp_path / "taste.sqlite3").exists()
+
+
+def test_config_environment_overrides_and_account_isolation(tmp_path, monkeypatch):
+    monkeypatch.delenv("LISTENBRAINZ_USER", raising=False)
+    monkeypatch.delenv("LISTENBRAINZ_TOKEN", raising=False)
+    path = tmp_path / "listenbrainz.json"
+    path.write_text(json.dumps({"username": "test-user", "token": "saved-token"}))
+    path.chmod(0o600)
+    assert dl.read_listenbrainz_config(tmp_path) == ("test-user", "saved-token")
+    monkeypatch.setenv("LISTENBRAINZ_USER", "other-user")
+    assert dl.read_listenbrainz_config(tmp_path) == ("other-user", None)
+    monkeypatch.setenv("LISTENBRAINZ_TOKEN", "override-token")
+    assert dl.read_listenbrainz_config(tmp_path) == ("other-user", "override-token")
+    monkeypatch.setenv("LISTENBRAINZ_TOKEN", "")
+    assert dl.read_listenbrainz_config(tmp_path) == ("other-user", None)
+
+
+@pytest.mark.parametrize("kind", ["permissions", "symlink", "hardlink", "malformed"])
+def test_unsafe_config_is_rejected_without_disclosing_token(tmp_path, monkeypatch, kind):
+    monkeypatch.delenv("LISTENBRAINZ_USER", raising=False)
+    monkeypatch.delenv("LISTENBRAINZ_TOKEN", raising=False)
+    path = tmp_path / "listenbrainz.json"
+    target = tmp_path / "target" if kind == "symlink" else path
+    target.write_text(json.dumps({"username": "test-user", "token": "secret-synthetic"}))
+    target.chmod(0o600)
+    if kind == "permissions":
+        path.chmod(0o644)
+    elif kind == "symlink":
+        path.symlink_to(target)
+    elif kind == "hardlink":
+        (tmp_path / "other").hardlink_to(path)
+    else:
+        path.write_text("invalid secret-synthetic")
+    with pytest.raises(dl.DownloadError) as error:
+        dl.read_listenbrainz_config(tmp_path)
+    assert "secret-synthetic" not in str(error.value)
