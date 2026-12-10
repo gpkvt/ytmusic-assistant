@@ -433,12 +433,24 @@ Use a CSV containing only loved tracks for the loved import. Live history access
 
 ## Calendar listening reports
 
-Export weekly (ISO weeks starting Monday), monthly or yearly statistics as a responsive, self-contained dark HTML dashboard. The report includes music play counts, distinct artists/albums/tracks, top ten rankings, known genres and coverage, activity by day/month, hour and weekday, peak listening time, active days, longest streak and comparisons with the previous period. Taste comparison uses Jaccard overlap (shared distinct identities divided by combined distinct identities) of your own normalized artists and tracks, not other users or global popularity. The report displays the shared/combined counts and both period sizes, and the previous period's observed music dates, play count, source event count and excluded events. Limusic artist overlap uses linked artist IDs across both periods, unambiguous normalized-name fallback and the upstream lead-artist convention for plain credits; tracks and albums remain name-based. Horizontal bars use a shared three-column layout within each chart, with independent right-aligned values. Overlap and artists absent from the previous period are unavailable when either comparison set is empty; a genuine zero overlap requires two nonempty disjoint sets. Very small positive overlaps are displayed as <0.1% rather than zero. Observed dates do not prove complete coverage. Artists absent in the previous period are not necessarily first-ever discoveries. Limusic recorded duration includes excluded nonmusic/unreadable plays; Last.fm scrobbles do not supply actual listening duration.
+Export weekly (ISO weeks starting Monday), monthly or yearly statistics as a responsive, self-contained dark HTML dashboard. The report includes music play counts, distinct artists/albums/tracks, top ten rankings, known genres and coverage, activity by day/month, hour and weekday, peak listening time, active days, longest streak and comparisons with the previous period. Taste comparison uses Jaccard overlap (shared distinct identities divided by combined distinct identities) of your own normalized artists and tracks, not other users or global popularity. The report displays the shared/combined counts and both period sizes, and the previous period's observed music dates, play count, source event count and excluded events. Limusic artist overlap uses linked artist IDs across both periods, unambiguous normalized-name fallback and the upstream lead-artist convention for plain credits; tracks and albums remain name-based. Horizontal bars use a shared three-column layout within each chart, with independent right-aligned values. Overlap and artists absent from the previous period are unavailable when either comparison set is empty; a genuine zero overlap requires two nonempty disjoint sets. Very small positive overlaps are displayed as <0.1% rather than zero. Observed dates do not prove complete coverage. Artists absent in the previous period are not necessarily first-ever discoveries. Limusic recorded duration includes excluded nonmusic/unreadable plays; Last.fm scrobbles and ListenBrainz listens do not establish actual listening duration.
 
 ```bash
 ytmusic-assistant 'Export monthly stats website for 2026-11 from Last.fm'
 ytmusic-assistant 'Export yearly stats website for 2025 from Limusic'
 ```
+
+
+```bash
+ytmusic-assistant 'Export weekly stats website from ListenBrainz'
+ytmusic-assistant 'Export monthly stats website for 2026-11 from ListenBrainz'
+```
+
+```bash
+ytmusic-assistant --listenbrainz-file "$HOME/listenbrainz-history.zip" 'Export yearly stats website for 2026 from ListenBrainz'
+```
+
+Live weekly and monthly ListenBrainz reports read the selected and preceding calendar periods using the existing private credentials and shared pacing, with at most ten 1,000-row API requests. If that limit is insufficient or a timestamp boundary cannot be safely traversed, the command fails without publishing a partial report. Yearly reports require a local history ZIP; the ZIP is also accepted for weekly and monthly reports, including larger histories. Include both periods in the export for meaningful comparisons. ListenBrainz recommends [history exports](https://listenbrainz.readthedocs.io/en/latest/users/api/export.html) for long histories. Counts describe submitted listens, not actual listening duration; no estimated hours, raw history or account comparisons are added.
 
 Open the printed HTML path in a local browser. Default location: `$XDG_CONFIG_HOME/ytmusic-assistant/stats/` (or `~/.config/ytmusic-assistant/stats/`). Files are created with private permissions; existing reports are never overwritten. Choose `--stats-output PATH` to regenerate to a new file. No server, third-party scripts, remote assets, model or YouTube authentication is needed. HTML is the initial supported format; browser print/export can be used manually. PNG export, artwork, lifetime discovery, release decades and community rankings are not implemented.
 
