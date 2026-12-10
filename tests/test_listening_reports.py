@@ -189,3 +189,113 @@ def test_report_uses_shared_bar_grid():
     assert '<div class="barlist">' in page
     assert '<i style="width:100.00%"></i>' in page
     assert '<i style="width:20.00%"></i>' in page
+
+
+@pytest.mark.parametrize("kind,label", [("weekly", "2024-W48"), ("monthly", "2024-11"), ("yearly", "2024")])
+def test_listenbrainz_report_plan(kind, label):
+    assert reports.report_plan(f"Export {kind} stats website for {label} from ListenBrainz") == (kind, label, "listenbrainz")
+
+
+def lb_listen(stamp, artist="Artist", title="Song"):
+    return {"listened_at": stamp, "track_metadata": {
+        "artist_name": artist, "track_name": title, "release_name": "Album"}}
+
+
+def lb_page(rows):
+    return {"payload": {"user_id": "test-user", "count": len(rows), "listens": rows}}
+
+
+def test_listenbrainz_zip_report_cli(assistant, monkeypatch, tmp_path):
+    import zipfile
+    from unittest.mock import Mock
+    import ytmusic_download as dl
+    source = tmp_path / "history.zip"
+    split = int(datetime(2024, 1, 1, tzinfo=timezone.utc).timestamp())
+    end = int(datetime(2025, 1, 1, tzinfo=timezone.utc).timestamp())
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("listens/2023/12.jsonl", json.dumps(lb_listen(split - 1, "<artist>")) + "\n")
+        archive.writestr("listens/2024/01.jsonl", "\n".join(json.dumps(lb_listen(t, "<artist>"))
+                         for t in (split, split + 3600)) + "\n")
+        archive.writestr("listens/2025/01.jsonl", json.dumps(lb_listen(end, "Excluded")) + "\n")
+        archive.writestr("../ignored.jsonl", "invalid")
+    output = tmp_path / "report.html"
+    config = tmp_path / "config"
+    monkeypatch.setattr(assistant, "CONFIG", config)
+    monkeypatch.setattr(assistant, "Model", Mock(side_effect=AssertionError("no local model")))
+    monkeypatch.setattr(dl, "read_listenbrainz_config", Mock(side_effect=AssertionError("no credentials")))
+    monkeypatch.setattr(dl, "listenbrainz_get", Mock(side_effect=AssertionError("no network")))
+    args = ["ytmusic-assistant", "--listenbrainz-file", str(source), "--stats-timezone", "UTC",
+            "--stats-output", str(output), "Export yearly stats website for 2024 from ListenBrainz"]
+    monkeypatch.setattr("sys.argv", [args[0], "--dry-run", *args[1:]])
+    assert assistant.main() == 0
+    assert not output.exists() and not config.exists()
+    monkeypatch.setattr("sys.argv", args)
+    assert assistant.main() == 0
+    page = output.read_text()
+    assert '<div class="hero">2</div>' in page
+    assert "ListenBrainz ZIP" in page and "Listens" in page
+    assert "&lt;artist&gt;" in page and "<artist>" not in page
+    assert "Excluded — Song" not in page
+    assert "100.0%" in page and "1 shared / 1 combined" in page
+    assert "Actual listening time unavailable" in page
+    assert output.stat().st_mode & 0o777 == 0o600
+    assert not config.exists()
+
+
+def test_listenbrainz_window_preserves_page_boundary_repeats(monkeypatch, tmp_path):
+    import ytmusic_download as dl
+    from unittest.mock import Mock
+    monkeypatch.setattr(dl, "read_listenbrainz_config", lambda _: ("test-user", None))
+    # The first full page ends mid-second. Re-read all listens at that second
+    # rather than advancing an exclusive cursor past it.
+    first = [lb_listen(199)] * 999 + [lb_listen(150)]
+    second = [lb_listen(150)] * 3 + [lb_listen(100), lb_listen(99)]
+    fetch = Mock(side_effect=[lb_page(first), lb_page(second)])
+    monkeypatch.setattr(dl, "listenbrainz_get", fetch)
+    events = list(dl.listenbrainz_window(tmp_path, 100, 200))
+    assert len(events) == 1003
+    assert [event[0] for event in events[-4:]] == [150, 150, 150, 100]
+    assert [call.args[1] for call in fetch.call_args_list] == [
+        {"count": 1000, "max_ts": 200}, {"count": 1000, "max_ts": 151}]
+
+
+def test_listenbrainz_live_report_cap_and_boundary_errors(monkeypatch, tmp_path):
+    import ytmusic_download as dl
+    from unittest.mock import Mock
+    monkeypatch.setattr(dl, "read_listenbrainz_config", lambda _: ("test-user", None))
+    fetch = Mock(side_effect=[lb_page([lb_listen(199)] * 999 + [lb_listen(150)]), lb_page([])])
+    monkeypatch.setattr(dl, "listenbrainz_get", fetch)
+    with pytest.raises(DownloadError, match="changed at a page boundary"):
+        list(dl.listenbrainz_window(tmp_path, 100, 200))
+    # Full pages with a progressing cursor, but never reaching the start.
+    def descending(endpoint, params, token):
+        cutoff = params["max_ts"]
+        return lb_page([lb_listen(cutoff - i) for i in range(1, 1001)])
+    fetch = Mock(side_effect=descending)
+    monkeypatch.setattr(dl, "listenbrainz_get", fetch)
+    with pytest.raises(DownloadError, match="ten-page"):
+        list(dl.listenbrainz_window(tmp_path, 100, 20000))
+    assert fetch.call_count == 10
+
+
+def test_listenbrainz_yearly_requires_zip(tmp_path):
+    args = SimpleNamespace(stats_timezone="UTC", stats_output=tmp_path / "report.html",
+                           lastfm_file=None, limusic_db=None, dry_run=False)
+    with pytest.raises(DownloadError, match="require --listenbrainz-file"):
+        reports.export_report(tmp_path, ("yearly", "2024", "listenbrainz"), args, None)
+    assert not args.stats_output.exists()
+
+
+def test_listenbrainz_monthly_live_report(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    since = int(datetime(2024, 10, 1, tzinfo=timezone.utc).timestamp())
+    split = int(datetime(2024, 11, 1, tzinfo=timezone.utc).timestamp())
+    until = int(datetime(2024, 12, 1, tzinfo=timezone.utc).timestamp())
+    live = Mock(side_effect=lambda config, start, end: iter([
+        (split - 1, "Song", ["Artist"], "Album", None),
+        (split, "Song", ["Artist"], "Album", None)]))
+    monkeypatch.setattr(reports, "listenbrainz_window", live)
+    args = SimpleNamespace(stats_timezone="UTC", stats_output=tmp_path / "report.html", dry_run=False)
+    reports.export_report(tmp_path, ("monthly", "2024-11", "listenbrainz"), args, None)
+    live.assert_called_once_with(tmp_path, since, until)
+    assert '<div class="hero">1</div>' in args.stats_output.read_text()
