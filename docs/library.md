@@ -468,3 +468,19 @@ Open the printed HTML path in a local browser. Default location: `$XDG_CONFIG_HO
 Use `--stats-timezone Europe/Amsterdam` (or another IANA zone) for reproducible calendar boundaries and local hour bins; the default reads system local timezone including DST. Omitted period selects the last completed period; explicitly selected current periods are partial, with comparisons against full previous-period counts rather than misleading percentage changes. Week labels use YYYY-Www, month YYYY-MM and year YYYY. Future periods are rejected.
 
 Live Last.fm uses the existing history API access requirements and pacing with date-bounded pages. A local `--lastfm-file` CSV must include artist, title/track and timestamp (or uts/played_at) containing Unix seconds or ISO 8601 with explicit offset; album is optional. The CSV may contain all periods, but the report only uses the requested window and its predecessor. The report cannot infer whether a local export or Limusic database is complete. Sources remain separate; no double counting or persisted raw history. Reports are generated directly from source data, not from existing taste snapshots, and no new statistics database is needed. Genre classifications use existing local cached metadata, without external lookups. Keep personal reports outside version control.
+
+### Listening reports overview
+
+```bash
+ytmusic-assistant 'Export stats overview website'
+```
+
+Open the printed `index.html` path to browse and compare existing weekly, monthly and yearly reports. The index is also automatically rebuilt after successful report exports in the same directory, including all-month batches. Reports are grouped by period, newest first, with source, timezone, coverage, play count, unique artists/albums/tracks, active days, recorded duration where available and previous-period artist overlap. Links open each report, with an additional link for opening it in a separate tab. New reports link back to the index; previously exported reports remain unmodified. Counts from different sources may overlap and are not summed; compare like periods and timezones and account for partial periods and incomplete coverage.
+
+The default directory is `$XDG_CONFIG_HOME/ytmusic-assistant/stats/` (or `~/.config/ytmusic-assistant/stats/`). To rebuild an overview of reports saved in a custom directory:
+
+```bash
+ytmusic-assistant --stats-output "$HOME/listening-reports" 'Export stats overview website'
+```
+
+The index scans regular HTML files in the chosen directory only, including legacy reports with custom filenames. It does not traverse subdirectories, follow file symlinks, import unrelated HTML or request live listening history. It replaces only its own marked generated index, never individual reports or an unrelated `index.html`. Use `--dry-run` to preview without writing and `--json` for the structured overview path and report count. No authentication, local inference or external resources are needed.
