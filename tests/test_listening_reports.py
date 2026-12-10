@@ -122,8 +122,8 @@ def test_report_bars_and_missing_previous_period():
     current.add((stamp, "Song", ["Artist"], "Album", 60), timezone.utc, lambda *args: ["rock"])
     page = reports.render_report("yearly", "2026", "Limusic", "UTC", date(2025, 1, 1),
                                  date(2026, 1, 1), date(2027, 1, 1), True, previous, current)
-    assert ".rail i{height:100%" in page
-    assert '<i style="width:100.00%"></i>' in page
+    assert ".rail .bar-svg{height:8px}" in page
+    assert '<rect x="0" y="0" width="100.0000" height="100" fill="#74e0bd"/>' in page
     assert "0 recorded music plays" in page
     assert "No previous-period music data" in page
     assert "No usable music records in the previous period" in page
@@ -188,8 +188,8 @@ def test_report_uses_shared_bar_grid():
     assert '.barlist{display:grid;grid-template-columns:minmax(0,2fr) minmax(36px,1fr) max-content' in page
     assert '.barrow{display:contents}' in page
     assert '<div class="barlist">' in page
-    assert '<i style="width:100.00%"></i>' in page
-    assert '<i style="width:20.00%"></i>' in page
+    assert '<rect x="0" y="0" width="100.0000" height="100" fill="#74e0bd"/>' in page
+    assert '<rect x="0" y="0" width="20.0000" height="100" fill="#74e0bd"/>' in page
 
 
 @pytest.mark.parametrize("kind,label", [("weekly", "2024-W48"), ("monthly", "2024-11"), ("yearly", "2024")])
@@ -593,3 +593,32 @@ def test_all_months_reject_wrong_source_file(tmp_path, source, flag):
     with pytest.raises(DownloadError, match="source matching"):
         reports.export_report(tmp_path, ("monthly", "all", source), args, None)
     assert not (tmp_path / "stats").exists()
+
+
+@pytest.mark.parametrize("source", ["Last.fm", "Last.fm CSV", "Limusic", "ListenBrainz",
+                                   "ListenBrainz ZIP", "ListenBrainz live sample"])
+@pytest.mark.parametrize("kind,label,start,end,previous_start", [
+    ("weekly", "2024-W01", date(2024, 1, 1), date(2024, 1, 8), date(2023, 12, 25)),
+    ("monthly", "2024-01", date(2024, 1, 1), date(2024, 2, 1), date(2023, 12, 1)),
+    ("yearly", "2024", date(2024, 1, 1), date(2025, 1, 1), date(2023, 1, 1)),
+])
+def test_report_svg_bar_geometry_all_sources_and_periods(source, kind, label, start, end, previous_start):
+    import re
+    from xml.etree import ElementTree
+    before, current = reports.PeriodStats(), reports.PeriodStats()
+    for hour, artist, count in [(0, "A", 5), (1, "B", 1)]:
+        stamp = int(datetime(2024, 1, 1, hour, tzinfo=timezone.utc).timestamp())
+        for _ in range(count):
+            current.add((stamp, "Song", [artist], "", None), timezone.utc, lambda *args: ())
+    page = reports.render_report(kind, label, source, "UTC", previous_start,
+                                 start, end, False, before, current)
+    svg = [ElementTree.fromstring(x) for x in re.findall(r"<svg\b.*?</svg>", page)]
+    assert svg and 'style="width:' not in page and 'style="height:' not in page
+    assert all(x.attrib["viewBox"] == "0 0 100 100" for x in svg)
+    fills = [(x.attrib["height"], x[-1].attrib) for x in svg]
+    horizontal = [float(rect["width"]) for height, rect in fills if height == "8"]
+    vertical = [(float(rect["y"]), float(rect["height"])) for height, rect in fills if height == "132"]
+    assert {0, 20, 100}.issubset(horizontal)
+    assert {(100, 0), (80, 20), (0, 100)}.issubset(vertical)
+    assert all(0 <= y <= 100 and 0 <= h <= 100 and abs(y + h - 100) < 0.0002 for y, h in vertical)
+    assert all(rect["fill"] == "#74e0bd" for _, rect in fills)
