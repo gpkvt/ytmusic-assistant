@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Extend all-month HTML report exports to Last.fm (live or CSV) and Limusic (local database), retaining ListenBrainz coverage limits, independent adjacent-period artist reconciliation, safe reruns and overview updates. Require feature parity across applicable services in AGENTS.md.
+
 - Improve report overview comparison tables with distinct column backgrounds and dividers, sticky headers, aligned numeric labels and keyboard-accessible scrolling.
 
 - Add an automatically refreshed private HTML listening-report overview with legacy report discovery, linked period groups and side-by-side aggregate comparisons; provide an explicit rebuild command.
