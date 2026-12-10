@@ -30,6 +30,7 @@ musicbrainz-contact
 genre-corrections.json
 spotify-client-id
 lastfm.json
+listenbrainz.json
 steam.json
 sharedconfig.vdf
 [Ll]etterboxd*.zip
@@ -95,3 +96,6 @@ yt-dlp-venv-last-update
 
 # Private artwork cache
 artwork-cache/
+
+# Private ListenBrainz history exports
+listenbrainz*.zip

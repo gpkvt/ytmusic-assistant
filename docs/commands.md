@@ -50,6 +50,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--steam-collections-file PATH` | Read collection tags from an explicitly selected Steam sharedconfig.vdf |
 | `--steam-collection NAME` | Exact tag to select (default `favorite`); requires `--steam-collections-file` |
 | `--lastfm-file PATH` | Read a local Last.fm CSV instead of live history; usable with list/create/download/cache/taste refresh commands |
+| `--listenbrainz-file PATH` | Read a local ListenBrainz history ZIP for taste refresh |
 | `--limusic-db PATH` | Read an explicitly selected Limusic SQLite database for taste refresh or listening reports |
 | `--stats-timezone ZONE` | IANA timezone for calendar reports; defaults to system timezone |
 | `--stats-output PATH` | Explicit new HTML report filename |
@@ -621,6 +622,19 @@ ytmusic-assistant --limusic-db "$HOME/.local/share/com.limusic.desktop/limusic.s
 ```bash
 ytmusic-assistant 'Show Taste status'
 ytmusic-assistant 'Taste status' | jq
+```
+
+ListenBrainz live refresh reads `listenbrainz.json` with optional environment overrides (`LISTENBRAINZ_USER` and `LISTENBRAINZ_TOKEN`); see [configuration](configuration.md#listenbrainz-setup). The combined command refreshes the latest 1,000 listens and both explicit feedback collections together. For a longer history, select a downloaded ZIP instead of paging through the live listens API.
+
+```bash
+ytmusic-assistant 'Refresh ListenBrainz taste'
+ytmusic-assistant 'Refresh taste from the last 500 ListenBrainz tracks'
+ytmusic-assistant 'Refresh taste from all my loved tracks on ListenBrainz'
+ytmusic-assistant 'Refresh taste from all my hated tracks on ListenBrainz'
+```
+
+```bash
+ytmusic-assistant --listenbrainz-file "$HOME/listenbrainz-history.zip" 'Refresh taste from ListenBrainz export'
 ```
 
 Use `--dry-run` with any taste refresh to compute without saving. Status commands never refresh sources.

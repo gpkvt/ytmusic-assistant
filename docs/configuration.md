@@ -26,6 +26,7 @@ Debian installations keep application code and `VERSION` under `/usr/share/ytmus
 ├── musicbrainz-contact
 ├── spotify-client-id        # Optional
 ├── lastfm.json              # Optional; private Last.fm credentials
+├── listenbrainz.json        # Optional; private ListenBrainz credentials
 ├── steam.json               # Optional; private Steam API credentials
 ├── download-format          # Optional
 ├── audio-tags.sqlite3       # Derived local audio metadata
@@ -49,6 +50,7 @@ Not every optional file is necessarily present.
 | `musicbrainz-contact` | MusicBrainz API contact information |
 | `spotify-client-id` | Spotify developer app client ID for optional direct imports |
 | `lastfm.json` | Last.fm username, API key and optional metadata lookup switch; mode 600 |
+| `listenbrainz.json` | ListenBrainz username and optional user token; mode 600 |
 | `steam.json` | SteamID64 and authorized Steam Web API key for owned-game queries; mode 600 |
 | `download-format` | Default audio format: `original`, `mp3` or `m4a` |
 | `audio-tags.sqlite3` | Derived local audio tags, file identity and freshness attributes |
@@ -56,7 +58,7 @@ Not every optional file is necessarily present.
 | `genres.sqlite3` | Cached genre information |
 | `release-years.sqlite3` | Cached catalogue release years |
 | `request-metrics.sqlite3` | Local aggregate attempt counts and observation times; set `YTMUSIC_METRICS=0` to disable collection |
-| `taste.sqlite3` | Private aggregate Last.fm and Limusic taste snapshots; no raw events or credentials |
+| `taste.sqlite3` | Private aggregate Last.fm, ListenBrainz and Limusic taste snapshots; no raw events or credentials |
 | `llama-server.log` | Log from automatically started local inference server |
 | `yt-dlp-venv-last-update` | Dependency update timestamp |
 
@@ -86,6 +88,29 @@ Enter your username and your own 32-character API key using the following JSON s
 ```
 
 The optional boolean `metadata` defaults to true. Set it to false to disable new Last.fm community genre requests while retaining live history access. Existing local genre cache entries can still be reused. No Last.fm credentials are needed to list a local CSV; explicitly warming the genre cache from a CSV still needs API access. Keep the CSV outside the repository. See [Last.fm history](playlists.md#lastfm-history) and [Last.fm genre cache](library.md#lastfm-genre-cache).
+
+## ListenBrainz setup
+
+Save your username and optional user token from [ListenBrainz settings](https://listenbrainz.org/settings/) in a private local configuration file. This avoids entering credentials for each refresh.
+
+```bash
+config="${XDG_CONFIG_HOME:-$HOME/.config}/ytmusic-assistant"
+mkdir -p "$config"
+umask 077
+touch "$config/listenbrainz.json"
+chmod 600 "$config/listenbrainz.json"
+"${EDITOR:-nano}" "$config/listenbrainz.json"
+```
+
+Enter your own values (illustrative placeholders below):
+
+```json
+{"username":"YOUR_USERNAME","token":"YOUR_USER_TOKEN"}
+```
+
+The token is optional; omit it or use an empty string for public access. The file must be a private, user-owned regular file with no symlinks or additional hardlinks. The existing `LISTENBRAINZ_USER` and `LISTENBRAINZ_TOKEN` environment variables remain optional overrides; changing the username to a different account does not reuse the saved token unless an explicit environment token is supplied. Configuration is read only during live refreshes; local export imports need no credentials.
+
+Requests use the official read-only API and never submit listens or change feedback. The token is not copied into the taste database, metrics or logs. Keep the file and exports outside Git. See [taste refresh commands](commands.md#refresh-and-inspect-personal-taste).
 
 ## Steam setup
 
@@ -154,6 +179,7 @@ model-path
 musicbrainz-contact
 spotify-client-id
 lastfm.json
+listenbrainz.json
 steam.json
 sharedconfig.vdf
 [Ll]etterboxd*.zip
