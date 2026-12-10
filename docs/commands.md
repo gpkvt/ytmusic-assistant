@@ -903,15 +903,31 @@ ytmusic-assistant --listenbrainz-file "$HOME/listenbrainz-history.zip" 'Export y
 Live weekly and monthly ListenBrainz reports read the selected and preceding calendar periods using the existing private credentials and shared pacing, with at most ten 1,000-row API requests. If that limit is insufficient or a timestamp boundary cannot be safely traversed, the command fails without publishing a partial report. Yearly reports require a local history ZIP; the ZIP is also accepted for weekly and monthly reports, including larger histories. Include both periods in the export for meaningful comparisons. ListenBrainz recommends [history exports](https://listenbrainz.readthedocs.io/en/latest/users/api/export.html) for long histories. Counts describe submitted listens, not actual listening duration; no estimated hours, raw history or account comparisons are added.
 
 
+### All-month reports
+
 ```bash
+ytmusic-assistant 'Export monthly stats website from Last.fm for all months'
+ytmusic-assistant 'Export monthly stats website from Limusic for all months'
 ytmusic-assistant 'Export monthly stats website from ListenBrainz for all months'
+```
+
+All three services accept the same syntax, including `for all months from SOURCE`. Last.fm streams the available completed scrobbles once using existing credentials and shared pacing; Limusic reads its local database in one read-only snapshot. For explicit offline inputs:
+
+```bash
+ytmusic-assistant --lastfm-file "$HOME/lastfm-history.csv" 'Export monthly stats website from Last.fm for all months'
+```
+
+```bash
+ytmusic-assistant --limusic-db "$HOME/limusic.sqlite" 'Export monthly stats website from Limusic for all months'
 ```
 
 ```bash
 ytmusic-assistant --listenbrainz-file "$HOME/listenbrainz-history.zip" 'Export monthly stats website from ListenBrainz for all months'
 ```
 
-All-month ListenBrainz export reads the available source once, aggregates by local calendar month and generates a separate report for every observed month (including an observed partial current month). Months without recorded listens are not generated; a missing previous month is not evidence of zero listening. Without a ZIP, the command uses the configured ListenBrainz account and at most ten 1,000-row live API pages. It reports only observed months in this recent sample, not the entire account history. The oldest observed month may be incomplete, and its comparison with the following month is marked coverage-limited. Sample reports use separate `listenbrainz-live-monthly-` filenames, so they do not block later ZIP-based reports. Use a ZIP for longer history. The taste cache has no timestamped listening events and cannot reconstruct calendar statistics. Existing reports are skipped, not overwritten, so reruns create missing reports only. Use `--stats-output DIRECTORY` to choose another output directory and `--dry-run` to preview without writing. Default output is the private configuration stats directory; JSON output includes per-month paths, listen counts and publication statuses. A malformed ZIP fails before any reports are published.
+Each batch reads the selected history once, aggregates by local calendar month with a fixed cutoff and produces a separate report for every observed month, including an observed partial current month. Unobserved months are skipped; a missing previous month is not evidence of zero listening. Without a ZIP, ListenBrainz uses the configured account and at most ten 1,000-row API pages. This is a bounded recent sample, not the entire account history; its oldest month and the comparison using that month may be incomplete. Separate `listenbrainz-live-monthly-` filenames preserve room for ZIP reports. Last.fm live history is not guaranteed complete and may take a long time for large accounts; use a timestamped CSV to avoid live requests. Limusic retains recorded playback time and adjacent-period artist identity reconciliation. Listening durations are unavailable for Last.fm and ListenBrainz. The taste cache cannot reconstruct calendar history.
+
+Existing reports are skipped, not overwritten, so reruns create missing reports only. Use `--stats-output DIRECTORY` to choose another output directory and `--dry-run` to preview without writing. Default output is the private configuration stats directory; JSON includes per-month paths, counts and publication statuses. A source-read failure aborts before any new reports are published. The directory overview is refreshed after a successful batch.
 
 Omit the period for the last completed calendar week, month or year. HTML reports read the selected period and preceding period directly, need no YouTube Music authentication or local AI, and are private offline files. Use `--dry-run` to read and summarize without creating output. See [calendar listening reports](library.md#calendar-listening-reports).
 
