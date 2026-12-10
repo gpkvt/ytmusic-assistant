@@ -29,6 +29,7 @@ ytmusic-assistant 'Refresh ListenBrainz taste'
 ytmusic-assistant 'Show Taste status'
 ytmusic-assistant 'Export monthly stats website from Limusic'
 ytmusic-assistant 'Export monthly stats website from ListenBrainz'
+ytmusic-assistant 'Export stats overview website'
 ```
 
 For scripting, use `--json` to keep stdout machine-readable while progress and prompts stay on stderr. See [JSON output](docs/commands.md#json-output) for the result format.
