@@ -299,3 +299,71 @@ def test_listenbrainz_monthly_live_report(tmp_path, monkeypatch):
     reports.export_report(tmp_path, ("monthly", "2024-11", "listenbrainz"), args, None)
     live.assert_called_once_with(tmp_path, since, until)
     assert '<div class="hero">1</div>' in args.stats_output.read_text()
+
+
+@pytest.mark.parametrize("command", [
+    "Export monthly stats website from listenbrainz for all months",
+    "Export monthly stats website for all months from ListenBrainz",
+])
+def test_all_listenbrainz_months_plan(command):
+    assert reports.report_plan(command) == ("monthly", "all", "listenbrainz")
+
+
+def test_all_listenbrainz_months_requires_export(tmp_path):
+    args = SimpleNamespace(stats_timezone="UTC", dry_run=False)
+    with pytest.raises(DownloadError, match="require --listenbrainz-file"):
+        reports.export_report(tmp_path, ("monthly", "all", "listenbrainz"), args, None)
+    assert not (tmp_path / "stats").exists()
+
+
+def test_all_listenbrainz_months_one_pass_private_and_resumable(assistant, monkeypatch, tmp_path):
+    import zipfile
+    from unittest.mock import Mock
+    import ytmusic_download as dl
+    source = tmp_path / "history.zip"
+    config = tmp_path / "config"
+    def stamp(month, day=1, hour=0):
+        return int(datetime(2024, month, day, hour, tzinfo=timezone.utc).timestamp())
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("listens/2024/01.jsonl", json.dumps(lb_listen(stamp(1, 31, 23))) + "\n")
+        archive.writestr("listens/2024/02.jsonl", json.dumps(lb_listen(stamp(2, 2))) + "\n")
+        archive.writestr("listens/2024/04.jsonl", json.dumps(lb_listen(stamp(4))) + "\n")
+    reader = Mock(wraps=reports.listenbrainz_export_events)
+    monkeypatch.setattr(reports, "listenbrainz_export_events", reader)
+    monkeypatch.setattr(dl, "read_listenbrainz_config", Mock(side_effect=AssertionError("no credentials")))
+    monkeypatch.setattr(dl, "listenbrainz_get", Mock(side_effect=AssertionError("no network")))
+    monkeypatch.setattr(assistant, "CONFIG", config)
+    monkeypatch.setattr(assistant, "Model", Mock(side_effect=AssertionError("no model")))
+    output = tmp_path / "reports"
+    args = ["ytmusic-assistant", "--listenbrainz-file", str(source),
+            "--stats-timezone", "Europe/Amsterdam", "--stats-output", str(output),
+            "Export monthly stats website from listenbrainz for all months"]
+    monkeypatch.setattr("sys.argv", [args[0], "--dry-run", *args[1:]])
+    assert assistant.main() == 0
+    assert not output.exists() and not config.exists()
+    assert reader.call_count == 1
+    monkeypatch.setattr("sys.argv", args)
+    assert assistant.main() == 0
+    assert reader.call_count == 2
+    feb = output / "listenbrainz-zip-monthly-2024-02.html"
+    apr = output / "listenbrainz-zip-monthly-2024-04.html"
+    assert sorted(output.glob("*.html")) == [feb, apr]
+    assert '<div class="hero">2</div>' in feb.read_text()
+    assert "No comparable previous-period entries" in apr.read_text()
+    assert feb.stat().st_mode & 0o777 == 0o600
+    feb.write_text("keep existing report")
+    apr.unlink()
+    assert assistant.main() == 0
+    assert feb.read_text() == "keep existing report" and apr.exists()
+
+
+def test_all_listenbrainz_months_invalid_zip_publishes_nothing(tmp_path):
+    import zipfile
+    source = tmp_path / "history.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("listens/2024/01.jsonl", json.dumps(lb_listen(1704067200)) + "\n")
+        archive.writestr("listens/2024/02.jsonl", "invalid\n")
+    args = SimpleNamespace(stats_timezone="UTC", listenbrainz_file=source, dry_run=False)
+    with pytest.raises(DownloadError, match="Invalid or oversized"):
+        reports.export_report(tmp_path / "config", ("monthly", "all", "listenbrainz"), args, None)
+    assert not (tmp_path / "config").exists()
