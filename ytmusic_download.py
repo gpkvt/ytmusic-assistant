@@ -5168,7 +5168,15 @@ def refresh_listenbrainz_taste(config, plan, path=None, *, preview=False):
     if scope == "export-history":
         if path is None:
             raise DownloadError("ListenBrainz history import requires --listenbrainz-file PATH.")
-        summary = summarize_taste(listenbrainz_export_entries(path), lookup)
+        from contextlib import closing
+        with closing(listenbrainz_export_entries(path)) as source, Progress("Reading ListenBrainz history export") as progress:
+            def entries():
+                for entry in source:
+                    progress.note(f"{entry[1][0]} — {entry[0]}")
+                    progress.advance()
+                    yield entry
+
+            summary = summarize_taste(entries(), lookup)
         if not summary["music_entries"]:
             raise DownloadError("No ListenBrainz export entries; previous taste profile preserved.")
         profiles.append(("listenbrainz", scope, None, summary))
