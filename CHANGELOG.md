@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add read-only ListenBrainz taste refreshes for recent listens, loved/hated feedback and local monthly JSONL history ZIP exports. Keep sources separate, use shared pacing and progress, and supply bounded positive and negative song preferences to local recommendations.
+- Add read-only ListenBrainz taste refreshes for recent listens, loved/hated feedback and local monthly JSONL history ZIP exports. Keep sources separate, use shared pacing and progress, and supply bounded positive and negative song preferences to local recommendations. Read live credentials from private `listenbrainz.json` with optional environment overrides.
 
 - Add independent Wikidata artist-photo lookup corroborated by local album/performer evidence, reuse local parent artist images as attributed album display fallbacks, report separate cover/fallback/visual coverage, and identify active providers in progress rows.
 
