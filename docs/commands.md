@@ -624,7 +624,7 @@ ytmusic-assistant 'Show Taste status'
 ytmusic-assistant 'Taste status' | jq
 ```
 
-ListenBrainz live refresh uses `LISTENBRAINZ_USER` and an optional `LISTENBRAINZ_TOKEN`; see [configuration](configuration.md#listenbrainz-setup). The combined command refreshes the latest 1,000 listens and both explicit feedback collections together. For a longer history, select a downloaded ZIP instead of paging through the live listens API.
+ListenBrainz live refresh reads `listenbrainz.json` with optional environment overrides (`LISTENBRAINZ_USER` and `LISTENBRAINZ_TOKEN`); see [configuration](configuration.md#listenbrainz-setup). The combined command refreshes the latest 1,000 listens and both explicit feedback collections together. For a longer history, select a downloaded ZIP instead of paging through the live listens API.
 
 ```bash
 ytmusic-assistant 'Refresh ListenBrainz taste'
