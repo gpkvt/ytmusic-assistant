@@ -20,6 +20,11 @@ from ytmusic_download import (DownloadError, Progress, progress_print as print,
 
 
 def report_plan(command):
+    if re.fullmatch(
+            r"(?:export|generate)\s+monthly\s+stats(?:\s+(?:website|html))?\s+"
+            r"(?:from\s+listenbrainz\s+for\s+all\s+months|for\s+all\s+months\s+from\s+listenbrainz)",
+            command.strip(), re.I):
+        return "monthly", "all", "listenbrainz"
     match = re.fullmatch(
         r"(?:export|generate)\s+(weekly|monthly|yearly)\s+stats(?:\s+(?:website|html))?"
         r"(?:\s+for\s+([0-9]{4}(?:-(?:W[0-9]{2}|[0-9]{2}))?))?\s+from\s+(last\.?fm|limusic|listenbrainz)",
@@ -389,6 +394,8 @@ details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-ch
 def export_report(config, plan, args, live_events):
     kind, period, source = plan
     zone, zone_name = report_zone(getattr(args, "stats_timezone", None))
+    if period == "all":
+        return export_all_listenbrainz_months(config, args, zone, zone_name)
     previous, start, end, label, since, split, until, partial = calendar_period(kind, period, zone)
     csv_path = getattr(args, "lastfm_file", None)
     limusic_path = getattr(args, "limusic_db", None)
@@ -429,6 +436,13 @@ def export_report(config, plan, args, live_events):
         print(f"Preview: {current.plays:,} music plays in {label}; would export {progress_text(output)}.")
         record_json_result("listening_report", result)
         return
+    publish_report(output, html)
+    print(f"Saved listening report: {progress_text(output)}")
+    record_json_result("listening_report", result)
+
+
+def publish_report(output, html):
+    """Atomically publish a private HTML file without overwriting existing data."""
     temporary = None
     try:
         output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -442,5 +456,55 @@ def export_report(config, plan, args, live_events):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-    print(f"Saved listening report: {progress_text(output)}")
-    record_json_result("listening_report", result)
+
+def export_all_listenbrainz_months(config, args, zone, zone_name):
+    """Read an explicit ZIP once; retain only per-month aggregate statistics."""
+    path = getattr(args, "listenbrainz_file", None)
+    if getattr(args, "lastfm_file", None) is not None or getattr(args, "limusic_db", None) is not None:
+        raise DownloadError("Select the source matching the report command.")
+    if path is None:
+        raise DownloadError("All-month ListenBrainz reports require --listenbrainz-file PATH with a history ZIP export.")
+    requested = getattr(args, "stats_output", None)
+    directory = Path(requested).expanduser() if requested else Path(config) / "stats"
+    if directory.suffix.lower() in (".html", ".htm") or (directory.exists() and not directory.is_dir()):
+        raise DownloadError("--stats-output must be a directory for all-month reports.")
+    now = datetime.now(zone)
+    cutoff = int(now.timestamp()) + 1
+    months = {}
+    lookup = taste_genre_lookup(config)
+    with closing(listenbrainz_export_events(path)) as events, Progress("Aggregating monthly ListenBrainz statistics") as progress:
+        for event in events:
+            if event[0] < cutoff:
+                day = datetime.fromtimestamp(event[0], zone).date().replace(day=1)
+                if day not in months:
+                    months[day] = PeriodStats()
+                months[day].add(event, zone, lookup)
+            progress.note(" — ".join([", ".join(event[2]), event[1]]))
+            progress.advance()
+    if not months:
+        raise DownloadError("No timestamped ListenBrainz listens in the selected export before the current cutoff.")
+    results = []
+    with Progress("Exporting monthly ListenBrainz reports", len(months)) as progress:
+        for month in sorted(months):
+            previous, start, end, label, _, _, _, partial = calendar_period(
+                "monthly", month.strftime("%Y-%m"), zone, now)
+            current = months[month]
+            before = months.get(previous) or PeriodStats()
+            output = directory / f"listenbrainz-zip-monthly-{label}.html"
+            progress.note(label)
+            exists = output.exists() or output.is_symlink()
+            status = "skipped-existing" if exists else "preview" if args.dry_run else "saved"
+            if not exists and not args.dry_run:
+                html = render_report("monthly", label, "ListenBrainz ZIP", zone_name,
+                                     previous, start, end, partial, before, current)
+                publish_report(output, html)
+            results.append({"period": label, "music_plays": current.plays, "partial": partial,
+                            "path": str(output), "status": status})
+            progress.advance()
+    counts = Counter(item["status"] for item in results)
+    print(f"ListenBrainz monthly reports: {counts['saved']} saved, {counts['preview']} planned, "
+          f"{counts['skipped-existing']} existing skipped; {progress_text(directory)}")
+    record_json_result("listening_reports", {"source": "ListenBrainz ZIP", "period_type": "monthly",
+                       "timezone": zone_name, "preview": args.dry_run, "reports": results,
+                       "saved": counts["saved"], "planned": counts["preview"],
+                       "skipped_existing": counts["skipped-existing"]})
