@@ -2997,7 +2997,7 @@ def _main(*, json_output=False):
     parser.add_argument('--json', action='store_true', help='Emit one JSON object on stdout; progress and prompts remain on stderr')
     parser.add_argument('--genre-batch-size', type=int, choices=range(1, 129), default=None, metavar='N', help='Local AI release batch size for genre refresh (1–128; default 4)')
     parser.add_argument('--lastfm-file', type=Path, help='Use a local Last.fm CSV instead of the live history API')
-    parser.add_argument('--listenbrainz-file', type=Path, help='Read a local ListenBrainz history export ZIP for taste refresh')
+    parser.add_argument('--listenbrainz-file', type=Path, help='Read a local ListenBrainz history export ZIP for taste refresh or listening reports')
     parser.add_argument('--limusic-db', type=Path, help='Explicit Limusic SQLite path for taste or listening reports')
     parser.add_argument('--stats-timezone', help='IANA timezone for listening reports (default: system timezone)')
     parser.add_argument('--stats-output', type=Path, help='Explicit HTML report file (default: private config stats directory)')
@@ -3060,9 +3060,10 @@ def _main(*, json_output=False):
     begin_request_metrics(not args.dry_run and not args.benchmark_genres)
     try:
         command = ' '.join(args.command)
+        report = report_plan(command)
         listenbrainz = listenbrainz_plan(command)
-        if args.listenbrainz_file is not None and not listenbrainz:
-            raise AssistantError("--listenbrainz-file requires a ListenBrainz export taste refresh.")
+        if args.listenbrainz_file is not None and not (listenbrainz or (report and report[2] == "listenbrainz")):
+            raise AssistantError("--listenbrainz-file requires a ListenBrainz export taste refresh or listening report.")
         if listenbrainz:
             if (args.refresh_tag_cache or args.refresh_genres or args.hardlink_identical or
                     args.complete_albums is not None or args.benchmark_genres or args.download_artwork or
@@ -3075,7 +3076,6 @@ def _main(*, json_output=False):
                 raise AssistantError("ListenBrainz taste refresh is a standalone source operation.")
             refresh_listenbrainz_taste(CONFIG, listenbrainz, args.listenbrainz_file, preview=args.dry_run)
             return 0
-        report = report_plan(command)
         if report:
             if (args.refresh_tag_cache or args.refresh_genres or args.hardlink_identical or
                     args.complete_albums is not None or args.benchmark_genres or args.download_artwork or
