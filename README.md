@@ -2,7 +2,7 @@
 
 A local, AI-powered command-line assistant for YouTube Music on Linux. Manage playlists, discover music, import playlists, download albums and discographies, and organize local audio and metadata using natural-language commands.
 
-Uses local llama.cpp inference; no cloud AI account, AI subscription or API key is required. Spotify Account data imports work without Spotify Premium or Spotify OAuth. Optional [Last.fm integration](docs/playlists.md#lastfm-history) supports loved tracks, recent history and local genre caching. [Soundtrack discovery](docs/downloads.md#film-and-game-soundtracks) uses Letterboxd film exports and Steam game sources (including local collection tags) for downloads and private playlists.
+Uses local llama.cpp inference; no cloud AI account, AI subscription or API key is required. Spotify Account data imports work without Spotify Premium or Spotify OAuth. Optional [ListenBrainz taste integration](docs/configuration.md#listenbrainz-setup) supports live recent listens, love/hate feedback and offline history ZIP imports. Optional [Last.fm integration](docs/playlists.md#lastfm-history) supports loved tracks, recent history and local genre caching. [Soundtrack discovery](docs/downloads.md#film-and-game-soundtracks) uses Letterboxd film exports and Steam game sources (including local collection tags) for downloads and private playlists.
 
 ## Quick start
 
@@ -25,6 +25,7 @@ ytmusic-assistant --complete-albums 3 --dry-run
 ytmusic-assistant --refresh-tag-cache
 ytmusic-assistant 'Show Music status'
 ytmusic-assistant 'Refresh Limusic taste'
+ytmusic-assistant 'Refresh ListenBrainz taste'
 ytmusic-assistant 'Show Taste status'
 ytmusic-assistant 'Export monthly stats website from Limusic'
 ```
