@@ -26,6 +26,7 @@ Debian installations keep application code and `VERSION` under `/usr/share/ytmus
 ├── musicbrainz-contact
 ├── spotify-client-id        # Optional
 ├── lastfm.json              # Optional; private Last.fm credentials
+├── listenbrainz.json        # Optional; private ListenBrainz credentials
 ├── steam.json               # Optional; private Steam API credentials
 ├── download-format          # Optional
 ├── audio-tags.sqlite3       # Derived local audio metadata
@@ -49,6 +50,7 @@ Not every optional file is necessarily present.
 | `musicbrainz-contact` | MusicBrainz API contact information |
 | `spotify-client-id` | Spotify developer app client ID for optional direct imports |
 | `lastfm.json` | Last.fm username, API key and optional metadata lookup switch; mode 600 |
+| `listenbrainz.json` | ListenBrainz username and optional user token; mode 600 |
 | `steam.json` | SteamID64 and authorized Steam Web API key for owned-game queries; mode 600 |
 | `download-format` | Default audio format: `original`, `mp3` or `m4a` |
 | `audio-tags.sqlite3` | Derived local audio tags, file identity and freshness attributes |
@@ -89,15 +91,26 @@ The optional boolean `metadata` defaults to true. Set it to false to disable new
 
 ## ListenBrainz setup
 
-Set your ListenBrainz username for live taste refreshes. The optional user token from [ListenBrainz settings](https://listenbrainz.org/settings/) may increase the API rate limit. Enter it without echoing or placing it in shell history:
+Save your username and optional user token from [ListenBrainz settings](https://listenbrainz.org/settings/) in a private local configuration file. This avoids entering credentials for each refresh.
 
 ```bash
-export LISTENBRAINZ_USER='your-username'
-read -rsp 'ListenBrainz token: ' LISTENBRAINZ_TOKEN; echo
-export LISTENBRAINZ_TOKEN
+config="${XDG_CONFIG_HOME:-$HOME/.config}/ytmusic-assistant"
+mkdir -p "$config"
+umask 077
+touch "$config/listenbrainz.json"
+chmod 600 "$config/listenbrainz.json"
+"${EDITOR:-nano}" "$config/listenbrainz.json"
 ```
 
-No token is needed for an accessible public account or a local history ZIP. Requests use the official read-only API and never submit listens or change feedback. The token is not stored by the assistant. Keep exports outside Git. See [taste refresh commands](commands.md#refresh-and-inspect-personal-taste).
+Enter your own values (illustrative placeholders below):
+
+```json
+{"username":"YOUR_USERNAME","token":"YOUR_USER_TOKEN"}
+```
+
+The token is optional; omit it or use an empty string for public access. The file must be a private, user-owned regular file with no symlinks or additional hardlinks. The existing `LISTENBRAINZ_USER` and `LISTENBRAINZ_TOKEN` environment variables remain optional overrides; changing the username to a different account does not reuse the saved token unless an explicit environment token is supplied. Configuration is read only during live refreshes; local export imports need no credentials.
+
+Requests use the official read-only API and never submit listens or change feedback. The token is not copied into the taste database, metrics or logs. Keep the file and exports outside Git. See [taste refresh commands](commands.md#refresh-and-inspect-personal-taste).
 
 ## Steam setup
 
@@ -166,6 +179,7 @@ model-path
 musicbrainz-contact
 spotify-client-id
 lastfm.json
+listenbrainz.json
 steam.json
 sharedconfig.vdf
 [Ll]etterboxd*.zip
