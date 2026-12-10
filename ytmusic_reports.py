@@ -16,19 +16,19 @@ import tempfile
 from ytmusic_download import (DownloadError, Progress, progress_print as print,
                               inspect_connection, limusic_database_path, limusic_music_metadata,
                               validate_limusic_schema, norm, taste_genre_lookup, progress_text,
-                              record_json_result)
+                              record_json_result, listenbrainz_export_events, listenbrainz_window)
 
 
 def report_plan(command):
     match = re.fullmatch(
         r"(?:export|generate)\s+(weekly|monthly|yearly)\s+stats(?:\s+(?:website|html))?"
-        r"(?:\s+for\s+([0-9]{4}(?:-(?:W[0-9]{2}|[0-9]{2}))?))?\s+from\s+(last\.?fm|limusic)",
+        r"(?:\s+for\s+([0-9]{4}(?:-(?:W[0-9]{2}|[0-9]{2}))?))?\s+from\s+(last\.?fm|limusic|listenbrainz)",
         command.strip(), re.I)
     if match:
         kind, period, source = match.groups()
-        return kind.lower(), period, "limusic" if source.lower() == "limusic" else "lastfm"
+        return kind.lower(), period, source.lower().replace(".", "")
     if re.match(r"(?:export|generate)\s+(?:weekly|monthly|yearly)\s+stats\b", command.strip(), re.I):
-        raise DownloadError("Use Export monthly stats website for YYYY-MM from Last.fm (or Limusic); HTML is supported.")
+        raise DownloadError("Use Export monthly stats website for YYYY-MM from Last.fm, Limusic or ListenBrainz; HTML is supported.")
     return None
 
 
@@ -319,7 +319,8 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
         card("Busiest day", peak_day.isoformat() if peak_day else "n/a", detail=f"{current.days[peak_day]} music plays" if peak_day else "No plays"),
         card("Peak listening hour", f"{peak_hour:02d}:00" if peak_hour is not None else "n/a", detail=f"{current.hours[peak_hour]} music plays" if peak_hour is not None else "No plays"),
         card("Listening time", f"{current.seconds / 3600:,.1f} h" if source == "Limusic" else "n/a",
-             detail="Recorded time, all playback" if source == "Limusic" else "Not provided by scrobbles"),
+             detail=("Recorded time, all playback" if source == "Limusic" else
+                     "Actual listening time unavailable" if source.startswith("ListenBrainz") else "Not provided by scrobbles")),
     ])
     if kind == "yearly":
         activity = [(calendar.month_abbr[month], sum(value for day, value in current.days.items() if day.month == month)) for month in range(1, 13)]
@@ -341,8 +342,11 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
         card("Track overlap", track_overlap, detail=track_detail),
         card("Known genre coverage", f"{current.known / current.plays:.1%}" if current.plays else "n/a", detail="Cached metadata only"),
     ])
-    headline = "Scrobbles" if source != "Limusic" else "Music playback events"
+    headline = ("Music playback events" if source == "Limusic" else
+                "Listens" if source.startswith("ListenBrainz") else "Scrobbles")
     note = (" · Partial current period; previous-period counts are not duration-matched." if partial else "")
+    listenbrainz_note = ("ListenBrainz: counts are submitted listens, not verified listening duration. "
+                        "The observed dates and counts do not establish complete history coverage." if source.startswith("ListenBrainz") else "")
     css = """*{box-sizing:border-box}body{margin:0;background:#111719;color:#edf4f1;font:16px/1.5 system-ui,sans-serif}
 main{max-width:1120px;margin:auto;padding:32px 24px 60px}header{border-top:5px solid #63d8b8;padding:26px 0 18px}
 h1{font-size:clamp(34px,6vw,72px);line-height:1.04;margin:12px 0}h2{font-size:19px;margin:0 0 20px}
@@ -378,7 +382,7 @@ details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-ch
 {bars("Weekday activity", [(calendar.day_name[day], current.weekdays[day]) for day in range(7)])}</div>
 <h3>Your favourites this period</h3><div class="charts">{cards}</div>
 <h3>Taste across your own periods</h3><div class="grid">{taste}</div>
-<footer>Private local report. Track and album counts use normalized names and credits, not verified recording IDs. Limusic artist counts use linked IDs when available and unambiguous name matching, with the lead artist for plain credits. Genre counts may overlap. Missing albums and genre evidence are not inferred. No comparisons with other accounts. {safe(f"Limusic: {current.events:,} recorded events, {current.events-current.plays:,} excluded from music rankings.") if source == "Limusic" else "Only completed scrobbles in the supplied history are counted; actual listening time is unavailable."} CSV or local database coverage may be incomplete.</footer>
+<footer>Private local report. Track and album counts use normalized names and credits, not verified recording IDs. Limusic artist counts use linked IDs when available and unambiguous name matching, with the lead artist for plain credits. Genre counts may overlap. Missing albums and genre evidence are not inferred. No comparisons with other accounts. {safe(f"Limusic: {current.events:,} recorded events, {current.events-current.plays:,} excluded from music rankings.") if source == "Limusic" else safe(listenbrainz_note) if listenbrainz_note else "Only completed scrobbles in the supplied history are counted; actual listening time is unavailable."} Source coverage may be incomplete.</footer>
 </main></body></html>"""
 
 
@@ -388,9 +392,15 @@ def export_report(config, plan, args, live_events):
     previous, start, end, label, since, split, until, partial = calendar_period(kind, period, zone)
     csv_path = getattr(args, "lastfm_file", None)
     limusic_path = getattr(args, "limusic_db", None)
-    if (source == "limusic" and csv_path is not None) or (source == "lastfm" and limusic_path is not None):
+    listenbrainz_path = getattr(args, "listenbrainz_file", None)
+    if any(path is not None and source != name for name, path in (
+            ("lastfm", csv_path), ("limusic", limusic_path), ("listenbrainz", listenbrainz_path))):
         raise DownloadError("Select the source matching the report command.")
-    source_name = "Limusic" if source == "limusic" else "Last.fm CSV" if csv_path is not None else "Last.fm"
+    if source == "listenbrainz" and kind == "yearly" and listenbrainz_path is None:
+        raise DownloadError("Yearly ListenBrainz reports require --listenbrainz-file PATH with a history ZIP export covering both years.")
+    source_name = ("Limusic" if source == "limusic" else
+                   ("ListenBrainz ZIP" if listenbrainz_path is not None else "ListenBrainz")
+                   if source == "listenbrainz" else "Last.fm CSV" if csv_path is not None else "Last.fm")
     requested = getattr(args, "stats_output", None)
     output = Path(requested).expanduser() if requested else Path(config) / "stats" / f"{source_name.lower().replace('.', '').replace(' ', '-')}-{kind}-{label}.html"
     if output.suffix.lower() not in (".html", ".htm"):
@@ -398,7 +408,16 @@ def export_report(config, plan, args, live_events):
     if output.exists() or output.is_symlink():
         raise DownloadError("Report already exists; choose a different --stats-output (no overwrite).")
     lookup = taste_genre_lookup(config)
+    def listenbrainz_events():
+        source_events = (listenbrainz_export_events(listenbrainz_path) if listenbrainz_path is not None
+                         else listenbrainz_window(config, since, until))
+        with closing(source_events):
+            for event in source_events:
+                if since <= event[0] < until:
+                    yield event
+
     events = (limusic_events(limusic_path, since, until, artist_identity=True) if source == "limusic" else
+              listenbrainz_events() if source == "listenbrainz" else
               dated_csv(csv_path, since, until) if csv_path is not None else live_events(since, until))
     with closing(events):
         before, current = summarize_periods(events, zone, split, lookup)
