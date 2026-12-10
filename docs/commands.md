@@ -50,7 +50,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--steam-collections-file PATH` | Read collection tags from an explicitly selected Steam sharedconfig.vdf |
 | `--steam-collection NAME` | Exact tag to select (default `favorite`); requires `--steam-collections-file` |
 | `--lastfm-file PATH` | Read a local Last.fm CSV instead of live history; usable with list/create/download/cache/taste refresh commands |
-| `--listenbrainz-file PATH` | Read a local ListenBrainz history ZIP for taste refresh |
+| `--listenbrainz-file PATH` | Read a local ListenBrainz history ZIP for taste refresh or listening reports |
 | `--limusic-db PATH` | Read an explicitly selected Limusic SQLite database for taste refresh or listening reports |
 | `--stats-timezone ZONE` | IANA timezone for calendar reports; defaults to system timezone |
 | `--stats-output PATH` | Explicit new HTML report filename |
@@ -889,5 +889,17 @@ ytmusic-assistant 'Export yearly stats website for 2025 from Last.fm'
 ytmusic-assistant --stats-timezone Europe/Amsterdam --stats-output "$HOME/listening-november.html" 'Export monthly stats website for 2026-11 from Last.fm'
 ytmusic-assistant --lastfm-file "$HOME/lastfm-history.csv" 'Export monthly stats website from Last.fm'
 ```
+
+
+```bash
+ytmusic-assistant 'Export weekly stats website from ListenBrainz'
+ytmusic-assistant 'Export monthly stats website for 2026-11 from ListenBrainz'
+```
+
+```bash
+ytmusic-assistant --listenbrainz-file "$HOME/listenbrainz-history.zip" 'Export yearly stats website for 2026 from ListenBrainz'
+```
+
+Live weekly and monthly ListenBrainz reports read the selected and preceding calendar periods using the existing private credentials and shared pacing, with at most ten 1,000-row API requests. If that limit is insufficient or a timestamp boundary cannot be safely traversed, the command fails without publishing a partial report. Yearly reports require a local history ZIP; the ZIP is also accepted for weekly and monthly reports, including larger histories. Include both periods in the export for meaningful comparisons. ListenBrainz recommends [history exports](https://listenbrainz.readthedocs.io/en/latest/users/api/export.html) for long histories. Counts describe submitted listens, not actual listening duration; no estimated hours, raw history or account comparisons are added.
 
 Omit the period for the last completed calendar week, month or year. HTML reports read the selected period and preceding period directly, need no YouTube Music authentication or local AI, and are private offline files. Use `--dry-run` to read and summarize without creating output. See [calendar listening reports](library.md#calendar-listening-reports).

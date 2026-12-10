@@ -5098,10 +5098,10 @@ def listenbrainz_metadata(row):
     return title, [artist], album, 1, None
 
 
-def listenbrainz_recent(user, token, count):
+def listenbrainz_listen_page(user, token, count, cutoff):
+    """Validate a descending page from the exclusive max_ts endpoint."""
     from urllib.parse import quote
 
-    cutoff = int(time.time()) + 1
     data = listenbrainz_get(f"user/{quote(user, safe='')}/listens", {"count": count, "max_ts": cutoff}, token)
     try:
         payload = data["payload"]
@@ -5112,14 +5112,62 @@ def listenbrainz_recent(user, token, count):
                 or payload.get("playing_now")):
             raise ValueError
         previous = cutoff
+        events = []
         for row in rows:
             stamp = row["listened_at"]
             if type(stamp) is not int or not 0 < stamp < cutoff or stamp > previous:
                 raise ValueError
             previous = stamp
-            yield listenbrainz_metadata(row)
+            title, credits, album, _, _ = listenbrainz_metadata(row)
+            events.append((stamp, title, credits, album, None))
+        return events
     except (KeyError, AttributeError, TypeError, ValueError):
-        raise DownloadError("Malformed ListenBrainz listening history; previous taste profiles preserved.") from None
+        raise DownloadError("Malformed ListenBrainz listening history; no partial import published.") from None
+
+
+def listenbrainz_recent(user, token, count):
+    for _, title, credits, album, _ in listenbrainz_listen_page(user, token, count, int(time.time()) + 1):
+        yield title, credits, album, 1, None
+
+
+def listenbrainz_window(config, since, until):
+    """Read a small explicit date window, never an unbounded full history.
+
+    An exclusive timestamp cursor can otherwise lose plays at a page boundary.
+    Defer the oldest second of full pages and read it again on the next page.
+    """
+    from collections import Counter
+
+    user, token = read_listenbrainz_config(config)
+    cutoff = until
+    pending = Counter()
+
+    def identity(event):
+        stamp, title, credits, album, _ = event
+        return stamp, title, tuple(credits), album
+
+    for _ in range(10):
+        page = listenbrainz_listen_page(user, token, 1000, cutoff)
+        if pending:
+            observed = Counter(identity(event) for event in page if event[0] == cutoff - 1)
+            if pending - observed:
+                raise DownloadError("ListenBrainz history changed at a page boundary; use a history ZIP export.")
+        if not page:
+            return
+        oldest = page[-1][0]
+        if len(page) < 1000 or oldest < since:
+            for event in page:
+                if since <= event[0] < until:
+                    yield event
+            return
+        if oldest == cutoff - 1:
+            raise DownloadError("ListenBrainz page boundary cannot be safely advanced; use a history ZIP export.")
+        pending = Counter(identity(event) for event in page if event[0] == oldest)
+        for event in page:
+            if event[0] > oldest and event[0] >= since:
+                yield event
+        cutoff = oldest + 1
+    raise DownloadError("ListenBrainz report exceeds the ten-page live query limit; use --listenbrainz-file with a history ZIP.")
 
 
 def listenbrainz_feedback(user, token, score, lookup):
@@ -5169,8 +5217,8 @@ def listenbrainz_feedback(user, token, score, lookup):
     return summary
 
 
-def listenbrainz_export_entries(path):
-    """Stream only documented monthly listen JSONL members; never extract the ZIP."""
+def listenbrainz_export_events(path):
+    """Stream timestamped monthly listen JSONL members; never extract the ZIP."""
     import json
     import zipfile
 
@@ -5190,12 +5238,23 @@ def listenbrainz_export_entries(path):
                         if len(raw) > 1024 * 1024:
                             raise ValueError
                         row = json.loads(raw)
-                        if type(row["listened_at"]) is not int or row["listened_at"] <= 0:
+                        stamp = row["listened_at"]
+                        if type(stamp) is not int or not 0 < stamp <= 253402300799:
                             raise ValueError
-                        yield listenbrainz_metadata(row)
+                        title, credits, album, _, _ = listenbrainz_metadata(row)
+                        yield stamp, title, credits, album, None
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError,
             NotImplementedError, zipfile.BadZipFile):
-        raise DownloadError("Invalid or oversized ListenBrainz history ZIP; previous taste profiles preserved.") from None
+        raise DownloadError("Invalid or oversized ListenBrainz history ZIP; no partial import published.") from None
+
+
+def listenbrainz_export_entries(path):
+    """Adapt the timestamped reader to the existing taste aggregation contract."""
+    from contextlib import closing
+
+    with closing(listenbrainz_export_events(path)) as events:
+        for _, title, credits, album, _ in events:
+            yield title, credits, album, 1, None
 
 
 @timed_progress("Refreshing ListenBrainz taste")
