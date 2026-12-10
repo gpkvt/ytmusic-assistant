@@ -681,34 +681,38 @@ Listening time is recorded playback duration from Limusic only. Values are snaps
 This index contains no external resources.</footer></main></body></html>"""
 
 
+def scan_report_directory(directory, output):
+    rows = []
+    paths = sorted(directory.iterdir()) if directory.is_dir() else []
+    with Progress("Indexing listening reports") as progress:
+        for path in paths:
+            if path == output or path.suffix.lower() not in (".html", ".htm"):
+                continue
+            progress.note(path.name)
+            row = overview_report(path)
+            if row is not None:
+                rows.append(row)
+            progress.advance()
+    return rows
+
+
 def export_overview(directory, *, preview=False, record=True):
     """Regenerate only our managed index; never modify individual reports."""
     directory = Path(directory)
     output = directory / "index.html"
     if directory.exists() and not directory.is_dir():
         raise DownloadError("Stats overview requires a report directory.")
-    rows = []
     try:
-        paths = sorted(directory.iterdir()) if directory.is_dir() else []
-        with Progress("Indexing listening reports") as progress:
-            for path in paths:
-                if path == output or path.suffix.lower() not in (".html", ".htm"):
-                    continue
-                progress.note(path.name)
-                row = overview_report(path)
-                if row is not None:
-                    rows.append(row)
-                progress.advance()
-        if not preview:
+        if preview:
+            rows = scan_report_directory(directory, output)
+        else:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             # Serialize index publication within the directory without a persistent lock file.
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
-                # Re-scan under the lock so concurrent report exports cannot publish a stale index.
-                rows = [row for path in sorted(directory.iterdir())
-                        if path != output and path.suffix.lower() in (".html", ".htm")
-                        if (row := overview_report(path)) is not None]
+                # Scan under the lock so concurrent report exports cannot publish a stale index.
+                rows = scan_report_directory(directory, output)
                 html = render_overview(rows)
                 if output.exists() or output.is_symlink():
                     if output.is_symlink() or not output.is_file():
