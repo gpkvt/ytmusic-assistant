@@ -143,3 +143,121 @@ def test_configure_catalogue_reads_browser_only(assistant):
         assert constructor.call_args.kwargs["requests_session"] is not None
     finally:
         close()
+
+
+@pytest.mark.parametrize(("wording", "query", "model_hint", "expected"), [
+    ("the rapper Test artist", "", None, "Hip Hop"),
+    ("the rapper Test artist", "", ["invalid"], "Hip Hop"),
+    ("the jazz pianist Test artist", "", "Jazz", "Jazz"),
+    ("Test artist", "", None, None),
+    ("the rapper Test artist", "jazz", "", None),
+])
+def test_playlist_ranking_uses_genre_hint_without_relaxing_artist(
+    assistant, monkeypatch, capsys, wording, query, model_hint, expected,
+):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [{"title": "Test", "playlistId": "PLtest"}]
+    yt.get_playlist.return_value = detail()
+    yt.search.return_value = [
+        track("verified001"),
+        dict(track("unrelated01"), artists=[{"name": "Other artist"}]),
+    ]
+    model = Mock()
+    model.ask.side_effect = [
+        dict(action="add", playlist="Test", artist="Test artist", count=25,
+             query=query, genre_hint=model_hint),
+        {"indices": [1]},
+    ]
+    monkeypatch.setattr(assistant, "interpret_music_era", Mock(return_value=[]))
+    monkeypatch.setattr(assistant, "taste_context", Mock(return_value={}))
+    command = f"Add 25 songs from {wording} to my playlist Test"
+    assistant.execute(yt, model, command, SimpleNamespace(dry_run=True, yes=False))
+
+    ranking_data = model.ask.call_args.args[1]
+    assert ranking_data.get("inferred_genre") == expected
+    assert ranking_data["request"] == command
+    assert len(ranking_data["candidates"]) == 1
+    search = " ".join(filter(None, ["Test artist", query]))
+    yt.search.assert_called_once_with(search, filter="songs", limit=30)
+    yt.add_playlist_items.assert_not_called()
+    assert ("Inferred genre hint:" in capsys.readouterr().out) == bool(expected)
+
+
+def named_track(number, title, views=None, artist="Test artist"):
+    return dict(track(f"{number:011}"), title=title, views=views, artists=[{"name": artist}])
+
+
+def test_popularity_prefers_originals_and_independently_ranked_remix(assistant):
+    original = named_track(1, "Song", "300K")
+    remaster = named_track(2, "Song (2020 Remaster)", "1.2M")
+    rework = named_track(3, "Song (Artist Remix)", "500K")
+    unranked = named_track(4, "Song - Another Remix (2024 Remaster)", "2M")
+    other_hit = named_track(5, "Other hit", "1M")
+    different_artist = named_track(6, "Song", "700K", artist="Other artist")
+    existing = named_track(7, "Other hit - Live", artist="Test artist")
+    candidates = [unranked, remaster, rework, original, other_hit, different_artist]
+    views = {row["videoId"]: assistant.catalogue_views(row["views"]) for row in candidates}
+    top = {rework["videoId"]: 0, original["videoId"]: 1}
+
+    rank = assistant.rank_successful_songs
+    assert rank(candidates, [], top, views) == [other_hit, different_artist, original, rework]
+    assert rank(candidates, [existing], top, views) == [different_artist, original, rework]
+    assert rank(candidates, [original, rework], top, views) == [other_hit, different_artist]
+    assert rank([unranked, rework], [original], top, views) == [rework]
+    assert rank(candidates, [], {}, views) == [other_hit, different_artist, original]
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ("2.5M views", 2_500_000), ("4,500 views", 4_500), ("12K", 12_000),
+    (0, 0), (False, None), ("10,2M", None), ("1e8", None),
+])
+def test_catalogue_views(assistant, value, expected):
+    assert assistant.catalogue_views(value) == expected
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_popular_artist_addition_ranks_full_preview_and_rechecks_versions(
+    assistant, monkeypatch, capsys, dry_run,
+):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [{"title": "Test", "playlistId": "PLtest"}]
+    hits = [named_track(i, f"Song {i}", i * 100) for i in range(1, 26)]
+    colliding = named_track(30, "Song 25 (Live)")
+    remaster = named_track(31, "Song 24 (Remastered)", "5M")
+    wrong_artist = named_track(32, "Unrelated", "7M", artist="Other artist")
+    top_playlist = "PLtop"
+    artist_id = "UC" + "a" * 22
+    yt.get_playlist.side_effect = [
+        {"tracks": []}, {"tracks": [hits[23]]},
+        {"tracks": [colliding]}, {"tracks": [colliding, *hits[:24]]},
+    ]
+    yt.get_artist.return_value = {"songs": {"browseId": "VL" + top_playlist, "results": [hits[23]]}}
+    yt.search.side_effect = [
+        [{"artist": "Test artist", "browseId": artist_id}], [remaster, wrong_artist, *hits],
+    ]
+    yt.add_playlist_items.return_value = {"status": "STATUS_SUCCEEDED"}
+    model = Mock()
+    model.ask.return_value = dict(action="add", playlist="Test", artist="Test artist", count=25, query="")
+    monkeypatch.setattr(assistant, "interpret_music_era", Mock(return_value=[]))
+    confirm = Mock(return_value="y")
+    assistant.execute(yt, model, "Add 25 of the most successful songs from the rapper Test artist to my playlist Test",
+                      SimpleNamespace(dry_run=dry_run, yes=False), confirm)
+
+    yt.get_artist.assert_called_once_with(artist_id)
+    assert yt.search.call_args_list == [
+        call("Test artist", filter="artists", limit=20),
+        call("Test artist", filter="songs", limit=60),
+    ]
+    assert yt.get_playlist.call_args_list[1] == call(top_playlist, limit=60)
+    model.ask.assert_called_once()
+    output = capsys.readouterr().out
+    assert "Selected 25 of 25" in output
+    assert output.index("Song 25 —") < output.index("Song 24 —") < output.index("Song 1 —")
+    assert "Remastered" not in output and "Unrelated" not in output
+    if dry_run:
+        confirm.assert_not_called()
+        yt.add_playlist_items.assert_not_called()
+    else:
+        yt.add_playlist_items.assert_called_once_with(
+            "PLtest", [item["videoId"] for item in reversed(hits[:24])], duplicates=False,
+        )

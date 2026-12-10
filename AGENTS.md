@@ -119,6 +119,7 @@
 - Prefer liked songs where appropriate.
 - Preserve preview and dry-run functionality.
 - Avoid unintended duplicate playlist entries without removing intentionally repeated entries.
+- For successful-song additions and recommendations, prefer original recordings and group conservatively by normalized title and artist credits when release variants are identifiable. Use available YouTube Music views and artist top-song placement as estimates, fall back to catalogue order and never invent chart or sales data. Include a second version only when a specific remix independently qualifies on available catalogue evidence or the user explicitly names the version. Recheck duplicates before adding and preserve existing entries.
 - Verify catalogue matches before adding songs.
 - Do not perform destructive account operations without explicit authorization.
 
