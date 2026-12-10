@@ -2,7 +2,8 @@
 from collections import Counter
 from contextlib import closing
 from datetime import date, datetime, time as midnight, timedelta, timezone
-from html import escape
+from html import escape, unescape
+from urllib.parse import quote
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import calendar
@@ -11,7 +12,9 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import tempfile
+import fcntl
 
 from ytmusic_download import (DownloadError, Progress, progress_print as print,
                               inspect_connection, limusic_database_path, limusic_music_metadata,
@@ -20,6 +23,9 @@ from ytmusic_download import (DownloadError, Progress, progress_print as print,
 
 
 def report_plan(command):
+    if re.fullmatch(r"(?:export|generate|rebuild)\s+(?:stats|listening\s+reports?)\s+overview(?:\s+(?:website|html))?",
+                    command.strip(), re.I):
+        return "overview", None, None
     if re.fullmatch(
             r"(?:export|generate)\s+monthly\s+stats(?:\s+(?:website|html))?\s+"
             r"(?:from\s+listenbrainz\s+for\s+all\s+months|for\s+all\s+months\s+from\s+listenbrainz)",
@@ -359,7 +365,7 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
 main{max-width:1120px;margin:auto;padding:32px 24px 60px}header{border-top:5px solid #63d8b8;padding:26px 0 18px}
 h1{font-size:clamp(34px,6vw,72px);line-height:1.04;margin:12px 0}h2{font-size:19px;margin:0 0 20px}
 h3{font-size:14px;letter-spacing:.13em;text-transform:uppercase;color:#92c6b8;margin:34px 0 12px}
-p,small{color:#a5b7b2}small{display:block;font-size:13px}.eyebrow{letter-spacing:.16em;color:#74e0bd;font-size:13px;font-weight:700}
+a{color:#74e0bd}p,small{color:#a5b7b2}small{display:block;font-size:13px}.eyebrow{letter-spacing:.16em;color:#74e0bd;font-size:13px;font-weight:700}
 .hero{font-size:clamp(46px,8vw,96px);font-weight:750;color:#74e0bd;line-height:1.1;font-variant-numeric:tabular-nums}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
 .tile,section{background:#1c2528;border:1px solid #334346;border-radius:12px;padding:20px;min-width:0}
@@ -379,7 +385,7 @@ details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-ch
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>{safe(label)} · Listening report</title><style>{css}</style></head><body><main>
-<header><div class="eyebrow">YTMusic Assistant · {safe(source)}</div><h1>Your {safe(kind)} in music</h1>
+<header><nav><a href="index.html">All listening reports</a></nav><div class="eyebrow">YTMusic Assistant · {safe(source)}</div><h1>Your {safe(kind)} in music</h1>
 <p>{start.isoformat()} — {(end-timedelta(days=1)).isoformat()} · {safe(zone_name)}{safe(note)}</p>
 {f"<p>{safe(coverage_note)}</p>" if coverage_note else ""}
 <div class="hero">{number(current.plays)}</div><div>{headline} · {safe(delta(current.plays, previous.plays))}</div>
@@ -397,6 +403,15 @@ details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-ch
 
 def export_report(config, plan, args, live_events):
     kind, period, source = plan
+    if kind == "overview":
+        if any(getattr(args, name, None) is not None for name in
+               ("lastfm_file", "limusic_db", "listenbrainz_file", "stats_timezone")):
+            raise DownloadError("The stats overview reads existing HTML reports; no source or timezone options are needed.")
+        requested = getattr(args, "stats_output", None)
+        directory = Path(requested).expanduser() if requested else Path(config) / "stats"
+        if directory.suffix.lower() in (".html", ".htm"):
+            raise DownloadError("--stats-output must be a directory for the stats overview.")
+        return export_overview(directory, preview=args.dry_run)
     zone, zone_name = report_zone(getattr(args, "stats_timezone", None))
     if period == "all":
         return export_all_listenbrainz_months(config, args, zone, zone_name)
@@ -442,6 +457,7 @@ def export_report(config, plan, args, live_events):
         return
     publish_report(output, html)
     print(f"Saved listening report: {progress_text(output)}")
+    result["overview"] = refresh_overview(output.parent)
     record_json_result("listening_report", result)
 
 
@@ -522,8 +538,218 @@ def export_all_listenbrainz_months(config, args, zone, zone_name):
     counts = Counter(item["status"] for item in results)
     print(f"ListenBrainz monthly reports: {counts['saved']} saved, {counts['preview']} planned, "
           f"{counts['skipped-existing']} existing skipped; {progress_text(directory)}")
+    overview = None if args.dry_run else refresh_overview(directory)
     record_json_result("listening_reports", {"source": source_name, "period_type": "monthly",
+                       "overview": overview,
                        "coverage": "bounded_recent_sample" if live else "supplied_export",
                        "timezone": zone_name, "preview": args.dry_run, "reports": results,
                        "saved": counts["saved"], "planned": counts["preview"],
                        "skipped_existing": counts["skipped-existing"]})
+
+
+OVERVIEW_MARKER = "<!-- ytmusic-assistant: listening-report-index v1 -->"
+REPORT_SOURCES = {"Last.fm", "Last.fm CSV", "Limusic", "ListenBrainz",
+                  "ListenBrainz ZIP", "ListenBrainz live sample"}
+
+
+def read_report_html(path):
+    """Bounded, non-following reads of regular HTML files only."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024 * 1024:
+            raise ValueError("Not a bounded regular HTML file")
+        data = stream.read(2 * 1024 * 1024 + 1)
+        if len(data) > 2 * 1024 * 1024:
+            raise ValueError("Oversized HTML file")
+        return data.decode("utf-8")
+
+
+def overview_report(path):
+    """Read only known aggregate fields, including legacy generated reports."""
+    try:
+        html = read_report_html(path)
+    except (OSError, ValueError):
+        return None
+    title = re.search(r"<title>([0-9]{4}(?:-(?:W[0-9]{2}|[0-9]{2}))?) · Listening report</title>", html)
+    header = re.search(
+        r'<div class="eyebrow">YTMusic Assistant · ([^<]+)</div><h1>Your (weekly|monthly|yearly) in music</h1>\s*'
+        r'<p>([0-9]{4}-[0-9]{2}-[0-9]{2}) — ([0-9]{4}-[0-9]{2}-[0-9]{2}) · ([^<]+)</p>', html)
+    hero = re.search(r'<div class="hero">([0-9,]+)</div>', html)
+    if not (title and header and hero):
+        return None
+    source, kind, start, end, zone = header.groups()
+    source, zone = unescape(source), unescape(zone)
+    if source not in REPORT_SOURCES:
+        return None
+    try:
+        start_date, end_date = date.fromisoformat(start), date.fromisoformat(end)
+        if end_date < start_date:
+            return None
+        label = title.group(1)
+        if kind == "weekly":
+            year, week, _ = start_date.isocalendar()
+            expected = f"{year:04d}-W{week:02d}"
+        elif kind == "monthly":
+            expected = start_date.strftime("%Y-%m")
+        else:
+            expected = str(start_date.year)
+        if label != expected:
+            return None
+        plays = int(hero.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    partial = " · Partial current period;" in zone
+    zone = zone.split(" · Partial current period;", 1)[0]
+    tiles = dict(re.findall(r'<div class="tile"><span>([^<]+)</span><strong>([^<]+)</strong>', html))
+    def metric(name):
+        value = tiles.get(name, "")
+        return int(value.replace(",", "")) if re.fullmatch(r"[0-9,]+", value) and value.strip(",") else None
+    try:
+        metrics = {name: metric(name) for name in ("Artists", "Albums", "Tracks", "Active days")}
+    except ValueError:
+        return None
+    duration = tiles.get("Listening time", "")
+    overlap = tiles.get("Artist overlap", "")
+    return {"filename": path.name, "source": source, "kind": kind, "label": label,
+            "start": start, "end": end, "zone": zone, "plays": plays,
+            "partial": partial, "sample": source == "ListenBrainz live sample",
+            "duration": duration if source == "Limusic" and re.fullmatch(r"[0-9,]+\.[0-9] h", duration) else "n/a",
+            "overlap": unescape(overlap) if re.fullmatch(r"(?:[0-9.]+|&lt;0\.1)%", overlap) else "n/a",
+            **metrics}
+
+
+def render_overview(rows):
+    def safe(value):
+        return escape(progress_text(value, 220), quote=True)
+
+    def number(value):
+        return f"{value:,}" if isinstance(value, int) else "n/a"
+
+    sections = []
+    for kind in ("yearly", "monthly", "weekly"):
+        items = [row for row in rows if row["kind"] == kind]
+        if not items:
+            continue
+        items.sort(key=lambda row: (row["label"], row["source"], row["filename"]), reverse=True)
+        body = []
+        last = None
+        for row in items:
+            label = row["label"]
+            if label != last:
+                body.append(f'<tr class="period"><th colspan="10" scope="rowgroup">{safe(label)}</th></tr>')
+                last = label
+            # Quote a single local filename, never reuse links from the source HTML.
+            href = "./" + quote(row["filename"], safe="")
+            flags = ", ".join(filter(None, ("Partial period" if row["partial"] else "",
+                                           "Bounded sample" if row["sample"] else ""))) or "Coverage unverified"
+            body.append(f'<tr><th scope="row"><a href="{escape(href, quote=True)}">{safe(row["source"])}</a>'
+                        f'<small>{safe(row["filename"])}</small></th>'
+                        f'<td>{safe(row["zone"])}<small>{safe(flags)}</small></td>'
+                        f'<td class="num">{number(row["plays"])}</td>'
+                        + "".join(f'<td class="num">{number(row[name])}</td>'
+                                  for name in ("Artists", "Albums", "Tracks", "Active days"))
+                        + f'<td class="num">{safe(row["duration"])}</td>'
+                        f'<td class="num">{safe(row["overlap"])}</td>'
+                        f'<td><a href="{escape(href, quote=True)}" target="_blank" rel="noopener">Open ↗</a></td></tr>')
+        sections.append(f'<section><h2>{kind.title()} reports · {len(items)}</h2><div class="scroll"><table>'
+                        '<thead><tr><th>Report / source</th><th>Timezone / coverage</th><th>Plays</th>'
+                        '<th>Artists</th><th>Albums</th><th>Tracks</th><th>Active days</th>'
+                        '<th>Recorded time</th><th>Artist overlap*</th><th>Open</th></tr></thead><tbody>'
+                        + "".join(body) + "</tbody></table></div></section>")
+    content = "".join(sections) or "<p>No exported listening reports found in this directory.</p>"
+    return f"""<!doctype html>
+{OVERVIEW_MARKER}
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Listening reports overview</title><style>
+*{{box-sizing:border-box}}body{{margin:0;background:#111719;color:#edf4f1;font:15px/1.5 system-ui,sans-serif}}
+main{{max-width:1450px;margin:auto;padding:32px 24px 60px}}header{{border-top:5px solid #63d8b8;padding:22px 0}}
+h1{{font-size:clamp(28px,5vw,54px);line-height:1.1;margin:8px 0}}h2{{font-size:20px;margin:0 0 16px}}
+small,p{{color:#a5b7b2}}small{{display:block;font-size:12px;overflow-wrap:anywhere}}a{{color:#74e0bd}}
+section{{background:#1c2528;border:1px solid #334346;border-radius:12px;padding:20px;margin:16px 0}}
+.scroll{{overflow-x:auto}}table{{border-collapse:collapse;width:100%;min-width:880px}}
+th,td{{padding:10px 12px;border-bottom:1px solid #334346;text-align:left;vertical-align:top}}
+thead th{{color:#a5b7b2;font-size:12px}}.num{{text-align:right;font-variant-numeric:tabular-nums}}
+.period th{{background:#29393b;color:#92e0c8;font-size:16px}}tbody th{{font-weight:600}}footer{{color:#a5b7b2;font-size:13px}}
+</style></head><body><main><header><small>YTMusic Assistant · Private local index</small>
+<h1>Listening reports</h1><p>{len(rows):,} exported reports · newest periods first</p>
+<p>Compare reports within the same calendar period and timezone, or open them in separate tabs.
+Sources count different events and may overlap; never add their totals. Missing or partial history is not proof of no listening.</p></header>
+{content}<footer>* Artist overlap is the report's comparison with its own preceding period, not cross-service overlap.
+Listening time is recorded playback duration from Limusic only. Values are snapshots from existing HTML files, not refreshed history.
+This index contains no external resources.</footer></main></body></html>"""
+
+
+def scan_report_directory(directory, output):
+    rows = []
+    paths = sorted(directory.iterdir()) if directory.is_dir() else []
+    with Progress("Indexing listening reports") as progress:
+        for path in paths:
+            if path == output or path.suffix.lower() not in (".html", ".htm"):
+                continue
+            progress.note(path.name)
+            row = overview_report(path)
+            if row is not None:
+                rows.append(row)
+            progress.advance()
+    return rows
+
+
+def export_overview(directory, *, preview=False, record=True):
+    """Regenerate only our managed index; never modify individual reports."""
+    directory = Path(directory)
+    output = directory / "index.html"
+    if directory.exists() and not directory.is_dir():
+        raise DownloadError("Stats overview requires a report directory.")
+    try:
+        if preview:
+            rows = scan_report_directory(directory, output)
+        else:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # Serialize index publication within the directory without a persistent lock file.
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                # Scan under the lock so concurrent report exports cannot publish a stale index.
+                rows = scan_report_directory(directory, output)
+                html = render_overview(rows)
+                if output.exists() or output.is_symlink():
+                    if output.is_symlink() or not output.is_file():
+                        raise DownloadError("Cannot replace unrelated index.html; choose another report directory.")
+                    original = output.stat()
+                    if (original.st_uid != os.getuid() or original.st_nlink != 1
+                            or not read_report_html(output).startswith("<!doctype html>\n" + OVERVIEW_MARKER + "\n")):
+                        raise DownloadError("Cannot replace unrelated index.html; choose another report directory.")
+                    temporary = None
+                    try:
+                        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
+                            temporary = Path(stream.name)
+                            stream.write(html)
+                        latest = output.lstat()
+                        if (latest.st_dev, latest.st_ino, latest.st_mtime_ns, latest.st_ctime_ns) != (
+                                original.st_dev, original.st_ino, original.st_mtime_ns, original.st_ctime_ns):
+                            raise DownloadError("Stats overview changed while rebuilding; rerun the command.")
+                        os.replace(temporary, output)
+                    finally:
+                        if temporary is not None:
+                            temporary.unlink(missing_ok=True)
+                else:
+                    publish_report(output, html)
+            finally:
+                os.close(fd)
+    except (OSError, ValueError):
+        raise DownloadError("Cannot read or publish the stats overview in this directory.") from None
+    result = {"path": str(output), "reports": len(rows), "preview": preview}
+    print(f"{'Preview: would index' if preview else 'Saved overview of'} {len(rows):,} reports: {progress_text(output)}")
+    if record:
+        record_json_result("stats_overview", result)
+    return result
+
+
+def refresh_overview(directory):
+    try:
+        return export_overview(directory, record=False)["path"]
+    except DownloadError as error:
+        print(f"Warning: report saved, but overview not updated: {error}")
+        return None

@@ -53,7 +53,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--listenbrainz-file PATH` | Read a local ListenBrainz history ZIP for taste refresh or listening reports |
 | `--limusic-db PATH` | Read an explicitly selected Limusic SQLite database for taste refresh or listening reports |
 | `--stats-timezone ZONE` | IANA timezone for calendar reports; defaults to system timezone |
-| `--stats-output PATH` | Explicit new HTML report filename, or directory for all-month exports |
+| `--stats-output PATH` | Explicit new HTML report filename, or directory for all-month exports or overview |
 | `--db-limit N` | Rows per database browse/search page (1–200, default 25) |
 | `--db-offset N` | Skip matching database rows (0–10000000, default 0) |
 | `--prefer-m4a` | Prefer native M4A over other audio formats |
@@ -914,3 +914,19 @@ ytmusic-assistant --listenbrainz-file "$HOME/listenbrainz-history.zip" 'Export m
 All-month ListenBrainz export reads the available source once, aggregates by local calendar month and generates a separate report for every observed month (including an observed partial current month). Months without recorded listens are not generated; a missing previous month is not evidence of zero listening. Without a ZIP, the command uses the configured ListenBrainz account and at most ten 1,000-row live API pages. It reports only observed months in this recent sample, not the entire account history. The oldest observed month may be incomplete, and its comparison with the following month is marked coverage-limited. Sample reports use separate `listenbrainz-live-monthly-` filenames, so they do not block later ZIP-based reports. Use a ZIP for longer history. The taste cache has no timestamped listening events and cannot reconstruct calendar statistics. Existing reports are skipped, not overwritten, so reruns create missing reports only. Use `--stats-output DIRECTORY` to choose another output directory and `--dry-run` to preview without writing. Default output is the private configuration stats directory; JSON output includes per-month paths, listen counts and publication statuses. A malformed ZIP fails before any reports are published.
 
 Omit the period for the last completed calendar week, month or year. HTML reports read the selected period and preceding period directly, need no YouTube Music authentication or local AI, and are private offline files. Use `--dry-run` to read and summarize without creating output. See [calendar listening reports](library.md#calendar-listening-reports).
+
+### Listening reports overview
+
+```bash
+ytmusic-assistant 'Export stats overview website'
+```
+
+Open the printed `index.html` path to browse and compare existing weekly, monthly and yearly reports. The index is also automatically rebuilt after successful report exports in the same directory, including all-month batches. Reports are grouped by period, newest first, with source, timezone, coverage, play count, unique artists/albums/tracks, active days, recorded duration where available and previous-period artist overlap. Links open each report, with an additional link for opening it in a separate tab. New reports link back to the index; previously exported reports remain unmodified. Counts from different sources may overlap and are not summed; compare like periods and timezones and account for partial periods and incomplete coverage.
+
+The default directory is `$XDG_CONFIG_HOME/ytmusic-assistant/stats/` (or `~/.config/ytmusic-assistant/stats/`). To rebuild an overview of reports saved in a custom directory:
+
+```bash
+ytmusic-assistant --stats-output "$HOME/listening-reports" 'Export stats overview website'
+```
+
+The index scans regular HTML files in the chosen directory only, including legacy reports with custom filenames. It does not traverse subdirectories, follow file symlinks, import unrelated HTML or request live listening history. It replaces only its own marked generated index, never individual reports or an unrelated `index.html`. Use `--dry-run` to preview without writing and `--json` for the structured overview path and report count. No authentication, local inference or external resources are needed.

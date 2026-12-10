@@ -74,6 +74,7 @@ def test_cli_report_bypasses_model_and_auth(assistant, monkeypatch, tmp_path):
                                      "Export monthly stats website for 2024-11 from Last.fm"])
     assert assistant.main() == 0
     assert output.is_file()
+    assert (output.parent / "index.html").is_file()
 
 
 def test_live_window_uses_exclusive_calendar_bounds_and_skips_now_playing(assistant, monkeypatch):
@@ -338,7 +339,7 @@ def test_all_listenbrainz_months_without_zip(assistant, monkeypatch, tmp_path):
     assert all(call.args[2] == "synthetic-token" for call in fetch.call_args_list)
     jan = output / "listenbrainz-live-monthly-2024-01.html"
     feb = output / "listenbrainz-live-monthly-2024-02.html"
-    assert sorted(output.glob("*.html")) == [jan, feb]
+    assert sorted(output.glob("listenbrainz-*.html")) == [jan, feb]
     assert "earliest observed month may be incomplete" in jan.read_text()
     assert "Previous observed: 1 (coverage limited)" in feb.read_text()
     assert '<div class="hero">1</div>' in feb.read_text()
@@ -396,7 +397,7 @@ def test_all_listenbrainz_months_one_pass_private_and_resumable(assistant, monke
     assert reader.call_count == 2
     feb = output / "listenbrainz-zip-monthly-2024-02.html"
     apr = output / "listenbrainz-zip-monthly-2024-04.html"
-    assert sorted(output.glob("*.html")) == [feb, apr]
+    assert sorted(output.glob("listenbrainz-*.html")) == [feb, apr]
     assert '<div class="hero">2</div>' in feb.read_text()
     assert "No comparable previous-period entries" in apr.read_text()
     assert feb.stat().st_mode & 0o777 == 0o600
@@ -416,3 +417,65 @@ def test_all_listenbrainz_months_invalid_zip_publishes_nothing(tmp_path):
     with pytest.raises(DownloadError, match="Invalid or oversized"):
         reports.export_report(tmp_path / "config", ("monthly", "all", "listenbrainz"), args, None)
     assert not (tmp_path / "config").exists()
+
+
+def test_overview_indexes_legacy_and_current_reports(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    directory = tmp_path / "stats"
+    directory.mkdir()
+    zone = timezone.utc
+    before, current = reports.PeriodStats(), reports.PeriodStats()
+    current.add((1704067200, "Song", ["Artist"], "Album", None), zone, lambda *_: [])
+    previous, start, end = date(2023, 12, 1), date(2024, 1, 1), date(2024, 2, 1)
+    legacy = reports.render_report("monthly", "2024-01", "Last.fm CSV", "UTC", previous,
+                                   start, end, False, before, current)
+    legacy = legacy.replace('<nav><a href="index.html">All listening reports</a></nav>', "")
+    old = directory / "old & report.html"
+    old.write_text(legacy)
+    new = directory / "new.html"
+    new.write_text(reports.render_report("monthly", "2024-01", "ListenBrainz live sample", "UTC",
+                                        previous, start, end, True, before, current))
+    (directory / "unrelated.html").write_text("<html>Unrelated</html>")
+    (directory / "linked.html").symlink_to(old)
+    original = old.read_bytes()
+    output = directory / "index.html"
+    monkeypatch.setattr(reports, "listenbrainz_window", Mock(side_effect=AssertionError("no network")))
+    args = SimpleNamespace(stats_output=directory, dry_run=True)
+    plan = reports.report_plan("Export stats overview website")
+    reports.export_report(tmp_path, plan, args, None)
+    assert not output.exists()
+    args.dry_run = False
+    reports.export_report(tmp_path, plan, args, None)
+    page = output.read_text()
+    assert "2 exported reports" in page
+    assert 'href="./old%20%26%20report.html"' in page
+    assert 'href="./new.html"' in page
+    assert "Last.fm CSV" in page and "ListenBrainz live sample" in page
+    assert "Partial period, Bounded sample" in page
+    assert "unrelated.html" not in page and "linked.html" not in page
+    assert "<td class=\"num\">1</td>" in page
+    assert old.read_bytes() == original
+    assert output.stat().st_mode & 0o777 == 0o600
+    new.unlink()
+    reports.export_report(tmp_path, plan, args, None)
+    assert "1 exported reports" in output.read_text()
+    assert "new.html" not in output.read_text()
+
+
+def test_overview_does_not_replace_unrelated_index(tmp_path):
+    directory = tmp_path / "stats"
+    directory.mkdir()
+    output = directory / "index.html"
+    output.write_text("personal website")
+    with pytest.raises(DownloadError, match="unrelated index"):
+        reports.export_overview(directory)
+    assert output.read_text() == "personal website"
+
+
+def test_overview_cli_bypasses_model_and_auth(assistant, monkeypatch, tmp_path):
+    from unittest.mock import Mock
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path / "config")
+    monkeypatch.setattr(assistant, "Model", Mock(side_effect=AssertionError("no model")))
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "Export stats overview website"])
+    assert assistant.main() == 0
+    assert (tmp_path / "config" / "stats" / "index.html").is_file()
