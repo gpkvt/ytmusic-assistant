@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Rank successful-song playlist requests using YouTube Music views and artist top songs, prefer original recordings, and include a remix alongside its original only when the catalogue supports it.
+
+- Infer genre preferences from playlist request wording, such as hip-hop from “the rapper”, and use them when ranking catalogue candidates for additions and recommendations.
+
 - Replace CSS-sized listening report bar fills with explicit inline SVG geometry across all services and report periods, preserving aligned labels and exact counts.
 
 - Extend all-month HTML report exports to Last.fm (live or CSV) and Limusic (local database), retaining ListenBrainz coverage limits, independent adjacent-period artist reconciliation, safe reruns and overview updates. Require feature parity across applicable services in AGENTS.md.

@@ -223,6 +223,14 @@ ytmusic-assistant --dry-run 'Add 10 indie rock songs from my liked songs to my I
 ytmusic-assistant --dry-run 'Add up to 25 songs by First Aid Kit to my Indie playlist'
 ```
 
+Artist descriptions can suggest a genre for ranking. For example, “the rapper” suggests hip-hop. The assistant still checks artist credits, and explicit genre or date requirements take precedence.
+
+```bash
+ytmusic-assistant --dry-run 'Add 25 of the most successful songs from the rapper NMZS to my playlist NMZS'
+```
+
+Requests for the most successful or popular songs use available YouTube Music views and the artist's top-songs list, with catalogue order as a fallback. These are estimates within the returned catalogue results. The assistant prefers an original when it can match alternate versions by title and artist credits, and skips songs already represented in the playlist. A specific remix can also be added when it appears in the artist's top songs and has at least as many reported views as the original or ranks higher in that list. Explicitly named versions still use exact matching.
+
 #### Exact named songs, using the quoted command grammar
 
 ```bash
