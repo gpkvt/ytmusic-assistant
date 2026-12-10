@@ -454,10 +454,14 @@ Live weekly and monthly ListenBrainz reports read the selected and preceding cal
 
 
 ```bash
+ytmusic-assistant 'Export monthly stats website from ListenBrainz for all months'
+```
+
+```bash
 ytmusic-assistant --listenbrainz-file "$HOME/listenbrainz-history.zip" 'Export monthly stats website from ListenBrainz for all months'
 ```
 
-All-month ListenBrainz export reads the ZIP once, aggregates by local calendar month and generates a separate report for every observed month (including an observed partial current month). Months without recorded listens are not generated; a missing previous month is not evidence of zero listening. A ZIP is required instead of unbounded live history requests. Existing reports are skipped, not overwritten, so reruns create missing reports only. Use `--stats-output DIRECTORY` to choose another output directory and `--dry-run` to preview without writing. Default output is the private configuration stats directory; JSON output includes per-month paths, listen counts and publication statuses. A malformed ZIP fails before any reports are published.
+All-month ListenBrainz export reads the available source once, aggregates by local calendar month and generates a separate report for every observed month (including an observed partial current month). Months without recorded listens are not generated; a missing previous month is not evidence of zero listening. Without a ZIP, the command uses the configured ListenBrainz account and at most ten 1,000-row live API pages. It reports only observed months in this recent sample, not the entire account history. The oldest observed month may be incomplete, and its comparison with the following month is marked coverage-limited. Sample reports use separate `listenbrainz-live-monthly-` filenames, so they do not block later ZIP-based reports. Use a ZIP for longer history. The taste cache has no timestamped listening events and cannot reconstruct calendar statistics. Existing reports are skipped, not overwritten, so reruns create missing reports only. Use `--stats-output DIRECTORY` to choose another output directory and `--dry-run` to preview without writing. Default output is the private configuration stats directory; JSON output includes per-month paths, listen counts and publication statuses. A malformed ZIP fails before any reports are published.
 
 Open the printed HTML path in a local browser. Default location: `$XDG_CONFIG_HOME/ytmusic-assistant/stats/` (or `~/.config/ytmusic-assistant/stats/`). Files are created with private permissions; existing reports are never overwritten. Choose `--stats-output PATH` to regenerate to a new file. No server, third-party scripts, remote assets, model or YouTube authentication is needed. HTML is the initial supported format; browser print/export can be used manually. PNG export, artwork, lifetime discovery, release decades and community rankings are not implemented.
 
