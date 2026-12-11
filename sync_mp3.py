@@ -16,7 +16,7 @@ import threading
 from ytmusic_download import Progress, progress_text
 
 DEFAULT_WORKERS = 4
-MAX_WORKERS = 16
+MAX_WORKERS = 1024
 
 AUDIO_SUFFIXES = {".mp3", ".flac", ".m4a", ".aac", ".opus", ".ogg",
                   ".oga", ".webm", ".wav", ".wma", ".aiff", ".aif",
@@ -280,8 +280,13 @@ def sync_pending(pending, source, root, identity, quality, workers, progress):
             path, target = next(remaining)
         except StopIteration:
             return
-        future = progress.submit(pool, str(path.relative_to(source)),
-                                 job, path, target, count=True)
+        try:
+            future = progress.submit(pool, str(path.relative_to(source)),
+                                     job, path, target, count=True)
+        except RuntimeError as error:
+            stop.set()
+            raise RuntimeError(
+                f"Unable to start a sync worker: {error}; retry with fewer workers (-j)") from error
         active[future] = path
 
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mp3-sync")
@@ -319,6 +324,19 @@ def sync_pending(pending, source, root, identity, quality, workers, progress):
     return copied, skipped, failures
 
 
+def worker_count(value):
+    """Validate the range without printing 1024 individual argparse choices."""
+    try:
+        count = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"Worker count must be an integer between 1 and {MAX_WORKERS}") from None
+    if not 1 <= count <= MAX_WORKERS:
+        raise argparse.ArgumentTypeError(
+            f"Worker count must be between 1 and {MAX_WORKERS}")
+    return count
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path.home() / "Music")
@@ -328,9 +346,10 @@ def main(argv=None):
     parser.add_argument("--destination", type=Path, help="Exact existing mounted SMB drive directory")
     parser.add_argument("--quality", type=int, choices=range(10), default=2,
                         help="LAME VBR quality (0 best, 9 smallest; default 2)")
-    parser.add_argument("--workers", "-j", type=int, choices=range(1, MAX_WORKERS + 1),
-                        default=DEFAULT_WORKERS, metavar="1-16",
-                        help="Parallel conversion/transfer jobs (default 4, maximum 16)")
+    parser.add_argument("--workers", "-j", type=worker_count,
+                        default=DEFAULT_WORKERS, metavar=f"1-{MAX_WORKERS}",
+                        help=f"Parallel conversion/transfer jobs (default {DEFAULT_WORKERS}, "
+                             f"maximum {MAX_WORKERS}; subject to system resources)")
     parser.add_argument("--dry-run", action="store_true", help="List missing files without writing")
     parser.add_argument("--yes", action="store_true", help="Skip interactive confirmation")
     parser.add_argument("--no-progress", action="store_true")

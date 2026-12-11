@@ -143,7 +143,7 @@ def test_mount_loss_stops_queuing(tmp_path, monkeypatch):
     assert not progress.activities
 
 
-@pytest.mark.parametrize("workers", ["0", "17"])
+@pytest.mark.parametrize("workers", ["0", "-1", "1025", "invalid"])
 def test_worker_cli_bounds(workers):
     with pytest.raises(SystemExit) as exc:
         sync_mp3.main(["--workers", workers])
@@ -168,3 +168,34 @@ def test_cancelled_transfer_does_not_publish(tmp_path, monkeypatch):
     with pytest.raises(sync_mp3.CancelledError):
         sync_mp3.transfer(source, target, root, (1, 2), 2, stop=stop)
     assert not list(root.iterdir())
+
+
+def test_worker_upper_bound_without_spawning_1024_threads(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    root = tmp_path / "target"
+    pending = [(source / "track.flac", root / "track.mp3")]
+    monkeypatch.setattr(sync_mp3, "transfer", lambda *args: True)
+    assert sync_mp3.worker_count("1024") == 1024
+    assert sync_mp3.DEFAULT_WORKERS == 4
+    assert sync_mp3.sync_pending(
+        pending, source, root, (1, 2), 2, 1024,
+        sync_mp3.Progress("test", 1)) == (1, 0, [])
+    with pytest.raises(ValueError):
+        sync_mp3.sync_pending(
+            pending, source, root, (1, 2), 2, 1025,
+            sync_mp3.Progress("test", 1))
+
+
+def test_worker_creation_failure_is_actionable(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    root = tmp_path / "target"
+    pending = [(source / "track.flac", root / "track.mp3")]
+    progress = sync_mp3.Progress("test", 1)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(progress, "submit", fail)
+    with pytest.raises(RuntimeError, match="retry with fewer workers"):
+        sync_mp3.sync_pending(pending, source, root, (1, 2), 2, 1024, progress)
+    assert not progress.activities
