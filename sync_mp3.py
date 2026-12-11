@@ -17,6 +17,7 @@ from ytmusic_download import Progress, progress_text
 
 DEFAULT_WORKERS = 4
 MAX_WORKERS = 1024
+GIO_MOVE_OPTIONS = ("--interactive", "--no-target-directory", "--no-copy-fallback")
 
 AUDIO_SUFFIXES = {".mp3", ".flac", ".m4a", ".aac", ".opus", ".ogg",
                   ".oga", ".webm", ".wav", ".wma", ".aiff", ".aif",
@@ -29,6 +30,23 @@ def command(args):
     if result.returncode:
         raise RuntimeError(f"{args[0]}: {progress_text(result.stderr or result.stdout)}")
     return result.stdout
+
+
+def check_publish_tool():
+    """Fail before encoding if GIO cannot perform the required safe move."""
+    result = subprocess.run(["gio", "help", "move"], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors="replace")
+    if result.returncode or not all(option in result.stdout for option in GIO_MOVE_OPTIONS):
+        raise RuntimeError("Installed gio move lacks required safe-move options: "
+                           + ", ".join(GIO_MOVE_OPTIONS))
+
+
+def publish_staged(staged, target):
+    """GIO prompts only on collision; command() closes stdin, denying overwrite."""
+    # Do not let a directory target absorb the staged file or fall back to a
+    # non-atomic copy/delete operation when native moves are unavailable.
+    command(["gio", "move", *GIO_MOVE_OPTIONS, str(staged), str(target)])
 
 
 def destination_for(host, share, drive):
@@ -228,14 +246,10 @@ def transfer(source, target, root, identity, quality, stop=None, progress=None):
             if progress is not None:
                 progress.note("Publishing")
             # No shared publication lock: planned output paths are distinct.
-            # Retain GIO's no-clobber behavior for an externally created target.
-            try:
-                command(["gio", "move", "--no-clobber", str(staged), str(target)])
-            except RuntimeError:
-                require_mount(root, identity)
-                if staged.exists() and existing(root, target):
-                    return False
-                raise
+            # GIO's interactive mode with closed stdin declines overwrites.
+            # A declined move leaves staging in place and may return success.
+            publish_staged(staged, target)
+            require_mount(root, identity)
             if staged.exists():
                 if existing(root, target):
                     return False
@@ -390,6 +404,7 @@ def main(argv=None):
         for tool in ("ffmpeg", "ffprobe", "gio"):
             if not shutil.which(tool):
                 raise RuntimeError(f"Required executable not found: {tool}")
+        check_publish_tool()
         if not args.yes:
             if not sys.stdin.isatty():
                 raise RuntimeError("Noninteractive sync requires --yes")

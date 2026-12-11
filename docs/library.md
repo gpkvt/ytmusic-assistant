@@ -556,7 +556,10 @@ a later run skips staging files and can retry the missing MP3.
 The sync defaults to four concurrent conversion/transfer/publication jobs. Set `--workers 1`
 (or `-j 1`) for sequential operation, or choose up to 1024 jobs. Each job stages
 its own MP3 and publishes its distinct destination in parallel using the existing
-GIO no-clobber move. Shared directory creation tolerates concurrent workers.
+GIO move with `--interactive --no-target-directory --no-copy-fallback` and closed
+stdin (overwrite prompts are declined). If the installed GIO lacks these options,
+the helper fails before converting; native moves must be supported by the mount.
+Shared directory creation tolerates concurrent workers.
 The shared progress display shows active filenames and conversion, transfer and
 publication phases. Outcome counts are collected on the caller thread; this
 standalone helper neither reads nor writes SQLite or a persistent sync inventory.

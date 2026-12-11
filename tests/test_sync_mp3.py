@@ -216,7 +216,8 @@ def test_distinct_tracks_publish_concurrently(tmp_path, monkeypatch):
         output.write_bytes(path.name.encode())
 
     def move(args):
-        assert args[:3] == ["gio", "move", "--no-clobber"]
+        assert args[:-2] == ["gio", "move", "--interactive", "--no-target-directory",
+                             "--no-copy-fallback"]
         staged, target = map(Path, args[-2:])
         assert staged.parent == target.parent
         # A global publication lock would prevent this barrier from completing.
@@ -257,9 +258,11 @@ def test_external_target_appears_at_publication(tmp_path, monkeypatch):
         output.write_bytes(b"new")
 
     def move(args):
-        assert args[:3] == ["gio", "move", "--no-clobber"]
+        assert args[:-2] == ["gio", "move", "--interactive", "--no-target-directory",
+                             "--no-copy-fallback"]
         Path(args[-1]).write_bytes(b"existing")
-        raise RuntimeError("destination exists")
+        # GIO returns success when the overwrite prompt is declined on EOF.
+        return ""
 
     monkeypatch.setattr(sync_mp3, "mounted_identity", lambda root: (1, 2))
     monkeypatch.setattr(sync_mp3, "convert", convert)
@@ -267,3 +270,72 @@ def test_external_target_appears_at_publication(tmp_path, monkeypatch):
     assert not sync_mp3.transfer(source, target, root, (1, 2), 2)
     assert target.read_bytes() == b"existing"
     assert list(root.iterdir()) == [target]
+
+
+@pytest.mark.skipif(not shutil.which("gio"), reason="GIO CLI unavailable")
+def test_real_gio_publish_and_decline_existing(tmp_path):
+    sync_mp3.check_publish_tool()
+    staged = tmp_path / ".ytmusic-sync-track.part"
+    target = tmp_path / "Track with spaces.mp3"
+    staged.write_bytes(b"new")
+    sync_mp3.publish_staged(staged, target)
+    assert not staged.exists()
+    assert target.read_bytes() == b"new"
+
+    staged.write_bytes(b"replacement")
+    sync_mp3.publish_staged(staged, target)
+    assert staged.read_bytes() == b"replacement"
+    assert target.read_bytes() == b"new"
+
+
+@pytest.mark.skipif(not shutil.which("gio"), reason="GIO CLI unavailable")
+def test_real_gio_does_not_move_into_directory(tmp_path):
+    staged = tmp_path / ".ytmusic-sync-track.part"
+    target = tmp_path / "Track.mp3"
+    staged.write_bytes(b"new")
+    target.mkdir()
+    with pytest.raises(RuntimeError):
+        sync_mp3.publish_staged(staged, target)
+    assert staged.read_bytes() == b"new"
+    assert list(target.iterdir()) == []
+
+
+def test_gio_preflight_rejects_missing_options_before_conversion(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    source = tmp_path / "source"
+    root = tmp_path / "destination"
+    source.mkdir()
+    root.mkdir()
+    (source / "track.flac").write_bytes(b"fixture")
+    monkeypatch.setattr(sync_mp3, "mounted_identity", lambda root: (1, 2))
+    monkeypatch.setattr(sync_mp3.shutil, "which", lambda tool: tool)
+
+    def fake_run(args, **kwargs):
+        assert args == ["gio", "help", "move"]
+        return SimpleNamespace(returncode=0, stdout="--interactive --no-target-directory")
+
+    monkeypatch.setattr(sync_mp3.subprocess, "run", fake_run)
+    assert sync_mp3.main(["--source", str(source), "--destination", str(root),
+                          "--yes", "--no-progress"]) == 1
+    assert list(root.iterdir()) == []
+
+
+def test_publish_error_does_not_leave_staging_or_target(tmp_path, monkeypatch):
+    source = tmp_path / "track.flac"
+    root = tmp_path / "destination"
+    root.mkdir()
+    target = root / "track.mp3"
+
+    def convert(path, output, quality):
+        output.write_bytes(b"fixture")
+
+    def fail(staged, target):
+        raise RuntimeError("native move unavailable")
+
+    monkeypatch.setattr(sync_mp3, "mounted_identity", lambda root: (1, 2))
+    monkeypatch.setattr(sync_mp3, "convert", convert)
+    monkeypatch.setattr(sync_mp3, "publish_staged", fail)
+    with pytest.raises(RuntimeError, match="native move unavailable"):
+        sync_mp3.transfer(source, target, root, (1, 2), 2)
+    assert list(root.iterdir()) == []
