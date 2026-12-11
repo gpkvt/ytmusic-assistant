@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Run FRITZ!NAS MP3 synchronization with a bounded worker pool (four by default, configurable from one to sixteen), shared per-file progress, cooperative cancellation and serialized final publication.
+
 - Add an independent incremental MP3 sync helper for mounted FRITZ!NAS USB drives, preserving the local directory layout, native MP3 files and existing destination files, with read-only previews and shared terminal progress.
 
 - Rank successful-song playlist requests using YouTube Music views and artist top songs, prefer original recordings, and include a remix alongside its original only when the catalogue supports it.

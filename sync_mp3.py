@@ -2,6 +2,7 @@
 """Add missing MP3 files to a mounted FRITZ!NAS USB drive."""
 import argparse
 from collections import defaultdict
+from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 import json
 import os
 from pathlib import Path
@@ -10,8 +11,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 
 from ytmusic_download import Progress, progress_text
+
+DEFAULT_WORKERS = 4
+MAX_WORKERS = 16
 
 AUDIO_SUFFIXES = {".mp3", ".flac", ".m4a", ".aac", ".opus", ".ogg",
                   ".oga", ".webm", ".wav", ".wma", ".aiff", ".aif",
@@ -163,41 +168,76 @@ def convert(source, output, quality):
     validate_mp3(output)
 
 
-def transfer(source, target, root, identity, quality):
-    if mounted_identity(root) != identity:
-        raise RuntimeError("Destination mount changed")
+class MountChanged(RuntimeError):
+    """Stop the entire batch if the selected destination disappears."""
+
+
+def require_mount(root, identity):
+    try:
+        if mounted_identity(root) == identity:
+            return
+    except (OSError, RuntimeError) as error:
+        raise MountChanged("Destination mount lost; aborting sync") from error
+    raise MountChanged("Destination mount changed; aborting sync")
+
+
+def require_running(stop):
+    if stop.is_set():
+        raise CancelledError()
+
+
+def transfer(source, target, root, identity, quality, stop=None,
+             publication_lock=None, progress=None):
+    if stop is None:
+        stop = threading.Event()
+    if publication_lock is None:
+        publication_lock = threading.Lock()
+    require_running(stop)
+    require_mount(root, identity)
     if existing(root, target):
         return False
     with tempfile.TemporaryDirectory(prefix="ytmusic-mp3-") as work:
         local = Path(work) / "track.mp3"
+        if progress is not None:
+            progress.note("Preparing MP3" if source.suffix.lower() == ".mp3" else "Converting")
         convert(source, local, quality)
-        if mounted_identity(root) != identity:
-            raise RuntimeError("Destination mount changed")
-        check_directory(root, target.parent, create=True)
-        if existing(root, target):
-            return False
-        # Stage in the same remote directory; publish only a complete file.
-        fd, name = tempfile.mkstemp(prefix=".ytmusic-sync-", suffix=".part",
-                                    dir=target.parent)
-        staged = Path(name)
-        try:
-            with os.fdopen(fd, "wb") as stream, local.open("rb") as original:
-                shutil.copyfileobj(original, stream)
-            if staged.stat().st_size != local.stat().st_size:
-                raise RuntimeError("Incomplete destination copy")
-            if mounted_identity(root) != identity:
-                raise RuntimeError("Destination mount changed")
+        # Directory creation and final publication are short serialized operations.
+        with publication_lock:
+            require_running(stop)
+            require_mount(root, identity)
+            check_directory(root, target.parent, create=True)
             if existing(root, target):
                 return False
-            # GIO's no-clobber move avoids replacing an existing target.
-            command(["gio", "move", "--no-clobber", str(staged), str(target)])
-            if staged.exists():
+            fd, name = tempfile.mkstemp(prefix=".ytmusic-sync-", suffix=".part",
+                                        dir=target.parent)
+        staged = Path(name)
+        try:
+            if progress is not None:
+                progress.note("Transferring")
+            with os.fdopen(fd, "wb") as stream, local.open("rb") as original:
+                while True:
+                    require_running(stop)
+                    chunk = original.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    stream.write(chunk)
+            if staged.stat().st_size != local.stat().st_size:
+                raise RuntimeError("Incomplete destination copy")
+            with publication_lock:
+                require_running(stop)
+                require_mount(root, identity)
                 if existing(root, target):
                     return False
-                raise RuntimeError("Staged MP3 was not published")
-            if not existing(root, target) or target.stat().st_size != local.stat().st_size:
-                raise RuntimeError("Published MP3 size mismatch")
-            return True
+                if progress is not None:
+                    progress.note("Publishing")
+                command(["gio", "move", "--no-clobber", str(staged), str(target)])
+                if staged.exists():
+                    if existing(root, target):
+                        return False
+                    raise RuntimeError("Staged MP3 was not published")
+                if not existing(root, target) or target.stat().st_size != local.stat().st_size:
+                    raise RuntimeError("Published MP3 size mismatch")
+                return True
         finally:
             # Do not touch the fallback local directory after a lost mount.
             try:
@@ -205,6 +245,78 @@ def transfer(source, target, root, identity, quality):
                     staged.unlink(missing_ok=True)
             except (OSError, RuntimeError):
                 pass
+
+
+def sync_pending(pending, source, root, identity, quality, workers, progress):
+    """Keep at most workers jobs in flight; aggregate outcomes on the caller thread."""
+    if not 1 <= workers <= MAX_WORKERS:
+        raise ValueError(f"Worker count must be between 1 and {MAX_WORKERS}")
+    stop = threading.Event()
+    publication_lock = threading.Lock()
+    copied = skipped = 0
+    failures = []
+    remaining = iter(pending)
+    active = {}
+
+    def job(path, target):
+        try:
+            return transfer(path, target, root, identity, quality, stop,
+                            publication_lock, progress)
+        except MountChanged:
+            stop.set()
+            raise
+        except (OSError, RuntimeError, ValueError):
+            try:
+                require_mount(root, identity)
+            except MountChanged:
+                stop.set()
+                raise
+            raise
+
+    def submit_next(pool):
+        if stop.is_set():
+            return
+        try:
+            path, target = next(remaining)
+        except StopIteration:
+            return
+        future = progress.submit(pool, str(path.relative_to(source)),
+                                 job, path, target, count=True)
+        active[future] = path
+
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mp3-sync")
+    try:
+        for _ in range(workers):
+            submit_next(pool)
+        while active:
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            # A mount failure sets stop before the worker returns; do not refill.
+            for future in done:
+                path = active.pop(future)
+                try:
+                    if future.result():
+                        copied += 1
+                    else:
+                        skipped += 1
+                except MountChanged:
+                    stop.set()
+                    raise
+                except CancelledError:
+                    # A different worker detected a lost mount. Its result will
+                    # propagate the fatal error, so no cancelled job is counted.
+                    continue
+                except (OSError, RuntimeError, ValueError) as error:
+                    failures.append(f"{path.relative_to(source)}: {error}")
+            for _ in done:
+                submit_next(pool)
+    finally:
+        stop.set()
+        for future in active:
+            future.cancel()
+        # Running copies stop between chunks. Already-running FFmpeg calls may
+        # need to finish before the worker can discard its private staging file.
+        pool.shutdown(wait=True, cancel_futures=True)
+    return copied, skipped, failures
 
 
 def main(argv=None):
@@ -216,6 +328,9 @@ def main(argv=None):
     parser.add_argument("--destination", type=Path, help="Exact existing mounted SMB drive directory")
     parser.add_argument("--quality", type=int, choices=range(10), default=2,
                         help="LAME VBR quality (0 best, 9 smallest; default 2)")
+    parser.add_argument("--workers", "-j", type=int, choices=range(1, MAX_WORKERS + 1),
+                        default=DEFAULT_WORKERS, metavar="1-16",
+                        help="Parallel conversion/transfer jobs (default 4, maximum 16)")
     parser.add_argument("--dry-run", action="store_true", help="List missing files without writing")
     parser.add_argument("--yes", action="store_true", help="Skip interactive confirmation")
     parser.add_argument("--no-progress", action="store_true")
@@ -251,25 +366,13 @@ def main(argv=None):
                 raise RuntimeError("Noninteractive sync requires --yes")
             if input("Copy missing MP3 files? [y/N] ").strip().lower() not in {"y", "yes"}:
                 return int(bool(failures))
-        copied = failed = 0
+        print(f"Parallel workers: {args.workers}")
         with Progress("Syncing MP3 files", len(pending)) as progress:
-            for path, target in pending:
-                progress.note(path.relative_to(source))
-                try:
-                    if mounted_identity(root) != identity:
-                        raise RuntimeError("Destination mount changed; aborting sync")
-                    if transfer(path, target, root, identity, args.quality):
-                        copied += 1
-                    else:
-                        skipped += 1
-                except (OSError, RuntimeError, ValueError) as error:
-                    failed += 1
-                    failures.append(f"{path.relative_to(source)}: {error}")
-                    if mounted_identity(root) != identity:
-                        raise RuntimeError("Destination mount changed; aborting sync") from error
-                finally:
-                    progress.advance()
-        for failure in failures[-failed:] if failed else []:
+            copied, newly_skipped, transfer_failures = sync_pending(
+                pending, source, root, identity, args.quality, args.workers, progress)
+        skipped += newly_skipped
+        failures.extend(transfer_failures)
+        for failure in transfer_failures:
             print(f"Failed: {progress_text(failure)}", file=sys.stderr)
         print(f"Copied: {copied} | Existing: {skipped} | Failed: {len(failures)}")
         return int(bool(failures))
