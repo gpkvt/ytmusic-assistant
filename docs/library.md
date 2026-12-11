@@ -553,6 +553,18 @@ New files are staged and checked before a no-clobber move. A disconnected
 share, interrupted transfer or full drive may leave a hidden staging file;
 a later run skips staging files and can retry the missing MP3.
 
+The sync defaults to four concurrent conversion/transfer jobs. Set `--workers 1`
+(or `-j 1`) for sequential operation, or choose up to 16 jobs. Each job stages
+its own MP3; directory creation and final no-overwrite publication are serialized.
+The shared progress display shows active filenames and conversion/transfer phases.
+On interruption or a detected mount loss, new jobs stop and active copies are
+cancelled cooperatively; running FFmpeg conversions may need to finish before
+cleanup. Higher concurrency may saturate the router, network, CPU or temporary disk.
+
+```bash
+python3 sync_mp3.py --workers 16 --yes
+```
+
 Use `--quality 0` for the highest LAME VBR quality or `--quality 9` for the
 smallest output, `--yes` for noninteractive runs and `--no-progress` (or
 `YTMUSIC_PROGRESS=0`) to disable live progress. Dry runs do not create folders

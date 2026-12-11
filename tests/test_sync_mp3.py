@@ -85,3 +85,86 @@ def test_convert_and_preserve_native_mp3(tmp_path):
     assert sync_mp3.probe(output)["format"]["tags"]["title"] == "Test"
     sync_mp3.convert(output, copied, 2)
     assert copied.read_bytes() == output.read_bytes()
+
+
+@pytest.mark.parametrize("workers", [1, 4, 16])
+def test_parallel_worker_limit_and_outcomes(tmp_path, monkeypatch, workers):
+    import threading
+
+    source = tmp_path / "source"
+    root = tmp_path / "target"
+    pending = [(source / f"{i}.flac", root / f"{i}.mp3")
+               for i in range(workers * 2)]
+    lock = threading.Lock()
+    barrier = threading.Barrier(workers, timeout=10)
+    running = peak = 0
+
+    def fake_transfer(path, target, root, identity, quality, stop, publish, progress):
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        try:
+            if int(path.stem) < workers:
+                barrier.wait()
+            if int(path.stem) == 0:
+                raise RuntimeError("conversion failed")
+            return int(path.stem) != 1
+        finally:
+            with lock:
+                running -= 1
+
+    monkeypatch.setattr(sync_mp3, "transfer", fake_transfer)
+    monkeypatch.setattr(sync_mp3, "mounted_identity", lambda root: (1, 2))
+    progress = sync_mp3.Progress("test", len(pending))
+    copied, skipped, failures = sync_mp3.sync_pending(
+        pending, source, root, (1, 2), 2, workers, progress)
+    assert peak == workers
+    assert (copied, skipped) == (len(pending) - 2, 1)
+    assert len(failures) == 1 and "conversion failed" in failures[0]
+    assert not progress.activities
+
+
+def test_mount_loss_stops_queuing(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    root = tmp_path / "target"
+    pending = [(source / f"{i}.flac", root / f"{i}.mp3") for i in range(32)]
+    started = []
+
+    def lost(path, *args):
+        started.append(path)
+        raise sync_mp3.MountChanged("mount lost")
+
+    monkeypatch.setattr(sync_mp3, "transfer", lost)
+    progress = sync_mp3.Progress("test", len(pending))
+    with pytest.raises(sync_mp3.MountChanged):
+        sync_mp3.sync_pending(pending, source, root, (1, 2), 2, 4, progress)
+    assert 1 <= len(started) <= 4
+    assert not progress.activities
+
+
+@pytest.mark.parametrize("workers", ["0", "17"])
+def test_worker_cli_bounds(workers):
+    with pytest.raises(SystemExit) as exc:
+        sync_mp3.main(["--workers", workers])
+    assert exc.value.code == 2
+
+
+def test_cancelled_transfer_does_not_publish(tmp_path, monkeypatch):
+    import threading
+
+    source = tmp_path / "source.flac"
+    root = tmp_path / "target"
+    root.mkdir()
+    target = root / "album" / "track.mp3"
+    stop = threading.Event()
+
+    def cancel_conversion(source, output, quality):
+        output.write_bytes(b"fixture")
+        stop.set()
+
+    monkeypatch.setattr(sync_mp3, "mounted_identity", lambda root: (1, 2))
+    monkeypatch.setattr(sync_mp3, "convert", cancel_conversion)
+    with pytest.raises(sync_mp3.CancelledError):
+        sync_mp3.transfer(source, target, root, (1, 2), 2, stop=stop)
+    assert not list(root.iterdir())
