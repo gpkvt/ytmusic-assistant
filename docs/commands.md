@@ -966,4 +966,4 @@ python3 sync_mp3.py --yes
 python3 sync_mp3.py --workers 1024 --yes
 ```
 
-`--workers` (alias `-j`) accepts 1–1024 concurrent conversion/transfer jobs; the default is 4. Actual concurrency is subject to available system and NAS resources.
+`--workers` (alias `-j`) accepts 1–1024 concurrent conversion/transfer/publication jobs; the default is 4. Actual concurrency is subject to available system and NAS resources.

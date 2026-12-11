@@ -186,12 +186,9 @@ def require_running(stop):
         raise CancelledError()
 
 
-def transfer(source, target, root, identity, quality, stop=None,
-             publication_lock=None, progress=None):
+def transfer(source, target, root, identity, quality, stop=None, progress=None):
     if stop is None:
         stop = threading.Event()
-    if publication_lock is None:
-        publication_lock = threading.Lock()
     require_running(stop)
     require_mount(root, identity)
     if existing(root, target):
@@ -201,15 +198,16 @@ def transfer(source, target, root, identity, quality, stop=None,
         if progress is not None:
             progress.note("Preparing MP3" if source.suffix.lower() == ".mp3" else "Converting")
         convert(source, local, quality)
-        # Directory creation and final publication are short serialized operations.
-        with publication_lock:
-            require_running(stop)
-            require_mount(root, identity)
-            check_directory(root, target.parent, create=True)
-            if existing(root, target):
-                return False
-            fd, name = tempfile.mkstemp(prefix=".ytmusic-sync-", suffix=".part",
-                                        dir=target.parent)
+        # Each worker owns a unique destination and private staging file.
+        # mkdir(exist_ok=True) tolerates concurrent creation of shared directories;
+        # check_directory still rejects symlinks and non-directory components.
+        require_running(stop)
+        require_mount(root, identity)
+        check_directory(root, target.parent, create=True)
+        if existing(root, target):
+            return False
+        fd, name = tempfile.mkstemp(prefix=".ytmusic-sync-", suffix=".part",
+                                    dir=target.parent)
         staged = Path(name)
         try:
             if progress is not None:
@@ -223,21 +221,28 @@ def transfer(source, target, root, identity, quality, stop=None,
                     stream.write(chunk)
             if staged.stat().st_size != local.stat().st_size:
                 raise RuntimeError("Incomplete destination copy")
-            with publication_lock:
-                require_running(stop)
+            require_running(stop)
+            require_mount(root, identity)
+            if existing(root, target):
+                return False
+            if progress is not None:
+                progress.note("Publishing")
+            # No shared publication lock: planned output paths are distinct.
+            # Retain GIO's no-clobber behavior for an externally created target.
+            try:
+                command(["gio", "move", "--no-clobber", str(staged), str(target)])
+            except RuntimeError:
                 require_mount(root, identity)
+                if staged.exists() and existing(root, target):
+                    return False
+                raise
+            if staged.exists():
                 if existing(root, target):
                     return False
-                if progress is not None:
-                    progress.note("Publishing")
-                command(["gio", "move", "--no-clobber", str(staged), str(target)])
-                if staged.exists():
-                    if existing(root, target):
-                        return False
-                    raise RuntimeError("Staged MP3 was not published")
-                if not existing(root, target) or target.stat().st_size != local.stat().st_size:
-                    raise RuntimeError("Published MP3 size mismatch")
-                return True
+                raise RuntimeError("Staged MP3 was not published")
+            if not existing(root, target) or target.stat().st_size != local.stat().st_size:
+                raise RuntimeError("Published MP3 size mismatch")
+            return True
         finally:
             # Do not touch the fallback local directory after a lost mount.
             try:
@@ -252,7 +257,13 @@ def sync_pending(pending, source, root, identity, quality, workers, progress):
     if not 1 <= workers <= MAX_WORKERS:
         raise ValueError(f"Worker count must be between 1 and {MAX_WORKERS}")
     stop = threading.Event()
-    publication_lock = threading.Lock()
+    # The planner already groups case-insensitive paths; guard direct callers too.
+    destinations = set()
+    for _, target in pending:
+        key = str(target.relative_to(root)).casefold()
+        if key in destinations:
+            raise ValueError(f"Duplicate sync destination: {target}")
+        destinations.add(key)
     copied = skipped = 0
     failures = []
     remaining = iter(pending)
@@ -260,8 +271,7 @@ def sync_pending(pending, source, root, identity, quality, workers, progress):
 
     def job(path, target):
         try:
-            return transfer(path, target, root, identity, quality, stop,
-                            publication_lock, progress)
+            return transfer(path, target, root, identity, quality, stop, progress)
         except MountChanged:
             stop.set()
             raise
@@ -348,7 +358,7 @@ def main(argv=None):
                         help="LAME VBR quality (0 best, 9 smallest; default 2)")
     parser.add_argument("--workers", "-j", type=worker_count,
                         default=DEFAULT_WORKERS, metavar=f"1-{MAX_WORKERS}",
-                        help=f"Parallel conversion/transfer jobs (default {DEFAULT_WORKERS}, "
+                        help=f"Parallel conversion/transfer/publication jobs (default {DEFAULT_WORKERS}, "
                              f"maximum {MAX_WORKERS}; subject to system resources)")
     parser.add_argument("--dry-run", action="store_true", help="List missing files without writing")
     parser.add_argument("--yes", action="store_true", help="Skip interactive confirmation")

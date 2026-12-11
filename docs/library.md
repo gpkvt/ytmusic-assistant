@@ -553,10 +553,13 @@ New files are staged and checked before a no-clobber move. A disconnected
 share, interrupted transfer or full drive may leave a hidden staging file;
 a later run skips staging files and can retry the missing MP3.
 
-The sync defaults to four concurrent conversion/transfer jobs. Set `--workers 1`
+The sync defaults to four concurrent conversion/transfer/publication jobs. Set `--workers 1`
 (or `-j 1`) for sequential operation, or choose up to 1024 jobs. Each job stages
-its own MP3; directory creation and final no-overwrite publication are serialized.
-The shared progress display shows active filenames and conversion/transfer phases.
+its own MP3 and publishes its distinct destination in parallel using the existing
+GIO no-clobber move. Shared directory creation tolerates concurrent workers.
+The shared progress display shows active filenames and conversion, transfer and
+publication phases. Outcome counts are collected on the caller thread; this
+standalone helper neither reads nor writes SQLite or a persistent sync inventory.
 On interruption or a detected mount loss, new jobs stop and active copies are
 cancelled cooperatively; running FFmpeg conversions may need to finish before
 cleanup. Higher concurrency may saturate the router, network, CPU, memory or temporary disk, or exhaust operating-system thread, process or file-descriptor limits. The maximum is a configurable ceiling, not a guarantee of available resources or higher throughput. Reduce `--workers` if the system cannot sustain the selected count.

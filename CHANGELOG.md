@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Allow distinct FRITZ!NAS sync workers to create directories and publish staged MP3 files concurrently, retaining no-clobber moves, unique destination checks and caller-thread outcome accounting without SQLite.
+
 - Raise the configurable FRITZ!NAS MP3 sync worker limit to 1024, keep the default at four, and provide compact range validation and actionable worker-start failure messages.
 
 - Run FRITZ!NAS MP3 synchronization with a bounded worker pool (four by default, configurable from one to sixteen), shared per-file progress, cooperative cancellation and serialized final publication.
