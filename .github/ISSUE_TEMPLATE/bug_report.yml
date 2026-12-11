@@ -1,0 +1,22 @@
+---
+name: Bug report
+description: Report a problem
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Description and steps to reproduce
+      description: Redact secrets and personal information.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment and redacted diagnostics
+      description: Include assistant version, Linux distribution, Python version, command and redacted diagnostics.
