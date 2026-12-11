@@ -963,7 +963,7 @@ Mount the NAS first; see [FRITZ!NAS MP3 sync](library.md#fritznas-mp3-sync) for 
 ```bash
 python3 sync_mp3.py --dry-run
 python3 sync_mp3.py --yes
-python3 sync_mp3.py --workers 16 --yes
+python3 sync_mp3.py --workers 1024 --yes
 ```
 
-`--workers` (alias `-j`) accepts 1–16 concurrent conversion/transfer jobs; the default is 4.
+`--workers` (alias `-j`) accepts 1–1024 concurrent conversion/transfer jobs; the default is 4. Actual concurrency is subject to available system and NAS resources.

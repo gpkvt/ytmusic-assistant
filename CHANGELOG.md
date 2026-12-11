@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Raise the configurable FRITZ!NAS MP3 sync worker limit to 1024, keep the default at four, and provide compact range validation and actionable worker-start failure messages.
+
 - Run FRITZ!NAS MP3 synchronization with a bounded worker pool (four by default, configurable from one to sixteen), shared per-file progress, cooperative cancellation and serialized final publication.
 
 - Add an independent incremental MP3 sync helper for mounted FRITZ!NAS USB drives, preserving the local directory layout, native MP3 files and existing destination files, with read-only previews and shared terminal progress.

@@ -554,15 +554,15 @@ share, interrupted transfer or full drive may leave a hidden staging file;
 a later run skips staging files and can retry the missing MP3.
 
 The sync defaults to four concurrent conversion/transfer jobs. Set `--workers 1`
-(or `-j 1`) for sequential operation, or choose up to 16 jobs. Each job stages
+(or `-j 1`) for sequential operation, or choose up to 1024 jobs. Each job stages
 its own MP3; directory creation and final no-overwrite publication are serialized.
 The shared progress display shows active filenames and conversion/transfer phases.
 On interruption or a detected mount loss, new jobs stop and active copies are
 cancelled cooperatively; running FFmpeg conversions may need to finish before
-cleanup. Higher concurrency may saturate the router, network, CPU or temporary disk.
+cleanup. Higher concurrency may saturate the router, network, CPU, memory or temporary disk, or exhaust operating-system thread, process or file-descriptor limits. The maximum is a configurable ceiling, not a guarantee of available resources or higher throughput. Reduce `--workers` if the system cannot sustain the selected count.
 
 ```bash
-python3 sync_mp3.py --workers 16 --yes
+python3 sync_mp3.py --workers 1024 --yes
 ```
 
 Use `--quality 0` for the highest LAME VBR quality or `--quality 9` for the
