@@ -502,3 +502,59 @@ ytmusic-assistant --stats-output "$HOME/listening-reports" 'Export stats overvie
 ```
 
 The index scans regular HTML files in the chosen directory only, including legacy reports with custom filenames. It does not traverse subdirectories, follow file symlinks, import unrelated HTML or request live listening history. It replaces only its own marked generated index, never individual reports or an unrelated `index.html`. Use `--dry-run` to preview without writing and `--json` for the structured overview path and report count. No authentication, local inference or external resources are needed.
+
+## FRITZ!NAS MP3 sync
+
+From a repository checkout, use the independent `sync_mp3.py` helper to copy
+missing audio from `~/Music` to a mounted FRITZ!NAS USB drive as MP3. It does not
+use YouTube Music authentication, inference, or a persistent inventory.
+
+Mount the SMB share with your FRITZ!Box NAS user (Linux GIO/GVFS with SMB support
+and FUSE mounting enabled). Substitute your router's hostname or IP if needed.
+
+```bash
+gio mount smb://fritz.box/FRITZ.NAS
+```
+
+Preview the missing files, then sync:
+
+```bash
+python3 sync_mp3.py --dry-run
+python3 sync_mp3.py
+```
+
+The default drive selector matches a unique directory starting with
+`Kingston`. The default share is `FRITZ.NAS` on `fritz.box`.
+For a different server, share, or drive prefix:
+
+```bash
+python3 sync_mp3.py --host fritz.box --share FRITZ.NAS --drive Kingston --dry-run
+```
+
+For an existing CIFS/SMB mount, or an unusual GVFS mount path, specify the exact
+mounted drive directory with `--destination`. An unmounted local directory
+is rejected. The helper requires FFmpeg, ffprobe, GIO and findmnt; install the
+distribution's GVFS SMB and FUSE components if using GIO mounting.
+
+```bash
+python3 sync_mp3.py --source ~/Music --destination /mnt/fritz-nas/Kingston --dry-run
+```
+
+The original artist/album folder layout and filenames are retained, with
+extensions changed to `.mp3`. Existing nonempty regular destination files are
+skipped, not updated or checked for audio integrity. A native MP3 is copied
+without transcoding; other supported audio is encoded using LAME VBR quality
+2 by default (common tags and attached pictures are mapped). Sidecar images,
+playlists and hidden files are not copied. Ambiguous source extensions or
+case-insensitive output collisions are reported instead of silently choosing a
+file, except that a unique native MP3 wins over other encodings of the exact
+same output path. Originals and existing destination files are never deleted.
+New files are staged and checked before a no-clobber move. A disconnected
+share, interrupted transfer or full drive may leave a hidden staging file;
+a later run skips staging files and can retry the missing MP3.
+
+Use `--quality 0` for the highest LAME VBR quality or `--quality 9` for the
+smallest output, `--yes` for noninteractive runs and `--no-progress` (or
+`YTMUSIC_PROGRESS=0`) to disable live progress. Dry runs do not create folders
+or convert files. This is additive synchronization, not mirroring; source
+deletions or edits do not delete or replace destination files.

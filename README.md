@@ -36,6 +36,8 @@ For scripting, use `--json` to keep stdout machine-readable while progress and p
 
 Update an existing installation with `git pull --ff-only` followed by `make update`. Use `make check` for development validation.
 
+For additive MP3 synchronization to a FRITZ!NAS USB drive, see [FRITZ!NAS MP3 sync](docs/library.md#fritznas-mp3-sync).
+
 ## Releases
 
 Versioned Debian packages and source tarballs are produced by the [release workflow](.github/workflows/release.yml) on matching Git tags. See [installation options](docs/installation.md#debian-package-versioned-releases) and [semantic versioning and releases](docs/development.md#semantic-versioning-and-releases). Build artifacts locally with `make release-build` from a clean committed checkout. Release packages do not contain the multi-gigabyte AI models or a bundled runtime.

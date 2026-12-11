@@ -954,3 +954,13 @@ ytmusic-assistant --stats-output "$HOME/listening-reports" 'Export stats overvie
 ```
 
 The index scans regular HTML files in the chosen directory only, including legacy reports with custom filenames. It does not traverse subdirectories, follow file symlinks, import unrelated HTML or request live listening history. It replaces only its own marked generated index, never individual reports or an unrelated `index.html`. Use `--dry-run` to preview without writing and `--json` for the structured overview path and report count. No authentication, local inference or external resources are needed.
+
+## Standalone FRITZ!NAS sync
+
+From the repository checkout, run `python3 sync_mp3.py --help` for all options.
+Mount the NAS first; see [FRITZ!NAS MP3 sync](library.md#fritznas-mp3-sync) for setup, all options and examples.
+
+```bash
+python3 sync_mp3.py --dry-run
+python3 sync_mp3.py --yes
+```
