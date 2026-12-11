@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Fix FRITZ!NAS sync publication by replacing the unsupported `gio move --no-clobber` option with supported non-overwriting interactive moves with closed stdin, exact destination paths and no copy/delete fallback; verify required options before starting conversions.
+- Fix FRITZ!NAS sync publication by replacing external GIO moves with Linux no-replace rename and a direct libgio native SMB move fallback; read mount identity from procfs without invoking findmnt, retaining staged verification and parallel publication.
 
 - Allow distinct FRITZ!NAS sync workers to create directories and publish staged MP3 files concurrently, retaining no-clobber moves, unique destination checks and caller-thread outcome accounting without SQLite.
 

@@ -38,7 +38,7 @@ def test_plan_rejects_conflict_and_unsafe_destination(tmp_path):
 
 
 def test_local_mount_rejected(tmp_path, monkeypatch):
-    monkeypatch.setattr(sync_mp3, "command", lambda args: "ext4\n")
+    monkeypatch.setattr(sync_mp3, "mount_record", lambda fd: (123, "ext4"))
     with pytest.raises(RuntimeError, match="not on an SMB"):
         sync_mp3.mounted_identity(tmp_path)
 
@@ -215,10 +215,7 @@ def test_distinct_tracks_publish_concurrently(tmp_path, monkeypatch):
     def convert(path, output, quality):
         output.write_bytes(path.name.encode())
 
-    def move(args):
-        assert args[:-2] == ["gio", "move", "--interactive", "--no-target-directory",
-                             "--no-copy-fallback"]
-        staged, target = map(Path, args[-2:])
+    def move(staged, target):
         assert staged.parent == target.parent
         # A global publication lock would prevent this barrier from completing.
         publishing.wait()
@@ -227,7 +224,7 @@ def test_distinct_tracks_publish_concurrently(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sync_mp3, "mounted_identity", lambda root: (1, 2))
     monkeypatch.setattr(sync_mp3, "convert", convert)
-    monkeypatch.setattr(sync_mp3, "command", move)
+    monkeypatch.setattr(sync_mp3, "publish_staged", move)
     assert sync_mp3.sync_pending(
         pending, source, root, (1, 2), 2, 4,
         sync_mp3.Progress("test", 4)) == (4, 0, [])
@@ -247,8 +244,6 @@ def test_parallel_sync_rejects_duplicate_destination(tmp_path):
 
 
 def test_external_target_appears_at_publication(tmp_path, monkeypatch):
-    from pathlib import Path
-
     source = tmp_path / "source.flac"
     root = tmp_path / "target"
     root.mkdir()
@@ -257,72 +252,122 @@ def test_external_target_appears_at_publication(tmp_path, monkeypatch):
     def convert(path, output, quality):
         output.write_bytes(b"new")
 
-    def move(args):
-        assert args[:-2] == ["gio", "move", "--interactive", "--no-target-directory",
-                             "--no-copy-fallback"]
-        Path(args[-1]).write_bytes(b"existing")
-        # GIO returns success when the overwrite prompt is declined on EOF.
-        return ""
+    real_publish = sync_mp3.publish_staged
+
+    def move(staged, target):
+        target.write_bytes(b"existing")
+        real_publish(staged, target)
 
     monkeypatch.setattr(sync_mp3, "mounted_identity", lambda root: (1, 2))
     monkeypatch.setattr(sync_mp3, "convert", convert)
-    monkeypatch.setattr(sync_mp3, "command", move)
+    monkeypatch.setattr(sync_mp3, "publish_staged", move)
     assert not sync_mp3.transfer(source, target, root, (1, 2), 2)
     assert target.read_bytes() == b"existing"
     assert list(root.iterdir()) == [target]
 
 
-@pytest.mark.skipif(not shutil.which("gio"), reason="GIO CLI unavailable")
-def test_real_gio_publish_and_decline_existing(tmp_path):
-    sync_mp3.check_publish_tool()
+def test_native_publish_and_no_replace(tmp_path):
     staged = tmp_path / ".ytmusic-sync-track.part"
-    target = tmp_path / "Track with spaces.mp3"
+    target = tmp_path / "Track with spaces ä.mp3"
     staged.write_bytes(b"new")
     sync_mp3.publish_staged(staged, target)
     assert not staged.exists()
     assert target.read_bytes() == b"new"
 
     staged.write_bytes(b"replacement")
+    with pytest.raises(FileExistsError):
+        sync_mp3.publish_staged(staged, target)
+    assert staged.read_bytes() == b"replacement"
+    assert target.read_bytes() == b"new"
+
+    directory = tmp_path / "Directory.mp3"
+    directory.mkdir()
+    with pytest.raises(FileExistsError):
+        sync_mp3.publish_staged(staged, directory)
+    assert staged.read_bytes() == b"replacement"
+    assert list(directory.iterdir()) == []
+
+
+def test_native_rename_unsupported_falls_back_to_gio(tmp_path, monkeypatch):
+    import ctypes
+    import errno
+
+    staged = tmp_path / "staged.part"
+    target = tmp_path / "track.mp3"
+    calls = []
+
+    def unsupported(*args):
+        ctypes.set_errno(errno.EINVAL)
+        return -1
+
+    monkeypatch.setattr(sync_mp3, "renameat2_function", lambda: unsupported)
+    monkeypatch.setattr(sync_mp3, "gio_move_noreplace",
+                        lambda *args: calls.append(args))
     sync_mp3.publish_staged(staged, target)
+    assert calls == [(staged, target)]
+
+
+@pytest.mark.parametrize("code", [13, 5, 17])
+def test_native_rename_other_errors_do_not_fall_back(tmp_path, monkeypatch, code):
+    import ctypes
+
+    def fail(*args):
+        ctypes.set_errno(code)
+        return -1
+
+    def unexpected(*args):
+        pytest.fail("Unsafe fallback after a real rename error")
+
+    monkeypatch.setattr(sync_mp3, "renameat2_function", lambda: fail)
+    monkeypatch.setattr(sync_mp3, "gio_move_noreplace", unexpected)
+    with pytest.raises(OSError) as exc:
+        sync_mp3.publish_staged(tmp_path / "staged.part", tmp_path / "track.mp3")
+    assert exc.value.errno == code
+
+
+def test_real_libgio_move_and_collision(tmp_path):
+    try:
+        sync_mp3.gio_library()
+    except RuntimeError as error:
+        pytest.skip(str(error))
+    staged = tmp_path / "staged.part"
+    target = tmp_path / "track.mp3"
+    staged.write_bytes(b"new")
+    # Verify the actual C ABI on a local fixture; production requires SMB.
+    with pytest.raises(RuntimeError, match="did not resolve"):
+        sync_mp3.gio_move_noreplace(staged, target)
+    assert staged.exists() and not target.exists()
+    sync_mp3.gio_move_noreplace(staged, target, expected_scheme="file")
+    assert not staged.exists() and target.read_bytes() == b"new"
+    staged.write_bytes(b"replacement")
+    with pytest.raises(FileExistsError):
+        sync_mp3.gio_move_noreplace(staged, target, expected_scheme="file")
     assert staged.read_bytes() == b"replacement"
     assert target.read_bytes() == b"new"
 
 
-@pytest.mark.skipif(not shutil.which("gio"), reason="GIO CLI unavailable")
-def test_real_gio_does_not_move_into_directory(tmp_path):
-    staged = tmp_path / ".ytmusic-sync-track.part"
-    target = tmp_path / "Track.mp3"
-    staged.write_bytes(b"new")
-    target.mkdir()
-    # GIO can report an existing directory as a declined collision or error.
-    # In either case it must preserve the stage and not move into the directory.
+def test_mount_record_reads_proc_without_subprocess(tmp_path, monkeypatch):
+    import os
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Mount detection must not spawn a subprocess")
+
+    monkeypatch.setattr(sync_mp3.subprocess, "run", unexpected)
+    fd = os.open(tmp_path, os.O_PATH | os.O_DIRECTORY)
     try:
-        sync_mp3.publish_staged(staged, target)
-    except RuntimeError:
-        pass
-    assert staged.read_bytes() == b"new"
-    assert list(target.iterdir()) == []
+        mount_id, fstype = sync_mp3.mount_record(fd)
+    finally:
+        os.close(fd)
+    assert mount_id > 0 and fstype
 
 
-def test_gio_preflight_rejects_missing_options_before_conversion(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    source = tmp_path / "source"
-    root = tmp_path / "destination"
-    source.mkdir()
-    root.mkdir()
-    (source / "track.flac").write_bytes(b"fixture")
-    monkeypatch.setattr(sync_mp3, "mounted_identity", lambda root: (1, 2))
-    monkeypatch.setattr(sync_mp3.shutil, "which", lambda tool: tool)
-
-    def fake_run(args, **kwargs):
-        assert args == ["gio", "help", "move"]
-        return SimpleNamespace(returncode=0, stdout="--interactive --no-target-directory")
-
-    monkeypatch.setattr(sync_mp3.subprocess, "run", fake_run)
-    assert sync_mp3.main(["--source", str(source), "--destination", str(root),
-                          "--yes", "--no-progress"]) == 1
-    assert list(root.iterdir()) == []
+def test_mount_identity_includes_mount_id(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync_mp3, "mount_record", lambda fd: (123, "cifs"))
+    first = sync_mp3.mounted_identity(tmp_path)
+    monkeypatch.setattr(sync_mp3, "mount_record", lambda fd: (124, "cifs"))
+    second = sync_mp3.mounted_identity(tmp_path)
+    assert first[1:] == second[1:]
+    assert first != second
 
 
 def test_publish_error_does_not_leave_staging_or_target(tmp_path, monkeypatch):
