@@ -533,8 +533,10 @@ python3 sync_mp3.py --host fritz.box --share FRITZ.NAS --drive Kingston --dry-ru
 
 For an existing CIFS/SMB mount, or an unusual GVFS mount path, specify the exact
 mounted drive directory with `--destination`. An unmounted local directory
-is rejected. The helper requires FFmpeg, ffprobe, GIO and findmnt; install the
-distribution's GVFS SMB and FUSE components if using GIO mounting.
+is rejected. The helper requires Linux, FFmpeg and ffprobe. Mount detection reads
+`/proc/self/fdinfo` and `/proc/self/mountinfo` directly. Install the distribution's
+GVFS SMB/FUSE components and libgio if using GIO mounting; neither `gio` nor
+`findmnt` is launched during synchronization.
 
 ```bash
 python3 sync_mp3.py --source ~/Music --destination /mnt/fritz-nas/Kingston --dry-run
@@ -555,8 +557,15 @@ a later run skips staging files and can retry the missing MP3.
 
 The sync defaults to four concurrent conversion/transfer/publication jobs. Set `--workers 1`
 (or `-j 1`) for sequential operation, or choose up to 1024 jobs. Each job stages
-its own MP3 and publishes its distinct destination in parallel using the existing
-GIO no-clobber move. Shared directory creation tolerates concurrent workers.
+its own MP3 and publishes its distinct destination in parallel. On supported
+mounts, Linux `renameat2(RENAME_NOREPLACE)` atomically moves the staged file
+without replacing an existing target. If the operation is unsupported, the
+helper calls libgio's native SMB move API without overwrite or copy/delete
+fallback. The GVFS backend must support the requested move; its handling of
+simultaneous writes by other clients is backend-dependent. For kernel-level
+atomic no-replace semantics, prefer a supported CIFS mount. Unsafe or unsupported
+moves fail rather than falling back to an ordinary overwrite-capable rename.
+Shared directory creation tolerates concurrent workers.
 The shared progress display shows active filenames and conversion, transfer and
 publication phases. Outcome counts are collected on the caller thread; this
 standalone helper neither reads nor writes SQLite or a persistent sync inventory.

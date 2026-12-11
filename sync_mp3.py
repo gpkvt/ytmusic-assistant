@@ -3,6 +3,9 @@
 import argparse
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
+import ctypes
+import errno
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -17,6 +20,10 @@ from ytmusic_download import Progress, progress_text
 
 DEFAULT_WORKERS = 4
 MAX_WORKERS = 1024
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
+G_FILE_COPY_NO_FALLBACK_FOR_MOVE = 1 << 4
+G_IO_ERROR_EXISTS = 2
 
 AUDIO_SUFFIXES = {".mp3", ".flac", ".m4a", ".aac", ".opus", ".ogg",
                   ".oga", ".webm", ".wav", ".wma", ".aiff", ".aif",
@@ -29,6 +36,101 @@ def command(args):
     if result.returncode:
         raise RuntimeError(f"{args[0]}: {progress_text(result.stderr or result.stdout)}")
     return result.stdout
+
+
+@lru_cache(maxsize=1)
+def renameat2_function():
+    """Load the Linux no-replace rename syscall wrapper, if libc exports it."""
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is not None:
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                           ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+    return rename
+
+
+class GError(ctypes.Structure):
+    _fields_ = [("domain", ctypes.c_uint32), ("code", ctypes.c_int),
+                ("message", ctypes.c_char_p)]
+
+
+@lru_cache(maxsize=1)
+def gio_library():
+    """Bind the required stable GIO C APIs without a CLI or PyGObject."""
+    try:
+        lib = ctypes.CDLL("libgio-2.0.so.0")
+    except OSError as error:
+        raise RuntimeError("No native no-replace rename; install libgio/GVFS "
+                           "or use a kernel CIFS mount") from error
+
+    ptr = ctypes.c_void_p
+    error_ptr = ctypes.POINTER(GError)
+    signatures = {
+        "g_file_new_for_path": ([ctypes.c_char_p], ptr),
+        "g_file_has_uri_scheme": ([ptr, ctypes.c_char_p], ctypes.c_int),
+        "g_file_move": ([ptr, ptr, ctypes.c_int, ptr, ptr, ptr,
+                         ctypes.POINTER(error_ptr)], ctypes.c_int),
+        "g_io_error_quark": ([], ctypes.c_uint32),
+        "g_error_free": ([error_ptr], None),
+        "g_object_unref": ([ptr], None),
+    }
+    for name, (args, result) in signatures.items():
+        function = getattr(lib, name)
+        function.argtypes = args
+        function.restype = result
+    return lib
+
+
+def gio_move_noreplace(staged, target, expected_scheme="smb"):
+    """Request a native GIO move without OVERWRITE or copy/delete fallback."""
+    lib = gio_library()
+    source_file = lib.g_file_new_for_path(os.fsencode(staged))
+    target_file = lib.g_file_new_for_path(os.fsencode(target))
+    error = ctypes.POINTER(GError)()
+    try:
+        # GVFS reverse-maps its FUSE paths to remote GFiles. Do not silently
+        # fall back to a GLocalFile move on an unsupported filesystem.
+        scheme = expected_scheme.encode("ascii")
+        if not (lib.g_file_has_uri_scheme(source_file, scheme)
+                and lib.g_file_has_uri_scheme(target_file, scheme)):
+            raise RuntimeError("GVFS did not resolve both paths to SMB; "
+                               "use a kernel CIFS mount for no-replace publication")
+        if lib.g_file_move(source_file, target_file,
+                           G_FILE_COPY_NO_FALLBACK_FOR_MOVE,
+                           None, None, None, ctypes.byref(error)):
+            return
+        if error:
+            info = error.contents
+            if (info.domain == lib.g_io_error_quark()
+                    and info.code == G_IO_ERROR_EXISTS):
+                raise FileExistsError(errno.EEXIST, "Destination exists", str(target))
+            message = (info.message or b"Unknown error").decode("utf-8", "replace")
+            raise RuntimeError(f"GIO native move failed: {message}")
+        raise RuntimeError("GIO native move failed without an error message")
+    finally:
+        if error:
+            lib.g_error_free(error)
+        if source_file:
+            lib.g_object_unref(source_file)
+        if target_file:
+            lib.g_object_unref(target_file)
+
+
+def publish_staged(staged, target):
+    """Use atomic Linux no-replace rename where supported, otherwise native SMB GIO."""
+    if staged.parent != target.parent:
+        raise ValueError("MP3 staging and destination must share a directory")
+    rename = renameat2_function()
+    if rename is not None:
+        if rename(AT_FDCWD, os.fsencode(staged), AT_FDCWD,
+                  os.fsencode(target), RENAME_NOREPLACE) == 0:
+            return
+        code = ctypes.get_errno()
+        # Never retry permission, I/O, mount loss or collision errors through
+        # another API. Only a genuinely unsupported rename flag can fall back.
+        if code not in {errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP}:
+            raise OSError(code, os.strerror(code), str(target))
+    gio_move_noreplace(staged, target)
 
 
 def destination_for(host, share, drive):
@@ -45,14 +147,35 @@ def destination_for(host, share, drive):
     return candidates[0]
 
 
+def mount_record(fd):
+    """Identify the actual opened mount, even with nested or stacked mounts."""
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        mount_id = next((line.split()[1] for line in info
+                         if line.startswith("mnt_id:")), None)
+    if mount_id is None:
+        raise RuntimeError("Cannot determine destination mount ID")
+    # mountinfo encodes path whitespace; matching by mount ID avoids having to
+    # decode names or guess which of several mounts covers a path.
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+        for line in mounts:
+            before, separator, after = line.partition(" - ")
+            if separator and before.split()[0] == mount_id:
+                return int(mount_id), after.split()[0]
+    raise RuntimeError("Destination mount no longer present")
+
+
 def mounted_identity(root):
     if not root.is_dir() or root.is_symlink():
         raise RuntimeError("Destination must be an existing mounted drive directory")
-    fstype = command(["findmnt", "-n", "-o", "FSTYPE", "--target", str(root)]).strip()
-    if fstype not in {"cifs", "smb3", "fuse.gvfsd-fuse"}:
-        raise RuntimeError(f"Destination is not on an SMB/GVFS mount ({fstype})")
-    info = root.stat()
-    return info.st_dev, info.st_ino
+    fd = os.open(root, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        mount_id, fstype = mount_record(fd)
+        if fstype not in {"cifs", "smb3", "fuse.gvfsd-fuse"}:
+            raise RuntimeError(f"Destination is not on an SMB/GVFS mount ({fstype})")
+        info = os.fstat(fd)
+        return mount_id, info.st_dev, info.st_ino, fstype
+    finally:
+        os.close(fd)
 
 
 def check_directory(root, parent, create=False):
@@ -228,17 +351,15 @@ def transfer(source, target, root, identity, quality, stop=None, progress=None):
             if progress is not None:
                 progress.note("Publishing")
             # No shared publication lock: planned output paths are distinct.
-            # Retain GIO's no-clobber behavior for an externally created target.
             try:
-                command(["gio", "move", "--no-clobber", str(staged), str(target)])
-            except RuntimeError:
+                publish_staged(staged, target)
+            except FileExistsError:
                 require_mount(root, identity)
                 if staged.exists() and existing(root, target):
                     return False
                 raise
+            require_mount(root, identity)
             if staged.exists():
-                if existing(root, target):
-                    return False
                 raise RuntimeError("Staged MP3 was not published")
             if not existing(root, target) or target.stat().st_size != local.stat().st_size:
                 raise RuntimeError("Published MP3 size mismatch")
@@ -387,7 +508,7 @@ def main(argv=None):
             return int(bool(failures))
         if not pending:
             return int(bool(failures))
-        for tool in ("ffmpeg", "ffprobe", "gio"):
+        for tool in ("ffmpeg", "ffprobe"):
             if not shutil.which(tool):
                 raise RuntimeError(f"Required executable not found: {tool}")
         if not args.yes:
