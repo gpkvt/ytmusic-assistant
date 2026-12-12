@@ -1663,13 +1663,31 @@ def audio_candidates(folder, title, fmt, *, repair=True):
     if not folder.is_dir():
         return []
 
-    return [
-        path for path in sorted(folder.iterdir())
-        if path.stem == title
-        and path.suffix.lower() in extensions
-        and path.is_file()
-        and not path.is_symlink()
-    ]
+    paths = [path for path in sorted(folder.iterdir())
+             if path.suffix.lower() in extensions and path.is_file() and not path.is_symlink()]
+    exact = [path for path in paths if path.stem == title]
+    if exact:
+        return exact
+    # Numbered album paths must remain discoverable for downloads and retries.
+    # Require the filename suffix and local title/track tags to agree; do not
+    # guess a match when multiple different track positions have the same title.
+    numbered = []
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        for path in paths:
+            match = re.fullmatch(r"(?:(\d{2,4})-)?(\d{2,4}) - (.+)", path.stem)
+            if not match or match[3] != title:
+                continue
+            try:
+                tags = genre_probe_tags(genre_probe(path, ffprobe))
+                track, _ = track_tag_number(tags.get("track"))
+                disc, _ = track_tag_number(tags.get("disc"))
+                if (tags.get("title") and clean(tags["title"]) == title
+                        and track == int(match[2]) and (not match[1] or int(match[1]) == (disc or 1))):
+                    numbered.append((match[1], match[2], path))
+            except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+                continue
+    return [path for _, _, path in numbered] if len({(d, t) for d, t, _ in numbered}) == 1 else []
 
 
 
@@ -5871,6 +5889,8 @@ def numbered_track_stem(path, tags, multidisc, width_total=None):
     if match and match[1] == title:
         stem = match[1]
     prefix = track_filename_prefix(track, disc or 1, multidisc, width_total or total)
+    if path.stem.startswith(prefix):
+        return path.stem
     # Preserve the existing basename; refuse oversized filesystem names rather than truncate.
     result = prefix + stem
     return result if len(os.fsencode(result + path.suffix)) <= 255 else None
@@ -5995,10 +6015,17 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
     directory_names = {}
     mapping = {}
     for source, target in candidates.items():
-        names = directory_names.setdefault(target.parent, None)
+        names = directory_names.get(target.parent)
         if names is None:
-            names = directory_names[target.parent] = {p.name.casefold(): p for p in target.parent.iterdir()}
-        existing = names.get(target.name.casefold())
+            names = {}
+            for path in target.parent.iterdir():
+                names.setdefault(path.name.casefold(), []).append(path)
+            directory_names[target.parent] = names
+        matches = names.get(target.name.casefold(), [])
+        if len(matches) > 1:
+            skipped["collision"] += 1
+            continue
+        existing = matches[0] if matches else None
         if destinations[(target.parent, target.name.casefold())] != 1:
             skipped["collision"] += 1
             continue
