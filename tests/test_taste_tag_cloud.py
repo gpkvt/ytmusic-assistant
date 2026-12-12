@@ -100,7 +100,12 @@ def test_export_read_only_and_private(tmp_path, monkeypatch):
     reports.export_report(config, plan, args, unexpected)
     assert output.is_file()
     assert output.stat().st_mode & 0o077 == 0
-    assert events[-1][1] == {"path": str(output), "preview": False, "profiles": 2}
+    index = output.parent / "index.html"
+    assert index.is_file()
+    assert 'href="./taste.html"' in index.read_text()
+    assert 'href="./index.html"' in output.read_text()
+    assert events[-1][1] == {"path": str(output), "preview": False, "profiles": 2,
+                             "overview": str(index)}
     assert (config / "taste.sqlite3").read_bytes() == original
     assert not (config / "sqlite-write.lock").exists()
     previous = output.read_bytes()
@@ -123,3 +128,50 @@ def test_invalid_source_options_and_corrupt_counts(tmp_path):
     data["top_genres"][0]["count"] = -1
     with pytest.raises(DownloadError, match="count"):
         reports.render_taste_cloud([profile("limusic", "all-time", data)])
+
+
+def test_rebuild_indexes_legacy_cloud_and_custom_filenames(tmp_path):
+    html = reports.render_taste_cloud([profile("lastfm-live", "loved"), profile("listenbrainz", "hated")])
+    html = html.replace('<a href="./index.html">All reports</a>', "")
+    legacy = tmp_path / "old & taste.htm"
+    legacy.write_text(html)
+    (tmp_path / "linked.html").symlink_to(legacy)
+    (tmp_path / "unrelated.html").write_text("<title>Your music taste · Tag cloud</title>")
+    subdir = tmp_path / "other"
+    subdir.mkdir()
+    (subdir / "hidden.html").write_text(html)
+    result = reports.export_overview(tmp_path, preview=True)
+    assert result["reports"] == 0 and result["taste_clouds"] == 1
+    assert not (tmp_path / "index.html").exists()
+    result = reports.export_overview(tmp_path)
+    assert result["taste_clouds"] == 1
+    index = tmp_path / "index.html"
+    page = index.read_text()
+    assert "Music taste tag clouds · 1" in page
+    assert 'href="./old%20%26%20taste.htm"' in page
+    assert "2 cached profiles" in page
+    assert "linked.html" not in page and "unrelated.html" not in page and "hidden.html" not in page
+    assert "Rock &amp; Roll" not in page
+    assert legacy.read_text() == html
+    legacy.unlink()
+    assert reports.export_overview(tmp_path)["taste_clouds"] == 0
+    assert 'href="./old%20%26%20taste.htm"' not in index.read_text()
+
+
+def test_cloud_export_does_not_replace_unrelated_index(tmp_path, monkeypatch):
+    config = config_with_profiles(tmp_path)
+    index = tmp_path / "index.html"
+    index.write_text("Personal website")
+    output = tmp_path / "taste.html"
+    events = []
+    monkeypatch.setattr(reports, "record_json_result", lambda *args: events.append(args))
+    reports.export_taste_cloud(config, SimpleNamespace(stats_output=output, dry_run=False))
+    assert output.is_file()
+    assert index.read_text() == "Personal website"
+    assert events[-1][1]["overview"] is None
+
+
+def test_index_filename_is_reserved(tmp_path):
+    with pytest.raises(DownloadError, match="reserved"):
+        reports.export_taste_cloud(tmp_path, SimpleNamespace(stats_output=tmp_path / "index.html", dry_run=False))
+    assert not list(tmp_path.iterdir())
