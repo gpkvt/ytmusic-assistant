@@ -16,8 +16,27 @@ def test_version_is_available_without_auth(tmp_path):
     result = subprocess.run([sys.executable, str(ROOT / "ytmusic-assistant"), "--version"],
                             env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "ytmusic-assistant " + (ROOT / "VERSION").read_text().strip()
+    expected = (ROOT / "VERSION").read_text().strip() + "+pr." + (ROOT / "PR_NUMBER").read_text().strip()
+    assert result.stdout.strip() == "ytmusic-assistant " + expected
+    for script, option in (("ytmusic-assistant", "--help"), ("sync_mp3.py", "--version")):
+        result = subprocess.run([sys.executable, str(ROOT / script), option],
+                                env=env, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        assert script + " " + expected in result.stdout
     assert not (tmp_path / "config").exists()
+
+
+def test_version_metadata_legacy_and_invalid(tmp_path, monkeypatch):
+    import ytmusic_download as dl
+    monkeypatch.setattr(dl, "__file__", str(tmp_path / "ytmusic_download.py"))
+    assert dl.application_version() == "unknown"
+    (tmp_path / "VERSION").write_text("1.2.3\n")
+    assert dl.application_version() == "1.2.3"
+    for invalid in ("0", "012", "not a PR", "1\n2"):
+        (tmp_path / "PR_NUMBER").write_text(invalid)
+        assert dl.application_version() == "1.2.3"
+    (tmp_path / "PR_NUMBER").write_text("123\n")
+    assert dl.application_version() == "1.2.3+pr.123"
 
 
 @pytest.mark.skipif(any(shutil.which(tool) is None for tool in ("git", "dpkg-deb", "tar", "gzip", "sha256sum")),
@@ -26,8 +45,8 @@ def test_release_artifacts(tmp_path):
     version = (ROOT / "VERSION").read_text().strip()
     repo = tmp_path / "repo"
     repo.mkdir()
-    for name in ("VERSION", "README.md", "AGENTS.md", "CHANGELOG.md", "Makefile",
-                 "install.sh", "ytmusic-assistant", "ytmusic_download.py", "requirements.txt",
+    for name in ("VERSION", "PR_NUMBER", "README.md", "AGENTS.md", "CHANGELOG.md", "Makefile",
+                 "install.sh", "ytmusic-assistant", "ytmusic_download.py", "ytmusic_reports.py", "requirements.txt",
                  "requirements-docs.txt", "mkdocs.yml", ".gitignore",
                  "docs/index.md", "scripts/build-release.sh", ".github/workflows/release.yml",
                  "tests/test_release.py"):
@@ -54,10 +73,13 @@ def test_release_artifacts(tmp_path):
     share = extracted / "usr/share/ytmusic-assistant"
     assert (share / "VERSION").read_text().strip() == version
     assert (extracted / "usr/bin/ytmusic-assistant-setup").is_file()
-    assert run(sys.executable, str(share / "ytmusic-assistant"), "--version").stdout.strip() == "ytmusic-assistant " + version
+    pr = (ROOT / "PR_NUMBER").read_text().strip()
+    assert (share / "PR_NUMBER").read_text().strip() == pr
+    assert run(sys.executable, str(share / "ytmusic-assistant"), "--version").stdout.strip() == "ytmusic-assistant " + version + "+pr." + pr
     with tarfile.open(archive, "r:gz") as tar:
         names = tar.getnames()
         assert f"ytmusic-assistant-{version}/VERSION" in names
+        assert f"ytmusic-assistant-{version}/PR_NUMBER" in names
         assert not any(name.endswith("/browser.json") for name in names)
     run("bash", "-c", "cd dist && sha256sum -c SHA256SUMS")
     (repo / "VERSION").write_text("invalid\n")

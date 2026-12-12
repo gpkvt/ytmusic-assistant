@@ -207,6 +207,7 @@ install -m 755 ytmusic-assistant \
 install -m 644 ytmusic_download.py \
     ~/.local/share/ytmusic-assistant/ytmusic_download.py
 install -m 644 VERSION ~/.local/share/ytmusic-assistant/VERSION
+install -m 644 PR_NUMBER ~/.local/share/ytmusic-assistant/PR_NUMBER
 ```
 
 Install any additional Python modules supplied with the application into the same directory.
@@ -521,6 +522,7 @@ git pull --ff-only
 install -m 755 ytmusic-assistant ~/.local/share/ytmusic-assistant/ytmusic-assistant
 install -m 644 ytmusic_download.py ~/.local/share/ytmusic-assistant/ytmusic_download.py
 install -m 644 VERSION ~/.local/share/ytmusic-assistant/VERSION
+install -m 644 PR_NUMBER ~/.local/share/ytmusic-assistant/PR_NUMBER
 ~/.local/share/ytmusic-assistant/venv/bin/python -m pip install -r requirements.txt
 ytmusic-assistant --help
 ```

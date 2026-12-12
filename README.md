@@ -37,6 +37,8 @@ ytmusic-assistant 'Export monthly stats website from ListenBrainz'
 ytmusic-assistant 'Export stats overview website'
 ```
 
+The version command and help identify the installed build using the base version plus a PR suffix, for example `0.1.0+pr.88`. Release tags and package filenames retain the base version.
+
 For scripting, use `--json` to keep stdout machine-readable while progress and prompts stay on stderr. See [JSON output](docs/commands.md#json-output) for the result format.
 
 Update an existing installation with `git pull --ff-only` followed by `make update`. Use `make check` for development validation.

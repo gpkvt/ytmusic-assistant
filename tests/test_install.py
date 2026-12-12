@@ -60,7 +60,9 @@ def test_install_and_reinstall_preserve_config(tmp_path, env):
     (repo / "ytmusic-assistant").write_text('print("help")\n')
     (repo / "ytmusic_download.py").write_text("# mocked application\n")
     (repo / "requirements.txt").write_text("")
+    (repo / "ytmusic_reports.py").write_text("# mocked reports\n")
     shutil.copyfile(INSTALLER.parent / "VERSION", repo / "VERSION")
+    shutil.copyfile(INSTALLER.parent / "PR_NUMBER", repo / "PR_NUMBER")
     config = Path(env["XDG_CONFIG_HOME"]) / "ytmusic-assistant"
     config.mkdir(parents=True)
     model = tmp_path / "existing model.gguf"
@@ -103,6 +105,7 @@ exec "$TEST_REAL_PYTHON" "$@"
         launcher = Path(env["HOME"]) / ".local/bin/ytmusic-assistant"
         assert os.access(launcher, os.X_OK)
         assert (Path(env["HOME"]) / ".local/share/ytmusic-assistant/VERSION").read_text() == (repo / "VERSION").read_text()
+        assert (Path(env["HOME"]) / ".local/share/ytmusic-assistant/PR_NUMBER").read_text() == (repo / "PR_NUMBER").read_text()
 
 
 
