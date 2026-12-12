@@ -2333,6 +2333,7 @@ def refresh_all_taste(args):
         else:
             plans.append(("refresh", "all", "Last.fm All-time History"))
         for plan in plans:
+            check_taste_cancelled()
             execute_lastfm(None, None, plan, args, input)
 
     def listenbrainz():
@@ -2368,23 +2369,27 @@ def refresh_all_taste(args):
             return {"service": service, "status": status, "reason": reason}, pending
 
     completed = {}
-    with Progress("Refreshing taste sources" if not preview else "Previewing taste sources", len(services)) as progress:
+    with Progress("Refreshing music taste (3 services)" if not preview else "Previewing music taste (3 services)", len(services)) as progress:
         with ThreadPoolExecutor(max_workers=len(services)) as pool:
             futures = {}
             try:
                 for service, refresh in services:
-                    future = progress.submit(pool, service, read_service, service, refresh, count=True)
+                    future = progress.submit(pool, service, read_service, service, refresh)
                     futures[future] = service
                 for future in as_completed(futures):
                     result, pending = future.result()
                     # Publish successful, completed aggregate batches serially.
                     # A later read failure must not discard an earlier completed batch.
                     try:
+                        if pending:
+                            progress.note(f"{'Previewing' if preview else 'Saving'} {result['service']} taste summaries")
                         for config, profiles, is_preview in pending:
                             save_taste_profiles(config, profiles, preview=is_preview)
                     except Exception as exc:
                         result.update(status="failed", reason=failure(exc))
                     completed[result["service"]] = result
+                    progress.advance()
+                    progress.note("")
                     service, status, reason = result["service"], result["status"], result["reason"]
                     print(f"{service}: {status}" + (f" — {reason}" if reason else ""),
                           file=sys.stderr if status == "failed" else sys.stdout)
@@ -2474,7 +2479,9 @@ def iter_lastfm_live(count, *, window=None):
     collected = 0
     expected_pages = None
     page = 1
-    with Progress("Fetching Last.fm tracks", None if full else count) as progress:
+    phase = ("Last.fm loved tracks" if count is None else
+             "Last.fm all-time scrobbles" if full else "Last.fm recent scrobbles")
+    with Progress(phase, None if full else count) as progress:
         while True:
             # lastfm_page enforces the shared Last.fm provider pacing.
             # Full history uses the documented getRecentTracks maximum of 200.
@@ -2557,7 +2564,7 @@ def iter_lastfm_csv(path, count):
             album = fields.get("album") or fields.get("album name")
             if not artist or not title:
                 raise AssistantError("Last.fm CSV requires artist and title (or track) column headers.")
-            for row in progress_iter(reader, "Reading exported tracks", lambda row: row.get(title) or ""):
+            for row in progress_iter(reader, "Last.fm CSV tracks", lambda row: row.get(title) or ""):
                 check_taste_cancelled()
                 name, credit = (row.get(title) or "").strip(), (row.get(artist) or "").strip()
                 if not name or not credit:
