@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Include existing and newly exported HTML taste tag clouds in a separate stats overview section, refresh the managed index automatically after cloud exports, and preserve calendar-report counts and unrelated indexes.
+
 - Add a private offline HTML taste tag cloud with independently weighted genre, artist, song and album rankings per saved source/scope, exact count units, refresh/coverage notes, separate negative song feedback, responsive light/dark styling and safe no-overwrite publication. Support dry-run and structured JSON results without inference or service refreshes.
 
 - Refresh all configured taste services concurrently with up to three workers, clearer per-service phase and entry progress, serialized aggregate publication and cooperative cancellation. Increase the combined recent Last.fm target to 10,000 scrobbles and the ListenBrainz sample to at most ten 1,000-row pages with safe timestamp boundaries; keep complete paginated feedback and offline inputs separate.
