@@ -2876,6 +2876,71 @@ def downloader_js_runtime():
 VERBOSE_DOWNLOADS = False
 
 
+DOWNLOAD_WORKERS = 2
+DOWNLOAD_START_SPACING = 3.0
+DOWNLOAD_COOLDOWN = 120.0
+_download_worker = threading.local()
+
+
+class DownloadThrottle:
+    """One invocation-wide admission gate for transfers and recording lookups."""
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.active = 0
+        self.limit = DOWNLOAD_WORKERS
+        self.next_start = 0.0
+        self.cooldown = 0.0
+        self.rate_limits = 0
+        self.stopped = False
+
+    def acquire(self):
+        with self.condition:
+            while not self.stopped:
+                now = time.monotonic()
+                delay = max(self.next_start, self.cooldown) - now
+                if self.active < self.limit and delay <= 0:
+                    self.active += 1
+                    self.next_start = now + DOWNLOAD_START_SPACING
+                    return True
+                self.condition.wait(max(0.01, delay) if delay > 0 else None)
+            return False
+
+    def release(self):
+        with self.condition:
+            self.active -= 1
+            self.condition.notify_all()
+
+    def limited(self):
+        with self.condition:
+            self.rate_limits += 1
+            self.limit = 1
+            self.cooldown = max(self.cooldown, time.monotonic() + DOWNLOAD_COOLDOWN)
+            if self.rate_limits > 1:
+                self.stopped = True
+            stopped = self.stopped
+            self.condition.notify_all()
+        status_print("warning", "HTTP 429: stopping new downloads; retry remaining tracks later." if stopped
+                     else "HTTP 429: pausing new requests for 120 seconds; concurrency reduced to one.", flush=True)
+
+    def stop(self):
+        with self.condition:
+            self.stopped = True
+            self.condition.notify_all()
+
+
+def download_restriction(line):
+    """Recognize service restrictions in yt-dlp diagnostics, not ordinary titles."""
+    lower = line.strip().casefold()
+    if not lower.startswith(("warning:", "error:", "[download] got error", "[download] error", "[download] unable to")):
+        return None
+    if re.search(r"\b(?:http(?: error)?|status(?: code)?)[ :]+429\b", lower) or any(
+            marker in lower for marker in ("too many requests", "rate limit")):
+        return "rate limited (HTTP 429)"
+    if any(marker in lower for marker in ("confirm you're not a bot", "confirm you’re not a bot", "bot verification")):
+        return "bot verification required"
+    return None
+
+
 def show_download_output(line):
     if globals().get("VERBOSE_DOWNLOADS", False):
         return True
@@ -2883,6 +2948,8 @@ def show_download_output(line):
     text = line.strip()
     lower = text.casefold()
 
+    if "interrupted by user" in lower:
+        return False
     if not text:
         return False
 
@@ -2924,6 +2991,7 @@ def download_failure_reason(output, returncode):
     output = output.casefold()
     categories = (
         (("http error 429", "too many requests", "rate limit"), "rate limited (HTTP 429)"),
+        (("interrupted by user",), "interrupted by user"),
         (("confirm you're not a bot", "bot verification"), "bot verification required"),
         (("sign in to confirm your age", "age-restricted"), "age restriction / authentication required"),
         (("this video is private", "private video"), "private video / access denied"),
@@ -2947,8 +3015,24 @@ def download_failure_reason(output, returncode):
 def download_with_auth_fallback(cmd, folder, config):
     from collections import deque
 
+    throttle = getattr(_download_worker, "throttle", None)
+
     def attempt(command):
+        if throttle is not None and not throttle.acquire():
+            result = subprocess.CompletedProcess(command, 1)
+            result.retry_events = 0
+            result.reason = "deferred by download throttle"
+            result.deferred = True
+            return result, ""
+        try:
+            return admitted_attempt(command)
+        finally:
+            if throttle is not None:
+                throttle.release()
+
+    def admitted_attempt(command):
         recent = deque(maxlen=200)
+        restriction = None
         retries = 0
         with subprocess.Popen(
             command, cwd=folder, stdout=subprocess.PIPE,
@@ -2957,6 +3041,23 @@ def download_with_auth_fallback(cmd, folder, config):
             try:
                 for line in process.stdout:
                     recent.append(line)
+                    restriction = download_restriction(line)
+                    if restriction:
+                        if throttle is not None:
+                            if restriction.startswith("rate limited"):
+                                throttle.limited()
+                            else:
+                                throttle.stop()
+                                status_print("warning", "Bot verification required; stopping new downloads.", flush=True)
+                        # Do not let the affected extractor retry or switch authentication.
+                        if VERBOSE_DOWNLOADS:
+                            print(line, end="", flush=True)
+                        process.terminate()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                        break
                     if "retrying" in line.casefold():
                         retries += 1
                     if show_download_output(line):
@@ -2966,14 +3067,14 @@ def download_with_auth_fallback(cmd, folder, config):
                 process.terminate()
                 process.wait()
                 raise
-        result = subprocess.CompletedProcess(command, returncode)
+        result = subprocess.CompletedProcess(command, (returncode or 1) if restriction else returncode)
         output = "".join(recent).casefold()
         result.retry_events = retries
-        result.reason = download_failure_reason(output, returncode) if returncode else ""
+        result.reason = restriction or (download_failure_reason(output, returncode) if returncode else "")
         return result, output
 
     result, output = attempt(cmd)
-    if result.returncode == 0:
+    if result.returncode == 0 or result.reason in ("rate limited (HTTP 429)", "bot verification required", "deferred by download throttle"):
         return result
     authentication_errors = (
         "sign in to confirm your age", "sign in to confirm",
@@ -2994,9 +3095,10 @@ def download_with_auth_fallback(cmd, folder, config):
     try:
         retry_cmd = [cmd[0], *auth, *cmd[1:]]
         if not VERBOSE_DOWNLOADS:
-            retry_cmd[1:1] = ["--quiet", "--no-progress"]
+            retry_cmd[1:1] = ["--no-progress"]
         retried, _ = attempt(retry_cmd)
         retried.retry_events += result.retry_events + 1
+        retried.deferred = False  # The initial attempt did run.
         return retried
     finally:
         if len(auth) == 2 and auth[0] == "--cookies":
@@ -8670,7 +8772,7 @@ def find_matching_recording(yt, row):
         album_name
     ]))
 
-    print(
+    progress_status(
         "Searching for matching album recording:",
         query,
         flush=True
@@ -8683,6 +8785,11 @@ def find_matching_recording(yt, row):
             limit=30
         )
     except Exception as exc:
+        throttle = getattr(_download_worker, "throttle", None)
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if throttle is not None and (status == 429 or download_restriction("ERROR: " + str(exc)) == "rate limited (HTTP 429)"):
+            throttle.limited()
+            return None
         print(
             "Recording lookup failed:",
             type(exc).__name__,
@@ -8740,7 +8847,7 @@ def find_matching_recording(yt, row):
         matches[vid] = candidate
 
     if not matches:
-        print(
+        progress_status(
             "No matching album recording found.",
             flush=True
         )
@@ -8759,7 +8866,7 @@ def find_matching_recording(yt, row):
 
     candidate = ordered[0]
 
-    print(
+    progress_status(
         "Matching recording found:",
         label(candidate),
         f"({expected_audio_duration(candidate):.0f} seconds)",
@@ -8964,9 +9071,11 @@ def print_download_summary(jobs, unavailable, interrupted=False):
     print(f"  Other: {len(unavailable)} unavailable catalogue entries | {post_failed} post-processing failures")
     issues = []
     for key, job in jobs.items():
+        if job.status == "pending":
+            continue
         reasons = []
-        if job.status in ("failed", "pending"):
-            reasons.append(job.reason or ("not completed" if job.status == "pending" else "download failed"))
+        if job.status == "failed":
+            reasons.append(job.reason or "download failed")
             if key in partial_keys:
                 reasons.append("partial data retained")
         reasons.extend(sorted(job.post_errors))
@@ -9578,7 +9687,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     if not args.yes and confirm('Download selected audio? [y/N] ').strip().lower() not in ('y', 'yes'):
         status_print("info", 'Cancelled.')
         return
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+    throttle = DownloadThrottle()
 
     def download_job_label(job):
         row = job.row
@@ -9593,24 +9703,28 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             with Progress._lock:
                 active = getattr(Progress._worker, "activity", None)
                 count = len(active[0].activities) if active else 1
-                print(f'[ACTIVE {count}/8] START: {label(row)}', flush=True)
+                print(f'[ACTIVE {count}/{throttle.limit}] START: {label(row)}', flush=True)
+        _download_worker.throttle = throttle
         try:
             try:
                 job.audio, job.status = parallel_download_track(job)
             except Exception as exc:
                 job.status = 'failed'
                 job.reason = f'worker error ({type(exc).__name__})'
+            if job.status == 'failed' and job.reason in ('rate limited (HTTP 429)', 'bot verification required', 'deferred by download throttle', 'interrupted by user'):
+                job.status = 'pending'
             if job.status == 'downloaded' and job.attempts == 0:
                 job.status = 'recovered'
             if job.status == 'failed' and not job.reason:
                 job.reason = 'downloaded audio missing or failed validation'
             return job
         finally:
+            del _download_worker.throttle
             if globals().get('VERBOSE_DOWNLOADS', False):
                 with Progress._lock:
                     active = getattr(Progress._worker, "activity", None)
                     count = max(0, len(active[0].activities) - 1) if active else 0
-                    print(f'[ACTIVE {count}/8] END: {label(row)}', flush=True)
+                    print(f'[ACTIVE {count}/{throttle.limit}] END: {label(row)}', flush=True)
 
     from threading import Lock
     recording_lookup_lock = Lock()
@@ -9632,7 +9746,12 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         def alternative():
             # Serialize catalogue requests made by download workers.
             with recording_lookup_lock:
-                return find_matching_recording(yt, row)
+                if not throttle.acquire():
+                    return None
+                try:
+                    return find_matching_recording(yt, row)
+                finally:
+                    throttle.release()
 
         def fetch(video_id, destination):
             destination.mkdir(parents=True, exist_ok=True)
@@ -9653,8 +9772,14 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 "--no-overwrites",
                 "--continue",
                 "--socket-timeout", "20",
-                "--retries", "3",
-                "--fragment-retries", "3",
+                "--retries", "1",
+                "--fragment-retries", "1",
+                "--extractor-retries", "1",
+                "--sleep-requests", "1",
+                "--sleep-interval", "2",
+                "--retry-sleep", "http:10",
+                "--retry-sleep", "fragment:10",
+                "--retry-sleep", "extractor:10",
                 "-f", ("bestaudio[ext=m4a]/bestaudio" if getattr(args, "prefer_m4a", False) else "bestaudio"),
                 "-o", output
             ]
@@ -9680,6 +9805,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             )
 
             job.retry_events += getattr(result, 'retry_events', 0)
+            if getattr(result, "deferred", False):
+                job.attempts -= 1
             if result.returncode:
                 job.reason = getattr(result, 'reason', '') or f'yt-dlp exit code {result.returncode}'
                 return None
@@ -9821,6 +9948,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     processed = set()
     manifest_done = set()
     manifest_problem = False
+    deferred_manifests = 0
     interrupted = False
     aborted = False
     incomplete = False
@@ -9859,16 +9987,31 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             if fmt != 'original' and not shutil.which('ffmpeg'):
                 raise DownloadError('Install ffmpeg using APT.')
             runtime_options = downloader_js_runtime()
-        status_print("info", f'{len(pending)} unique pending downloads; maximum 8 simultaneous downloads.', flush=True)
-        with Progress("Downloading tracks", len(pending)) as transfer, ThreadPoolExecutor(max_workers=8) as pool:
-            futures = {transfer.submit(pool, download_job_label(job), run_tracked_download, job): key
-                       for key, job in pending.items()}
+        status_print("info", f'{len(pending)} unique pending downloads; starting limit {DOWNLOAD_WORKERS} simultaneous downloads.', flush=True)
+        with Progress("Downloading tracks", len(pending)) as transfer, ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
+            remaining = iter(pending.values())
+            futures = set()
+            exhausted = False
             try:
-                for completed, future in enumerate(as_completed(futures), 1):
-                    job = future.result()
-                    transfer.advance()
-                    progress_status(f'[{completed}/{len(pending)}] {job.status}: {label(job.row)}', flush=True)
-            except KeyboardInterrupt:
+                while futures or not exhausted:
+                    while not exhausted and not throttle.stopped and len(futures) < throttle.limit:
+                        job = next(remaining, None)
+                        if job is None:
+                            exhausted = True
+                            break
+                        futures.add(transfer.submit(pool, download_job_label(job), run_tracked_download, job))
+                    if not futures:
+                        break
+                    done, futures = wait(futures, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        job = future.result()
+                        if job.status != "pending":
+                            transfer.advance()
+                            progress_status(f'{job.status}: {label(job.row)}', flush=True)
+                if throttle.stopped or time.monotonic() < throttle.cooldown:
+                    raise DownloadError("Download queue deferred by service restrictions; successful and partial files retained. Retry later.")
+            except BaseException:
+                throttle.stop()
                 for future in futures:
                     future.cancel()
                 raise
@@ -9888,6 +10031,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
             ordered_audio = []
             missing_context = False
+            deferred_context = False
             phase = ("Tags: " + album_display_name(title, entries)) if kind == "album" else "Tagging and processing audio"
             for key, (row, folder, filename) in progress_iter(zip(manifest, entries), phase, lambda item: label(item[1][0]), total=len(entries)):
                 if key is None:
@@ -9906,6 +10050,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 job = jobs[key]
                 audio = job.audio
                 if audio is None:
+                    if job.status == "pending":
+                        deferred_context = True
                     continue
                 if not complete_all or (job.status != "linked" and audio.stat().st_nlink == 1):
                     tag(audio, row, job)
@@ -9932,6 +10078,10 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                         continue
                 ordered_audio.append(audio)
                 processed.add((index, key))
+            if deferred_context and kind in ("album", "playlist"):
+                deferred_manifests += 1
+                manifest_problem = True
+                continue
             if missing_context and kind in ("album", "playlist"):
                 status_print("warning", f"Manifest retained for {summary_text(title)}: non-retry audio is missing; rerun the original collection download to repair it.", flush=True)
                 manifest_problem = True
@@ -9958,6 +10108,12 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             if cache is not None:
                 cache.__exit__()
         incomplete = print_download_summary(jobs, unavailable_entries, interrupted)
+        if deferred_manifests:
+            status_print("warning", f"Collection manifests deferred: {deferred_manifests:,}.")
+        if throttle.rate_limits:
+            status_print("info", f"Rate-limit events: {throttle.rate_limits:,}; final concurrency limit: {throttle.limit}.")
+        record_json_result("download_throttle", {"rate_limits": throttle.rate_limits, "final_limit": throttle.limit,
+                                                 "deferred_manifests": deferred_manifests, "stopped": throttle.stopped})
         if complete_all:
             completion_counts["reused_into_album"] = sum(job.status == "linked" for job in jobs.values())
             status_print("info", "Canonical album hardlinks: " + ", ".join(f"{key}: {value}" for key, value in completion_counts.items()))
