@@ -22,7 +22,7 @@ def terminal(monkeypatch):
     monkeypatch.setenv("TERM", "xterm")
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setattr(dl.Progress, "terminal_width", lambda self: 120)
-    monkeypatch.setattr(dl, "taste_progress_snapshot", lambda: "")
+    monkeypatch.setattr(dl, "taste_progress_snapshot", lambda: {})
     monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: 24)
     yield stream
     assert dl.Progress._current is None
@@ -845,7 +845,7 @@ def test_phase_count_footer_uses_reverse_video_and_no_eta(terminal, monkeypatch)
 
 def test_cached_taste_prose_in_terminal_dashboard(terminal, monkeypatch):
     from unittest.mock import Mock
-    snapshot = Mock(return_value="Leading genres include Rock and Jazz. Prominent artists include Artist A.")
+    snapshot = Mock(return_value={"prose": "Leading genres include Rock and Jazz. Prominent artists include Artist A."})
     monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
     monkeypatch.setattr(dl, "taste_progress_snapshot", snapshot)
     with dl.Progress.operation(), dl.Progress("Checking") as phase:
@@ -867,7 +867,7 @@ def test_taste_progress_snapshot_is_read_only(tmp_path, monkeypatch):
     monkeypatch.setattr(dl.Path, "home", lambda: tmp_path)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     config = tmp_path / "config" / "ytmusic-assistant"
-    assert dl.taste_progress_snapshot() == ""
+    assert dl.taste_progress_snapshot() == {}
     assert not config.exists()
     config.mkdir(parents=True)
     path = config / "taste.sqlite3"
@@ -878,7 +878,10 @@ def test_taste_progress_snapshot_is_read_only(tmp_path, monkeypatch):
                    ("limusic", "all-time", None, 0,
                     json.dumps({"music_entries": 2, "top_genres": [{"name": "Rock", "count": 2}]})))
     original = path.read_bytes()
-    assert dl.taste_progress_snapshot() == "Leading genres include Rock."
+    result = dl.taste_progress_snapshot()
+    assert result["prose"] == "Leading genres include Rock."
+    assert result["tags"][0] == ("Genres", [("Rock", 100.0)])
+    assert result["consumption"] == [{"label": "Limusic (all-time)", "count": 2, "unit": "music plays"}]
     assert path.read_bytes() == original
     assert not (config / "sqlite-write.lock").exists()
 
@@ -916,3 +919,40 @@ def test_entire_overall_footer_is_inverted_and_padded(terminal, monkeypatch, pla
             assert "\n" not in redraw
         monkeypatch.setenv("NO_COLOR", "1")
         assert phase.styled_line(plain, header=True, overall=True, width=200) == plain
+
+
+
+def test_taste_cloud_consumption_respects_dashboard_budget(terminal, monkeypatch):
+    from unittest.mock import Mock
+    snapshot = Mock(return_value={
+        "prose": "Leading genres include Rock and Jazz. Prominent artists include Artist A.",
+        "tags": [("Genres", [("Rock", 100), ("Jazz", 60)]),
+                 ("Artists", [("Artist A", 90), ("Artist B", 40)]),
+                 ("Songs", [("Song A — Artist A", 80)]),
+                 ("Albums", [("Album A — Artist A", 70)])],
+        "consumption": [
+            {"label": "Last.fm (all-time)", "count": 10000, "unit": "scrobbles", "distinct_songs": 500},
+            {"label": "Limusic (all-time)", "count": 2000, "unit": "music plays", "listening_hours": 100.5},
+            {"label": "ListenBrainz (recent sample)", "count": 500, "unit": "listens"},
+        ],
+    })
+    monkeypatch.setattr(dl, "taste_progress_snapshot", snapshot)
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {
+        "cached_audio_records": 10, "song_title_credit_pairs": 9,
+        "album_credit_title_year_groups": 2, "artist_names": 3, "distinct_genres": 4,
+    })
+    with dl.Progress.operation(), dl.Progress("Checking tracks") as phase:
+        phase.note("Current item")
+        dl.Progress.remember_diagnostic("Error 1")
+        for width, height in ((80, 32), (120, 32), (160, 50)):
+            lines = phase.render_lines(width, height)
+            joined = "\n".join(lines)
+            assert len(lines) == height and all(dl.terminal_cells(line) <= width for line in lines)
+            assert "10,000 scrobbles" in joined and "2,000 music plays" in joined
+            assert "500 listens" in joined and "100.5 h recorded" in joined
+            assert "Genre tags (0–100)" in joined and "Artist tags (0–100)" in joined
+            assert "Rock" in joined and "100" in joined
+            assert "Checking tracks" in joined and "Current item" in joined
+            assert "Overall progress" in lines[-1]
+            assert lines.index("Error 1") + 12 < len(lines) - 1
+        snapshot.assert_called_once_with()
