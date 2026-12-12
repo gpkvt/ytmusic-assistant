@@ -619,7 +619,7 @@ ytmusic-assistant 'Generate taste tag cloud as HTML'
 ytmusic-assistant --stats-output "$HOME/music-taste.html" 'Export taste tag cloud'
 ```
 
-Use `--dry-run` to preview without creating a file and `--json` for the structured `taste_tag_cloud` result (path, profile count and preview flag). The default output is a timestamped `taste-cloud-*.html` file in the private configuration `stats/` directory. Existing files are never overwritten. The export only reads saved aggregate profiles; it does not refresh services or require inference or authentication. Each source and scope has its own independently scaled genre, artist, song and album clouds, using up to ten cached tags per category with visible exact counts and units. Hated-track feedback has a separate song-only cloud. Overlapping histories are never added together. Source and timezone overrides are not supported for this cache-only export.
+Use `--dry-run` to preview without creating a file and `--json` for the structured `taste_tag_cloud` result (path, profile count, preview flag and overview path on publication). The default output is a timestamped `taste-cloud-*.html` file in the private configuration `stats/` directory. Existing files are never overwritten; `index.html` is reserved for the managed overview. The export only reads saved aggregate profiles; it does not refresh services or require inference or authentication. Each source and scope has its own independently scaled genre, artist, song and album clouds, using up to ten cached tags per category with visible exact counts and units. Hated-track feedback has a separate song-only cloud. Overlapping histories are never added together. Source and timezone overrides are not supported for this cache-only export.
 
 Refresh all configured taste sources without inference or YouTube Music authentication:
 
@@ -996,7 +996,7 @@ The default directory is `$XDG_CONFIG_HOME/ytmusic-assistant/stats/` (or `~/.con
 ytmusic-assistant --stats-output "$HOME/listening-reports" 'Export stats overview website'
 ```
 
-The index scans regular HTML files in the chosen directory only, including legacy reports with custom filenames. It does not traverse subdirectories, follow file symlinks, import unrelated HTML or request live listening history. It replaces only its own marked generated index, never individual reports or an unrelated `index.html`. Use `--dry-run` to preview without writing and `--json` for the structured overview path and report count. No authentication, local inference or external resources are needed.
+The index scans regular HTML files in the chosen directory only, including legacy reports and taste tag clouds with custom filenames. Taste clouds appear in a dedicated section with their cached profile counts; their tags and counts are not combined with listening reports. New cloud exports automatically refresh the index in their output directory, unless an unrelated index prevents replacement. Existing cloud exports appear after an explicit overview rebuild. It does not traverse subdirectories, follow file symlinks, import unrelated HTML or request live listening history. It replaces only its own marked generated index, never individual reports or an unrelated `index.html`. Use `--dry-run` to preview without writing and `--json` for the structured overview path, calendar-report count and separate `taste_clouds` count. No authentication, local inference or external resources are needed.
 
 ## Standalone FRITZ!NAS sync
 

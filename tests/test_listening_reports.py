@@ -435,6 +435,11 @@ def test_overview_indexes_legacy_and_current_reports(tmp_path, monkeypatch):
     new = directory / "new.html"
     new.write_text(reports.render_report("monthly", "2024-01", "ListenBrainz live sample", "UTC",
                                         previous, start, end, True, before, current))
+    cloud = directory / "taste.html"
+    cloud.write_text(reports.render_taste_cloud([{
+        "source": "limusic", "scope": "all-time", "checked": 0,
+        "summary": {"music_entries": 1, "top_artists": [{"name": "Artist", "count": 1}]},
+    }]))
     (directory / "unrelated.html").write_text("<html>Unrelated</html>")
     (directory / "linked.html").symlink_to(old)
     original = old.read_bytes()
@@ -448,6 +453,9 @@ def test_overview_indexes_legacy_and_current_reports(tmp_path, monkeypatch):
     reports.export_report(tmp_path, plan, args, None)
     page = output.read_text()
     assert "2 exported reports" in page
+    assert "Music taste tag clouds · 1" in page
+    assert 'href="./taste.html"' in page
+    assert "1 cached profiles" in page
     assert 'role="region" aria-labelledby="monthly-heading" tabindex="0"' in page
     assert page.count('scope="col"') == 10
     assert 'scope="col" class="num">Plays</th>' in page
