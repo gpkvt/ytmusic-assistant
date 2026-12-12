@@ -407,19 +407,20 @@ def test_operation_survives_sequential_and_nested_phases(terminal, monkeypatch):
         with dl.Progress("Scanning") as scan:
             clock[0] += 10
             lines = scan.render_lines(160, 24)
-            assert lines[0].startswith(scan.indicator() + " Overall progress")
-            assert "0 phases" in lines[0] and "00:00:10" in lines[0]
+            assert "Scanning" in lines[0]
+            assert lines[-1].startswith(scan.indicator() + " Overall progress")
+            assert "0 phases" in lines[-1] and "00:00:10" in lines[-1]
         with dl.Progress("Checking tracks", 4, stack_items=True) as check:
             check.note("Album — Artist — Track")
             check.advance()
             clock[0] += 5
             lines = check.render_lines(160, 24)
-            assert "1 phases" in lines[0] and "00:00:15" in lines[0]
-            assert "Checking tracks" in lines[1] and "25%" in lines[1]
-            assert "Album — Artist — Track" in lines[2]
-            assert "Album" not in lines[0] and "Album" not in lines[1]
+            assert "1 phases" in lines[-1] and "00:00:15" in lines[-1]
+            assert "Checking tracks" in lines[0] and "25%" in lines[0]
+            assert "Album — Artist — Track" in lines[1]
+            assert "Album" not in lines[0] and "Album" not in lines[-1]
             with dl.Progress("Nested") as inner:
-                assert "00:00:15" in inner.render_lines(160, 24)[0]
+                assert "00:00:15" in inner.render_lines(160, 24)[-1]
     assert dl.Progress._operation is None
 
 
@@ -428,14 +429,14 @@ def test_planned_work_is_not_reset_between_phases(terminal):
         dl.Progress.plan_overall(10)
         with dl.Progress("Checking tracks", 4, track_overall=True) as check:
             check.advance(4)
-            assert "40%" in check.render_lines(160, 24)[0]
+            assert "40%" in check.render_lines(160, 24)[-1]
         dl.Progress.advance_overall(2)
         with dl.Progress("Downloading tracks", 2, stack_items=True, track_overall=True) as transfer:
             transfer.advance()
             transfer.note_rows(["Album A — Track A", "Album B — Track B"])
             lines = transfer.render_lines(160, 24)
-            assert "70%" in lines[0] and "50%" in lines[1]
-            assert "Album A" in lines[2] and "Album B" in lines[3]
+            assert "70%" in lines[-1] and "50%" in lines[0]
+            assert "Album A" in lines[1] and "Album B" in lines[2]
             assert len(transfer.render_lines(79, 3)) == 3
             assert "Downloading tracks" in transfer.render_lines(160, 1)[0]
             transfer._render()
@@ -444,7 +445,7 @@ def test_planned_work_is_not_reset_between_phases(terminal):
             assert transfer.drawn_rows == 0
         with dl.Progress("Finishing", 3, track_overall=True) as finish:
             finish.advance(3)
-            assert "100%" in finish.render_lines(160, 24)[0]
+            assert "100%" in finish.render_lines(160, 24)[-1]
 
 
 def test_operation_reset_and_interruption(terminal):
@@ -469,3 +470,76 @@ def test_operation_respects_disabled_progress(terminal, monkeypatch):
         assert phase.thread is None
         phase.advance()
     assert not terminal.getvalue()
+
+
+
+def test_unknown_length_rate_and_footer(terminal, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock[0])
+    with dl.Progress.operation():
+        dl.Progress.plan_phases(("Scanning", "Matching", "Downloading"))
+        dl.Progress.start_phase("Scanning")
+        with dl.Progress("Reading local tags", stack_items=True) as phase:
+            phase.note("Artist — Album")
+            phase.advance(120)
+            clock[0] += 60
+            lines = phase.render_lines(120, 10)
+            assert "120 processed" in lines[0] and "2.0/s" in lines[0]
+            assert lines[0].endswith("00:01:00")
+            assert "Artist — Album" in lines[1]
+            assert "Overall phase 1/3" in lines[-1] and "phase 2.0/s" in lines[-1]
+            assert lines[-1].endswith("00:01:00")
+            assert "ETA" not in lines[0] + lines[-1]
+            narrow = phase.render_lines(48, 3)
+            assert "2.0/s" in narrow[0] and narrow[0].endswith("00:01:00")
+        dl.Progress.start_phase("Matching")
+        with dl.Progress("Matching loose songs") as phase:
+            phase.advance(3)
+            clock[0] += 30
+            assert "6.0/min" in phase.prefix(120)
+            assert "Overall phase 2/3" in phase.render_lines(120, 10)[-1]
+        dl.Progress.start_phase("Downloading")
+        dl.Progress.plan_overall(20)
+        with dl.Progress("Downloading tracks", 20, track_overall=True) as phase:
+            phase.advance(5)
+            clock[0] += 10
+            lines = phase.render_lines(160, 10)
+            assert "Overall work P3/3" in lines[-1]
+            assert "25%" in lines[-1] and "00:01:40" in lines[-1]
+            assert "ETA~00:00:30" in lines[0] and "ETA~00:00:30" in lines[-1]
+
+
+def test_unknown_worker_rate_is_updated(terminal, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock[0])
+    from concurrent.futures import ThreadPoolExecutor
+
+    with dl.Progress("Providers") as root, ThreadPoolExecutor(max_workers=1) as pool:
+        def work():
+            with dl.Progress("Reading tracks") as worker:
+                clock[0] += 60
+                worker.advance(120)
+                return next(iter(root.activities.values()))[0]
+
+        assert "2.0/s" in root.submit(pool, "Provider", work).result(timeout=5)
+
+
+def test_diagnostics_reserve_twelve_lines_and_keep_footer_last(terminal):
+    with dl.Progress.operation():
+        with dl.Progress("Checking tracks", 20, stack_items=True) as phase:
+            phase.note_rows([f"Track {i}" for i in range(50)])
+            lines = phase.render_lines(120, 24)
+            assert len(lines) <= 12
+            for i in range(20):
+                dl.Progress.remember_diagnostic(f"Error {i}")
+            lines = phase.render_lines(120, 24)
+            assert lines[:12] == [f"Error {i}" for i in range(8, 20)]
+            assert len(lines) <= 24
+            assert "Checking tracks" in lines[12]
+            assert "Overall progress" in lines[-1]
+            assert len(dl.Progress._operation.diagnostics) == 12
+            small = phase.render_lines(120, 5)
+            assert len(small) <= 5 and "Overall progress" in small[-1]
+            assert small[0:2] == ["Error 18", "Error 19"]
+            assert "Checking tracks" in small[2]
+            assert "Checking tracks" in phase.render_lines(120, 1)[0]
