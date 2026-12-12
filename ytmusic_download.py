@@ -830,6 +830,8 @@ def provider_request_slot(provider):
 
 
 def is_download_request(command):
+    if complete_all_albums_request(command):
+        return True
     return bool(re.match(
         r"^\s*(?:(?:please|could you|can you|would you|i want to)\s+)*"
         r"(?:download\b|(?:save|make|get)\b.*\b(?:offline|locally|local copy)\b|"
@@ -1441,10 +1443,20 @@ def resolve(yt, target, args, confirm):
 
     if kind == 'album':
         album_folder = apply_requested_album_artist(data, target)
+        positions = {}
+        for position, row in enumerate(rows, 1):
+            if isinstance(row, dict) and valid_id(row.get("videoId"), "song"):
+                vid = row["videoId"]
+                positions[vid] = position if vid not in positions else None
+        multidisc = any(isinstance(row, dict) and type(row.get("discNumber")) is int
+                        and row["discNumber"] > 1 for row in rows)
         tracks = [
             dict(track,
                  album_download_folder=str(album_folder),
-                 album_download_title=data.get('title') or title)
+                 album_download_title=data.get('title') or title,
+                 completion_track_position=positions.get(track["videoId"]),
+                 completion_disc=track.get("discNumber") if multidisc else (track.get("discNumber") or 1),
+                 completion_album_artists=credits(data))
             for track in tracks
         ]
         title = data.get('title') or title
@@ -8832,6 +8844,8 @@ def print_download_summary(jobs, unavailable, interrupted=False):
     post_failed = sum(bool(job.post_errors) for job in jobs.values())
     print("\nDownload summary" + (" (interrupted)" if interrupted else ""))
     print(f"  Files: {counts['downloaded']} downloaded | {counts['skipped']} skipped | {counts['failed']} failed | {counts['pending']} not completed")
+    if counts["linked"]:
+        print(f"  Reused by hardlink: {counts['linked']}")
     print(f"  Recovery: {len(partial_keys)} with partial data retained | {resumed} resume candidates | {retried} retried | {mismatches} duration warnings | {counts['recovered']} recovered from staging")
     print(f"  Other: {len(unavailable)} unavailable catalogue entries | {post_failed} post-processing failures")
     issues = []
@@ -8855,14 +8869,127 @@ def print_download_summary(jobs, unavailable, interrupted=False):
     record_json_result("download_summary", {
         "interrupted": interrupted,
         "files": {status: counts[status] for status in ("downloaded", "skipped", "failed", "pending", "recovered")},
+        **({"hardlinked": counts["linked"]} if counts["linked"] else {}),
         "recovery": {"partial_data_retained": len(partial_keys), "resume_candidates": resumed,
                      "retried": retried, "duration_warnings": mismatches},
         "unavailable": len(unavailable), "post_processing_failures": post_failed, "issues": issues})
     return bool(counts["failed"] or counts["pending"] or unavailable or post_failed)
 
 
+
+def completion_identity(album, title, artists):
+    names = tuple(sorted(set(norm(artist) for artist in artists if norm(artist))))
+    return (norm(album), norm(title), names) if norm(album) and norm(title) and names else None
+
+
+def completion_candidates(root, row, index, fmt="original"):
+    """Read fresh tags for same-release, same-position candidates; never guess editions."""
+    key = completion_identity(row.get("album_download_title"), row.get("title"), credits(row))
+    position = row.get("completion_track_position")
+    disc = row.get("completion_disc")
+    album_artists = set(map(norm, row.get("completion_album_artists", [])))
+    ffprobe = shutil.which("ffprobe")
+    if not key or not position or not disc or not album_artists or not ffprobe:
+        return
+    if expected_audio_duration(row) is None:
+        return
+    for path in index.get(key, ()):
+        try:
+            if fmt != "original" and path.suffix.lower() != "." + fmt:
+                continue
+            if path.suffix.lower() not in TAG_AUDIO_SUFFIXES:
+                continue
+            hardlink_safe_path(root, path)
+            with hardlink_open(path) as stream:
+                info = os.fstat(stream.fileno())
+                before = hardlink_snapshot(info)
+                if info.st_size <= 0:
+                    continue
+                tags = genre_probe_tags(genre_probe(path, ffprobe))
+                local_key = completion_identity(tags.get("album"), tags.get("title"),
+                                                tags.get("artist", "").split(";"))
+                local_album_artists = set(norm(name) for name in tags.get("album_artist", "").split(";") if norm(name))
+                track, _ = track_tag_number(tags.get("track"))
+                local_disc, disc_total = track_tag_number(tags.get("disc"))
+                if (local_key != key or local_album_artists != album_artists or track != position
+                        or (local_disc or 1) != disc or (tags.get("disc") and local_disc is None)
+                        or (disc_total and disc_total > 1 and not local_disc)):
+                    continue
+                valid, duration = audio_integrity(path)
+                if not valid or not duration_matches(duration, row):
+                    continue
+                if before != hardlink_snapshot(path.lstat()) or before != hardlink_snapshot(os.fstat(stream.fileno())):
+                    continue
+            yield path, before
+        except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+            continue
+
+
+def completion_reuse(root, row, folder, filename, fmt, index):
+    """Publish a missing canonical path from unambiguous validated local evidence."""
+    options = list(completion_candidates(root, row, index, fmt))
+    if not options:
+        return None
+    source, before = options[0]
+    target = folder / (filename + source.suffix)
+    if source == target or any(path.suffix.lower() != source.suffix.lower() for path, _ in options):
+        return None
+    try:
+        # Multiple candidates must be the same inode or byte-identical, never simply similar audio.
+        for other, _ in options[1:]:
+            status, _ = hardlink_compare(root, source, other)
+            if status not in ("already", "match"):
+                return None
+        if before != hardlink_snapshot(source.lstat()):
+            return None
+        if folder.exists() and any(p.name.casefold() == target.name.casefold() for p in folder.iterdir()):
+            return None
+        if not folder.is_relative_to(root):
+            return None
+        # Create each missing directory only after checking its parent.
+        current = root
+        for part in folder.relative_to(root).parts:
+            current = current / part
+            hardlink_safe_path(root, current)
+            current.mkdir(exist_ok=True)
+            if current.is_symlink() or not current.is_dir():
+                return None
+        hardlink_safe_path(root, target)
+        if before != hardlink_snapshot(source.lstat()):
+            return None
+        os.link(source, target, follow_symlinks=False)
+        after = hardlink_snapshot(target.lstat())
+        if after[:4] != before[:4] or after[5:8] != before[5:8]:
+            raise DownloadError("Canonical hardlink changed during publication.")
+        return target
+    except (OSError, DownloadError):
+        return None
+
+
+def completion_relink(root, canonical, row, index):
+    """Prefer the album inode only for byte-identical existing same-release paths."""
+    linked = already = different = 0
+    for destination, _ in completion_candidates(root, row, index, canonical.suffix.lower()[1:]):
+        if destination == canonical:
+            continue
+        status, _ = hardlink_compare(root, canonical, destination, apply=True)
+        if status == "linked":
+            linked += 1
+        elif status == "already":
+            already += 1
+        else:
+            different += 1
+    return linked, already, different
+
+
+def complete_all_albums_request(command):
+    return bool(re.fullmatch(r"\s*(?:complete|download)\s+all\s+(?:local\s+)?albums(?:\s+in\s+(?:my\s+)?(?:music|library|~/Music/?))?\s*[.!]?\s*", command, re.I))
+
+
 def local_album_request(command):
     """Recognize the deterministic library-completion command before AI parsing."""
+    if complete_all_albums_request(command):
+        return 1
     prefix = r"\s*download\s+(?:all\s+|every\s+)?albums?\s+(?:that\s+has\s+|that\s+have\s+|with\s+)?at\s+least\b"
     if not re.match(prefix, command, re.I):
         return None
@@ -8873,7 +9000,7 @@ def local_album_request(command):
 
 
 @timed_progress("Scanning local audio")
-def local_album_tracks(root, *, preview=False):
+def local_album_tracks(root, *, preview=False, reuse_index=None):
     """Collect tagged, distinct local songs from revalidated audio metadata."""
     from collections import defaultdict
 
@@ -8897,6 +9024,11 @@ def local_album_tracks(root, *, preview=False):
             try:
                 info = path.stat()
                 key = info.st_dev, info.st_ino
+                if reuse_index is not None and error is None and info.st_size > 0:
+                    identity = completion_identity(tags.get("album"), tags.get("title"),
+                                                   tags.get("artist", "").split(";"))
+                    if identity:
+                        reuse_index.setdefault(identity, []).append(path)
                 if key in seen:
                     continue
                 seen.add(key)
@@ -8945,10 +9077,13 @@ def local_album_overlap(data, songs):
 
 
 @timed_progress("Discovering local albums")
-def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
+def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_index=None):
     """Discover exact tagged releases and verify against all local song tags."""
     root = Path(root if root is not None else Path.home() / "Music")
-    songs, seeds, loose = local_album_tracks(root, preview=getattr(args, "dry_run", False))
+    if reuse_index is None:
+        songs, seeds, loose = local_album_tracks(root, preview=getattr(args, "dry_run", False))
+    else:
+        songs, seeds, loose = local_album_tracks(root, preview=True, reuse_index=reuse_index)
     if len(songs) < minimum:
         print(f"No albums meet the minimum of {minimum} distinct local songs.")
         return []
@@ -9037,7 +9172,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None):
         title_key = norm(option["title"])
         related = [group for group in groups if any(
             norm(other["_local_artist"]) == artist_key and
-            (norm(other["title"]) == title_key or other["_local_titles"] == option["_local_titles"])
+            (norm(other["title"]) == title_key or (reuse_index is None and other["_local_titles"] == option["_local_titles"]))
             for other in group)]
         if related:
             combined = [option]
@@ -9111,9 +9246,16 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     if getattr(args, 'convert_mp3', False):
         fmt = 'original'
         print('MP3 conversion enabled.')
+    complete_all = not retry and complete_all_albums_request(command)
+    reuse_index = {} if complete_all else None
+    if complete_all and any(getattr(args, flag, False) for flag in ("convert_mp3", "overwrite_tags", "playlist_directory")):
+        raise DownloadError("Complete all albums cannot be combined with conversion, tag overwrite or playlist-directory options; shared audio must remain unchanged.")
     minimum = None if retry else local_album_request(command)
     if minimum is not None:
-        selected_targets = local_album_targets(yt, model, minimum, args, confirm)
+        if complete_all:
+            selected_targets = local_album_targets(yt, model, minimum, args, confirm, reuse_index=reuse_index)
+        else:
+            selected_targets = local_album_targets(yt, model, minimum, args, confirm)
         if not selected_targets:
             return
     plans = []
@@ -9151,6 +9293,9 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             print('This retry uses its saved layout; start a new download with --playlist-directory to use ~/Music/<playlist>/.', flush=True)
         else:
             print('Use --playlist-directory to keep each playlist and its audio together in ~/Music/<playlist>/.', flush=True)
+    if complete_all:
+        print("Album paths are canonical; verified local tracks may be hardlinked into missing album paths. Existing copies are relinked only if byte-identical with matching filesystem attributes.")
+        print("Hardlinks share audio bytes and metadata. No existing playlist paths are removed.")
     if args.dry_run:
         print('Dry run: no files written.')
         return
@@ -9404,6 +9549,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     aborted = False
     incomplete = False
     metadata_tagger = None
+    completion_counts = {"linked": 0, "already": 0, "different": 0}
     try:
         for kind, title, entries, unavailable, target in plans:
             manifest = []
@@ -9419,6 +9565,12 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                     existing = find_audio(folder, filename, fmt, row)
                     if existing:
                         job.audio, job.status = existing, "skipped"
+                    elif complete_all:
+                        job.audio = completion_reuse(Path.home() / "Music", row, folder, filename, fmt, reuse_index)
+                        if job.audio is not None:
+                            job.status = "linked"
+                        else:
+                            pending[key] = job
                     else:
                         pending[key] = job
                 manifest.append(key)
@@ -9477,7 +9629,16 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 audio = job.audio
                 if audio is None:
                     continue
-                tag(audio, row, job)
+                if not complete_all or (job.status != "linked" and audio.stat().st_nlink == 1):
+                    tag(audio, row, job)
+                if complete_all:
+                    try:
+                        counts = completion_relink(Path.home() / "Music", audio, row, reuse_index)
+                        completion_counts["linked"] += counts[0]
+                        completion_counts["already"] += counts[1]
+                        completion_counts["different"] += counts[2]
+                    except (OSError, DownloadError) as exc:
+                        job.post_errors.add(f"canonical hardlink verification failed ({type(exc).__name__})")
                 if kind == 'playlist' and getattr(args, 'playlist_directory', False):
                     try:
                         audio = materialize_playlist_track(audio, playlist_directory(title), clean(row.get('title')))
@@ -9519,6 +9680,10 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             if cache is not None:
                 cache.__exit__()
         incomplete = print_download_summary(jobs, unavailable_entries, interrupted)
+        if complete_all:
+            completion_counts["reused_into_album"] = sum(job.status == "linked" for job in jobs.values())
+            print("Canonical album hardlinks: " + ", ".join(f"{key}: {value}" for key, value in completion_counts.items()))
+            record_json_result("album_completion_links", completion_counts)
         if aborted:
             print("  Run stopped before all processing completed; see the error below.")
         incomplete = incomplete or manifest_problem
