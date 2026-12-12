@@ -9228,8 +9228,8 @@ class AlbumExclusions:
                 if db is not None:
                     for row in db.execute(
                             "SELECT phase, artist, title, evidence, reason, checked, expires FROM album_exclusions "
-                            "WHERE minimum=? AND mode=? AND expires>? ORDER BY checked DESC LIMIT 100000",
-                            (minimum, mode, int(time.time()))):
+                            "WHERE minimum=? AND mode=? ORDER BY checked DESC LIMIT 100000",
+                            (minimum, mode)):
                         self.rows[tuple(row[:3])] = tuple(row[3:])
         except (OSError, sqlite3.Error, DownloadError):
             self.disable()
@@ -9288,7 +9288,7 @@ class AlbumExclusions:
 
     def resolved(self, phase, artist, title):
         key = self.key(phase, artist, title)
-        if key in self.rows or self.recheck:
+        if key in self.rows:
             self.change(key)
 
     def report(self):
