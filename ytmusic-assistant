@@ -2466,7 +2466,7 @@ def lastfm_live(count):
     return list(iter_lastfm_live(count))
 
 
-def iter_lastfm_live(count, *, window=None):
+def iter_lastfm_live(count, *, window=None, dated=False):
     """Stream completed scrobbles or loved tracks with a fixed history cutoff."""
     user, key = lastfm_config()
     method = "user.getLovedTracks" if count is None else "user.getRecentTracks"
@@ -2533,6 +2533,14 @@ def iter_lastfm_live(count, *, window=None):
                         if not window[0] <= stamp < window[1]:
                             continue
                         yield stamp, title, [artist], album, None
+                    elif dated and count is not None:
+                        try:
+                            stamp = int(row["date"]["uts"])
+                            if not 0 <= stamp <= cutoff:
+                                stamp = None
+                        except (KeyError, TypeError, ValueError, OverflowError):
+                            stamp = None
+                        yield title, [artist], album, stamp
                     else:
                         yield title, [artist], album
                     if isinstance(count, int) and collected == count:
@@ -2551,7 +2559,7 @@ def lastfm_csv(path, count):
     return list(iter_lastfm_csv(path, count))
 
 
-def iter_lastfm_csv(path, count):
+def iter_lastfm_csv(path, count, *, dated=False):
     """Explicit local source, ordered newest first; no Last.fm requests."""
     import csv
     path = Path(path).expanduser()
@@ -2565,6 +2573,7 @@ def iter_lastfm_csv(path, count):
             artist = fields.get("artist") or fields.get("artist name")
             title = fields.get("title") or fields.get("track") or fields.get("track name")
             album = fields.get("album") or fields.get("album name")
+            timestamp = fields.get("timestamp") or fields.get("uts") or fields.get("played_at")
             if not artist or not title:
                 raise AssistantError("Last.fm CSV requires artist and title (or track) column headers.")
             for row in progress_iter(reader, "Last.fm CSV tracks", lambda row: row.get(title) or ""):
@@ -2575,7 +2584,16 @@ def iter_lastfm_csv(path, count):
                 collected += 1
                 if count != "all" and collected > 100000:
                     raise AssistantError("Last.fm CSV exceeds the 100000-track safety limit.")
-                yield name, [credit], (row.get(album) or "").strip()
+                track = (name, [credit], (row.get(album) or "").strip())
+                if dated and timestamp:
+                    from ytmusic_reports import csv_timestamp
+                    try:
+                        stamp = csv_timestamp(row.get(timestamp) or "")
+                    except (ValueError, TypeError, OverflowError, OSError):
+                        stamp = None
+                    yield (*track, stamp)
+                else:
+                    yield track
                 if isinstance(count, int) and collected == count:
                     return
     except (OSError, UnicodeError, csv.Error):
@@ -2586,9 +2604,10 @@ def iter_lastfm_csv(path, count):
 def execute_lastfm(yt, model, plan, args, confirm):
     action, count, title = plan
     path = getattr(args, "lastfm_file", None)
-    if action == "refresh" and count == "all":
+    if action == "refresh" and count is not None:
         from contextlib import closing
-        entries = iter_lastfm_csv(path, count) if path is not None else iter_lastfm_live(count)
+        entries = (iter_lastfm_csv(path, count, dated=True) if path is not None
+                   else iter_lastfm_live(count, dated=True))
         with closing(entries):
             refresh_lastfm_taste(CONFIG, entries, local_csv=path is not None, count=count, preview=args.dry_run)
         return
@@ -2599,7 +2618,7 @@ def execute_lastfm(yt, model, plan, args, confirm):
     if action == "refresh":
         if path is None and count is None:
             from contextlib import closing
-            with closing(iter_lastfm_live("all")) as history:
+            with closing(iter_lastfm_live("all", dated=True)) as history:
                 refresh_lastfm_loved_taste(CONFIG, tracks, history, preview=args.dry_run)
         else:
             refresh_lastfm_taste(CONFIG, tracks, local_csv=path is not None, count=count, preview=args.dry_run)
@@ -3309,6 +3328,7 @@ def _main(*, json_output=False):
                         help='Local AI startup and per-request timeout in seconds (default: %(default)s)')
     parser.add_argument('--dry-run',action='store_true')
     parser.add_argument('--no-progress',action='store_true',help='Disable live terminal progress and retain ordinary logs')
+    Progress.add_options(parser)
     parser.add_argument('--json', action='store_true', help='Emit one JSON object on stdout; progress and prompts remain on stderr')
     parser.add_argument('--genre-batch-size', type=int, choices=range(1, 129), default=None, metavar='N', help='Local AI release batch size for genre refresh (1–128; default 4)')
     parser.add_argument('--lastfm-file', type=Path, help='Use a local Last.fm CSV instead of the live history API')
@@ -3369,6 +3389,7 @@ def _main(*, json_output=False):
             args.complete_albums is not None, args.complete_all_albums, args.refresh_tag_cache, args.download_artwork, args.number_album_tracks, args.recheck)):
         parser.error("--json requires a single command or maintenance action; use the interactive shell without --json")
     Progress.enabled = not args.no_progress
+    Progress.configure_options(args)
     if args.recheck and any((args.refresh_genres, args.benchmark_genres, args.hardlink_identical,
                              args.refresh_tag_cache, args.download_artwork, args.number_album_tracks)):
         parser.error('--recheck requires album completion')

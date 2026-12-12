@@ -193,3 +193,20 @@ def test_unsafe_config_is_rejected_without_disclosing_token(tmp_path, monkeypatc
     with pytest.raises(dl.DownloadError) as error:
         dl.read_listenbrainz_config(tmp_path)
     assert "secret-synthetic" not in str(error.value)
+
+
+def test_daily_counts_from_live_and_zip(tmp_path, monkeypatch, account):
+    from datetime import datetime, timezone
+    now = int(datetime(2026, 12, 12, 12, tzinfo=timezone.utc).timestamp())
+    monkeypatch.setattr(dl.time, "time", lambda: now)
+    rows = [listen(stamp=now - 1), listen(stamp=now - 2), listen(stamp=now - 86400)]
+    monkeypatch.setattr(dl, "listenbrainz_get", Mock(return_value={
+        "payload": {"count": len(rows), "user_id": "test-user", "listens": rows}}))
+    dl.refresh_listenbrainz_taste(tmp_path, ("recent", 100))
+    archive = tmp_path / "history.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("listens/2026/12.jsonl", "\n".join(map(json.dumps, rows)) + "\n")
+    dl.refresh_listenbrainz_taste(tmp_path, ("export-history", None), archive)
+    for scope in ("recent", "export-history"):
+        assert saved(tmp_path)[scope]["daily_music_entries_utc"] == {
+            "2026-12-11": 1, "2026-12-12": 2}

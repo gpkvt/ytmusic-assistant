@@ -390,3 +390,28 @@ def test_cached_consumption_separates_services_and_excludes_feedback():
         {"label": "Limusic (all-time)", "count": 500, "unit": "music plays", "listening_hours": 2.0},
         {"label": "ListenBrainz (bounded sample)", "count": 100, "unit": "listens"},
     ]
+
+
+def test_cached_daily_rows_select_newest_dated_snapshot_and_never_sum():
+    def dated(source, scope, checked, counts, end="2026-12-12"):
+        result = profile(source, scope, {"daily_utc_end": end,
+                                         "daily_music_entries_utc": counts})
+        result["checked"] = checked
+        return result
+
+    profiles = [
+        dated("lastfm-live", "all-time", 1, {"2026-12-12": 20}),
+        dated("lastfm-csv", "recent", 2, {"2026-12-12": 10}),
+        dated("lastfm-live", "loved", 3, {"2026-12-12": 100}),
+        dated("listenbrainz", "recent", 2, {"2026-12-11": 4}),
+        dated("limusic", "last-30-days", 1, {"2026-12-12": 5, "2026-12-01": 100}),
+        profile("limusic", "all-time"),
+    ]
+    rows = reports.cached_daily_rows(profiles)
+    assert len(rows) == 7
+    assert rows[:2] == [
+        ("2026-12-12", {"Last.fm": 10, "Limusic": 5}),
+        ("2026-12-11", {"ListenBrainz": 4}),
+    ]
+    assert rows[2:] == [(f"2026-12-{day:02d}", {}) for day in range(10, 5, -1)]
+    assert reports.cached_daily_rows([profile("lastfm-live", "all-time")]) == []
