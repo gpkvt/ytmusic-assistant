@@ -888,10 +888,14 @@ def test_download_phase_history_survives_nested_and_repeated_items(terminal, mon
             dl.Progress.start_phase(stage, phase_rate=True)
             assert overall.rate_scope is token
             assert overall.rate_samples == [12, 24, 24]
-        # An explicit new sampling interval still clears the phase history.
+        # Speed changes retain both completed and in-flight phase history.
+        archived = [phase[:] for phase in overall.rate_previous_phases]
+        started = overall.rate_sample_started
         dl.Progress.adjust_graph(b"+")
-        assert overall.rate_samples == []
-        assert overall.rate_sample_count == 0
+        assert overall.rate_samples == [12, 24, 24]
+        assert overall.rate_previous_phases == archived
+        assert overall.rate_sample_count == 1
+        assert overall.rate_sample_started == started
         assert overall.rate_scope is token
 
 
@@ -960,7 +964,8 @@ def test_logical_phase_graph_preserves_scale_and_five_column_gap(terminal, monke
             assert bottom[-1] != " "
             assert "Peak 10.0/min" in outer.throughput_lines(60, plot_rows=4)[1]
         dl.Progress.adjust_graph(b"+")
-        assert overall.rate_previous_phases == []
+        assert overall.rate_previous_phases == [[1, 0.5]]
+        assert overall.rate_samples == [10, 5]
 
 
 def test_planned_phase_handoff_keeps_allocated_frame(terminal, monkeypatch):
@@ -1165,7 +1170,7 @@ def test_progress_options_and_live_adjustments(terminal, monkeypatch):
         assert "150.0/min" in lines[2] and lines[3][-1] == "#"
         dl.Progress.adjust_graph(b"-")
         assert dl.Progress.RATE_SAMPLE_SECONDS == 1.9
-        assert not dl.Progress._operation.rate_samples
+        assert dl.Progress._operation.rate_samples == [150]
         phase.advance(2)
         clock[0] += 2
         assert "60.0/min" in phase.render_lines(120, 32)[2]
@@ -1783,3 +1788,46 @@ def test_warning_error_markers_in_live_and_permanent_output(terminal, monkeypatc
         redirected = io.StringIO()
         dl.progress_print("WARNING: provider detail", file=redirected)
         assert redirected.getvalue() == "WARNING: provider detail\n"
+
+
+@pytest.mark.parametrize("start,keys,expected", [
+    (0.25, b"+++--", [0.3, 0.4, 0.5, 0.4, 0.3]),
+    (0.3, b"--++", [0.25, 0.25, 0.3, 0.4]),
+    (0.35, b"+--+", [0.4, 0.3, 0.25, 0.3]),
+    (1.05, b"-+", [1.0, 1.1]),
+    (59.95, b"++--", [60, 60, 59.9, 59.8]),
+    (4.1, b"+-", [4.2, 4.1]),
+])
+def test_graph_interval_controls_snap_to_grid(monkeypatch, start, keys, expected):
+    monkeypatch.setattr(dl.Progress, "RATE_SAMPLE_SECONDS", start)
+    for key, interval in zip(keys, expected):
+        assert dl.Progress.adjust_graph(bytes([key]))
+        assert dl.Progress.RATE_SAMPLE_SECONDS == interval
+
+
+def test_graph_interval_change_preserves_inflight_rate(terminal, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(dl.Progress, "RATE_SAMPLE_SECONDS", 1)
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
+        overall = dl.Progress._operation
+        phase.advance(10)
+        clock[0] += 1
+        phase.sample_throughput()
+        assert overall.rate_samples == [600]
+        phase.advance(6)
+        clock[0] += 0.5
+        started = overall.rate_sample_started
+        assert dl.Progress.adjust_graph(b"+")
+        assert overall.rate_samples == [600]
+        assert overall.rate_sample_count == 6
+        assert overall.rate_sample_started == started
+        phase.sample_throughput()
+        assert overall.rate_samples == [600]
+        assert dl.Progress.adjust_graph(b"-")
+        assert dl.Progress.adjust_graph(b"-")
+        clock[0] += 0.5
+        phase.sample_throughput()
+        assert overall.rate_samples == [600, 360]
+        assert "Avg 360.0/min | Peak 600.0/min" in phase.throughput_lines(120)[1]

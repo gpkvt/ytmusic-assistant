@@ -197,24 +197,22 @@ class Progress:
     @classmethod
     def adjust_graph(cls, key):
         """Change only renderer settings; never change workload/provider pacing."""
+        from math import ceil, floor
+
         with cls._lock:
-            old_interval = cls.RATE_SAMPLE_SECONDS
+            # Move to the next grid point in the requested direction, not
+            # 100 ms relative to an off-grid endpoint or startup interval.
+            # Round away binary float noise at exact grid points.
+            steps = round(cls.RATE_SAMPLE_SECONDS * 10, 9)
             if key == b"+":
-                cls.RATE_SAMPLE_SECONDS = min(60, round(old_interval + 0.1, 3))
+                cls.RATE_SAMPLE_SECONDS = min(60, (floor(steps) + 1) / 10)
             elif key == b"-":
-                cls.RATE_SAMPLE_SECONDS = max(0.25, round(old_interval - 0.1, 3))
+                cls.RATE_SAMPLE_SECONDS = max(0.25, (ceil(steps) - 1) / 10)
             else:
                 return
-            overall = cls._operation
-            if overall is not None:
-                if cls.RATE_SAMPLE_SECONDS != old_interval:
-                    # Do not mix windows of different nominal lengths.
-                    overall.rate_samples.clear()
-                    overall.rate_previous_phases.clear()
-                    overall.rate_sample_count = 0
-                    overall.rate_sample_started = time.monotonic()
-                del overall.rate_samples[:-cls.RATE_HISTORY_SIZE]
-                overall.trim_rate_history()
+            # Existing samples are already normalized per minute. Preserve
+            # all history and the in-flight window; the new threshold applies
+            # at the next sampling check using actual elapsed time.
             return True
 
     def refresh_control_line(self):
