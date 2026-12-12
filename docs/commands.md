@@ -94,7 +94,7 @@ ytmusic-assistant --graph-style ascii --progress-keys --refresh-tag-cache
 ytmusic-assistant --progress-mouse --complete-all-albums
 ```
 
-The same options work with `python3 sync_mp3.py`. Use `--graph-style off` to hide the chart while keeping cached statistics and progress. Sampling counts completed work over actual elapsed time, not screen frames. Changing the sample interval clears the phase graph; changing history or redraw speed does not alter provider request limits.
+The same options work with `python3 sync_mp3.py`. Use `--graph-style off` to hide the chart while keeping cached statistics and progress. Sampling counts completed work over actual elapsed time, not screen frames. Download release selection, target resolution, checking, transfers and post-processing preserve phase-local history across album/item scopes and nested tasks; only primary release groups, targets, checked entries, transfer outcomes or processed entries contribute respectively. Other independent progress scopes retain their own sampling windows. Changing the sample interval or logical phase clears the phase graph; changing history or redraw speed does not alter provider request limits.
 
 With `--progress-keys`, use these single keys during active progress in a foreground terminal:
 
