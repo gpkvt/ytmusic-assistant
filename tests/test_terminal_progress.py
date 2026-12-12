@@ -1831,3 +1831,39 @@ def test_graph_interval_change_preserves_inflight_rate(terminal, monkeypatch):
         phase.sample_throughput()
         assert overall.rate_samples == [600, 360]
         assert "Avg 360.0/min | Peak 600.0/min" in phase.throughput_lines(120)[1]
+
+
+
+@pytest.mark.parametrize("width,style", [(160, "braille"), (80, "ascii"), (120, "off")])
+def test_terminal_taste_tags_colored_without_changing_layout(terminal, monkeypatch, width, style):
+    import re
+    monkeypatch.delenv("NO_COLOR")
+    monkeypatch.setattr(dl.Progress, "GRAPH_STYLE", style)
+    monkeypatch.setattr(dl.Progress, "terminal_width", lambda self: width)
+    monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: 50)
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    monkeypatch.setattr(dl, "taste_progress_snapshot", lambda: {
+        "tags": [("Genres", [("Rock", 100), ("Jazz", 20)]),
+                 ("Artists", [("Björk", 100)]),
+                 ("Songs", [("Song", 100)]),
+                 ("Albums", [("Album", 100)])],
+    })
+    with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
+        phase._render()
+        colored = phase.drawn_lines[:]
+        for category, name, color in (("Genre", "Rock", "36"), ("Artist", "Björk", "35"),
+                                      ("Song", "Song", "32"), ("Album", "Album", "33")):
+            row = next(line for line in colored if line.startswith(category + " tags"))
+            assert f"\x1b[1;{color}m{name} " in row
+        genre = next(line for line in colored if line.startswith("Genre tags"))
+        assert "\x1b[36mJazz " in genre
+        if style != "off" and width >= 112:
+            assert "\x1b[0m" in genre.split("╎")[0]
+            assert "\x1b[" not in genre.split("╎")[0].split("\x1b[0m")[-1]
+        monkeypatch.setenv("NO_COLOR", "1")
+        phase._render()
+        for row in phase.drawn_lines:
+            if " tags (0" in row:
+                assert "\x1b[" not in row
+                original = next(line for line in colored if line.startswith(row.split(" tags")[0] + " tags"))
+                assert re.sub(r"\x1b\[[0-9;]*m", "", original) == row
