@@ -27,7 +27,7 @@ from ytmusic_download import read_lastfm_config, MusicGenreResolver
 from ytmusic_download import begin_request_metrics, measured_request, finish_request_metrics, provider_request_slot, ProviderDeferred
 from ytmusic_download import refresh_lastfm_taste, refresh_lastfm_loved_taste, refresh_limusic_taste, taste_context
 from ytmusic_reports import report_plan, export_report
-from ytmusic_download import listenbrainz_plan, refresh_listenbrainz_taste
+from ytmusic_download import listenbrainz_plan, refresh_listenbrainz_taste, limusic_database_path
 from ytmusic_download import progress_print as print, progress_input as input
 from ytmusic_download import record_json_result, cache_json_value
 from ytmusic_download import api, DownloadError
@@ -2289,6 +2289,86 @@ def lastfm_plan(command):
     return action, count, title
 
 
+def all_taste_request(command):
+    return bool(re.fullmatch(r"refresh\s+taste(?:\s+(?:status|from\s+all(?:\s+services)?))?[.!]?",
+                             command.strip(), re.I))
+
+
+def refresh_all_taste(args):
+    """Refresh independent taste snapshots through existing source handlers."""
+    incompatible = ("refresh_tag_cache", "refresh_genres", "hardlink_identical",
+                    "benchmark_genres", "download_artwork", "overwrite_tags",
+                    "playlist_directory", "convert_mp3", "prefer_m4a", "select_albums")
+    value_options = ("complete_albums", "db_limit", "db_offset", "stats_timezone",
+                     "stats_output", "letterboxd_file", "steam_file", "steam_collections_file",
+                     "steam_collection", "genre_batch_size")
+    if (any(getattr(args, name, False) for name in incompatible) or
+            any(getattr(args, name, None) is not None for name in value_options)):
+        raise AssistantError("Refresh taste is a standalone taste refresh.")
+
+    lastfm_file = getattr(args, "lastfm_file", None)
+    listenbrainz_file = getattr(args, "listenbrainz_file", None)
+    limusic_db = getattr(args, "limusic_db", None)
+    preview = args.dry_run
+
+    def exists(path):
+        # Do not silently skip malformed symlinks or inaccessible configuration.
+        try:
+            Path(path).lstat()
+            return True
+        except FileNotFoundError:
+            return False
+
+    def lastfm():
+        if lastfm_file is None and not exists(CONFIG / "lastfm.json"):
+            return "No Last.fm configuration or CSV."
+        plans = [("refresh", 1000, "Last.fm Recent 1000")]
+        if lastfm_file is None:
+            # This also refreshes the full-history profile in one pass.
+            plans.append(("refresh", None, "Last.fm Loved Tracks"))
+        else:
+            plans.append(("refresh", "all", "Last.fm All-time History"))
+        for plan in plans:
+            execute_lastfm(None, None, plan, args, input)
+
+    def listenbrainz():
+        if listenbrainz_file is not None:
+            plan = ("export-history", None)
+        elif (exists(CONFIG / "listenbrainz.json") or os.environ.get("LISTENBRAINZ_USER")
+              or os.environ.get("LISTENBRAINZ_TOKEN")):
+            plan = ("combined", 1000)
+        else:
+            return "No ListenBrainz configuration or ZIP."
+        refresh_listenbrainz_taste(CONFIG, plan, listenbrainz_file, preview=preview)
+
+    def limusic():
+        if limusic_db is None and not exists(limusic_database_path()):
+            return "Default Limusic database not found."
+        refresh_limusic_taste(CONFIG, limusic_db, preview=preview)
+
+    outcomes = []
+    for service, refresh in (("Last.fm", lastfm), ("ListenBrainz", listenbrainz), ("Limusic", limusic)):
+        print(f"{'Previewing' if preview else 'Refreshing'} {service} taste...")
+        try:
+            skipped = refresh()
+        except (AssistantError, DownloadError) as exc:
+            status, reason = "failed", str(exc)
+        except Exception as exc:
+            # Never include raw provider errors, paths, or request details.
+            status, reason = "failed", f"Unexpected {type(exc).__name__}."
+        else:
+            status, reason = ("skipped", skipped) if skipped else ("previewed" if preview else "refreshed", None)
+        outcomes.append({"service": service, "status": status, "reason": reason})
+        print(f"{service}: {status}" + (f" — {reason}" if reason else ""),
+              file=sys.stderr if status == "failed" else sys.stdout)
+
+    record_json_result("taste_refresh", {"preview": preview, "services": outcomes})
+    if any(row["status"] == "failed" for row in outcomes):
+        raise AssistantError("Some taste refreshes failed; successful snapshots were retained.")
+    if all(row["status"] == "skipped" for row in outcomes):
+        raise AssistantError("No configured taste sources found.")
+
+
 def lastfm_config():
     try:
         data = read_lastfm_config(CONFIG)
@@ -3168,7 +3248,7 @@ def main():
 def _main(*, json_output=False):
     parser = (JsonArgumentParser if json_output else argparse.ArgumentParser)(description=__doc__)
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
-    parser.add_argument('command', nargs='*', help='Music request, offline migration, or local [Show] Catalog status / Technical status / Music status')
+    parser.add_argument('command', nargs='*', help='Music request, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
@@ -3247,6 +3327,9 @@ def _main(*, json_output=False):
     begin_request_metrics(not args.dry_run and not args.benchmark_genres)
     try:
         command = ' '.join(args.command)
+        if all_taste_request(command):
+            refresh_all_taste(args)
+            return 0
         report = report_plan(command)
         listenbrainz = listenbrainz_plan(command)
         if args.listenbrainz_file is not None and not (listenbrainz or (report and report[2] == "listenbrainz")):
@@ -3414,6 +3497,8 @@ _execute_without_download = execute
 @timed_progress("Processing music request")
 def execute(yt, model, command, args, confirm=input):
     try:
+        if all_taste_request(command):
+            return refresh_all_taste(args)
         listenbrainz = listenbrainz_plan(command)
         if listenbrainz:
             return refresh_listenbrainz_taste(CONFIG, listenbrainz, getattr(args, "listenbrainz_file", None), preview=args.dry_run)
