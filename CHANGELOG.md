@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Place the overall progress bar and elapsed timer on the last row, report explicit album-completion and discography stages, show measured throughput and approximate ETA where supported, and reserve up to twelve rows for recent diagnostics without truncating permanent logs.
+
 - Keep a fixed overall progress row across command phases, use planned work counts when known, and stack active album/track entries directly below their checking, downloading or post-processing phase.
 
 - Reduce audio download concurrency and request bursts, react to streaming HTTP 429 diagnostics with immediate admission cooldown and single-worker operation, stop on repeat limits or bot verification, preserve deferred retries/manifests, and summarize unfinished tracks by count instead of individual messages.
