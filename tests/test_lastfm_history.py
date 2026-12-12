@@ -209,3 +209,34 @@ def test_all_history_csv_dry_run_does_not_save(assistant, monkeypatch, tmp_path)
     assistant.execute_lastfm(None, None, ("refresh", "all", "History"),
                              SimpleNamespace(lastfm_file=source, dry_run=True), Mock())
     assert not (config / "taste.sqlite3").exists()
+
+
+def test_dated_csv_and_live_taste_refresh(assistant, monkeypatch, tmp_path):
+    import json
+    import sqlite3
+    from datetime import datetime, timezone
+    now = int(datetime(2026, 12, 12, 12, tzinfo=timezone.utc).timestamp())
+    monkeypatch.setattr(assistant.time, "time", lambda: now)
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path / "config")
+    csv = tmp_path / "history.csv"
+    csv.write_text("artist,title,uts\nArtist,Song," + str(now - 1) +
+                   "\nArtist,Song," + str(now - 86400) + "\nArtist,Undated,\n")
+    assistant.execute_lastfm(None, None, ("refresh", "all", "History"),
+                             SimpleNamespace(lastfm_file=csv, dry_run=False), Mock())
+    monkeypatch.setattr(assistant, "lastfm_config", lambda: ("test-user", "a" * 32))
+    monkeypatch.setattr(assistant, "lastfm_page", Mock(return_value={
+        "recenttracks": {"track": [
+            {"name": "Song", "artist": {"#text": "Artist"}, "date": {"uts": str(now - 1)}},
+            {"name": "Song", "artist": {"#text": "Artist"}, "date": {"uts": str(now - 86400)}},
+            {"name": "Song", "artist": {"#text": "Artist"}, "@attr": {"nowplaying": "true"}},
+        ], "@attr": {"page": "1", "totalPages": "1"}}
+    }))
+    assistant.execute_lastfm(None, None, ("refresh", 5, "Recent"),
+                             SimpleNamespace(lastfm_file=None, dry_run=False), Mock())
+    with sqlite3.connect(assistant.CONFIG / "taste.sqlite3") as db:
+        data = {source: json.loads(summary)
+                for source, summary in db.execute("SELECT source, summary FROM taste_profiles")}
+    for source in ("lastfm-csv", "lastfm-live"):
+        assert data[source]["daily_music_entries_utc"] == {"2026-12-11": 1, "2026-12-12": 1}
+    assert data["lastfm-csv"]["music_entries"] == 3
+    assert data["lastfm-live"]["music_entries"] == 2

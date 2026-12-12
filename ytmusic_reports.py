@@ -623,6 +623,48 @@ def cached_consumption_rows(profiles):
     return rows
 
 
+def cached_daily_rows(profiles):
+    """Use one newest dated snapshot per service, never sum overlapping histories."""
+    from datetime import date, timedelta
+    from math import isfinite
+    selected = {}
+    for profile in profiles:
+        if profile["scope"] not in TASTE_HISTORY_PRIORITY:
+            continue
+        data = profile["summary"]
+        counts = data.get("daily_music_entries_utc")
+        end = data.get("daily_utc_end")
+        if not isinstance(counts, dict) or not counts or not isinstance(end, str):
+            continue
+        try:
+            last = date.fromisoformat(end)
+            if last.toordinal() < 7:
+                continue
+            valid = {date.fromisoformat(day): count for day, count in counts.items()
+                     if type(count) is int and count > 0}
+            valid = {day: count for day, count in valid.items()
+                     if 0 <= (last - day).days < 7}
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not valid:
+            continue
+        service = TASTE_CLOUD_SERVICES[profile["source"]]
+        checked = profile.get("checked")
+        checked = checked if type(checked) in (int, float) and isfinite(checked) else float("-inf")
+        rank = (last, checked, TASTE_HISTORY_PRIORITY[profile["scope"]], profile["source"])
+        if service not in selected or rank > selected[service][0]:
+            selected[service] = (rank, valid)
+    if not selected:
+        return []
+    last = max(rank[0] for rank, _ in selected.values())
+    rows = []
+    for offset in range(7):
+        day = last - timedelta(days=offset)
+        rows.append((day.isoformat(), {service: counts[day] for service, (_, counts) in selected.items()
+                                      if day in counts}))
+    return rows
+
+
 def overall_taste_prose(combined, *, compact=False):
     """Describe the same normalized positive rankings as the overall clouds."""
     if compact:

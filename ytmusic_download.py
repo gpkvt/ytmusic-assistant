@@ -75,6 +75,133 @@ class Progress:
     RATE_SAMPLE_SECONDS = 5
     RATE_HISTORY_SIZE = 60
     RATE_GRAPH_ROWS = 4
+    REFRESH_SECONDS = 0.125
+    GRAPH_STYLE = "braille"
+    KEYS_ENABLED = False
+    _key_state = None
+
+    @staticmethod
+    def add_options(parser):
+        """Share progress-only options across both command-line entry points."""
+        import argparse
+
+        def bounded(convert, minimum, maximum):
+            def parse(value):
+                try:
+                    result = convert(value)
+                except (ValueError, TypeError, OverflowError):
+                    result = None
+                if result is None or not minimum <= result <= maximum:
+                    raise argparse.ArgumentTypeError(f"Expected a number from {minimum:g} to {maximum:g}")
+                return result
+            return parse
+
+        parser.add_argument("--graph-interval", type=bounded(float, 0.25, 60), default=5,
+                            metavar="SECONDS", help="Throughput sample interval, 0.25–60 s (default 5)")
+        parser.add_argument("--graph-history", type=bounded(int, 10, 240), default=60,
+                            metavar="SAMPLES", help="Retained samples per phase, 10–240 (default 60)")
+        parser.add_argument("--progress-refresh", type=bounded(float, 0.05, 2), default=0.125,
+                            metavar="SECONDS", help="Live display refresh interval, 0.05–2 s (default 0.125)")
+        parser.add_argument("--graph-style", choices=("braille", "ascii", "off"), default="braille",
+                            help="Throughput graph style (default braille)")
+        parser.add_argument("--progress-keys", action="store_true",
+                            help="Enable live progress keys on a foreground terminal (+/- sample interval, [/] history, </> refresh, g graph style)")
+
+    @classmethod
+    def configure_options(cls, args):
+        cls.RATE_SAMPLE_SECONDS = args.graph_interval
+        cls.RATE_HISTORY_SIZE = args.graph_history
+        cls.REFRESH_SECONDS = args.progress_refresh
+        cls.GRAPH_STYLE = args.graph_style
+        cls.KEYS_ENABLED = args.progress_keys
+
+    @classmethod
+    def start_keys(cls):
+        """Opt in to single-key input only on the same foreground TTY as stderr."""
+        if not cls.KEYS_ENABLED or cls._paused or cls._key_state is not None or cls._operation is None:
+            return
+        try:
+            import termios
+        except ImportError:
+            return
+        try:
+            if not sys.stdin.isatty() or not sys.stderr.isatty():
+                return
+            fd = sys.stdin.fileno()
+            if (os.fstat(fd).st_rdev != os.fstat(sys.stderr.fileno()).st_rdev
+                    or os.tcgetpgrp(fd) != os.getpgrp()):
+                return
+            original = termios.tcgetattr(fd)
+            settings = termios.tcgetattr(fd)
+            settings[3] &= ~(termios.ICANON | termios.ECHO)
+            settings[6][termios.VMIN] = 0
+            settings[6][termios.VTIME] = 0
+            # Keep ISIG and all other original terminal flags.
+            termios.tcsetattr(fd, termios.TCSANOW, settings)
+            cls._key_state = (fd, original)
+        except (termios.error, OSError, ValueError, AttributeError):
+            return
+
+    @classmethod
+    def stop_keys(cls):
+        state = cls._key_state
+        if state is None:
+            return
+        import termios
+        fd, original = state
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, original)
+        except (termios.error, OSError, ValueError):
+            return
+        finally:
+            cls._key_state = None
+
+    @classmethod
+    def adjust_graph(cls, key):
+        """Change only renderer settings; never change workload/provider pacing."""
+        with cls._lock:
+            old_interval = cls.RATE_SAMPLE_SECONDS
+            if key in (b"+", b"="):
+                cls.RATE_SAMPLE_SECONDS = max(0.25, old_interval / 2)
+            elif key == b"-":
+                cls.RATE_SAMPLE_SECONDS = min(60, old_interval * 2)
+            elif key == b"[":
+                cls.RATE_HISTORY_SIZE = max(10, cls.RATE_HISTORY_SIZE // 2)
+            elif key == b"]":
+                cls.RATE_HISTORY_SIZE = min(240, cls.RATE_HISTORY_SIZE * 2)
+            elif key == b"<":
+                cls.REFRESH_SECONDS = min(2, cls.REFRESH_SECONDS * 2)
+            elif key == b">":
+                cls.REFRESH_SECONDS = max(0.05, cls.REFRESH_SECONDS / 2)
+            elif key == b"g":
+                styles = ("braille", "ascii", "off")
+                cls.GRAPH_STYLE = styles[(styles.index(cls.GRAPH_STYLE) + 1) % len(styles)]
+            else:
+                return
+            overall = cls._operation
+            if overall is not None:
+                if cls.RATE_SAMPLE_SECONDS != old_interval:
+                    # Do not mix windows of different nominal lengths.
+                    overall.rate_samples.clear()
+                    overall.rate_sample_count = 0
+                    overall.rate_sample_started = time.monotonic()
+                del overall.rate_samples[:-cls.RATE_HISTORY_SIZE]
+
+    def poll_keys(self):
+        """Never block the renderer or read from a prompt/redirected stream."""
+        if Progress._key_state is None or Progress._paused or Progress._current is not self:
+            return
+        try:
+            import select
+            fd, _ = Progress._key_state
+            if os.tcgetpgrp(fd) != os.getpgrp():
+                return
+            if select.select([fd], [], [], 0)[0]:
+                for byte in os.read(fd, 32):
+                    Progress.adjust_graph(bytes((byte,)))
+        except (OSError, ValueError, ImportError):
+            Progress.stop_keys()
+
 
     def __init__(self, title, total=None, *, stack_items=False, track_overall=False):
         self.title = progress_text(title, width=None)
@@ -128,6 +255,8 @@ class Progress:
             yield
         finally:
             with cls._lock:
+                if previous is None:
+                    cls.stop_keys()
                 cls._operation = previous
 
     @classmethod
@@ -208,12 +337,15 @@ class Progress:
             Progress._current = self
             if Progress._operation is not None:
                 Progress._operation.reset_rate_scope(self)
+            Progress.start_keys()
         self.thread = threading.Thread(target=self._tick, daemon=True)
         try:
             self.thread.start()
         except RuntimeError:
             with self._lock:
                 Progress._current = self.parent
+                if self.parent is None:
+                    Progress.stop_keys()
                 self.thread = None
                 self.stream = None
         return self
@@ -355,22 +487,23 @@ class Progress:
         ] if stats else []
         width = display_width if display_width is not None else width
         taste = overall.taste_snapshot
+        prose = []
         if taste.get("prose"):
             remaining = "Musical taste (cached): " + taste["prose"]
             # Reserve at most three lines for the prose; wrap by display cells.
             for index in range(3):
                 if terminal_cells(remaining) <= width:
-                    lines.append(remaining)
+                    prose.append(remaining)
                     break
                 if index == 2:
-                    lines.append(progress_width(remaining, width - 1).rstrip() +
+                    prose.append(progress_width(remaining, width - 1).rstrip() +
                                  ("…" if self.unicode_symbols() else "~"))
                     break
                 part = progress_width(remaining, width)
                 boundary = part.rfind(" ")
                 if boundary > 0:
                     part = part[:boundary]
-                lines.append(part)
+                prose.append(part)
                 remaining = remaining[len(part):].lstrip()
         # At minimum preserve the phase header and a current item after the
         # twelve diagnostic rows and the footer. Prioritize a count per service
@@ -380,8 +513,15 @@ class Progress:
         tags = self.taste_tag_lines(taste.get("tags", ()), width)
         # Three source totals and at least two taste categories fit on a
         # 32-row stacked dashboard, even with the three-line taste portrait.
+        daily = self.daily_listen_lines(taste.get("daily", ()))
         lines.extend(consumption[:3])
-        lines.extend(tags)
+        lines.extend(daily[:1])
+        lines.extend(prose[:1])
+        lines.extend(tags[:2])
+        lines.extend(prose[1:])
+        lines.extend(tags[2:4])
+        lines.extend(daily[1:])
+        lines.extend(tags[4:])
         lines.extend(consumption[3:])
         return [progress_width(line, width) for line in lines[:max(0, limit)]]
 
@@ -410,8 +550,8 @@ class Progress:
         return totals + details
 
     def taste_tag_lines(self, categories, width):
-        """A terminal-sized tag cloud with explicit relative scores and weights."""
-        lines = []
+        """Wrap ranked tags by display cells; show each category's first row first."""
+        groups = []
         full = "█" if self.unicode_symbols() else "#"
         for label, rows in categories:
             if not rows:
@@ -421,20 +561,34 @@ class Progress:
             capacity = width - terminal_cells(prefix)
             if capacity < 12:
                 continue
-            count = min(len(rows), 3 if capacity >= 70 else 2 if capacity >= 32 else 1)
-            cell = (capacity - 2 * (count - 1)) // count
-            tags = []
-            for name, score in rows[:count]:
+            group = []
+            line = ""
+            for name, score in rows:
                 weight = full * max(1, min(5, round(score / 20)))
                 value = "<1" if 0 < score < 0.5 else f"{score:.0f}"
                 tail = f" {weight} {value}"
                 name = progress_text(name, width=100)
-                room = cell - terminal_cells(tail)
+                room = capacity - terminal_cells(tail)
                 if terminal_cells(name) > room:
                     name = progress_width(name, max(0, room - 1)) + ("…" if self.unicode_symbols() else "~")
-                tags.append(name + tail)
-            lines.append(prefix + "  ".join(tags))
-        return lines
+                tag = name + tail
+                if line and terminal_cells(line + "  " + tag) > capacity:
+                    group.append(prefix + line)
+                    line = ""
+                line += ("  " if line else "") + tag
+            if line:
+                group.append(prefix + line)
+            groups.append(group)
+        # Interleave category rows so constrained viewports show each category
+        # rather than spending every available row on the first genre list.
+        return [group[index] for index in range(max(map(len, groups), default=0))
+                for group in groups if index < len(group)]
+
+    def daily_listen_lines(self, rows):
+        """One observed date per row; missing evidence is never rendered as zero."""
+        return [f"Daily UTC {day}: FM {counts.get('Last.fm', '-')} | "
+                f"LB {counts.get('ListenBrainz', '-')} | LM {counts.get('Limusic', '-')}"
+                for day, counts in rows]
 
     def reset_rate_scope(self, scope):
         """Start a fresh sampling window for a different active phase."""
@@ -460,17 +614,23 @@ class Progress:
         overall.rate_sample_count = 0
         overall.rate_sample_started = now
 
-    def throughput_lines(self, width):
+    def throughput_lines(self, width, *, plot_rows=None):
         """Draw a right-aligned, btop-style history with two samples per Braille cell."""
         samples = Progress._operation.rate_samples
-        heading = "Processing rate / minute (5s samples)"
-        height = self.RATE_GRAPH_ROWS
+        heading = f"Processing rate / minute ({self.RATE_SAMPLE_SECONDS:g}s samples)"
+        if Progress._key_state is not None:
+            heading += " [+/-]"
+        metrics = f"Now {samples[-1]:,.1f}/min | Peak {max(samples):,.1f}/min" if samples else "Collecting samples..."
+        controls = f" | {self.RATE_HISTORY_SIZE} samples | {self.REFRESH_SECONDS:g}s redraw"
+        if terminal_cells(metrics + controls) <= width:
+            metrics += controls
+        height = self.RATE_GRAPH_ROWS if plot_rows is None else plot_rows
         if not samples or width < 1:
-            return [progress_width(heading, width), progress_width("Collecting samples...", width)] + [""] * height
-        latest, peak = samples[-1], max(samples)
+            return [progress_width(heading, width), progress_width(metrics, width)] + [""] * height
+        peak = max(samples)
         try:
             "⣿⡇⢸".encode(getattr(self.stream, "encoding", None) or "utf-8")
-            braille = True
+            braille = self.GRAPH_STYLE == "braille"
         except (UnicodeError, LookupError):
             braille = False
         resolution = 4 if braille else 8
@@ -498,32 +658,38 @@ class Progress:
                 levels = " .:--=+##"
                 plot.append("".join(" " if value is None else "." if row == 0 and value == 0 else
                                     levels[max(0, min(8, value - row * 8))] for value in values))
-        return [progress_width(heading, width),
-                progress_width(f"Now {latest:,.1f}/min | Peak {peak:,.1f}/min", width)] + plot
+        return [progress_width(heading, width), progress_width(metrics, width)] + plot
 
-    def dashboard_lines(self, width, height):
-        """Keep the rate chart next to cached statistics when space allows."""
+    def dashboard_layout(self, width, height):
+        """Allocate spare rows to the graph, never displacing visible active work."""
         if (Progress._operation is None or height < self.COLLECTION_MIN_HEIGHT
                 or width < self.COLLECTION_MIN_WIDTH):
-            return []
+            return [], None, 0, 0
+        available = height - self.diagnostic_capacity(height) - 1
+        minimum_graph = self.RATE_GRAPH_ROWS + 2 if self.GRAPH_STYLE != "off" else 0
+        phase_rows = max(2, len(self.phase_lines(width, max(2, available - minimum_graph))))
+        budget = max(0, available - phase_rows)
         left_width = max(60, width // 2) if width >= 112 else width
-        # Reserve the graph's six rows in stacked layouts, plus twelve
-        # diagnostics, the phase header, one active item and the footer.
-        budget = height - self.diagnostic_capacity(height) - 3
-        if width < 112:
-            budget -= self.RATE_GRAPH_ROWS + 2
-        collection = self.collection_lines(width, height, display_width=left_width, max_rows=budget)
-        if not collection:
-            return self.throughput_lines(width)
-        if width < 112:
-            return collection + self.throughput_lines(width)
-        graph = self.throughput_lines(width - left_width - 3)
+        if self.GRAPH_STYLE == "off":
+            return self.collection_lines(width, height, display_width=width, max_rows=budget), None, 0, 0
+        collection_budget = budget if width >= 112 else max(0, budget - minimum_graph)
+        collection = self.collection_lines(width, height, display_width=left_width, max_rows=collection_budget)
+        if not collection or width < 112:
+            graph_height = max(1, budget - len(collection) - 2)
+            graph = self.throughput_lines(width, plot_rows=graph_height)
+            return collection + graph, len(collection) + 2, 0, graph_height
+        offset = left_width + 3
+        graph_height = max(1, budget - 2)
+        graph = self.throughput_lines(width - offset, plot_rows=graph_height)
         rows = []
         for index in range(max(len(collection), len(graph))):
             left = progress_width(collection[index] if index < len(collection) else "", left_width)
             right = graph[index] if index < len(graph) else ""
             rows.append(left + " " * (left_width - terminal_cells(left)) + " | " + right)
-        return rows
+        return rows, 2, offset, graph_height
+
+    def dashboard_lines(self, width, height):
+        return self.dashboard_layout(width, height)[0]
 
     def render_lines(self, width, height):
         """Fill the viewport so the overall footer never moves between redraws."""
@@ -656,19 +822,14 @@ class Progress:
                 height = self.terminal_height()
                 lines = self.render_lines(width, height)
                 footer = Progress._operation is not None and height >= 2
-                dashboard = self.dashboard_lines(width, height) if footer else []
+                dashboard, graph_start, graph_offset, graph_height = (
+                    self.dashboard_layout(width, height) if footer else ([], None, 0, 0))
                 first_header = len(dashboard) + self.diagnostic_capacity(height) if footer else 0
-                graph_start, graph_offset = None, 0
-                if dashboard:
-                    if width >= 112 and not dashboard[0].startswith("Processing rate / minute"):
-                        graph_start, graph_offset = 2, max(60, width // 2) + 3
-                    else:
-                        graph_start = len(dashboard) - self.RATE_GRAPH_ROWS
                 lines = [self.styled_line(line,
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
                                           overall=(footer and index == len(lines) - 1), width=width,
-                                          graph=(graph_offset, index - graph_start)
-                                          if graph_start is not None and graph_start <= index < graph_start + self.RATE_GRAPH_ROWS
+                                          graph=(graph_offset, min(3, (index - graph_start) * 4 // graph_height))
+                                          if graph_start is not None and graph_start <= index < graph_start + graph_height
                                           else None)
                          for index, line in enumerate(lines)]
                 # Keep the allocated frame and untouched text on screen.
@@ -707,8 +868,19 @@ class Progress:
                 self.stop.set()
 
     def _tick(self):
-        while not self.stop.wait(0.125):
-            self._render()
+        # Sampling can be faster than drawing; never fabricate samples by
+        # splitting a completed interval or force extra screen writes.
+        last_draw = time.monotonic()
+        while not self.stop.wait(min(self.REFRESH_SECONDS, self.RATE_SAMPLE_SECONDS)):
+            with self._lock:
+                if Progress._current is not self or Progress._paused:
+                    continue
+                self.poll_keys()
+                self.sample_throughput()
+                now = time.monotonic()
+                if now - last_draw >= self.REFRESH_SECONDS:
+                    self._render()
+                    last_draw = now
 
     def note(self, item):
         worker = getattr(self._worker, "activity", None)
@@ -807,6 +979,8 @@ class Progress:
             if Progress._current is self:
                 self.clear()
                 Progress._current = self.parent
+                if self.parent is None:
+                    Progress.stop_keys()
                 overall = Progress._operation
                 if overall is not None:
                     overall.reset_rate_scope(self.parent)
@@ -1050,6 +1224,7 @@ def progress_input(prompt=""):
     with Progress._lock:
         Progress.clear()
         Progress._paused += 1
+        Progress.stop_keys()
     try:
         show_prompt = getattr(sys.stdout, "show_prompt", None)
         if show_prompt is not None:
@@ -1060,6 +1235,8 @@ def progress_input(prompt=""):
     finally:
         with Progress._lock:
             Progress._paused -= 1
+            if Progress._current is not None:
+                Progress.start_keys()
 
 
 # Only this module and the CLI use these wrappers; never replace builtins globally.
@@ -5430,7 +5607,7 @@ def taste_progress_snapshot():
     try:
         # Import lazily to keep the shared progress renderer independent at import time.
         from ytmusic_reports import (overall_taste_clouds, overall_taste_prose,
-                                     cached_consumption_rows, TASTE_CLOUD_CATEGORIES)
+                                     cached_consumption_rows, cached_daily_rows, TASTE_CLOUD_CATEGORIES)
         with inspect_connection(config, "taste.sqlite3", timeout=0.1) as db:
             if db is None:
                 return {}
@@ -5440,7 +5617,8 @@ def taste_progress_snapshot():
         combined, _ = overall_taste_clouds(profiles)
         return {"prose": progress_text(overall_taste_prose(combined, compact=True), width=400),
                 "tags": [(label, combined[key][0]) for key, label in TASTE_CLOUD_CATEGORIES],
-                "consumption": cached_consumption_rows(profiles)}
+                "consumption": cached_consumption_rows(profiles),
+                "daily": cached_daily_rows(profiles)}
     except (OSError, sqlite3.Error, DownloadError, ImportError, ValueError, TypeError, KeyError, OverflowError, AttributeError):
         return {}
 
@@ -5532,19 +5710,46 @@ def taste_song_key(title, credits):
     return tuple(sorted({norm(name) for name in credits if norm(name)})), norm(title)
 
 
+class DailyListening:
+    """Bounded UTC-day aggregates only; never retain individual event timestamps."""
+    def __init__(self, cutoff=None):
+        self.cutoff = int(time.time()) + 1 if cutoff is None else cutoff
+        self.last = (self.cutoff - 1) // 86400
+        self.first = self.last - 6
+        self.counts = {}
+
+    def add(self, stamp, weight=1):
+        if type(stamp) is int and self.first * 86400 <= stamp < self.cutoff:
+            day = stamp // 86400
+            self.counts[day] = self.counts.get(day, 0) + weight
+
+    def summary(self):
+        from datetime import date, timedelta
+        if not self.counts:
+            return {}
+        def day_text(day):
+            return (date(1970, 1, 1) + timedelta(days=day)).isoformat()
+        return {"daily_utc_end": day_text(self.last),
+                "daily_music_entries_utc": {day_text(day): count for day, count in sorted(self.counts.items())}}
+
+
 def summarize_taste(entries, lookup, *, listening_seconds=None, playback_events=None):
-    """Entries are (title, credits, album, count, seconds); no event log retained."""
+    """Entries contain title, credits, album, count, seconds and optionally a timestamp."""
     from collections import Counter
 
     artists, songs, albums, genres = Counter(), Counter(), Counter(), Counter()
     artist_names, song_names, album_names = {}, {}, {}
     total = known = 0
-    for title, credits, album, weight, seconds in entries:
+    daily = DailyListening()
+    for entry in entries:
+        title, credits, album, weight, seconds = entry[:5]
         check_taste_cancelled()
         credit_keys, title_key = taste_song_key(title, credits)
         if not credit_keys or not title_key or weight <= 0:
             continue
         total += weight
+        if len(entry) > 5:
+            daily.add(entry[5], weight)
         for credit in credits:
             if norm(credit):
                 artist_names.setdefault(norm(credit), credit)
@@ -5579,6 +5784,7 @@ def summarize_taste(entries, lookup, *, listening_seconds=None, playback_events=
         "top_albums": ranked(albums, lambda key: {"name": album_names[key], "artist": credit_text(key[0])}),
         "top_genres": ranked(genres, lambda key: {"name": key}),
         "listening_seconds": listening_seconds, "playback_events": playback_events,
+        **daily.summary(),
     }
 
 
@@ -5703,7 +5909,8 @@ def save_taste_profiles(config, profiles, *, preview=False):
 @timed_progress("Summarizing Last.fm taste")
 def refresh_lastfm_taste(config, tracks, *, local_csv, count, preview=False):
     lookup = taste_genre_lookup(config)
-    entries = ((title, credits, album, 1, None) for title, credits, album in tracks)
+    entries = ((*track[:3], 1, None, *(track[3:4] if count is not None else ()))
+               for track in tracks)
     # Consume the entire iterator before publishing. Failed or interrupted
     # history reads must not replace a previously complete snapshot.
     summary = summarize_taste(entries, lookup)
@@ -5736,11 +5943,12 @@ def summarize_loved_taste(loved_tracks, history, lookup):
         raise DownloadError("No Last.fm loved tracks; previous taste profiles preserved.")
 
     def history_entries():
-        for title, credits, album in history:
+        for track in history:
+            title, credits, album = track[:3]
             key = taste_song_key(title, credits)
             if key in membership:
                 scrobbles[key] += 1
-            yield title, credits, album, 1, None
+            yield (title, credits, album, 1, None, *track[3:4])
 
     overall = summarize_taste(history_entries(), lookup)
     ranked = sorted(membership, key=lambda key: (-scrobbles[key], key))
@@ -5924,9 +6132,10 @@ def listenbrainz_listen_page(user, token, count, cutoff):
         raise DownloadError("Malformed ListenBrainz listening history; no partial import published.") from None
 
 
-def listenbrainz_recent(user, token, count):
-    for _, title, credits, album, _ in listenbrainz_listen_page(user, token, count, int(time.time()) + 1):
-        yield title, credits, album, 1, None
+def listenbrainz_recent(user, token, count, *, dated=False):
+    for stamp, title, credits, album, _ in listenbrainz_listen_page(user, token, count, int(time.time()) + 1):
+        entry = (title, credits, album, 1, None)
+        yield (*entry, stamp) if dated else entry
 
 
 def listenbrainz_window(config, since, until, *, recent_sample=False):
@@ -6053,13 +6262,14 @@ def listenbrainz_export_events(path):
         raise DownloadError("Invalid or oversized ListenBrainz history ZIP; no partial import published.") from None
 
 
-def listenbrainz_export_entries(path):
+def listenbrainz_export_entries(path, *, dated=False):
     """Adapt the timestamped reader to the existing taste aggregation contract."""
     from contextlib import closing
 
     with closing(listenbrainz_export_events(path)) as events:
-        for _, title, credits, album, _ in events:
-            yield title, credits, album, 1, None
+        for stamp, title, credits, album, _ in events:
+            entry = (title, credits, album, 1, None)
+            yield (*entry, stamp) if dated else entry
 
 
 @timed_progress("Refreshing ListenBrainz taste")
@@ -6072,7 +6282,7 @@ def refresh_listenbrainz_taste(config, plan, path=None, *, preview=False):
         if path is None:
             raise DownloadError("ListenBrainz history import requires --listenbrainz-file PATH.")
         from contextlib import closing
-        with closing(listenbrainz_export_entries(path)) as source, Progress("Reading ListenBrainz history export") as progress:
+        with closing(listenbrainz_export_entries(path, dated=True)) as source, Progress("Reading ListenBrainz history export") as progress:
             def entries():
                 for entry in source:
                     progress.note(f"{entry[1][0]} — {entry[0]}")
@@ -6094,11 +6304,11 @@ def refresh_listenbrainz_taste(config, plan, path=None, *, preview=False):
                     if count == 10000:
                         # Reuse the bounded ten-page cursor implementation. A final
                         # unresolved timestamp is excluded instead of guessing its size.
-                        source = ((title, credits, album, 1, None)
-                                  for _, title, credits, album, _ in _listenbrainz_window(
+                        source = ((title, credits, album, 1, None, stamp)
+                                  for stamp, title, credits, album, _ in _listenbrainz_window(
                                       user, token, 0, int(time.time()) + 1, recent_sample=True))
                     else:
-                        source = listenbrainz_recent(user, token, count)
+                        source = listenbrainz_recent(user, token, count, dated=True)
                     for entry in source:
                         progress.note(f"{entry[1][0]} — {entry[0]}")
                         progress.advance()
@@ -6179,6 +6389,27 @@ def limusic_taste_entries(db, since, now):
     return entries, events, seconds, skipped
 
 
+def limusic_daily_summary(db, cutoff):
+    """Read seven recent UTC days in the existing explicit read-only refresh."""
+    daily = DailyListening(cutoff)
+    rows = db.execute(
+        "SELECT CAST(l.played_at / 86400 AS INTEGER) AS day, s.song_json, COUNT(*) AS plays "
+        "FROM listens l LEFT JOIN listen_songs s ON s.video_id=l.video_id "
+        "WHERE l.played_at >= ? AND l.played_at < ? "
+        "GROUP BY day, l.video_id, s.song_json LIMIT 100001",
+        (daily.first * 86400, cutoff))
+    for index, row in enumerate(rows):
+        check_taste_cancelled()
+        if index >= 100000:
+            raise DownloadError("Limusic daily taste exceeds the 100000-group safety limit.")
+        try:
+            if limusic_music_metadata(row["song_json"]) is not None:
+                daily.add(row["day"] * 86400, row["plays"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return daily.summary()
+
+
 def validate_limusic_schema(db):
     for table, columns in (("listens", {"video_id", "played_at", "secs"}),
                            ("listen_songs", {"video_id", "song_json"})):
@@ -6207,6 +6438,8 @@ def refresh_limusic_taste(config, path=None, *, preview=False):
                     entries, events, seconds, skipped = limusic_taste_entries(db, since, now)
                     summary = summarize_taste(entries, lookup, listening_seconds=seconds, playback_events=events)
                 summary["excluded_playback_events"] = skipped
+                if scope == "last-30-days":
+                    summary.update(limusic_daily_summary(db, now))
                 profiles.append(("limusic", scope, None, summary))
     except (OSError, sqlite3.Error) as exc:
         raise DownloadError(f"Cannot read Limusic listening statistics ({type(exc).__name__}).") from None
@@ -6415,6 +6648,11 @@ def format_status_report(payload):
                     metric("Recorded playback events", number(data["playback_events"]))
                     metric("Listening hours", number(data["listening_seconds"] / 3600, 2))
                     metric("Excluded nonmusic/unreadable plays", number(data["excluded_playback_events"]))
+                daily = data.get("daily_music_entries_utc")
+                if isinstance(daily, dict) and daily:
+                    lines.append("  Daily observed music entries (UTC; latest date may be partial):")
+                    for day, count in sorted(daily.items()):
+                        metric(day, number(count), indent=2)
                 if profile["requested_count"] is not None:
                     metric("Requested recent entries", number(profile["requested_count"]))
                 try:

@@ -487,8 +487,10 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="List missing files without writing")
     parser.add_argument("--yes", action="store_true", help="Skip interactive confirmation")
     parser.add_argument("--no-progress", action="store_true")
+    Progress.add_options(parser)
     args = parser.parse_args(argv)
     Progress.enabled = not args.no_progress
+    Progress.configure_options(args)
     try:
         source = args.source.expanduser().resolve(strict=True)
         root = (args.destination.expanduser().absolute() if args.destination is not None

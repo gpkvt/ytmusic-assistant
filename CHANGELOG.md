@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Wrap ranked taste tags across multiple lines, expand throughput graphs into available terminal height, and display bounded UTC daily listening aggregates from dated taste refreshes.
+
+- Add shared graph interval, history, screen refresh and style options plus opt-in live keyboard controls for both the assistant and NAS sync.
+
 - Render the processing-rate history as a btop-inspired, right-aligned colored Braille graph, preserving measured samples and ASCII fallback.
 
 - Add a compact scored taste tag cloud and separate cached listening-consumption statistics to the live collection dashboard without new requests or cache writes.
