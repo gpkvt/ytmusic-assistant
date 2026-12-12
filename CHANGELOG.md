@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use consistent white informational squares, green success checks, yellow warning markers and red failure crosses across download, library maintenance, playlist, report and NAS sync status messages, preserving color and encoding fallbacks.
+
 - Prefix unqualified and unresolved album messages with a red cross, with unstyled and ASCII fallbacks.
 
 - Replace verbose default album track/path previews with compact album tables, name album checking and post-processing progress after the release, and align counts and percentages across album sizes. Preserve detailed previews with `--verbose-downloads`.
