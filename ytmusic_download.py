@@ -9071,6 +9071,8 @@ def print_download_summary(jobs, unavailable, interrupted=False):
     print(f"  Other: {len(unavailable)} unavailable catalogue entries | {post_failed} post-processing failures")
     issues = []
     for key, job in jobs.items():
+        if job.status == "pending":
+            continue
         reasons = []
         if job.status == "failed":
             reasons.append(job.reason or "download failed")
