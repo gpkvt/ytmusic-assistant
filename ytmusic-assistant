@@ -29,7 +29,7 @@ from ytmusic_download import refresh_lastfm_taste, refresh_lastfm_loved_taste, r
 from ytmusic_reports import report_plan, export_report
 from ytmusic_download import listenbrainz_plan, refresh_listenbrainz_taste, limusic_database_path
 from ytmusic_download import collect_taste_profiles, check_taste_cancelled, save_taste_profiles
-from ytmusic_download import progress_print as print, progress_input as input
+from ytmusic_download import progress_print as print, progress_input as input, status_print
 from ytmusic_download import record_json_result, cache_json_value
 from ytmusic_download import api, DownloadError
 
@@ -151,7 +151,7 @@ def model_path(explicit=None):
     elif len(models)==1 or not sys.stdin.isatty():
         path = models[0]
     else:
-        print('Discovered local models (Qwen and smaller files first):', file=sys.stderr)
+        status_print("info", 'Discovered local models (Qwen and smaller files first):', file=sys.stderr)
         for i, path in enumerate(models, 1):
             print(f'  {i}. {path} ({path.stat().st_size/1024**3:.1f} GiB)', file=sys.stderr)
         choice = input('Select model [1]: ').strip() or '1'
@@ -235,7 +235,7 @@ class Model:
                 raise AssistantError('The llama executable was not found on PATH.')
             path = model_path(a.model)
             self._genre_model_path = path
-            print(f'Starting local model: {path}', file=sys.stderr)
+            status_print("info", f'Starting local model: {path}', file=sys.stderr)
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1',0))
                 port = sock.getsockname()[1]
@@ -1270,7 +1270,7 @@ def curate_liked_and_catalogue(yt, model, theme, count, existing=(), *, only_lik
 
     classify(liked, 'liked')
 
-    print(f'Selected {len(selected)} matching liked songs.')
+    status_print("success", f'Selected {len(selected)} matching liked songs.')
 
     if only_liked or len(selected) >= count:
         return selected
@@ -1418,7 +1418,7 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
                     i += 1
                 title = f'{base[:140]} ({i})'
             else:
-                print('Cancelled.'); return
+                status_print("info", 'Cancelled.'); return
     existing = []
     if target:
         title = target['title']
@@ -1470,14 +1470,14 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
                 candidates = dynamic_music_candidates(candidates, selected, context=locals())
     print(('Add to existing playlist: ' if target else 'New unlisted playlist: ')+title)
     print('Source: '+('Liked songs (catalogue supplemented unless restricted)' if liked else 'YouTube Music catalogue'))
-    print(f'Selected {len(selected)} of {count} requested new tracks:')
+    status_print("success", f'Selected {len(selected)} of {count} requested new tracks:')
     for t in selected:
         print('  '+label(t))
     if not selected or args.dry_run:
         print('No changes made.'); return
     question = 'Add these tracks? [y/N] ' if target else 'Create this unlisted playlist? [y/N] '
     if not args.yes and confirm(question).strip().lower() not in ('y','yes'):
-        print('Cancelled.'); return
+        status_print("info", 'Cancelled.'); return
     if target:
         latest = yt.get_playlist(pid,limit=None)
         if latest.get('isEditable') is False:
@@ -1496,7 +1496,7 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
         pid = yt.create_playlist(title,'',privacy_status='UNLISTED',video_ids=ids)
         if not isinstance(pid,str) or not re.fullmatch(r'[A-Za-z0-9_-]+',pid):
             raise AssistantError('Creation not confirmed; inspect library before retrying.')
-        print(f'Created playlist: https://music.youtube.com/playlist?list={pid}')
+        status_print("success", f'Created playlist: https://music.youtube.com/playlist?list={pid}')
         verify_write(yt,pid,ids,created=True)
 
 
@@ -2012,7 +2012,7 @@ def write_import_tracks(yt, title, selected, args, confirm, *, pid, old_ids, pri
         print('No changes made.'); return
     question = 'Merge these tracks into the existing playlist? [y/N] ' if pid else f'Create this {visibility} playlist with matched tracks only? [y/N] '
     if not args.yes and confirm(question).strip().lower() not in ('y','yes'):
-        print('Cancelled.'); return
+        status_print("info", 'Cancelled.'); return
     current_pid, current_tracks = import_destination(yt, title, private=private)
     if current_pid != pid or [t.get('videoId') for t in current_tracks] != old_ids:
         raise AssistantError('Destination changed since preview; rerun the import. Nothing written.')
@@ -2022,7 +2022,7 @@ def write_import_tracks(yt, title, selected, args, confirm, *, pid, old_ids, pri
         new_id = yt.create_playlist(title, '', privacy_status=visibility.upper(), video_ids=first_batch)
         if not isinstance(new_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', new_id):
             raise AssistantError('Playlist creation not confirmed; inspect library before retrying.')
-        print(f'Created playlist: https://music.youtube.com/playlist?list={new_id}')
+        status_print("success", f'Created playlist: https://music.youtube.com/playlist?list={new_id}')
     else:
         new_id = pid
     for start in progress_iter(range(len(first_batch), len(ids), 100), 'Writing playlist batches', lambda start: title):
@@ -2224,12 +2224,12 @@ def execute(yt, model, command, args, confirm=input):
         selected.extend(batch)
         remaining -= len(batch)
         candidates = dynamic_music_candidates(candidates, selected, context=locals())
-    print(f"Selected {len(selected)} of {count-present} requested new tracks:")
+    status_print("success", f"Selected {len(selected)} of {count-present} requested new tracks:")
     for t in selected: print('  '+label(t))
     if not selected or args.dry_run or plan['action']=='recommend':
         print('No changes made.'); return
     if not args.yes and confirm('Add these tracks? [y/N] ').strip().lower() not in ('y','yes'):
-        print('Cancelled.'); return
+        status_print("info", 'Cancelled.'); return
     # Re-read immediately before writing, in case the playlist changed.
     latest = yt.get_playlist(pid,limit=None)['tracks']
     selected = [t for t in selected if not (any(exact_song(t, title, artist) for title in titles) and any(exact_song(old, t['title'], artist) for old in latest))]
@@ -3137,7 +3137,7 @@ def execute_soundtracks(yt, model, plan, args, confirm):
             continue
         choice = confirm("Select soundtrack number(s), comma-separated; Enter skips, q cancels all: ").strip()
         if choice.lower() == "q":
-            print("Cancelled; nothing changed.")
+            status_print("info", "Cancelled; nothing changed.")
             return
         if not choice:
             continue
@@ -3260,7 +3260,7 @@ def capture_json_stdout(output):
 
 class JsonArgumentParser(argparse.ArgumentParser):
     def error(self, message):
-        print(f"Error: {message}", file=sys.stderr)
+        status_print("failure", f"Error: {message}", file=sys.stderr)
         raise SystemExit(2)
 
 
@@ -3521,12 +3521,12 @@ def _main(*, json_output=False):
                     if command.lower() in ('quit','exit'): break
                     if command: execute(yt,model,command,args)
                 except EOFError: break
-                except AssistantError as e: print(f'Error: {e}',file=sys.stderr)
+                except AssistantError as e: status_print("failure", f'Error: {e}',file=sys.stderr)
         return 0
     except ImportError:
         print('Missing ytmusicapi. See README.',file=sys.stderr)
     except (AssistantError, _DownloadError) as e:
-        print(f'Error: {e}',file=sys.stderr)
+        status_print("failure", f'Error: {e}',file=sys.stderr)
     except KeyboardInterrupt:
         return 130
     except Exception as e:

@@ -16,7 +16,7 @@ import stat
 import tempfile
 import fcntl
 
-from ytmusic_download import (DownloadError, Progress, progress_print as print,
+from ytmusic_download import (DownloadError, Progress, progress_print as print, status_print,
                               inspect_connection, limusic_database_path, limusic_music_metadata,
                               validate_limusic_schema, norm, taste_genre_lookup, progress_text,
                               record_json_result, listenbrainz_export_events, listenbrainz_window,
@@ -684,10 +684,10 @@ def export_taste_cloud(config, args):
         html = render_taste_cloud(profiles)
     result = {"path": str(output), "preview": args.dry_run, "profiles": len(profiles)}
     if args.dry_run:
-        print(f"Preview: {len(profiles)} taste profiles; would export {progress_text(output)}.")
+        status_print("info", f"Preview: {len(profiles)} taste profiles; would export {progress_text(output)}.")
     else:
         result["retired_clouds"] = publish_taste_cloud(output, html)
-        print(f"Saved taste tag cloud: {progress_text(output)}")
+        status_print("success", f"Saved taste tag cloud: {progress_text(output)}")
         result["overview"] = refresh_overview(output.parent)
     record_json_result("taste_tag_cloud", result)
 
@@ -745,11 +745,11 @@ def export_report(config, plan, args, live_events):
               "timezone": zone_name, "partial": partial, "music_plays": current.plays,
               "path": str(output), "preview": args.dry_run}
     if args.dry_run:
-        print(f"Preview: {current.plays:,} music plays in {label}; would export {progress_text(output)}.")
+        status_print("info", f"Preview: {current.plays:,} music plays in {label}; would export {progress_text(output)}.")
         record_json_result("listening_report", result)
         return
     publish_report(output, html)
-    print(f"Saved listening report: {progress_text(output)}")
+    status_print("success", f"Saved listening report: {progress_text(output)}")
     result["overview"] = refresh_overview(output.parent)
     record_json_result("listening_report", result)
 
@@ -817,7 +817,7 @@ def export_all_months(config, args, zone, zone_name, source, live_events):
         raise DownloadError(f"No timestamped {source_name} listening events available before the current cutoff.")
     oldest = min(months)
     if live:
-        print("Using a bounded recent ListenBrainz sample (up to 10,000 listens); older months may be missing.")
+        status_print("warning", "Using a bounded recent ListenBrainz sample (up to 10,000 listens); older months may be missing.")
     results = []
     with Progress(f"Exporting monthly {source_name} reports", len(months)) as progress:
         for month in sorted(months):
@@ -953,7 +953,7 @@ def publish_taste_cloud(output, html):
                         path.unlink()
                         retired += 1
                 except OSError:
-                    print(f"Warning: could not retire old taste cloud: {progress_text(path)}")
+                    status_print("warning", f"Warning: could not retire old taste cloud: {progress_text(path)}")
         finally:
             os.close(fd)
     except (OSError, ValueError):
@@ -1187,7 +1187,7 @@ def export_overview(directory, *, preview=False, record=True):
     cloud_count = sum(row["kind"] == "taste-cloud" for row in rows)
     report_count = len(rows) - cloud_count
     result = {"path": str(output), "reports": report_count, "taste_clouds": cloud_count, "preview": preview}
-    print(f"{'Preview: would index' if preview else 'Saved overview of'} {report_count:,} reports "
+    status_print("info" if preview else "success", f"{'Preview: would index' if preview else 'Saved overview of'} {report_count:,} reports "
           f"and {cloud_count:,} taste tag clouds: {progress_text(output)}")
     if record:
         record_json_result("stats_overview", result)
@@ -1198,5 +1198,5 @@ def refresh_overview(directory):
     try:
         return export_overview(directory, record=False)["path"]
     except DownloadError as error:
-        print(f"Warning: report saved, but overview not updated: {error}")
+        status_print("warning", f"Warning: report saved, but overview not updated: {error}")
         return None
