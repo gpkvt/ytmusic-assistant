@@ -75,6 +75,7 @@ class Progress:
     RATE_SAMPLE_SECONDS = 5
     RATE_HISTORY_SIZE = 60
     RATE_GRAPH_ROWS = 4
+    GRAPH_ALIGN = True
     REFRESH_SECONDS = 0.125
     GRAPH_STYLE = "braille"
     KEYS_ENABLED = False
@@ -102,19 +103,22 @@ class Progress:
                             metavar="SAMPLES", help="Retained samples per phase, 10–240 (default 60)")
         parser.add_argument("--progress-refresh", type=bounded(float, 0.05, 2), default=0.125,
                             metavar="SECONDS", help="Live display refresh interval, 0.05–2 s (default 0.125)")
-        parser.add_argument("--graph-height", type=bounded(int, 2, 12), default=4,
-                            metavar="ROWS", help="Fixed throughput plot height, 2–12 rows (default 4)")
+        parser.add_argument("--graph-height",
+                            type=lambda value: None if value == "auto" else bounded(int, 2, 12)(value),
+                            default=None, metavar="auto|ROWS",
+                            help="Align graph with stats (default auto; standalone 4 rows), or fix at 2–12 plot rows")
         parser.add_argument("--graph-style", choices=("braille", "ascii", "off"), default="braille",
                             help="Throughput graph style (default braille)")
         parser.add_argument("--progress-keys", action="store_true",
-                            help="Enable live progress keys on a foreground terminal (+/- sample interval, [/] history, </> refresh, h/H height, g graph style)")
+                            help="Enable live progress keys on a foreground terminal (+/- sample interval, [/] history, </> refresh, h/H height, g graph style, a auto height)")
 
     @classmethod
     def configure_options(cls, args):
         cls.RATE_SAMPLE_SECONDS = args.graph_interval
         cls.RATE_HISTORY_SIZE = args.graph_history
         cls.REFRESH_SECONDS = args.progress_refresh
-        cls.RATE_GRAPH_ROWS = args.graph_height
+        cls.GRAPH_ALIGN = args.graph_height is None
+        cls.RATE_GRAPH_ROWS = args.graph_height if args.graph_height is not None else 4
         cls.GRAPH_STYLE = args.graph_style
         cls.KEYS_ENABLED = args.progress_keys
 
@@ -177,9 +181,14 @@ class Progress:
             elif key == b">":
                 cls.REFRESH_SECONDS = max(0.05, cls.REFRESH_SECONDS / 2)
             elif key == b"h":
+                cls.GRAPH_ALIGN = False
                 cls.RATE_GRAPH_ROWS = max(2, cls.RATE_GRAPH_ROWS - 1)
             elif key == b"H":
+                cls.GRAPH_ALIGN = False
                 cls.RATE_GRAPH_ROWS = min(12, cls.RATE_GRAPH_ROWS + 1)
+            elif key == b"a":
+                cls.GRAPH_ALIGN = True
+                cls.RATE_GRAPH_ROWS = 4
             elif key == b"g":
                 styles = ("braille", "ascii", "off")
                 cls.GRAPH_STYLE = styles[(styles.index(cls.GRAPH_STYLE) + 1) % len(styles)]
@@ -620,7 +629,7 @@ class Progress:
         overall.rate_sample_started = now
 
     def graph_key_line(self):
-        return "+/- sample [] history <> redraw h/H rows g mode"
+        return "+/- sample [] hist <> draw h/H rows g mode a fit"
 
     def throughput_lines(self, width, *, plot_rows=None):
         """Draw a right-aligned, btop-style history with two samples per Braille cell."""
@@ -674,7 +683,7 @@ class Progress:
         return headers + plot
 
     def dashboard_layout(self, width, height):
-        """Allocate spare rows to the graph, never displacing visible active work."""
+        """Size the dashboard from cached stats, not from changing worker counts."""
         if (Progress._operation is None or height < self.COLLECTION_MIN_HEIGHT
                 or width < self.COLLECTION_MIN_WIDTH):
             return [], None, 0, 0
@@ -684,8 +693,9 @@ class Progress:
         header_rows = 2 + int(keys) if graph_enabled else 2 if keys else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
         graph_budget = header_rows + plot_rows
-        phase_rows = max(2, len(self.phase_lines(width, max(2, available - graph_budget))))
-        budget = max(0, available - phase_rows)
+        # Reserve a phase header and an active item regardless of how many
+        # workers are currently visible. Their arrival must not move the header.
+        budget = max(0, available - 2)
         left_width = max(60, width // 2) if width >= 112 else width
         if not graph_budget:
             return self.collection_lines(width, height, display_width=width, max_rows=budget), None, 0, 0
@@ -693,6 +703,11 @@ class Progress:
         graph_size = header_rows + graph_height
         collection_budget = budget if width >= 112 else max(0, budget - graph_size)
         collection = self.collection_lines(width, height, display_width=left_width, max_rows=collection_budget)
+        if graph_enabled and self.GRAPH_ALIGN and width >= 112 and collection:
+            # Include every rendered stats row, even blank section separators.
+            # The graph heading, metrics and optional legend share that height.
+            # A very short stats block still needs at least one plot row.
+            graph_height = min(max(1, len(collection) - header_rows), budget - header_rows)
 
         def graph_lines(graph_width):
             if graph_enabled:
@@ -706,9 +721,7 @@ class Progress:
             graph = graph_lines(width)
             rows = collection + graph
             start = len(collection) + header_rows if graph_enabled else None
-            # Keep the existing diagnostic/phase placement, but leave unused
-            # dashboard slots blank instead of stretching the plot into them.
-            return rows + [""] * (budget - len(rows)), start, 0, graph_height
+            return rows, start, 0, graph_height
         offset = left_width + 3
         graph = graph_lines(width - offset)
         rows = []
@@ -718,7 +731,7 @@ class Progress:
                 rows.append(left + " " * (left_width - terminal_cells(left)) + " | " + graph[index])
             else:
                 rows.append(left)
-        return rows + [""] * (budget - len(rows)), header_rows if graph_enabled else None, offset, graph_height
+        return rows, header_rows if graph_enabled else None, offset, graph_height
 
     def dashboard_lines(self, width, height):
         return self.dashboard_layout(width, height)[0]
@@ -736,11 +749,14 @@ class Progress:
                 errors = self.diagnostic_lines(width, height)
                 phase_height = height - 1 - reserved - len(collection)
                 phase = self.phase_lines(width, phase_height)
-                # Empty slots stay allocated: neither disappearing workers
-                # nor newly arriving diagnostics may move the footer.
-                return (collection + errors + [""] * (reserved - len(errors))
-                        + phase + [""] * (phase_height - len(phase))
-                        + [progress_width(overall.prefix(width, active_rate=self.rate_text()), width)])
+                # The dashboard is compact and stable; when present, anchor the
+                # active phase immediately beneath it. Keep diagnostics in fixed
+                # slots above the footer, without displacing active items.
+                diagnostic_rows = errors + [""] * (reserved - len(errors))
+                phase_rows = phase + [""] * (phase_height - len(phase))
+                body = (collection + phase_rows + diagnostic_rows if collection
+                        else diagnostic_rows + phase_rows)
+                return body + [progress_width(overall.prefix(width, active_rate=self.rate_text()), width)]
             return self.phase_lines(width, height)
 
     def diagnostic_lines(self, width, height):
@@ -856,7 +872,7 @@ class Progress:
                 footer = Progress._operation is not None and height >= 2
                 dashboard, graph_start, graph_offset, graph_height = (
                     self.dashboard_layout(width, height) if footer else ([], None, 0, 0))
-                first_header = len(dashboard) + self.diagnostic_capacity(height) if footer else 0
+                first_header = (len(dashboard) if dashboard else self.diagnostic_capacity(height)) if footer else 0
                 lines = [self.styled_line(line,
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
                                           overall=(footer and index == len(lines) - 1), width=width,

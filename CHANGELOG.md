@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Match the side-by-side throughput graph to the rendered statistics height (including separator rows) and anchor the active progress header immediately below the compact dashboard; retain the fixed overall footer and reserved diagnostics.
+
 - Separate cached statistics into sections with adaptive blank lines, add an on-screen graph-control legend and restrict throughput plots to a configurable fixed height.
 
 - Limit live taste tags to one row per category and prioritize daily listening dates over optional tag rows on constrained terminals.
