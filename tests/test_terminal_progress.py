@@ -751,12 +751,40 @@ def test_throughput_graph_measures_intervals_and_keeps_footer(terminal, monkeypa
         assert [row[-2:] for row in lines[2:6]] == ["⢸ "] * 2 + ["⢸⡇", "⢸⣇"]
         assert len(lines) == 32 and "Overall progress" in lines[-1]
         assert lines[19:31] == [""] * 12
+        monkeypatch.setattr(dl.Progress, "RATE_HISTORY_SIZE", 60)
         for _ in range(70):
             clock[0] += 5
             phase.render_lines(120, 24)
-        assert len(dl.Progress._operation.rate_samples) == dl.Progress.RATE_HISTORY_SIZE
+        assert len(dl.Progress._operation.rate_samples) == 60
     with dl.Progress.operation(), dl.Progress("Other") as phase:
         assert not dl.Progress._operation.rate_samples
+
+
+def test_default_history_fills_available_plot_width(terminal, monkeypatch):
+    import argparse
+    parser = argparse.ArgumentParser()
+    dl.Progress.add_options(parser)
+    assert parser.parse_args([]).graph_history == 4096
+    monkeypatch.setattr(dl.Progress, "RATE_HISTORY_SIZE", parser.parse_args([]).graph_history)
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {
+        "cached_audio_records": 10, "song_title_credit_pairs": 9,
+        "album_credit_title_year_groups": 2, "artist_names": 3, "distinct_genres": 4,
+    })
+    with dl.Progress.operation(), dl.Progress("Work") as phase:
+        overall = dl.Progress._operation
+        overall.rate_samples[:] = [100] * 1000
+        for style in ("braille", "ascii"):
+            monkeypatch.setattr(dl.Progress, "GRAPH_STYLE", style)
+            for width in (112, 160, 240, 400):
+                rows, start, offset, height = phase.dashboard_layout(width, 50)
+                assert offset > 0
+                assert len(rows[start + height - 1][offset:]) == width - offset
+                assert rows[start + height - 1][offset:] == ("⣿" if style == "braille" else "#") * (width - offset)
+        overall.rate_samples[:] = [100] * 2
+        monkeypatch.setattr(dl.Progress, "GRAPH_STYLE", "braille")
+        rows, start, offset, height = phase.dashboard_layout(240, 50)
+        assert rows[start + height - 1][offset:].rstrip("⣿").strip() == ""
+        assert rows[start + height - 1].endswith(" ⣿")
 
 
 def test_dashboard_stacks_when_not_wide_enough(terminal, monkeypatch):

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Simplify live graph interaction to minus/plus sampling controls.
+- Simplify live graph interaction to minus/plus sampling controls and retain enough measured history to fill the existing side-by-side graph panel.
 
 - Enable graph keyboard and mouse controls by default on foreground terminals, display btop-style millisecond interval buttons, and adjust sampling in 100 ms steps.
 
