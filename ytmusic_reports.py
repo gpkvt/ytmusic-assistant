@@ -542,7 +542,7 @@ def render_taste_cloud(profiles):
 <header><div class="eyebrow">YTMusic Assistant · Private local taste report</div><h1>Your music taste</h1>
 <p>Explore the genres, artists, songs and albums in your saved taste profiles. Larger type means a higher cached count within that cloud; exact counts appear beside every tag.</p>
 <p class="muted">Only the up to ten cached leaders per category are available. Each source and scope has its own scale; overlapping listening histories are never added together.</p></header>
-<nav aria-label="Taste profiles">{"".join(links)}</nav>
+<nav aria-label="Taste profiles"><a href="./index.html">All reports</a>{"".join(links)}</nav>
 {"".join(cards)}
 <footer>Generated offline from saved aggregate taste snapshots, not a live account lookup. Counts represent the units shown in each cloud; name-based identities are not verified recording IDs. Missing tags are not inferred. No third-party assets, scripts or raw listening history.</footer>
 </main></body></html>"""
@@ -555,6 +555,8 @@ def export_taste_cloud(config, args):
     requested = getattr(args, "stats_output", None)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output = Path(requested).expanduser() if requested else Path(config) / "stats" / f"taste-cloud-{stamp}.html"
+    if output.name == "index.html":
+        raise DownloadError("index.html is reserved for the stats overview; choose another HTML filename.")
     if output.suffix.lower() not in (".html", ".htm"):
         raise DownloadError("--stats-output must be an HTML filename.")
     if output.exists() or output.is_symlink():
@@ -570,13 +572,14 @@ def export_taste_cloud(config, args):
         if not profiles:
             raise DownloadError("No saved taste profiles; run Refresh taste first.")
         html = render_taste_cloud(profiles)
+    result = {"path": str(output), "preview": args.dry_run, "profiles": len(profiles)}
     if args.dry_run:
         print(f"Preview: {len(profiles)} taste profiles; would export {progress_text(output)}.")
     else:
         publish_report(output, html)
         print(f"Saved taste tag cloud: {progress_text(output)}")
-    record_json_result("taste_tag_cloud", {"path": str(output), "preview": args.dry_run,
-                                          "profiles": len(profiles)})
+        result["overview"] = refresh_overview(output.parent)
+    record_json_result("taste_tag_cloud", result)
 
 
 def export_report(config, plan, args, live_events):
@@ -773,6 +776,14 @@ def overview_report(path):
         html = read_report_html(path)
     except (OSError, ValueError):
         return None
+    # Recognize the original taste-cloud HTML even with a custom filename.
+    # Do not copy its HTML or musical tags into the index.
+    if ('<title>Your music taste · Tag cloud</title>' in html
+            and '<div class="eyebrow">YTMusic Assistant · Private local taste report</div><h1>Your music taste</h1>' in html):
+        profiles = len(re.findall(r'<article class="profile(?: negative)?" id="profile-[1-9][0-9]*">', html))
+        if profiles:
+            return {"filename": path.name, "kind": "taste-cloud", "profiles": profiles}
+        return None
     title = re.search(r"<title>([0-9]{4}(?:-(?:W[0-9]{2}|[0-9]{2}))?) · Listening report</title>", html)
     header = re.search(
         r'<div class="eyebrow">YTMusic Assistant · ([^<]+)</div><h1>Your (weekly|monthly|yearly) in music</h1>\s*'
@@ -862,7 +873,21 @@ def render_overview(rows):
                         '<th scope="col" class="num">Active days</th><th scope="col" class="num">Recorded time</th>'
                         '<th scope="col" class="num">Artist overlap*</th><th scope="col">Open</th></tr></thead><tbody>'
                         + "".join(body) + "</tbody></table></div></section>")
-    content = "".join(sections) or "<p>No exported listening reports found in this directory.</p>"
+    clouds = sorted((row for row in rows if row["kind"] == "taste-cloud"),
+                    key=lambda row: row["filename"], reverse=True)
+    cloud_section = ""
+    if clouds:
+        links = []
+        for row in clouds:
+            href = "./" + quote(row["filename"], safe="")
+            links.append(f'<li><a href="{escape(href, quote=True)}">Open taste tag cloud</a> '
+                         f'<span>· {number(row["profiles"])} cached profiles</span>'
+                         f'<small>{safe(row["filename"])}</small></li>')
+        cloud_section = (f'<section><h2 id="taste-cloud-heading">Music taste tag clouds · {len(clouds)}</h2>'
+                         '<p>Saved genre, artist, song and album clouds, separate from calendar statistics.</p>'
+                         '<ul class="cloud-links" aria-labelledby="taste-cloud-heading">' + "".join(links) + "</ul></section>")
+    calendar_count = len(rows) - len(clouds)
+    content = cloud_section + ("".join(sections) or "<p>No exported listening reports found in this directory.</p>")
     return f"""<!doctype html>
 {OVERVIEW_MARKER}
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -873,6 +898,7 @@ main{{max-width:1450px;margin:auto;padding:32px 24px 60px}}header{{border-top:5p
 h1{{font-size:clamp(28px,5vw,54px);line-height:1.1;margin:8px 0}}h2{{font-size:20px;margin:0 0 16px}}
 small,p{{color:#a5b7b2}}small{{display:block;font-size:12px;overflow-wrap:anywhere}}a{{color:#74e0bd}}
 section{{background:#1c2528;border:1px solid #334346;border-radius:12px;padding:20px;margin:16px 0}}
+.cloud-links{{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:12px}}.cloud-links li{{border:1px solid #405052;border-radius:8px;padding:12px 14px;overflow-wrap:anywhere}}.cloud-links a{{font-weight:700}}
 .scroll{{overflow:auto;max-height:70vh;max-height:70dvh;border:1px solid #485b5d;border-radius:8px;scrollbar-color:#607b76 #182124}}
 .scroll:focus-visible{{outline:2px solid #74e0bd;outline-offset:3px}}
 table{{border-collapse:separate;border-spacing:0;width:100%;min-width:1020px}}
@@ -890,7 +916,7 @@ tbody th{{font-weight:600}}footer{{color:#a5b7b2;font-size:13px}}
 @media(max-width:600px){{main{{padding:20px 10px 36px}}section{{padding:12px}}th,td{{padding:10px 12px}}}}
 @media print{{.scroll{{overflow:visible;max-height:none;border:0}}table{{min-width:0}}thead{{display:table-header-group}}thead th{{position:static}}th,td{{padding:5px;font-size:9pt}}}}
 </style></head><body><main><header><small>YTMusic Assistant · Private local index</small>
-<h1>Listening reports</h1><p>{len(rows):,} exported reports · newest periods first</p>
+<h1>Listening reports</h1><p>{calendar_count:,} exported reports · newest periods first{f" · {len(clouds):,} taste tag clouds" if clouds else ""}</p>
 <p>Compare reports within the same calendar period and timezone, or open them in separate tabs.
 Sources count different events and may overlap; never add their totals. Missing or partial history is not proof of no listening.</p></header>
 {content}<footer>* Artist overlap is the report's comparison with its own preceding period, not cross-service overlap.
@@ -901,7 +927,7 @@ This index contains no external resources.</footer></main></body></html>"""
 def scan_report_directory(directory, output):
     rows = []
     paths = sorted(directory.iterdir()) if directory.is_dir() else []
-    with Progress("Indexing listening reports") as progress:
+    with Progress("Indexing listening reports and taste clouds") as progress:
         for path in paths:
             if path == output or path.suffix.lower() not in (".html", ".htm"):
                 continue
@@ -957,8 +983,11 @@ def export_overview(directory, *, preview=False, record=True):
                 os.close(fd)
     except (OSError, ValueError):
         raise DownloadError("Cannot read or publish the stats overview in this directory.") from None
-    result = {"path": str(output), "reports": len(rows), "preview": preview}
-    print(f"{'Preview: would index' if preview else 'Saved overview of'} {len(rows):,} reports: {progress_text(output)}")
+    cloud_count = sum(row["kind"] == "taste-cloud" for row in rows)
+    report_count = len(rows) - cloud_count
+    result = {"path": str(output), "reports": report_count, "taste_clouds": cloud_count, "preview": preview}
+    print(f"{'Preview: would index' if preview else 'Saved overview of'} {report_count:,} reports "
+          f"and {cloud_count:,} taste tag clouds: {progress_text(output)}")
     if record:
         record_json_result("stats_overview", result)
     return result
