@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prefix unqualified and unresolved album messages with a red cross, with unstyled and ASCII fallbacks.
+
 - Replace verbose default album track/path previews with compact album tables, name album checking and post-processing progress after the release, and align counts and percentages across album sizes. Preserve detailed previews with `--verbose-downloads`.
 
 - Align shared terminal progress bars across phases and final summaries, compact the display on narrow terminals, and show as many parallel worker rows as fit the current viewport without the previous twelve-row cap. Modernize interactive progress with animated spinners, colored Unicode bars, worker bullets, completion markers, NO_COLOR and ASCII fallback.

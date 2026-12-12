@@ -520,6 +520,21 @@ def timed_progress(title):
     return decorate
 
 
+def terminal_failure_marker(stream=None):
+    """Style only the status glyph, never captured JSON or redirected logs."""
+    if stream is None:
+        stream = sys.stdout
+    marker = "×"
+    try:
+        marker.encode(getattr(stream, "encoding", None) or "utf-8")
+    except (UnicodeError, LookupError):
+        marker = "x"
+    if (stream.isatty() and "NO_COLOR" not in os.environ
+            and os.environ.get("TERM") != "dumb"):
+        return "\x1b[31m" + marker + "\x1b[0m"
+    return marker
+
+
 def progress_print(*args, **kwargs):
     # Application messages must not overwrite the transient stderr line.
     with Progress._lock:
@@ -9231,7 +9246,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
                                      "_local_matches": len(overlap), "_local_titles": overlap,
                                      "_local_artist": artist}
             if not candidates:
-                print(f"No verified qualifying release: {summary_text(artist)} — {summary_text(title)}")
+                print(f"{terminal_failure_marker()} No verified qualifying release: {summary_text(artist)} — {summary_text(title)}")
                 continue
             # Keep separately named releases with different matching songs, but
             # collapse catalogue editions or alternate albums backed by exactly
@@ -9282,7 +9297,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
         except DownloadError as exc:
             failures.append((artist, options[0]["title"], type(exc).__name__))
     for artist, title, reason in failures:
-        print(f"Skipped unresolved album: {summary_text(artist)} — {summary_text(title)} ({reason})")
+        print(f"{terminal_failure_marker()} Skipped unresolved album: {summary_text(artist)} — {summary_text(title)} ({reason})")
     if failures:
         print(f"Warning: {len(failures)} album searches or rankings could not be completed.")
     print(f"Selected {len(chosen)} albums with at least {minimum} distinct local songs.")
