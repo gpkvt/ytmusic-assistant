@@ -213,6 +213,9 @@ class Progress:
 
     def styled_line(self, line, *, header=False, status=None):
         """Apply ANSI only after display-cell clipping; never style captured stdout."""
+        encoding = getattr(self.stream, "encoding", None)
+        if encoding:
+            line = line.encode(encoding, errors="replace").decode(encoding)
         if (self.stream is None or not self.stream.isatty()
                 or "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb"):
             return line
@@ -226,7 +229,7 @@ class Progress:
             return line
         line = paint(line[0], color) + line[1:]
         line = re.sub(r"\[([━─#-]+)\]", lambda m:
-                      "[" + "".join(paint(c, "32" if c in "━#" else "2") for c in m[1]) + "]",
+                      "[" + re.sub(r"[━#]+|[─-]+", lambda part: paint(part[0], "32" if part[0][0] in "━#" else "2"), m[1]) + "]",
                       line, count=1)
         line = re.sub(r"(?<= )(\d+%)(?= +\|)", lambda m: paint(m[1], "1;36"), line, count=1)
         line = re.sub(r"\b\d{2,}:\d{2}:\d{2}\b", lambda m: paint(m[0], "2"), line, count=1)
