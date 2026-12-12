@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 
-from ytmusic_download import Progress, progress_text
+from ytmusic_download import Progress, progress_text, status_print
 
 DEFAULT_WORKERS = 4
 MAX_WORKERS = 1024
@@ -523,14 +523,14 @@ def main(argv=None):
         skipped += newly_skipped
         failures.extend(transfer_failures)
         for failure in transfer_failures:
-            print(f"Failed: {progress_text(failure)}", file=sys.stderr)
+            status_print("failure", f"Failed: {progress_text(failure)}", file=sys.stderr)
         print(f"Copied: {copied} | Existing: {skipped} | Failed: {len(failures)}")
         return int(bool(failures))
     except KeyboardInterrupt:
         print("Sync interrupted; completed files retained.", file=sys.stderr)
         return 130
     except (OSError, RuntimeError, ValueError, EOFError) as error:
-        print(f"Error: {progress_text(error)}", file=sys.stderr)
+        status_print("failure", f"Error: {progress_text(error)}", file=sys.stderr)
         return 1
 
 
