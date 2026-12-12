@@ -500,7 +500,7 @@ def main(argv=None):
         print(f"Source: {progress_text(source)}\nDestination: {progress_text(root)}")
         print(f"Missing: {len(pending)} | Existing: {skipped} | Conflicts: {len(failures)}")
         for failure in failures:
-            print(f"Conflict: {progress_text(failure)}", file=sys.stderr)
+            status_print("failure", f"Conflict: {progress_text(failure)}", file=sys.stderr)
         if args.dry_run:
             for path, target in pending:
                 print(f"{progress_text(path.relative_to(source))} -> "
@@ -516,7 +516,7 @@ def main(argv=None):
                 raise RuntimeError("Noninteractive sync requires --yes")
             if input("Copy missing MP3 files? [y/N] ").strip().lower() not in {"y", "yes"}:
                 return int(bool(failures))
-        print(f"Parallel workers: {args.workers}")
+        status_print("info", f"Parallel workers: {args.workers}")
         with Progress("Syncing MP3 files", len(pending)) as progress:
             copied, newly_skipped, transfer_failures = sync_pending(
                 pending, source, root, identity, args.quality, args.workers, progress)
@@ -527,7 +527,7 @@ def main(argv=None):
         print(f"Copied: {copied} | Existing: {skipped} | Failed: {len(failures)}")
         return int(bool(failures))
     except KeyboardInterrupt:
-        print("Sync interrupted; completed files retained.", file=sys.stderr)
+        status_print("warning", "Sync interrupted; completed files retained.", file=sys.stderr)
         return 130
     except (OSError, RuntimeError, ValueError, EOFError) as error:
         status_print("failure", f"Error: {progress_text(error)}", file=sys.stderr)
