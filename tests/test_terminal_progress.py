@@ -1207,6 +1207,42 @@ def test_dashboard_sections_and_graph_key_legend(terminal, monkeypatch):
             assert "Refresh [<] 0.125s [>] | Sample [-] 5s [+]" in "\n".join(dashboard)
 
 
+def test_progress_mouse_mode_restored_on_stop_and_exit(terminal, monkeypatch):
+    import os
+    import pty
+    import termios
+    from types import SimpleNamespace
+    master, slave = pty.openpty()
+    try:
+        original = termios.tcgetattr(slave)
+        stream = SimpleNamespace(isatty=lambda: True, fileno=lambda: slave,
+                                 write=terminal.write, flush=terminal.flush)
+        monkeypatch.setattr(dl.sys, "stdin", stream)
+        monkeypatch.setattr(dl.sys, "stderr", stream)
+        monkeypatch.setattr(dl.os, "tcgetpgrp", lambda fd: os.getpgrp())
+        monkeypatch.setattr(dl.Progress, "KEYS_ENABLED", True)
+        monkeypatch.setattr(dl.Progress, "MOUSE_ENABLED", True)
+        with dl.Progress.operation():
+            dl.Progress.start_keys()
+            assert dl.Progress._mouse_active
+            assert "\x1b[?1000h\x1b[?1006h" in terminal.getvalue()
+            dl.Progress.stop_keys()
+            assert not dl.Progress._mouse_active
+            assert dl.Progress._key_state is None
+            assert termios.tcgetattr(slave) == original
+            assert terminal.getvalue().endswith("\x1b[?1006l\x1b[?1000l")
+            dl.Progress.start_keys()
+            assert dl.Progress._mouse_active
+        assert not dl.Progress._mouse_active
+        assert dl.Progress._key_state is None
+        assert termios.tcgetattr(slave) == original
+        assert terminal.getvalue().endswith("\x1b[?1006l\x1b[?1000l")
+    finally:
+        dl.Progress.stop_keys()
+        os.close(master)
+        os.close(slave)
+
+
 def test_graph_refresh_controls_and_mouse_events(terminal, monkeypatch):
     import argparse
     parser = argparse.ArgumentParser()
@@ -1224,7 +1260,7 @@ def test_graph_refresh_controls_and_mouse_events(terminal, monkeypatch):
         phase._refresh_targets = phase.refresh_targets(["heading", "stats | " + control])
         assert len(phase._refresh_targets) == 12
         phase.drawn_rows, phase.drawn_width = 40, 120
-        monkeypatch.setattr(dl.Progress, "_visible", True)
+        assert dl.Progress._visible
         monkeypatch.setattr(dl.Progress, "_mouse_active", True)
         (y, x) = next(cell for cell, key in phase._refresh_targets.items() if key == b">")
         event = f"\x1b[<0;{x};{y}M".encode()

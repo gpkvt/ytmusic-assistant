@@ -90,6 +90,10 @@ ytmusic-assistant --graph-interval 1 --graph-history 120 --graph-height 6 --prog
 ytmusic-assistant --graph-style ascii --progress-keys --refresh-tag-cache
 ```
 
+```bash
+ytmusic-assistant --progress-mouse --complete-all-albums
+```
+
 The same options work with `python3 sync_mp3.py`. Use `--graph-style off` to hide the chart while keeping cached statistics and progress. Sampling counts completed work over actual elapsed time, not screen frames. Changing the sample interval clears the phase graph; changing history or redraw speed does not alter provider request limits.
 
 With `--progress-keys`, use these single keys during active progress in a foreground terminal:
