@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Render the processing-rate history as a btop-inspired, right-aligned colored Braille graph, preserving measured samples and ASCII fallback.
+
 - Add a compact scored taste tag cloud and separate cached listening-consumption statistics to the live collection dashboard without new requests or cache writes.
 
 - Invert the entire overall progress status row, including its text, timing fields and padding, without interrupting reverse video at the bar segments.
