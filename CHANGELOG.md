@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Reduce terminal flicker by updating only changed rows in the allocated progress frame and skipping identical redraws.
+
+- Show a completed-phase count bar before a work-unit total is known, reverse its filled and empty colors explicitly, and include a compact cached musical taste narrative in the live collection dashboard.
+
+- Reset the live throughput history on active phase changes and render a four-row rate chart scaled to the current phase.
+
+- Describe musical taste in prose in calendar listening reports, the saved cross-service taste cloud and the stats overview, based on existing observed or normalized positive rankings without new requests or inference.
+
 - Add a live per-minute processing-rate graph beside collection statistics on large terminals, and reverse the overall progress bar colors.
 
 - Show a compact cached music collection summary above the live progress display on large terminals, without rescanning the library or moving the overall footer.

@@ -74,6 +74,7 @@ class Progress:
     COLLECTION_MIN_WIDTH = 72
     RATE_SAMPLE_SECONDS = 5
     RATE_HISTORY_SIZE = 60
+    RATE_GRAPH_ROWS = 4
 
     def __init__(self, title, total=None, *, stack_items=False, track_overall=False):
         self.title = progress_text(title, width=None)
@@ -85,6 +86,8 @@ class Progress:
         self.work_started = None
         self.diagnostics = []
         self.collection_snapshot = None
+        self.taste_snapshot = None
+        self.rate_scope = None
         self.rate_samples = []
         self.rate_sample_started = None
         self.rate_sample_count = 0
@@ -94,6 +97,8 @@ class Progress:
         self.rows = ()
         self.activities = {}
         self.drawn_rows = 0
+        self.drawn_lines = ()
+        self.drawn_width = None
         self.started = 0.0
         self.parent = None
         self.stream = None
@@ -138,7 +143,10 @@ class Progress:
         with cls._lock:
             overall = cls._operation
             if overall is not None and name in overall.phase_names:
-                overall.phase_index = overall.phase_names.index(name) + 1
+                index = overall.phase_names.index(name) + 1
+                if index != overall.phase_index:
+                    overall.phase_index = index
+                    overall.reset_rate_scope(None)
 
     @classmethod
     def plan_overall(cls, total):
@@ -177,6 +185,8 @@ class Progress:
                 current = cls._current
                 current.stream.write("\r\x1b[2K" + "\x1b[1A\r\x1b[2K" * max(0, min(current.drawn_rows, current.terminal_height()) - 1))
                 current.drawn_rows = 0
+                current.drawn_lines = ()
+                current.drawn_width = None
                 current.stream.flush()
             except (OSError, ValueError):
                 pass
@@ -196,6 +206,8 @@ class Progress:
             self.stream = sys.stderr
             self.started = time.monotonic()
             Progress._current = self
+            if Progress._operation is not None:
+                Progress._operation.reset_rate_scope(self)
         self.thread = threading.Thread(target=self._tick, daemon=True)
         try:
             self.thread.start()
@@ -258,7 +270,11 @@ class Progress:
         minutes, seconds = divmod(remainder, 60)
         timer = f"{hours:02}:{minutes:02}:{seconds:02}"
         title = self.title
-        if self.total is None:
+        phase_bar = self.total is None and bool(self.phase_index)
+        display_total = len(self.phase_names) if phase_bar else self.total
+        # The current stage is not complete simply because it has started.
+        display_completed = self.phase_index - 1 if phase_bar else self.completed
+        if display_total is None:
             count = (f"{self.completed:>4} {self.count_unit} | "
                      if not self.phase_index and (self.completed or self.count_unit != "processed") else "")
             rate = self.rate_text(elapsed_exact) if self.count_unit == "processed" else active_rate
@@ -287,21 +303,23 @@ class Progress:
             title = progress_width(title, label_width - 1) + ellipsis
         title += " " * max(0, label_width - terminal_cells(title))
         title = self.indicator(status) + " " + title
-        if self.total is None:
+        if display_total is None:
             prefix = f"{title} | {suffix}"
         else:
-            ratio = min(1.0, self.completed / self.total) if self.total else 1.0
-            digits = max(4, len(str(self.total)), len(str(self.completed)))
+            ratio = min(1.0, display_completed / display_total) if display_total else 1.0
+            digits = max(4, len(str(display_total)), len(str(display_completed)))
             # Keep the opening bracket fixed even when the bar must shrink.
             bar_width = max(1, min(16, width - label_width - (23 + 2 * digits)))
             filled = int(bar_width * ratio)
             full, empty = ("━", "─") if self.unicode_symbols() else ("#", "-")
             bar = full * filled + empty * (bar_width - filled)
             percent = f"{ratio:.0%}"
-            prefix = f"{title} [{bar}] {self.completed:>{digits}}/{self.total:>{digits}} {percent:>4} | {timer}"
+            prefix = f"{title} [{bar}] {display_completed:>{digits}}/{display_total:>{digits}} {percent:>4} | {timer}"
             eta = self.eta_text(now)
-            # Do not displace a bar, count or timer to make room for an estimate.
-            rate = self.rate_text(now - (self.work_started if self.work_started is not None else self.started))
+            # A phase-count bar is not a time estimate; its rate is the
+            # observed active phase's item throughput, not phases per minute.
+            rate = ("phase " + active_rate if active_rate else "") if phase_bar else self.rate_text(
+                now - (self.work_started if self.work_started is not None else self.started))
             for extra in (eta, rate):
                 if extra and terminal_cells(prefix) + len(extra) + 3 <= width:
                     prefix += " | " + extra
@@ -319,29 +337,57 @@ class Progress:
         """Reserve twelve rows where possible, keeping two headers and an item."""
         return min(self.ERROR_ROWS, max(0, height - 3))
 
-    def collection_lines(self, width, height):
-        """Load a read-only cache snapshot once, only when there is room."""
+    def collection_lines(self, width, height, *, display_width=None):
+        """Load read-only collection and taste snapshots once, only when there is room."""
         overall = Progress._operation
         if (overall is None or height < self.COLLECTION_MIN_HEIGHT
                 or width < self.COLLECTION_MIN_WIDTH):
             return []
         if overall.collection_snapshot is None:
             overall.collection_snapshot = collection_progress_snapshot()
+        if overall.taste_snapshot is None:
+            overall.taste_snapshot = taste_progress_snapshot()
         stats = overall.collection_snapshot
-        if not stats:
-            return []
         lines = [
             "Music collection (cached local metadata)",
             f"Audio records: {stats['cached_audio_records']:,}  |  Songs (title/credits): {stats['song_title_credit_pairs']:,}",
             f"Albums: {stats['album_credit_title_year_groups']:,}  |  Artists: {stats['artist_names']:,}  |  Genres: {stats['distinct_genres']:,}",
-        ]
+        ] if stats else []
+        width = display_width if display_width is not None else width
+        if overall.taste_snapshot:
+            remaining = "Musical taste (cached): " + overall.taste_snapshot
+            # Reserve at most three lines for the prose; wrap by display cells.
+            for index in range(3):
+                if terminal_cells(remaining) <= width:
+                    lines.append(remaining)
+                    break
+                if index == 2:
+                    lines.append(progress_width(remaining, width - 1).rstrip() +
+                                 ("…" if self.unicode_symbols() else "~"))
+                    break
+                part = progress_width(remaining, width)
+                boundary = part.rfind(" ")
+                if boundary > 0:
+                    part = part[:boundary]
+                lines.append(part)
+                remaining = remaining[len(part):].lstrip()
         return [progress_width(line, width) for line in lines]
+
+    def reset_rate_scope(self, scope):
+        """Start a fresh sampling window for a different active phase."""
+        if self.rate_scope is scope:
+            return
+        self.rate_scope = scope
+        self.rate_samples.clear()
+        self.rate_sample_started = time.monotonic()
+        self.rate_sample_count = 0
 
     def sample_throughput(self):
         """Record observed completions in elapsed intervals, including idle intervals."""
         overall = Progress._operation
-        if overall is None or overall.rate_sample_started is None:
+        if overall is None:
             return
+        overall.reset_rate_scope(self)
         now = time.monotonic()
         elapsed = now - overall.rate_sample_started
         if elapsed < self.RATE_SAMPLE_SECONDS:
@@ -352,41 +398,49 @@ class Progress:
         overall.rate_sample_started = now
 
     def throughput_lines(self, width):
-        """Plot recent active-scope completions; samples are not unique songs."""
+        """Plot the active phase's recent completions on a fixed-height chart."""
         samples = Progress._operation.rate_samples
         heading = "Processing rate / minute (5s samples)"
+        height = self.RATE_GRAPH_ROWS
         if not samples:
-            return [progress_width(heading, width), "Collecting samples...", ""]
+            return [progress_width(heading, width), progress_width("Collecting samples...", width)] + [""] * height
         latest = samples[-1]
         peak = max(samples)
-        # Keep the horizontal scale stable when the terminal is resized.
-        visible = samples[-width:]
         try:
             "·▁▂▃▄▅▆▇█".encode(getattr(self.stream, "encoding", None) or "utf-8")
-            levels = "·▁▂▃▄▅▆▇█"
+            levels = " ▁▂▃▄▅▆▇█"
+            idle = "·"
         except (UnicodeError, LookupError):
-            levels = ".12345678"
-        plot = "".join(levels[0 if value <= 0 else max(1, min(8, round(8 * value / peak)))]
-                       for value in visible)
+            levels = " .:--=+##"
+            idle = "."
+        # One column per measured interval; the peak defines the vertical scale.
+        visible = samples[-max(1, width):]
+        heights = [max(1, min(height * 8, round(height * 8 * value / peak)))
+                   if value > 0 else 0 for value in visible]
+        plot = []
+        for row in reversed(range(height)):
+            plot.append("".join(idle if row == 0 and value == 0 else
+                                levels[max(0, min(8, value - row * 8))]
+                                for value in heights).rstrip())
         return [progress_width(heading, width),
-                progress_width(f"Now {latest:,.1f}/min | Peak {peak:,.1f}/min", width),
-                plot]
+                progress_width(f"Now {latest:,.1f}/min | Peak {peak:,.1f}/min", width)] + plot
 
     def dashboard_lines(self, width, height):
         """Keep the rate chart next to cached statistics when space allows."""
         if (Progress._operation is None or height < self.COLLECTION_MIN_HEIGHT
                 or width < self.COLLECTION_MIN_WIDTH):
             return []
-        collection = self.collection_lines(width, height)
+        left_width = max(60, width // 2) if width >= 112 else width
+        collection = self.collection_lines(width, height, display_width=left_width)
         if not collection:
             return self.throughput_lines(width)
         if width < 112:
             return collection + self.throughput_lines(width)
-        left_width = max(60, width // 2)
         graph = self.throughput_lines(width - left_width - 3)
         rows = []
-        for left, right in zip(collection, graph):
-            left = progress_width(left, left_width)
+        for index in range(max(len(collection), len(graph))):
+            left = progress_width(collection[index] if index < len(collection) else "", left_width)
+            right = graph[index] if index < len(graph) else ""
             rows.append(left + " " * (left_width - terminal_cells(left)) + " | " + right)
         return rows
 
@@ -469,8 +523,12 @@ class Progress:
             return line
         line = paint(line[0], color) + line[1:]
         def bar_color(part):
-            color = "32" if part[0][0] in "━#" else "2"
-            return paint(part[0], "7;" + color if overall else color)
+            filled = part[0][0] in "━#"
+            if overall:
+                # Reverse explicit foreground colors into visible backgrounds;
+                # faint (SGR 2) has no reliable reverse-video effect.
+                return paint(part[0], "7;32" if filled else "7;37")
+            return paint(part[0], "32" if filled else "2")
         line = re.sub(r"\[([━─#-]+)\]", lambda m:
                       "[" + re.sub(r"[━#]+|[─-]+", bar_color, m[1]) + "]",
                       line, count=1)
@@ -505,16 +563,34 @@ class Progress:
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
                                           overall=(footer and index == len(lines) - 1))
                          for index, line in enumerate(lines)]
-                # Redraw an already allocated frame in one write from its
-                # first row. Avoid clearing the footer in a separate pass.
-                if Progress._visible and self.drawn_rows == len(lines):
-                    rewind = f"\x1b[{self.drawn_rows - 1}A" if self.drawn_rows > 1 else ""
+                # Keep the allocated frame and untouched text on screen.
+                # Paint changed rows before erasing their obsolete suffixes;
+                # move by cursor controls rather than scrolling the viewport.
+                if (Progress._visible and self.drawn_rows == len(lines)
+                        and self.drawn_width == width and len(self.drawn_lines) == len(lines)):
+                    cursor = len(lines) - 1
+                    chunks = []
+                    for index, (old, new) in enumerate(zip(self.drawn_lines, lines)):
+                        if old == new:
+                            continue
+                        delta = index - cursor
+                        if delta:
+                            chunks.append(f"\x1b[{abs(delta)}{'B' if delta > 0 else 'A'}")
+                        chunks.append("\r" + new + "\x1b[K")
+                        cursor = index
+                    if chunks:
+                        if cursor != len(lines) - 1:
+                            chunks.append(f"\x1b[{len(lines) - 1 - cursor}B")
+                        chunks.append("\r")
+                        self.stream.write("".join(chunks))
+                        self.stream.flush()
                 else:
                     Progress.clear()
-                    rewind = ""
-                self.stream.write(rewind + "\r\x1b[2K" + "\n\r\x1b[2K".join(lines))
+                    self.stream.write("\r\x1b[2K" + "\n\r\x1b[2K".join(lines))
+                    self.stream.flush()
                 self.drawn_rows = len(lines)
-                self.stream.flush()
+                self.drawn_lines = tuple(lines)
+                self.drawn_width = width
                 self.shown = Progress._visible = True
             except (OSError, ValueError):
                 self.stop.set()
@@ -593,6 +669,7 @@ class Progress:
                 # Count the displayed scope only, so parent/child updates
                 # cannot double-count the same concurrent completion.
                 if overall is not None and Progress._current is self:
+                    overall.reset_rate_scope(self)
                     overall.rate_sample_count += max(0, count)
                 if self.track_overall:
                     self.advance_overall(count)
@@ -620,6 +697,8 @@ class Progress:
                 self.clear()
                 Progress._current = self.parent
                 overall = Progress._operation
+                if overall is not None:
+                    overall.reset_rate_scope(self.parent)
                 if (exc_type is None and overall is not None
                         and overall.total is None and not overall.phase_names):
                     overall.completed += 1
@@ -5230,6 +5309,28 @@ def collection_progress_snapshot():
             return stats if stats["cached_audio_records"] else {}
     except (OSError, sqlite3.Error, DownloadError, ValueError):
         return {}
+
+
+def taste_progress_snapshot():
+    """Summarize saved positive rankings without reading history or starting AI."""
+    import sqlite3
+
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant"
+    try:
+        # Import lazily to keep the shared progress renderer independent at import time.
+        from ytmusic_reports import overall_taste_clouds, overall_taste_prose
+        with inspect_connection(config, "taste.sqlite3", timeout=0.1) as db:
+            if db is None:
+                return ""
+            deadline = time.monotonic() + 0.5
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            profiles = database_status_stats(db, "taste_profiles", False)["profiles"]
+        combined, _ = overall_taste_clouds(profiles)
+        if not any(rows for rows, _ in combined.values()):
+            return ""
+        return progress_text(overall_taste_prose(combined, compact=True), width=400)
+    except (OSError, sqlite3.Error, DownloadError, ImportError, ValueError, TypeError, KeyError, OverflowError):
+        return ""
 
 
 def genre_catalogue_stats(db):
