@@ -119,23 +119,34 @@ class Progress:
                 self.stream = None
         return self
 
-    def prefix(self):
+    def prefix(self, width=None):
+        # A shared display-cell column, independent of phase title and count.
+        # Compact terminals reserve space for the bar, counts and timer first.
+        if width is None:
+            width = self.terminal_width()
+        label_width = min(36, max(1, width - 43))
+        title = self.title
+        if terminal_cells(title) > label_width:
+            title = progress_width(title, label_width - 1) + "…"
+        title += " " * max(0, label_width - terminal_cells(title))
         elapsed = max(0, int(time.monotonic() - self.started))
         hours, remainder = divmod(elapsed, 3600)
         minutes, seconds = divmod(remainder, 60)
         timer = f"{hours:02}:{minutes:02}:{seconds:02}"
         if self.total is None:
             count = f"{self.completed} processed | " if self.completed else ""
-            prefix = f"{self.title} | {count}{timer}"
+            prefix = f"{title} | {count}{timer}"
         else:
             ratio = min(1.0, self.completed / self.total) if self.total else 1.0
             filled = int(16 * ratio)
             bar = "#" * filled + "-" * (16 - filled)
-            prefix = f"{self.title} [{bar}] {self.completed}/{self.total} {ratio:.0%} | {timer}"
+            digits = len(str(self.total))
+            percent = f"{ratio:.0%}"
+            prefix = f"{title} [{bar}] {self.completed:>{digits}}/{self.total} {percent:<4} | {timer}"
         return prefix
 
-    def line(self):
-        return self.prefix() + (f" | {self.item}" if self.item else "")
+    def line(self, width=None):
+        return self.prefix(width) + (f" | {self.item}" if self.item else "")
 
     def render_lines(self, width, height):
         """Align active items after the elapsed time; stack below on narrow terminals."""
@@ -149,24 +160,32 @@ class Progress:
                 rows += (self.item,)
             rows += self.rows
         if not rows:
-            return [progress_width(self.line(), width)]
-        prefix = self.prefix()
+            return [progress_width(self.line(width), width)]
+        prefix = self.prefix(width)
         cells = terminal_cells(prefix)
         indent = cells + 2
         inline = width - indent >= 32
         if not inline:
             indent = min(2, max(0, width - 1))
-        # Keep the whole live block on screen, even for large batches.
-        capacity = max(1, min(12, height - (1 if inline else 2)))
+        # Use the actual viewport, not a fixed worker-row cap. Keep one
+        # header row when stacking; the inline header already contains a worker.
+        height = max(1, height)
+        capacity = height if inline else height - 1
+        if capacity <= 0:
+            return [progress_width(prefix, width)]
         count = len(rows)
         rows = list(rows[:capacity])
         if count > capacity:
-            rows[-1] = f"... {count - capacity + 1} more active"
+            # Keep the last visible worker instead of replacing its entire row.
+            suffix = f" (+{count - capacity} more active)"
+            available = max(0, width - indent)
+            if terminal_cells(suffix) < available:
+                rows[-1] = progress_width(rows[-1], available - terminal_cells(suffix)) + suffix
+            else:
+                rows[-1] = f"+{count - capacity + 1} active"
         if inline:
             return [progress_width(prefix + "  " + rows[0], width)] + [
                 progress_width(" " * indent + row, width) for row in rows[1:]]
-        if height <= 2:
-            return [progress_width(prefix + "  " + rows[0], width)]
         return [progress_width(prefix, width)] + [
             progress_width(" " * indent + row, width) for row in rows]
 
@@ -288,8 +307,8 @@ class Progress:
                     # Retain one elapsed summary per slow phase, not per item.
                     suffix = " (interrupted)" if exc_type is KeyboardInterrupt else " (stopped)" if exc_type else ""
                     try:
-                        self.stream.write(progress_width(self.line() + suffix,
-                            self.terminal_width()) + "\n")
+                        width = self.terminal_width()
+                        self.stream.write(progress_width(self.line(width) + suffix, width) + "\n")
                         self.stream.flush()
                     except (OSError, ValueError):
                         pass
