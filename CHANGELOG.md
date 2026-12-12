@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Show a compact cached music collection summary above the live progress display on large terminals, without rescanning the library or moving the overall footer.
+
 - Use a white 3×3 Braille-style dot grid (⠿⠇) for informational status markers, matching the animated spinner’s dot style.
 
 - Anchor the overall progress footer to the terminal's bottom row, reserve blank diagnostic and item slots, and redraw the live frame in place instead of shifting it as workers change.
