@@ -484,6 +484,7 @@ TASTE_HISTORY_PRIORITY = {"all-time": 3, "export-history": 3, "recent": 2, "last
 def overall_taste_clouds(profiles):
     """Compare bounded positive rankings, not summed listening-event counts."""
     from fractions import Fraction
+    from math import isfinite
 
     selected = {}
     for profile in profiles:
@@ -499,7 +500,6 @@ def overall_taste_clouds(profiles):
             continue
         checked = profile.get("checked")
         # Invalid timestamps do not outrank a valid refresh date.
-        from math import isfinite
         checked = checked if type(checked) in (float, int) and isfinite(checked) else float("-inf")
         rank = (priority, checked, source)
         key = (service, slot)
@@ -508,7 +508,7 @@ def overall_taste_clouds(profiles):
 
     sources = []
     for (service, slot), (_, profile) in sorted(selected.items()):
-        sources.append(f"{service}: {TASTE_CLOUD_SCOPES[profile['scope']]} ({TASTE_CLOUD_SOURCES[profile['source']]})")
+        sources.append(f"{TASTE_CLOUD_SOURCES[profile['source']]}: {TASTE_CLOUD_SCOPES[profile['scope']]}")
 
     result = {}
     for key, _ in TASTE_CLOUD_CATEGORIES:
@@ -517,6 +517,9 @@ def overall_taste_clouds(profiles):
         for (service, slot), (_, profile) in sorted(selected.items()):
             # For loved rankings use explicit membership counts, not play counts.
             entries = taste_cloud_entries(profile["summary"], key)
+            # Uncredited song/album names cannot identify the same recording across sources.
+            if key in ("top_songs", "top_albums"):
+                entries = [entry for entry in entries if entry[0][1]]
             maximum = max((count for _, _, count in entries), default=0)
             if not maximum:
                 continue
@@ -617,8 +620,9 @@ def render_taste_cloud(profiles):
         '<p>Equal weight per contributing service, based on the broadest saved listening window '
         'and saved loved-track membership. Within each ranking the highest count is 100; '
         'each service contributes its highest normalized value for a tag, then service scores are averaged. '
-        'Hated tracks are excluded from positive feedback evidence, not used as artist or genre penalties. '
-        'Only cached leaders are compared; an omitted tag is not proof of no listening.</p>'
+        'Hated feedback contributes no positive score or artist/genre penalties; listening and loved evidence remain independent. '
+        'A tag missing from a service ranking contributes zero to this score, not proof of no listening. '
+        'Only cached leaders are compared.</p>'
         f'<p>Selected evidence: {escape(evidence)}</p></header>'
         f'<div class="grid">{"".join(overall_sections)}</div></article>')
 
