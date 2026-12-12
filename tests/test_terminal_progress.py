@@ -366,7 +366,7 @@ def test_failure_marker(monkeypatch, tty, encoding, no_color, term, expected):
 
 
 @pytest.mark.parametrize("status,glyph,fallback,color", [
-    ("info", "■", ">", "97"),
+    ("info", "⬚", ">", "97"),
     ("success", "✓", "+", "32"),
     ("warning", "!", "!", "33"),
     ("failure", "×", "x", "31"),

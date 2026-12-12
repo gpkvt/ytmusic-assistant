@@ -525,7 +525,7 @@ def terminal_status_marker(status, stream=None):
     if stream is None:
         stream = sys.stdout
     marker, fallback, color = {
-        "info": ("■", ">", "97"),
+        "info": ("⬚", ">", "97"),
         "success": ("✓", "+", "32"),
         "warning": ("!", "!", "33"),
         "failure": ("×", "x", "31"),
