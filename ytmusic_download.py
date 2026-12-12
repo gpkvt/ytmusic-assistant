@@ -124,7 +124,7 @@ class Progress:
         # Compact terminals reserve space for the bar, counts and timer first.
         if width is None:
             width = self.terminal_width()
-        label_width = min(36, max(1, width - 43))
+        label_width = min(36, max(1, width - 47))
         title = self.title
         if terminal_cells(title) > label_width:
             title = progress_width(title, label_width - 1) + "…"
@@ -138,9 +138,11 @@ class Progress:
             prefix = f"{title} | {count}{timer}"
         else:
             ratio = min(1.0, self.completed / self.total) if self.total else 1.0
-            filled = int(16 * ratio)
-            bar = "#" * filled + "-" * (16 - filled)
-            digits = len(str(self.total))
+            digits = max(len(str(self.total)), len(str(self.completed)))
+            # Keep the opening bracket fixed even when the bar must shrink.
+            bar_width = max(1, min(16, width - label_width - (21 + 2 * digits)))
+            filled = int(bar_width * ratio)
+            bar = "#" * filled + "-" * (bar_width - filled)
             percent = f"{ratio:.0%}"
             prefix = f"{title} [{bar}] {self.completed:>{digits}}/{self.total} {percent:<4} | {timer}"
         return prefix
