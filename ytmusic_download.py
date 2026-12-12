@@ -383,10 +383,7 @@ class Progress:
             if overall is not None and name in overall.phase_names:
                 index = overall.phase_names.index(name) + 1
                 if index != overall.phase_index:
-                    if overall.phase_index and overall.rate_samples:
-                        peak = max(overall.rate_samples)
-                        overall.rate_previous_phases.append(
-                            [value / peak if peak else 0 for value in overall.rate_samples])
+                    overall.archive_rate_phase()
                     overall.phase_index = index
                     overall.rate_phase_scope = object() if phase_rate else None
                     overall.reset_rate_scope(None)
@@ -721,6 +718,14 @@ class Progress:
         return [f"Daily UTC {day}: FM {counts.get('Last.fm', '-')} | "
                 f"LB {counts.get('ListenBrainz', '-')} | LM {counts.get('Limusic', '-')}"
                 for day, counts in rows]
+
+    def archive_rate_phase(self):
+        if self.phase_index and self.rate_samples:
+            peak = max(self.rate_samples)
+            self.rate_previous_phases.append(
+                [value / peak if peak else 0 for value in self.rate_samples])
+            self.rate_samples.clear()
+            self.trim_rate_history()
 
     def trim_rate_history(self):
         """Bound archived phase samples together with the live history."""
@@ -1207,6 +1212,8 @@ class Progress:
                     Progress.stop_keys()
                 overall = Progress._operation
                 if overall is not None:
+                    if self.parent is None and overall.phase_names:
+                        overall.archive_rate_phase()
                     overall.reset_rate_scope(self.parent)
                 if (exc_type is None and overall is not None
                         and overall.total is None and not overall.phase_names):

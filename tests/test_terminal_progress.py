@@ -819,7 +819,8 @@ def test_throughput_resets_for_each_phase_and_nested_scope(terminal, monkeypatch
         with dl.Progress("Second") as second:
             lines = second.render_lines(120, 32)
             assert "Collecting samples" in lines[1]
-            assert all(row.strip() == "" for row in lines[2:6])
+            assert any(row.rstrip().endswith("⢸") for row in lines[2:6])
+            assert all(row.endswith(" " * 5) for row in lines[2:6])
             second.advance(1)
             clock[0] += 5
             lines = second.render_lines(120, 32)
@@ -869,6 +870,7 @@ def test_download_phase_history_survives_nested_and_repeated_items(terminal, mon
 def test_logical_phase_graph_preserves_scale_and_five_column_gap(terminal, monkeypatch):
     monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
     monkeypatch.setattr(dl.Progress, "RATE_HISTORY_SIZE", 60)
+    monkeypatch.setattr(dl.Progress, "RATE_SAMPLE_SECONDS", 5)
     with dl.Progress.operation(), dl.Progress("Outer") as outer:
         dl.Progress.plan_phases(("First", "Second"))
         dl.Progress.start_phase("First", phase_rate=True)
