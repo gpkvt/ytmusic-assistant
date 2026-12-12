@@ -43,6 +43,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--timeout SECONDS` | Local AI startup and per-request timeout in seconds (default: 180) |
 | `--select-albums` | Interactively select artist releases or competing album-completion candidates |
 | `--complete-albums N` | Download verified albums with at least N distinct matching local songs |
+| `--number-album-tracks` | Prefix existing album audio filenames with verified track/disc numbers and update local M3U/M3U8 playlists |
 | `--refresh-tag-cache` | Update the local SQLite audio metadata cache |
 | `--download-artwork` | Download and cache missing album covers and artist photos in recognized library folders |
 | `--letterboxd-file PATH` | Read a Letterboxd export ZIP, directory or selected film CSV |
@@ -62,7 +63,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--playlist-directory` | Store playlist tracks in a dedicated directory |
 | `--verbose-downloads` | Show complete yt-dlp output and active worker start/end messages |
 
-Compatible options can be combined. The maintenance flags (`--refresh-genres`, `--hardlink-identical`/`--hardlink`, `--complete-albums`, `--refresh-tag-cache`, `--download-artwork`, `--benchmark-genres`) are mutually exclusive.
+Compatible options can be combined. The maintenance flags (`--refresh-genres`, `--hardlink-identical`/`--hardlink`, `--complete-albums`, `--refresh-tag-cache`, `--download-artwork`, `--benchmark-genres`, `--number-album-tracks`) are mutually exclusive.
 
 The installed application's `--help` output is authoritative if options differ between versions.
 
@@ -137,6 +138,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--hardlink-identical` | `ytmusic-assistant --hardlink-identical --dry-run` |
 | `--hardlink` | `ytmusic-assistant --hardlink --dry-run` |
 | `--complete-albums N` | `ytmusic-assistant --complete-albums 3 --dry-run` |
+| `--number-album-tracks` | `ytmusic-assistant --number-album-tracks --dry-run` |
 | `--refresh-tag-cache` | `ytmusic-assistant --refresh-tag-cache --dry-run` |
 | `--download-artwork` | `ytmusic-assistant --download-artwork --dry-run` |
 | `--letterboxd-file PATH` | `ytmusic-assistant --letterboxd-file "$HOME/letterboxd.zip" 'List soundtracks of my liked films on Letterboxd'` |
@@ -148,7 +150,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--db-limit N` | `ytmusic-assistant --db-limit 10 'Browse database audio_tags'` |
 | `--db-offset N` | `ytmusic-assistant --db-offset 25 'Browse database audio_tags'` |
 
-`--refresh-genres`, `--hardlink-identical` (including `--hardlink`), `--complete-albums`, `--refresh-tag-cache`, `--download-artwork` and `--benchmark-genres` are mutually exclusive. Maintenance flags do not need a positional music request. `--yes` skips supported confirmations, not ambiguity or safety checks. Explicit album selection can still prompt. Model/server options matter only when a command actually uses local AI. The server backend requires an already running local inference server. Examples containing `--dry-run` do not download audio or apply playlist/library changes.
+`--refresh-genres`, `--hardlink-identical` (including `--hardlink`), `--complete-albums`, `--refresh-tag-cache`, `--download-artwork`, `--benchmark-genres` and `--number-album-tracks` are mutually exclusive. Maintenance flags do not need a positional music request. `--yes` skips supported confirmations, not ambiguity or safety checks. Explicit album selection can still prompt. Model/server options matter only when a command actually uses local AI. The server backend requires an already running local inference server. Examples containing `--dry-run` do not download audio or apply playlist/library changes.
 
 ### Interactive mode
 
@@ -569,6 +571,22 @@ ytmusic-assistant --refresh-tag-cache
 ytmusic-assistant --refresh-tag-cache --dry-run
 ytmusic-assistant 'Refresh audio tag cache'
 ```
+
+#### Number existing album filenames
+
+```sh
+ytmusic-assistant --number-album-tracks --dry-run
+```
+
+```sh
+ytmusic-assistant 'Rename album tracks'
+```
+
+```sh
+ytmusic-assistant --number-album-tracks --yes --json
+```
+
+Use embedded album, title and track tags; no catalogue lookup or guessing. Only regular, visible files in a directory matching their sanitized album name are eligible. Files without valid track metadata, ambiguous disc numbers on multi-disc albums, unreadable files and filename collisions are skipped. Single-disc files use `01 - Title.ext`, multi-disc files use `01-01 - Title.ext`; larger track totals determine padding. Original audio bytes, tags, extension, directory and inode are preserved. Local M3U/M3U8 manifests under the music directory are updated before old names are removed, preserving order, repeated entries, comments and relative/absolute paths. Unsafe or unreadable manifests prevent removal of old names. A failed/interrupted run can leave both names linked to the same inode; rerun to finish. Back up your library, avoid concurrent downloads/player edits, and rescan external players such as Limusic after renaming. External playlist files and player databases are not modified. The command operates offline and uses a read-only tag cache; optionally refresh the derived cache afterwards. Existing numbered tracks are recognized during future downloads when their filename and embedded title/track metadata agree. New downloads otherwise retain the ordinary layout until explicitly numbered. The JSON result `album_track_rename` contains planned/renamed counts, playlists updated, skipped reasons and the preview flag.
 
 #### Deduplicate byte-identical complete regular files using hardlinks
 
