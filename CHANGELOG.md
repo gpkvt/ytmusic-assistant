@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Prevent duplicate warning and error severity prefixes in shared status messages and live progress diagnostics.
 - Label the graph's measured interval average as Avg and clarify that Peak is the maximum sampled interval average; cover burst, idle and delayed sampling.
 - Invert the entire fixed application header, matching the bottom status row.
 - Add a fixed terminal application/version header with a right-aligned quit hint; `q` uses the normal Ctrl+C cancellation and resume-checkpoint path.
