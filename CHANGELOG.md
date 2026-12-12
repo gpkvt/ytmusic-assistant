@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Align shared terminal progress bars across phases and final summaries, compact the display on narrow terminals, and show as many parallel worker rows as fit the current viewport without the previous twelve-row cap.
+- Align shared terminal progress bars across phases and final summaries, compact the display on narrow terminals, and show as many parallel worker rows as fit the current viewport without the previous twelve-row cap. Modernize interactive progress with animated spinners, colored Unicode bars, worker bullets, completion markers, NO_COLOR and ASCII fallback.
 
 - Add `Complete all albums` / `--complete-all-albums` to complete discoverable releases represented by at least one local song, reuse conservatively validated same-release audio, and prefer canonical album hardlinks for byte-identical existing copies while preserving playlist paths and shared metadata.
 
