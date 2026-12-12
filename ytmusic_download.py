@@ -118,7 +118,7 @@ class Progress:
                 cls._operation = previous
                 # Preserve the last bounded set of diagnostics after the live block.
                 for line in overall.errors:
-                    builtins.print(line, file=sys.stderr)
+                    builtins.print(overall.styled_line(line), file=sys.stderr)
 
     @classmethod
     def plan_stages(cls, stages):
@@ -293,13 +293,15 @@ class Progress:
         return self.prefix(width, status=status) + (f" | {self.item}" if self.item else "")
 
     @classmethod
-    def record_error(cls, message, *, failure=False):
+    def record_error(cls, message, *, failure=False, stream=None):
         """Bound interactive diagnostics without changing redirected or JSON output."""
         with cls._lock:
             current = cls._current
             overall = cls._operation
+            stream = sys.stdout if stream is None else stream
             if (current is None or overall is None or cls._paused
-                    or not sys.stderr.isatty()
+                    or stream not in (sys.stdout, sys.stderr)
+                    or not stream.isatty() or not sys.stderr.isatty()
                     or hasattr(sys.stdout, "record_diagnostic")):
                 return False
             marker = ("×" if failure else "!") if current.unicode_symbols() else ("x" if failure else "!")
@@ -710,9 +712,10 @@ def terminal_failure_marker(stream=None):
 
 def status_print(status, message, **kwargs):
     """Route interactive diagnostics to the bounded area; preserve other output."""
-    if status in ("warning", "failure") and Progress.record_error(message, failure=status == "failure"):
-        return
     stream = kwargs.get("file")
+    if status in ("warning", "failure") and Progress.record_error(
+            message, failure=status == "failure", stream=stream):
+        return
     return progress_print(f"{terminal_status_marker(status, stream)} {message}", **kwargs)
 
 
@@ -725,7 +728,7 @@ def progress_print(*args, **kwargs):
             failure = plain.startswith(("ERROR:", "Error:", "Failed:", "× ", "x "))
             if (failure or plain.startswith(("WARNING:", "Warning:", "! "))
                     or kwargs.get("file") is sys.stderr):
-                if Progress.record_error(plain, failure=failure):
+                if Progress.record_error(plain, failure=failure, stream=kwargs.get("file")):
                     return
         Progress.clear()
         if Progress._current is not None:
@@ -6371,6 +6374,7 @@ def rename_playlist_payload(path, mapping, *, read_path=None, references=None, b
     return bom + "".join(lines).encode(encoding) if changed else None
 
 
+@timed_progress("Numbering album tracks")
 def rename_album_tracks(args, confirm=input, *, root=None, config=None):
     """Add verified album track prefixes without changing audio or breaking local playlists."""
     import stat
@@ -6393,6 +6397,9 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
     def scan_error(exc):
         raise DownloadError("Cannot completely scan music directory; no originals removed.") from exc
 
+    Progress.plan_stages(("Read track numbers", "Check playlists") + (() if args.dry_run else
+                         ("Publish names", "Update playlists", "Remove old names")))
+    Progress.stage("Read track numbers")
     groups = {}
     skipped = Counter()
     # Read-only cache mode even during a confirmed rename; stale entries revalidate on next use.
@@ -6543,6 +6550,7 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
             print(f"  {reason.replace('_', ' ').capitalize()}: {count:,}")
         record_json_result("album_track_rename", result)
         return
+    Progress.stage("Check playlists")
     with Progress("Checking local playlist references"):
         playlists, protected = scan_playlists(report=True)
         if protected:
@@ -6575,7 +6583,9 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
             raise DownloadError("Audio changed since preview; originals retained.")
         if scan_playlists() != (playlists, set()):
             raise DownloadError("Playlists changed since preview; originals retained.")
-        for source, target in progress_iter(mapping.items(), "Publishing numbered filenames", lambda pair: pair[0].name):
+        Progress.plan_overall(2 * len(mapping) + len(playlists))
+        Progress.stage("Publish names")
+        for source, target in progress_iter(mapping.items(), "Publishing numbered filenames", lambda pair: pair[0].name, track_overall=True):
             if stamp(source)[:4] != snapshots[source][:4]:
                 raise DownloadError("Audio changed while renaming; originals retained.")
             if not target.exists() and not target.is_symlink():
@@ -6584,8 +6594,9 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
                 raise DownloadError("Destination collision; originals retained.")
         if scan_playlists() != (playlists, set()):
             raise DownloadError("Playlists changed while renaming; originals retained.")
+        Progress.stage("Update playlists")
         for path, (original, mode, payload) in progress_iter(
-                playlists.items(), "Updating playlist references", lambda pair: pair[0].name):
+                playlists.items(), "Updating playlist references", lambda pair: pair[0].name, track_overall=True):
             if payload is None:
                 continue
             fd, temporary = tempfile.mkstemp(prefix=".track-rename-", dir=path.parent)
@@ -6606,7 +6617,8 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
         final_playlists, protected = scan_playlists()
         if protected or any(row[2] is not None for row in final_playlists.values()):
             raise DownloadError("Playlist references remain; originals retained.")
-        for source, target in progress_iter(mapping.items(), "Removing superseded filenames", lambda pair: pair[0].name):
+        Progress.stage("Remove old names")
+        for source, target in progress_iter(mapping.items(), "Removing superseded filenames", lambda pair: pair[0].name, track_overall=True):
             if stamp(source)[:4] != snapshots[source][:4] or stamp(target)[:4] != snapshots[source][:4]:
                 raise DownloadError("Audio changed; remaining originals retained.")
             source.unlink()
