@@ -38,6 +38,18 @@ Qualifying releases with different local-song evidence are downloaded separately
 
 The existing download pipeline is reused, including authentication, format options, dry-run, confirmation, metadata, album directories and M3U generation, validation/resumption and retry files. Existing valid files in the chosen album directory are reused; a copy only present in a different directory is not automatically moved, linked or reused across albums. No existing playlist or separate recording is removed. Local tags are read only during discovery. This mode requires authenticated YouTube Music catalogue access; local AI is used for competing release rankings and existing metadata fallback.
 
+## Number existing album filenames
+
+```sh
+ytmusic-assistant --number-album-tracks --dry-run
+```
+
+```sh
+ytmusic-assistant --number-album-tracks
+```
+
+Use embedded album, title and track tags; no catalogue lookup or guessing. Only regular, visible files in a directory matching their sanitized album name are eligible. Files without valid track metadata, ambiguous disc numbers on multi-disc albums, unreadable files and filename collisions are skipped. Single-disc files use `01 - Title.ext`, multi-disc files use `01-01 - Title.ext`; larger track totals determine padding. Original audio bytes, tags, extension, directory and inode are preserved. Local M3U/M3U8 manifests under the music directory are updated before old names are removed, preserving order, repeated entries, comments and relative/absolute paths. Unsafe or unreadable manifests prevent removal of old names. A failed/interrupted run can leave both names linked to the same inode; rerun to finish. Back up your library, avoid concurrent downloads/player edits, and rescan external players such as Limusic after renaming. External playlist files and player databases are not modified. The command operates offline and uses a read-only tag cache; optionally refresh the derived cache afterwards. Existing numbered tracks are recognized during future downloads when their filename and embedded title/track metadata agree. New downloads otherwise retain the ordinary layout until explicitly numbered.
+
 ## Hardlink identical local files
 
 ### Preview the complete plan without modifying files
