@@ -895,6 +895,49 @@ def test_download_phase_history_survives_nested_and_repeated_items(terminal, mon
         assert overall.rate_scope is token
 
 
+def test_rate_plot_scale_resists_spikes_without_changing_samples():
+    scale = dl.Progress.rate_plot_scale
+    assert scale([]) == 0
+    assert scale([0] * 100) == 0
+    assert scale([100, 50]) == 100
+    assert scale([2500] * 4 + [25000]) == 5000
+    assert scale([2500, 0] * 20 + [25000]) == 5000
+    assert scale([2500] * 60 + [25000] * 60) == 25000
+    assert scale([2500] * 20) == 2500
+
+
+@pytest.mark.parametrize("style,cells", [("braille", 3), ("ascii", 6)])
+def test_graph_clips_outliers_but_preserves_raw_peak_and_archived_bars(terminal, monkeypatch, style, cells):
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    monkeypatch.setattr(dl.Progress, "GRAPH_STYLE", style)
+    with dl.Progress.operation(), dl.Progress("Outer") as phase:
+        dl.Progress.plan_phases(("First", "Second"))
+        dl.Progress.start_phase("First", phase_rate=True)
+        overall = dl.Progress._operation
+        measured = [2500] * 5 + [25000]
+        overall.rate_samples[:] = measured
+        lines = phase.throughput_lines(49, plot_rows=4)
+        assert "cap 5000" in lines[0]
+        assert "Now 25,000.0/min | Peak 25,000.0/min" in lines[1]
+        assert overall.rate_samples == measured
+        plot = lines[-4:]
+        # Ordinary samples fill the lower half, while the spike reaches the top.
+        assert all(row[-cells:-1].strip() == "" for row in plot[:2])
+        assert all(row[-1] != " " for row in plot)
+        assert all(row[-cells:].strip() for row in plot[2:])
+        assert all(row[-cells:-1].strip() for row in plot[2:])
+        dl.Progress.start_phase("Second", phase_rate=True)
+        assert overall.rate_previous_phases == [[0.5] * 5 + [1.0]]
+        overall.rate_samples[:] = [1000, 1000]
+        next_lines = phase.throughput_lines(49, plot_rows=4)
+        assert "cap " not in next_lines[0]
+        assert "Peak 1,000.0/min" in next_lines[1]
+        new_cells = 1 if style == "braille" else 2
+        for before, after in zip(plot, next_lines[-4:]):
+            assert after[-new_cells-5:-new_cells] == " " * 5
+            assert after[-new_cells-5-cells:-new_cells-5] == before[-cells:]
+
+
 def test_logical_phase_graph_preserves_scale_and_five_column_gap(terminal, monkeypatch):
     monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
     monkeypatch.setattr(dl.Progress, "RATE_HISTORY_SIZE", 60)

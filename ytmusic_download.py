@@ -698,11 +698,22 @@ class Progress:
                 f"LB {counts.get('ListenBrainz', '-')} | LM {counts.get('Limusic', '-')}"
                 for day, counts in rows]
 
+    @staticmethod
+    def rate_plot_scale(samples):
+        """Use a robust visual ceiling, leaving measured samples unchanged."""
+        from statistics import median
+
+        peak = max(samples, default=0)
+        # Ignore idle intervals when estimating typical active throughput.
+        # Recent positive samples let a sustained change raise the ceiling.
+        recent = [value for value in samples if value > 0][-60:]
+        return min(peak, 2 * median(recent)) if len(recent) >= 5 else peak
+
     def archive_rate_phase(self):
         if self.phase_index and self.rate_samples:
-            peak = max(self.rate_samples)
+            scale = self.rate_plot_scale(self.rate_samples)
             self.rate_previous_phases.append(
-                [value / peak if peak else 0 for value in self.rate_samples])
+                [min(1.0, value / scale) if scale else 0 for value in self.rate_samples])
             self.rate_samples.clear()
             self.trim_rate_history()
 
@@ -747,12 +758,20 @@ class Progress:
     def throughput_lines(self, width, *, plot_rows=None):
         """Draw a right-aligned, btop-style history with two samples per Braille cell."""
         samples = Progress._operation.rate_samples
+        peak = max(samples, default=0)
+        scale = self.rate_plot_scale(samples)
         heading = f"Processing rate / minute ({self.RATE_SAMPLE_SECONDS:g}s samples)"
+        if scale < peak:
+            # Label clipped bars explicitly; the peak metric is still raw.
+            cap = f" | cap {scale:.4g}"
+            if terminal_cells(heading + cap) > width:
+                heading = "Processing rate / minute"
+            heading += cap
         height = self.RATE_GRAPH_ROWS if plot_rows is None else plot_rows
         mode = f" | {self.GRAPH_STYLE} {height} rows"
         if terminal_cells(heading + mode) <= width:
             heading += mode
-        metrics = f"Now {samples[-1]:,.1f}/min | Peak {max(samples):,.1f}/min" if samples else "Collecting samples..."
+        metrics = f"Now {samples[-1]:,.1f}/min | Peak {peak:,.1f}/min" if samples else "Collecting samples..."
         refresh = f" | Refresh {self.REFRESH_SECONDS:.3g}s"
         history = (f" | {self.RATE_HISTORY_SIZE} samples"
                    if self.RATE_HISTORY_SIZE != 4096 else " | Full-width history")
@@ -767,7 +786,6 @@ class Progress:
         previous = Progress._operation.rate_previous_phases
         if (not samples and not previous) or width < 1:
             return headers + [""] * height
-        peak = max(samples, default=0)
         try:
             "⣿⡇⢸".encode(getattr(self.stream, "encoding", None) or "utf-8")
             braille = self.GRAPH_STYLE == "braille"
@@ -779,7 +797,7 @@ class Progress:
         # Freeze each completed phase's relative heights. Align each segment
         # to whole cells, so the separator is exactly five blank columns.
         normalized = []
-        for phase in (*previous, [value / peak if peak else 0 for value in samples]):
+        for phase in (*previous, [min(1.0, value / scale) if scale else 0 for value in samples]):
             if normalized:
                 normalized.extend([None] * (5 * per_cell))
             normalized.extend([None] * (-len(phase) % per_cell))

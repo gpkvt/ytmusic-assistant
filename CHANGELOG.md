@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use robust phase-local throughput graph scaling to keep normal rates visible despite extreme peaks, retaining raw measured current/peak values and labeling clipped scales.
+
 - Identify the installed build with a PR suffix in version and help displays while retaining the base release version.
 
 - Simplify live graph interaction to minus/plus sampling controls and retain enough measured history to fill the existing side-by-side graph panel.
