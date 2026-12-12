@@ -3313,7 +3313,8 @@ def main():
 
 @Progress.operation()
 def _main(*, json_output=False):
-    parser = (JsonArgumentParser if json_output else argparse.ArgumentParser)(description=__doc__)
+    parser = (JsonArgumentParser if json_output else argparse.ArgumentParser)(
+        description=__doc__, epilog=f"ytmusic-assistant {application_version()}")
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
     parser.add_argument('command', nargs='*', help='Music request, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',

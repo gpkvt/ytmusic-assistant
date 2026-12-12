@@ -15,10 +15,17 @@ class DownloadError(Exception):
 
 
 def application_version():
+    """Report the installed build without Git or network requests."""
+    directory = Path(__file__).resolve().parent
     try:
-        return Path(__file__).resolve().with_name("VERSION").read_text(encoding="utf-8").strip()
-    except OSError:
+        version = (directory / "VERSION").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
         return "unknown"  # Legacy manual installation without VERSION.
+    try:
+        pr = (directory / "PR_NUMBER").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return version  # Legacy releases without build metadata.
+    return f"{version}+pr.{pr}" if re.fullmatch(r"[1-9][0-9]*", pr) else version
 
 
 from contextlib import contextmanager

@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 
-from ytmusic_download import Progress, progress_text, status_print
+from ytmusic_download import Progress, progress_text, status_print, application_version
 
 DEFAULT_WORKERS = 4
 MAX_WORKERS = 1024
@@ -472,7 +472,8 @@ def worker_count(value):
 
 @Progress.operation()
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=f"sync_mp3.py {application_version()}")
+    parser.add_argument("--version", action="version", version=f"sync_mp3.py {application_version()}")
     parser.add_argument("--source", type=Path, default=Path.home() / "Music")
     parser.add_argument("--host", default="fritz.box", help="FRITZ!Box SMB hostname or IP")
     parser.add_argument("--share", default="FRITZ.NAS", help="SMB share name")
