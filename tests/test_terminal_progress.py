@@ -20,6 +20,7 @@ def terminal(monkeypatch):
     monkeypatch.setattr(dl.Progress, "enabled", True)
     monkeypatch.delenv("YTMUSIC_PROGRESS", raising=False)
     monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setattr(dl.Progress, "terminal_width", lambda self: 120)
     yield stream
     assert dl.Progress._current is None
@@ -210,3 +211,104 @@ def test_nested_scope_keeps_parent_worker_visible(terminal):
             release.set()
         future.result()
         assert not outer.activities
+
+
+@pytest.mark.parametrize("width", [48, 79, 120, 200])
+def test_phase_bars_share_display_column(width):
+    titles = ["Publishing numbered filenames", "Updating playlist references",
+              "Removing superseded filenames", "短い名前", "A" * 100]
+    prefixes = []
+    for title in titles:
+        progress = dl.Progress(title, 6296)
+        progress.started = dl.time.monotonic()
+        progress.completed = 6296
+        prefix = progress.prefix(width)
+        assert dl.terminal_cells(prefix) <= width
+        assert prefix.endswith("00:00:00")
+        assert "6296/6296 100%" in prefix
+        prefixes.append(prefix)
+    assert len({dl.terminal_cells(prefix.split("[", 1)[0]) for prefix in prefixes}) == 1
+    assert "…" in prefixes[-1]
+
+
+def test_counts_keep_timer_column_stable():
+    progress = dl.Progress("Work", 6296)
+    progress.started = dl.time.monotonic()
+    positions = []
+    for completed in (0, 9, 100, 1000, 6296):
+        progress.completed = completed
+        prefix = progress.prefix(120)
+        positions.append(prefix.rfind(" | "))
+    assert len(set(positions)) == 1
+
+
+@pytest.mark.parametrize("width,height,visible", [(160, 30, 30), (79, 30, 29),
+                                                    (160, 18, 18), (79, 2, 1),
+                                                    (79, 1, 0), (160, 1, 1)])
+def test_worker_rows_fill_current_viewport(width, height, visible):
+    progress = dl.Progress("Parallel", 100)
+    progress.started = dl.time.monotonic()
+    progress.rows = tuple(f"Worker {i:03d}" for i in range(100))
+    lines = progress.render_lines(width, height)
+    assert len(lines) == height
+    assert all(dl.terminal_cells(line) <= width for line in lines)
+    assert sum("Worker " in line for line in lines) == visible
+    if visible:
+        assert f"Worker {visible - 1:03d}" in lines[-1]
+        assert f"+{100 - visible} more active" in lines[-1]
+
+
+def test_worker_rows_expand_and_shrink_without_fixed_cap():
+    progress = dl.Progress("Parallel", 24)
+    progress.started = dl.time.monotonic()
+    progress.rows = tuple(f"Worker {i:02d}" for i in range(24))
+    assert len(progress.render_lines(160, 14)) == 14
+    assert len(progress.render_lines(160, 40)) == 24
+    assert len(progress.render_lines(79, 40)) == 25
+    assert "more active" not in "\n".join(progress.render_lines(79, 40))
+    assert len(progress.render_lines(79, 5)) == 5
+
+
+def test_modern_progress_animation_and_color(terminal, monkeypatch):
+    import re
+    clock = [100.0]
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock[0])
+    monkeypatch.delenv("NO_COLOR")
+    with dl.Progress("Downloading", 8) as bar:
+        bar.advance(3)
+        bar.rows = ("Artist — Song", "Other artist — Other song")
+        before = bar.prefix(120)
+        clock[0] += 0.125
+        after = bar.prefix(120)
+        assert before[0] != after[0]
+        assert before[1:] == after[1:]
+        assert "[━━━━━━──────────]" in after
+        plain = bar.render_lines(120, 24)
+        assert any("• Artist — Song" in line for line in plain)
+        bar._render()
+        output = terminal.getvalue()
+        assert "\x1b[32m" in output and "\x1b[36m" in output
+        styled = bar.styled_line(plain[0], header=True)
+        assert re.sub(r"\x1b\[[0-9;]*m", "", styled) == plain[0]
+        monkeypatch.setenv("NO_COLOR", "1")
+        assert bar.styled_line(plain[0], header=True) == plain[0]
+    assert "✓" in terminal.getvalue()
+
+
+def test_completion_symbols_and_ascii_fallback():
+    class AsciiTerminal:
+        encoding = "ascii"
+        def isatty(self):
+            return False
+    bar = dl.Progress("Music", 2)
+    bar.stream = AsciiTerminal()
+    bar.started = dl.time.monotonic()
+    bar.completed = 1
+    assert "[########--------]" in bar.prefix(120)
+    assert bar.prefix(120, status="done").startswith("+ ")
+    assert bar.prefix(120, status="stopped").startswith("! ")
+    assert bar.prefix(120, status="interrupted").startswith("x ")
+    assert bar.styled_line("Grüße", header=True) == "Gr??e"
+    bar.stream = None
+    assert bar.prefix(120, status="done").startswith("✓ ")
+    assert bar.prefix(120, status="interrupted").startswith("× ")

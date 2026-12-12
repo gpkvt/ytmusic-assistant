@@ -90,7 +90,7 @@ class Progress:
             cls._visible = False
             try:
                 current = cls._current
-                current.stream.write("\r\x1b[2K" + "\x1b[1A\r\x1b[2K" * max(0, current.drawn_rows - 1))
+                current.stream.write("\r\x1b[2K" + "\x1b[1A\r\x1b[2K" * max(0, min(current.drawn_rows, current.terminal_height()) - 1))
                 current.drawn_rows = 0
                 current.stream.flush()
             except (OSError, ValueError):
@@ -119,23 +119,55 @@ class Progress:
                 self.stream = None
         return self
 
-    def prefix(self):
+    def unicode_symbols(self):
+        encoding = getattr(self.stream, "encoding", None) or "utf-8"
+        try:
+            "⠋━─✓×•…".encode(encoding)
+            return True
+        except (UnicodeError, LookupError):
+            return False
+
+    def indicator(self, status=None):
+        unicode = self.unicode_symbols()
+        if status is not None:
+            return ({"done": "✓", "stopped": "!", "interrupted": "×"} if unicode
+                    else {"done": "+", "stopped": "!", "interrupted": "x"})[status]
+        frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if unicode else "|/-" + chr(92)
+        return frames[int(max(0, time.monotonic() - self.started) * 8) % len(frames)]
+
+    def prefix(self, width=None, *, status=None):
+        # A shared display-cell column, independent of phase title and count.
+        # Compact terminals reserve space for the bar, counts and timer first.
+        if width is None:
+            width = self.terminal_width()
+        label_width = min(36, max(1, width - 49))
+        title = self.title
+        if terminal_cells(title) > label_width:
+            ellipsis = "…" if self.unicode_symbols() else "~"
+            title = progress_width(title, label_width - 1) + ellipsis
+        title += " " * max(0, label_width - terminal_cells(title))
+        title = self.indicator(status) + " " + title
         elapsed = max(0, int(time.monotonic() - self.started))
         hours, remainder = divmod(elapsed, 3600)
         minutes, seconds = divmod(remainder, 60)
         timer = f"{hours:02}:{minutes:02}:{seconds:02}"
         if self.total is None:
             count = f"{self.completed} processed | " if self.completed else ""
-            prefix = f"{self.title} | {count}{timer}"
+            prefix = f"{title} | {count}{timer}"
         else:
             ratio = min(1.0, self.completed / self.total) if self.total else 1.0
-            filled = int(16 * ratio)
-            bar = "#" * filled + "-" * (16 - filled)
-            prefix = f"{self.title} [{bar}] {self.completed}/{self.total} {ratio:.0%} | {timer}"
+            digits = max(len(str(self.total)), len(str(self.completed)))
+            # Keep the opening bracket fixed even when the bar must shrink.
+            bar_width = max(1, min(16, width - label_width - (23 + 2 * digits)))
+            filled = int(bar_width * ratio)
+            full, empty = ("━", "─") if self.unicode_symbols() else ("#", "-")
+            bar = full * filled + empty * (bar_width - filled)
+            percent = f"{ratio:.0%}"
+            prefix = f"{title} [{bar}] {self.completed:>{digits}}/{self.total} {percent:<4} | {timer}"
         return prefix
 
-    def line(self):
-        return self.prefix() + (f" | {self.item}" if self.item else "")
+    def line(self, width=None, *, status=None):
+        return self.prefix(width, status=status) + (f" | {self.item}" if self.item else "")
 
     def render_lines(self, width, height):
         """Align active items after the elapsed time; stack below on narrow terminals."""
@@ -149,26 +181,59 @@ class Progress:
                 rows += (self.item,)
             rows += self.rows
         if not rows:
-            return [progress_width(self.line(), width)]
-        prefix = self.prefix()
+            return [progress_width(self.line(width), width)]
+        prefix = self.prefix(width)
         cells = terminal_cells(prefix)
         indent = cells + 2
         inline = width - indent >= 32
         if not inline:
             indent = min(2, max(0, width - 1))
-        # Keep the whole live block on screen, even for large batches.
-        capacity = max(1, min(12, height - (1 if inline else 2)))
+        # Use the actual viewport, not a fixed worker-row cap. Keep one
+        # header row when stacking; the inline header already contains a worker.
+        height = max(1, height)
+        capacity = height if inline else height - 1
+        if capacity <= 0:
+            return [progress_width(prefix, width)]
         count = len(rows)
-        rows = list(rows[:capacity])
+        bullet = "• " if self.unicode_symbols() else "> "
+        rows = [bullet + row for row in rows[:capacity]]
         if count > capacity:
-            rows[-1] = f"... {count - capacity + 1} more active"
+            # Keep the last visible worker instead of replacing its entire row.
+            suffix = f" (+{count - capacity} more active)"
+            available = max(0, width - indent)
+            if terminal_cells(suffix) < available:
+                rows[-1] = progress_width(rows[-1], available - terminal_cells(suffix)) + suffix
+            else:
+                rows[-1] = f"+{count - capacity + 1} active"
         if inline:
             return [progress_width(prefix + "  " + rows[0], width)] + [
                 progress_width(" " * indent + row, width) for row in rows[1:]]
-        if height <= 2:
-            return [progress_width(prefix + "  " + rows[0], width)]
         return [progress_width(prefix, width)] + [
             progress_width(" " * indent + row, width) for row in rows]
+
+    def styled_line(self, line, *, header=False, status=None):
+        """Apply ANSI only after display-cell clipping; never style captured stdout."""
+        encoding = getattr(self.stream, "encoding", None)
+        if encoding:
+            line = line.encode(encoding, errors="replace").decode(encoding)
+        if (self.stream is None or not self.stream.isatty()
+                or "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb"):
+            return line
+        def paint(text, color):
+            return "\x1b[" + color + "m" + text + "\x1b[0m"
+        if not header:
+            return re.sub(r"^(\s*)([•>])", lambda m: m[1] + paint(m[2], "36"), line)
+        # Match only renderer-generated fields. No external ANSI sequences are accepted.
+        color = {"done": "32", "stopped": "33", "interrupted": "31"}.get(status, "36")
+        if not line:
+            return line
+        line = paint(line[0], color) + line[1:]
+        line = re.sub(r"\[([━─#-]+)\]", lambda m:
+                      "[" + re.sub(r"[━#]+|[─-]+", lambda part: paint(part[0], "32" if part[0][0] in "━#" else "2"), m[1]) + "]",
+                      line, count=1)
+        line = re.sub(r"(?<= )(\d+%)(?= +\|)", lambda m: paint(m[1], "1;36"), line, count=1)
+        line = re.sub(r"\b\d{2,}:\d{2}:\d{2}\b", lambda m: paint(m[0], "2"), line, count=1)
+        return line
 
     def terminal_height(self):
         try:
@@ -189,6 +254,7 @@ class Progress:
             try:
                 width = self.terminal_width()
                 lines = self.render_lines(width, self.terminal_height())
+                lines = [self.styled_line(line, header=(index == 0)) for index, line in enumerate(lines)]
                 Progress.clear()
                 self.stream.write("\r\x1b[2K" + "\n\r\x1b[2K".join(lines))
                 self.drawn_rows = len(lines)
@@ -198,7 +264,7 @@ class Progress:
                 self.stop.set()
 
     def _tick(self):
-        while not self.stop.wait(0.25):
+        while not self.stop.wait(0.125):
             self._render()
 
     def note(self, item):
@@ -288,8 +354,10 @@ class Progress:
                     # Retain one elapsed summary per slow phase, not per item.
                     suffix = " (interrupted)" if exc_type is KeyboardInterrupt else " (stopped)" if exc_type else ""
                     try:
-                        self.stream.write(progress_width(self.line() + suffix,
-                            self.terminal_width()) + "\n")
+                        width = self.terminal_width()
+                        status = "interrupted" if exc_type is KeyboardInterrupt else "stopped" if exc_type else "done"
+                        line = progress_width(self.line(width, status=status) + suffix, width)
+                        self.stream.write(self.styled_line(line, header=True, status=status) + "\n")
                         self.stream.flush()
                     except (OSError, ValueError):
                         pass
