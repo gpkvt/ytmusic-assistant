@@ -152,18 +152,18 @@ class Progress:
         minutes, seconds = divmod(remainder, 60)
         timer = f"{hours:02}:{minutes:02}:{seconds:02}"
         if self.total is None:
-            count = f"{self.completed} processed | " if self.completed else ""
+            count = f"{self.completed:>4} processed | " if self.completed else ""
             prefix = f"{title} | {count}{timer}"
         else:
             ratio = min(1.0, self.completed / self.total) if self.total else 1.0
-            digits = max(len(str(self.total)), len(str(self.completed)))
+            digits = max(4, len(str(self.total)), len(str(self.completed)))
             # Keep the opening bracket fixed even when the bar must shrink.
             bar_width = max(1, min(16, width - label_width - (23 + 2 * digits)))
             filled = int(bar_width * ratio)
             full, empty = ("━", "─") if self.unicode_symbols() else ("#", "-")
             bar = full * filled + empty * (bar_width - filled)
             percent = f"{ratio:.0%}"
-            prefix = f"{title} [{bar}] {self.completed:>{digits}}/{self.total} {percent:<4} | {timer}"
+            prefix = f"{title} [{bar}] {self.completed:>{digits}}/{self.total:>{digits}} {percent:>4} | {timer}"
         return prefix
 
     def line(self, width=None, *, status=None):
@@ -9276,8 +9276,9 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
             chosen[target["id"]] = {"kind": "album", "id": target["id"]}
             if reuse_index is not None:
                 chosen[target["id"]]["canonical_completion"] = True
-            print(f"Qualifying album: {summary_text(artist)} — {summary_text(target['title'])} "
-                  f"({target['_local_matches']} distinct local songs; {target['id']})", flush=True)
+            if getattr(args, "verbose_downloads", False):
+                print(f"Qualifying album: {summary_text(artist)} — {summary_text(target['title'])} "
+                      f"({target['_local_matches']} distinct local songs; {target['id']})", flush=True)
         except DownloadError as exc:
             failures.append((artist, options[0]["title"], type(exc).__name__))
     for artist, title, reason in failures:
@@ -9286,6 +9287,35 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
         print(f"Warning: {len(failures)} album searches or rankings could not be completed.")
     print(f"Selected {len(chosen)} albums with at least {minimum} distinct local songs.")
     return list(chosen.values())
+
+
+def album_display_name(title, entries):
+    """Use album-folder artist (not a featured performer on the last track)."""
+    artist = entries[0][1].parent.name if entries else ""
+    return summary_text(title) + (f" — {summary_text(artist)}" if artist else "")
+
+
+def print_album_plan(plans):
+    """One row per selected album, without implying that every track is missing."""
+    albums = []
+    for kind, title, entries, unavailable, target in plans:
+        if kind != "album":
+            continue
+        selected = sum(retry_selected(target or {}, row) for row, _, _ in entries)
+        albums.append((selected, len(unavailable), len(entries) - selected,
+                       album_display_name(title, entries)))
+    if not albums:
+        return
+    print(f"\nAlbums selected ({len(albums):,}; existing audio checked after confirmation)")
+    columns = ("Check", "Unavailable", "Context")
+    widths = [max(len(label), *(len(f"{row[i]:,}") for row in albums))
+              for i, label in enumerate(columns)]
+    def line(values, name):
+        return "  " + "  ".join(str(value).rjust(width) for value, width in zip(values, widths)) + "  " + name
+    print(line(columns, "Album — Artist"))
+    print(line(("-" * width for width in widths), "-------------"))
+    for selected, unavailable, context, name in albums:
+        print(line((f"{selected:,}", f"{unavailable:,}", f"{context:,}"), name))
 
 
 @timed_progress("Preparing downloads")
@@ -9353,6 +9383,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                                    unresolved=target.get("unresolved", []),
                                    rebuild_manifest=target.get("rebuild_manifest", False))
         plans.append((kind, title, entries, unavailable, resolved_target))
+        if kind == "album" and not getattr(args, "verbose_downloads", False):
+            continue
         selected = [entry for entry in entries if retry_selected(resolved_target or {}, entry[0])]
         print(f'{kind.title()}: {title}')
         print(f'  {len(selected)} tracks to check for download')
@@ -9364,6 +9396,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             print('    ' + str(folder / filename))
         if len(selected) > 20:
             print(f'  ... and {len(selected) - 20} more')
+    if not getattr(args, 'verbose_downloads', False):
+        print_album_plan(plans)
     if any(kind == 'playlist' for kind, _, _, _, _ in plans) and not getattr(args, 'playlist_directory', False):
         print('Warning: playlist tracks will be stored by artist/album, with M3U8 files in ~/Music/Playlists/.', flush=True)
         if retry:
@@ -9630,7 +9664,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     try:
         for kind, title, entries, unavailable, target in plans:
             manifest = []
-            for row, folder, filename in progress_iter(entries, "Checking existing audio", lambda entry: label(entry[0])):
+            phase = album_display_name(title, entries) if kind == "album" else "Checking existing audio"
+            for row, folder, filename in progress_iter(entries, phase, lambda entry: label(entry[0])):
                 if not retry_selected(target or {}, row):
                     manifest.append(None)
                     continue
@@ -9688,7 +9723,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
             ordered_audio = []
             missing_context = False
-            for key, (row, folder, filename) in progress_iter(zip(manifest, entries), "Tagging and processing audio", lambda item: label(item[1][0]), total=len(entries)):
+            phase = ("Tags: " + album_display_name(title, entries)) if kind == "album" else "Tagging and processing audio"
+            for key, (row, folder, filename) in progress_iter(zip(manifest, entries), phase, lambda item: label(item[1][0]), total=len(entries)):
                 if key is None:
                     # Other collection entries are only inspected to preserve
                     # the complete manifest; never download, tag or convert them.

@@ -35,7 +35,7 @@ def test_known_total_and_elapsed(terminal, monkeypatch):
         bar.advance(2)
         clock[0] += 65
         bar._render()
-        assert "2/4 50%" in terminal.getvalue()
+        assert "   2/   4  50%" in terminal.getvalue()
         assert "00:01:05" in terminal.getvalue()
         assert "Artist — Album — Song" in terminal.getvalue()
     assert not bar.thread.is_alive()
@@ -47,7 +47,7 @@ def test_unknown_total_and_nested_phases(terminal):
         with dl.Progress("Hashing", 2) as inner:
             inner.advance()
             inner._render()
-            assert "1/2 50%" in terminal.getvalue()
+            assert "   1/   2  50%" in terminal.getvalue()
         assert dl.Progress._current is outer
         outer._render()
         assert "1 processed" in terminal.getvalue()
@@ -312,3 +312,36 @@ def test_completion_symbols_and_ascii_fallback():
     bar.stream = None
     assert bar.prefix(120, status="done").startswith("✓ ")
     assert bar.prefix(120, status="interrupted").startswith("× ")
+
+
+def test_counts_align_across_album_sizes():
+    positions = []
+    for total in (7, 11, 120, 6296):
+        bar = dl.Progress("Album — Artist", total)
+        bar.started = dl.time.monotonic()
+        bar.completed = total
+        line = bar.prefix(120, status="done")
+        positions.append((line.index("["), line.index("/"), line.index("%"), line.index(" | ")))
+    assert len(set(positions)) == 1
+
+
+def test_compact_album_plan(capsys):
+    from pathlib import Path
+    def entries(artist, album, count):
+        return [({"videoId": "abcdefghijk", "title": "Track name"}, Path("/music") / artist / album, "Track filename")
+                for _ in range(count)]
+    dl.print_album_plan([
+        ("album", "First album", entries("Artist A", "First album", 7), [], None),
+        ("album", "Second album", entries("Artist B", "Second album", 12), [{}], None),
+        ("playlist", "My list", entries("Artist C", "Playlist album", 1), [], None),
+    ])
+    lines = capsys.readouterr().out.splitlines()
+    assert "Albums selected (2;" in "\n".join(lines)
+    first, second = lines[-2:]
+    assert first.split()[:3] == ["7", "0", "0"]
+    assert second.split()[:3] == ["12", "1", "0"]
+    assert first.index("First album") == second.index("Second album")
+    assert "Artist A" in first and "Artist B" in second
+    assert "Track name" not in "\n".join(lines)
+    assert "Track filename" not in "\n".join(lines)
+    assert "My list" not in "\n".join(lines)
