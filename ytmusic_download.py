@@ -776,7 +776,7 @@ class Progress:
         self.rate_sample_count = 0
 
     def sample_throughput(self):
-        """Record observed completions in elapsed intervals, including idle intervals."""
+        """Record the mean work rate over each actual elapsed sampling interval."""
         overall = Progress._operation
         if overall is None:
             return
@@ -785,7 +785,9 @@ class Progress:
         elapsed = now - overall.rate_sample_started
         if elapsed < self.RATE_SAMPLE_SECONDS:
             return
-        overall.rate_samples.append(60 * overall.rate_sample_count / elapsed)
+        # Use the entire measured interval, not a per-item or redraw rate.
+        interval_average = 60 * overall.rate_sample_count / elapsed
+        overall.rate_samples.append(interval_average)
         del overall.rate_samples[:-self.RATE_HISTORY_SIZE]
         overall.trim_rate_history()
         overall.rate_sample_count = 0
@@ -807,7 +809,7 @@ class Progress:
         mode = f" | {self.GRAPH_STYLE} {height} rows"
         if terminal_cells(heading + mode) <= width:
             heading += mode
-        metrics = f"Now {samples[-1]:,.1f}/min | Peak {peak:,.1f}/min" if samples else "Collecting samples..."
+        metrics = f"Avg {samples[-1]:,.1f}/min | Peak {peak:,.1f}/min" if samples else "Collecting samples..."
         refresh = f" | Refresh {self.REFRESH_SECONDS:.3g}s"
         if Progress._key_state is not None:
             control = self.refresh_control_line()
@@ -815,9 +817,9 @@ class Progress:
             # Reserve the complete button group before optional metrics.
             # The heading already identifies the rate unit on narrow panels.
             if samples and terminal_cells(metrics + suffix) > width:
-                metrics = f"Now {samples[-1]:,.1f} | Peak {peak:,.1f}"
+                metrics = f"Avg {samples[-1]:,.1f} | Peak {peak:,.1f}"
             if samples and terminal_cells(metrics + suffix) > width:
-                metrics = f"Now {samples[-1]:.4g} | Peak {peak:.4g}"
+                metrics = f"Avg {samples[-1]:.4g} | Peak {peak:.4g}"
             if terminal_cells(metrics + refresh + suffix) <= width:
                 metrics += refresh
             if terminal_cells(metrics + suffix) <= width:
