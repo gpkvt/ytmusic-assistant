@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Align shared terminal progress bars across phases and final summaries, compact the display on narrow terminals, and show as many parallel worker rows as fit the current viewport without the previous twelve-row cap.
+
 - Add `Complete all albums` / `--complete-all-albums` to complete discoverable releases represented by at least one local song, reuse conservatively validated same-release audio, and prefer canonical album hardlinks for byte-identical existing copies while preserving playlist paths and shared metadata.
 
 - Fix album filename numbering aborting on unrelated readable linked playlists; protect only affected tracks from linked/non-owned or aliased references, preserve legacy M3U encodings, ignore remote file-share entries, and report specific blocking playlist inspection errors.
