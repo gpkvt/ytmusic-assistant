@@ -626,3 +626,79 @@ def test_footer_frame_clears_for_permanent_messages(terminal, capsys):
         phase._render()
         assert phase.drawn_rows == 24
         assert "Overall progress" in phase.render_lines(120, 24)[-1]
+
+
+def test_collection_header_only_on_large_viewport_and_read_once(terminal, monkeypatch):
+    from unittest.mock import Mock
+
+    snapshot = Mock(return_value={
+        "cached_audio_records": 12345, "song_title_credit_pairs": 12000,
+        "album_credit_title_year_groups": 987, "artist_names": 654, "distinct_genres": 42,
+    })
+    monkeypatch.setattr(dl, "collection_progress_snapshot", snapshot)
+    with dl.Progress.operation(), dl.Progress("Checking tracks") as phase:
+        assert len(phase.render_lines(120, 24)) == 24
+        assert not any("Music collection" in line for line in phase.render_lines(71, 40))
+        snapshot.assert_not_called()
+        lines = phase.render_lines(120, 32)
+        assert len(lines) == 32
+        assert lines[0] == "Music collection (cached local metadata)"
+        assert "12,345" in lines[1] and "12,000" in lines[1]
+        assert "987" in lines[2] and "654" in lines[2] and "42" in lines[2]
+        assert lines[3:15] == [""] * 12
+        assert "Checking tracks" in lines[15]
+        assert "Overall progress" in lines[-1]
+        phase.note("Artist — Album")
+        dl.Progress.remember_diagnostic("Error 1")
+        lines = phase.render_lines(120, 40)
+        assert lines[3] == "Error 1"
+        assert "Checking tracks" in lines[15] and "Artist — Album" in lines[16]
+        assert "Overall progress" in lines[39]
+        assert "Music collection" not in "\n".join(phase.render_lines(120, 24))
+        snapshot.assert_called_once_with()
+
+
+def test_collection_snapshot_reads_existing_default_library_only(tmp_path, monkeypatch):
+    import sqlite3
+
+    monkeypatch.setattr(dl.Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    config = tmp_path / "config" / "ytmusic-assistant"
+    assert dl.collection_progress_snapshot() == {}
+    assert not config.exists()
+    config.mkdir(parents=True)
+    path = config / "audio-tags.sqlite3"
+    with sqlite3.connect(path) as db:
+        for statement in dl.AUDIO_TAG_SCHEMA:
+            db.execute(statement)
+        def record(root, inode, title, artist, album, genre):
+            return (str(root), 1, inode, 100, 1, 1, "song.webm", "{}", title, artist,
+                    artist, album, genre, "2024", "1", "1", 1.0)
+        db.executemany("INSERT INTO audio_tags VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            record(tmp_path / "Music", 1, "Song A", "Artist", "Album", "Rock"),
+            record(tmp_path / "Music", 2, "Song B", "Artist", "Album", "Pop"),
+            record(tmp_path / "Other", 3, "Other", "Other", "Other", "Jazz"),
+        ])
+    original = path.read_bytes()
+    assert dl.collection_progress_snapshot() == {
+        "cached_audio_records": 2, "artist_names": 1, "song_title_credit_pairs": 2,
+        "album_credit_title_year_groups": 1, "distinct_genres": 2,
+    }
+    assert path.read_bytes() == original
+    path.unlink()
+    path.write_text("invalid database")
+    assert dl.collection_progress_snapshot() == {}
+
+
+def test_missing_collection_snapshot_is_not_retried_each_redraw(terminal, monkeypatch):
+    from unittest.mock import Mock
+
+    snapshot = Mock(return_value={})
+    monkeypatch.setattr(dl, "collection_progress_snapshot", snapshot)
+    with dl.Progress.operation(), dl.Progress("Work") as phase:
+        for _ in range(3):
+            lines = phase.render_lines(120, 40)
+            assert lines[:12] == [""] * 12
+            assert "Work" in lines[12]
+            assert "Overall progress" in lines[-1]
+    snapshot.assert_called_once_with()

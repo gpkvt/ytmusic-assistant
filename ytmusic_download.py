@@ -70,6 +70,8 @@ class Progress:
     _worker = threading.local()
     _operation = None
     ERROR_ROWS = 12
+    COLLECTION_MIN_HEIGHT = 32
+    COLLECTION_MIN_WIDTH = 72
 
     def __init__(self, title, total=None, *, stack_items=False, track_overall=False):
         self.title = progress_text(title, width=None)
@@ -80,6 +82,7 @@ class Progress:
         self.phase_index = 0
         self.work_started = None
         self.diagnostics = []
+        self.collection_snapshot = None
         self.total = total
         self.completed = 0
         self.item = ""
@@ -310,6 +313,24 @@ class Progress:
         """Reserve twelve rows where possible, keeping two headers and an item."""
         return min(self.ERROR_ROWS, max(0, height - 3))
 
+    def collection_lines(self, width, height):
+        """Load a read-only cache snapshot once, only when there is room."""
+        overall = Progress._operation
+        if (overall is None or height < self.COLLECTION_MIN_HEIGHT
+                or width < self.COLLECTION_MIN_WIDTH):
+            return []
+        if overall.collection_snapshot is None:
+            overall.collection_snapshot = collection_progress_snapshot()
+        stats = overall.collection_snapshot
+        if not stats:
+            return []
+        lines = [
+            "Music collection (cached local metadata)",
+            f"Audio records: {stats['cached_audio_records']:,}  |  Songs (title/credits): {stats['song_title_credit_pairs']:,}",
+            f"Albums: {stats['album_credit_title_year_groups']:,}  |  Artists: {stats['artist_names']:,}  |  Genres: {stats['distinct_genres']:,}",
+        ]
+        return [progress_width(line, width) for line in lines]
+
     def render_lines(self, width, height):
         """Fill the viewport so the overall footer never moves between redraws."""
         with self._lock:
@@ -317,13 +338,14 @@ class Progress:
             if overall is not None and height >= 2:
                 # Reserve up to twelve diagnostic slots, leaving the two
                 # headers and, when possible, one current-item row.
+                collection = self.collection_lines(width, height)
                 reserved = self.diagnostic_capacity(height)
                 errors = self.diagnostic_lines(width, height)
-                phase_height = height - 1 - reserved
+                phase_height = height - 1 - reserved - len(collection)
                 phase = self.phase_lines(width, phase_height)
                 # Empty slots stay allocated: neither disappearing workers
                 # nor newly arriving diagnostics may move the footer.
-                return (errors + [""] * (reserved - len(errors))
+                return (collection + errors + [""] * (reserved - len(errors))
                         + phase + [""] * (phase_height - len(phase))
                         + [progress_width(overall.prefix(width, active_rate=self.rate_text()), width)])
             return self.phase_lines(width, height)
@@ -414,7 +436,8 @@ class Progress:
                 height = self.terminal_height()
                 lines = self.render_lines(width, height)
                 footer = Progress._operation is not None and height >= 2
-                first_header = self.diagnostic_capacity(height) if footer else 0
+                first_header = (len(self.collection_lines(width, height))
+                                + self.diagnostic_capacity(height)) if footer else 0
                 lines = [self.styled_line(line, header=(index == first_header or (footer and index == len(lines) - 1)))
                          for index, line in enumerate(lines)]
                 # Redraw an already allocated frame in one write from its
@@ -4995,7 +5018,7 @@ def database_request(command):
 
 
 @contextmanager
-def inspect_connection(config, filename):
+def inspect_connection(config, filename, *, timeout=5):
     """Never create a cache or follow a cache-file symlink."""
     import sqlite3
     import stat
@@ -5008,7 +5031,7 @@ def inspect_connection(config, filename):
         return
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
         raise DownloadError("Unsafe database file: " + filename)
-    db = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
+    db = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=timeout)
     try:
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
@@ -5070,14 +5093,19 @@ def status_artwork(folders, scope, root):
             "basis": "existing cached canonical folders; nonempty image filenames, not decoded images"}
 
 
-def audio_catalogue_stats(db, technical):
+def audio_catalogue_stats(db, technical, *, library_root=None):
     fields = ("title", "artist", "album_artist", "album", "genre", "date", "track", "disc")
     counts = dict.fromkeys(fields, 0)
     artists, songs, albums, genres = set(), set(), set(), set()
     album_folders, artist_folders = set(), set()
     root = Path.home() / "Music"
     total = complete = plausible_year = 0
-    for row in db.execute("SELECT title, artist, album_artist, album, genre, date, track, disc, root, path FROM audio_tags"):
+    query = "SELECT title, artist, album_artist, album, genre, date, track, disc, root, path FROM audio_tags"
+    params = ()
+    if library_root is not None:
+        query += " WHERE root=?"
+        params = (str(library_root),)
+    for row in db.execute(query, params):
         total += 1
         values = {name: norm(row[name]) for name in fields}
         for name in fields:
@@ -5114,6 +5142,24 @@ def audio_catalogue_stats(db, technical):
                              "album_visual_coverage": status_artwork(album_folders, "visual", root),
                              "artist_photos": status_artwork(artist_folders, "artist", root)}
     return result
+
+
+def collection_progress_snapshot():
+    """Summarize existing local tag records; never scan files or contact providers."""
+    import sqlite3
+
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant"
+    try:
+        with inspect_connection(config, "audio-tags.sqlite3", timeout=0.1) as db:
+            if db is None:
+                return {}
+            # A busy or exceptionally large cache must not stall live output.
+            deadline = time.monotonic() + 0.5
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            stats = audio_catalogue_stats(db, False, library_root=Path.home() / "Music")
+            return stats if stats["cached_audio_records"] else {}
+    except (OSError, sqlite3.Error, DownloadError, ValueError):
+        return {}
 
 
 def genre_catalogue_stats(db):
