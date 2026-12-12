@@ -3098,6 +3098,7 @@ def download_with_auth_fallback(cmd, folder, config):
             retry_cmd[1:1] = ["--no-progress"]
         retried, _ = attempt(retry_cmd)
         retried.retry_events += result.retry_events + 1
+        retried.deferred = False  # The initial attempt did run.
         return retried
     finally:
         if len(auth) == 2 and auth[0] == "--cookies":
