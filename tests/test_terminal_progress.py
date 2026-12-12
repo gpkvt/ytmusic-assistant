@@ -656,20 +656,22 @@ def test_collection_header_only_on_large_viewport_and_read_once(terminal, monkey
         snapshot.assert_not_called()
         lines = phase.render_lines(120, 32)
         assert len(lines) == 32
-        assert lines[0].startswith("Music collection (cached local metadata)")
-        assert "Processing rate / minute" in lines[0]
-        assert "12,345" in lines[1] and "12,000" in lines[1]
-        assert "987" in lines[2] and "654" in lines[2] and "42" in lines[2]
-        assert lines[3] == ""
-        assert "Checking tracks" in lines[4]
+        assert lines[0].startswith("┌") and "┬" in lines[0]
+        assert lines[1].startswith("│Music collection (cached local metadata)")
+        assert "Processing rate / minute" in lines[1]
+        assert "12,345" in lines[2] and "12,000" in lines[2]
+        assert "987" in lines[3] and "654" in lines[3] and "42" in lines[3]
+        assert lines[4].startswith("└") and "┴" in lines[4]
+        assert lines[5] == ""
+        assert "Checking tracks" in lines[6]
         assert lines[19:31] == [""] * 12
         assert "Overall progress" in lines[-1]
         phase.note("Artist — Album")
         dl.Progress.remember_diagnostic("Error 1")
         lines = phase.render_lines(120, 40)
         assert lines[27] == "Error 1"
-        assert lines[3] == ""
-        assert "Checking tracks" in lines[4] and "Artist — Album" in lines[5]
+        assert lines[5] == ""
+        assert "Checking tracks" in lines[6] and "Artist — Album" in lines[7]
         assert "Overall progress" in lines[39]
         assert "Music collection" not in "\n".join(phase.render_lines(120, 24))
         snapshot.assert_called_once_with()
@@ -715,10 +717,10 @@ def test_missing_collection_snapshot_is_not_retried_each_redraw(terminal, monkey
     with dl.Progress.operation(), dl.Progress("Work") as phase:
         for _ in range(3):
             lines = phase.render_lines(120, 40)
-            assert "Processing rate / minute" in lines[0]
+            assert "Processing rate / minute" in lines[1]
             assert lines[27:39] == [""] * 12
-            assert lines[6] == ""
-            assert "Work" in lines[7]
+            assert lines[8] == ""
+            assert "Work" in lines[9]
             assert "Overall progress" in lines[-1]
     snapshot.assert_called_once_with()
 
@@ -729,25 +731,25 @@ def test_throughput_graph_measures_intervals_and_keeps_footer(terminal, monkeypa
     monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
     with dl.Progress.operation(), dl.Progress("Scanning") as phase:
         lines = phase.render_lines(120, 32)
-        assert "Collecting samples" in lines[1]
+        assert "Collecting samples" in lines[2]
         phase.advance(10)
         clock[0] += 5
         lines = phase.render_lines(120, 32)
-        assert "Now 120.0/min" in lines[1]
-        assert [row[-1] for row in lines[2:6]] == ["⢸"] * 4
-        assert all(len(row) == 120 for row in lines[2:6])
-        assert lines[6] == ""
-        assert "Scanning" in lines[7]
-        assert lines[8:31] == [""] * 23
+        assert "Now 120.0/min" in lines[2]
+        assert [row[-2] for row in lines[3:7]] == ["⢸"] * 4
+        assert all(len(row) == 120 for row in lines[3:7])
+        assert lines[8] == ""
+        assert "Scanning" in lines[9]
+        assert lines[10:31] == [""] * 21
         phase.advance(5)
         clock[0] += 5
         lines = phase.render_lines(120, 32)
-        assert "Now 60.0/min" in lines[1]
-        assert [row[-1] for row in lines[2:6]] == ["⡇"] * 2 + ["⣿"] * 2
+        assert "Now 60.0/min" in lines[2]
+        assert [row[-2] for row in lines[3:7]] == ["⡇"] * 2 + ["⣿"] * 2
         clock[0] += 5
         lines = phase.render_lines(120, 32)
-        assert "Now 0.0/min" in lines[1]
-        assert [row[-2:] for row in lines[2:6]] == ["⢸ "] * 2 + ["⢸⡇", "⢸⣇"]
+        assert "Now 0.0/min" in lines[2]
+        assert [row[-3:-1] for row in lines[3:7]] == ["⢸ "] * 2 + ["⢸⡇", "⢸⣇"]
         assert len(lines) == 32 and "Overall progress" in lines[-1]
         assert lines[19:31] == [""] * 12
         for _ in range(70):
@@ -765,11 +767,11 @@ def test_dashboard_stacks_when_not_wide_enough(terminal, monkeypatch):
     })
     with dl.Progress.operation(), dl.Progress("Checking tracks") as phase:
         lines = phase.render_lines(80, 32)
-        assert "Music collection" in lines[0]
-        assert lines[3] == ""
-        assert "Processing rate / minute" in lines[4]
-        assert lines[10] == ""
-        assert "Checking tracks" in lines[11]
+        assert "Music collection" in lines[1]
+        assert lines[4].startswith("├") and lines[4].endswith("┤")
+        assert "Processing rate / minute" in lines[5]
+        assert lines[12] == ""
+        assert "Checking tracks" in lines[13]
         assert len(lines) == 32 and "Overall progress" in lines[-1]
         assert all(dl.terminal_cells(line) <= 80 for line in lines)
 
@@ -817,12 +819,12 @@ def test_throughput_resets_for_each_phase_and_nested_scope(terminal, monkeypatch
             assert dl.Progress._operation.rate_samples == [180]
         with dl.Progress("Second") as second:
             lines = second.render_lines(120, 32)
-            assert "Collecting samples" in lines[1]
-            assert lines[2:6] == [""] * 4
+            assert "Collecting samples" in lines[2]
+            assert all(row[1:-1].strip() == "" for row in lines[3:7])
             second.advance(1)
             clock[0] += 5
             lines = second.render_lines(120, 32)
-            assert "Peak 12.0/min" in lines[1]
+            assert "Peak 12.0/min" in lines[2]
             assert "Overall phase 2/2" in lines[-1]
             assert "   1/   2  50%" in lines[-1]
 
@@ -954,13 +956,14 @@ def test_taste_cloud_consumption_respects_dashboard_budget(terminal, monkeypatch
     with dl.Progress.operation(), dl.Progress("Checking tracks") as phase:
         phase.note("Current item")
         dl.Progress.remember_diagnostic("Error 1")
-        for width, height in ((80, 32), (120, 32), (160, 50)):
+        for width, height in ((80, 32), (80, 50), (120, 32), (160, 50)):
             lines = phase.render_lines(width, height)
             joined = "\n".join(lines)
             assert len(lines) == height and all(dl.terminal_cells(line) <= width for line in lines)
             assert "10,000 scrobbles" in joined and "2,000 music plays" in joined
             assert "500 listens" in joined and "100.5 h recorded" in joined
-            assert "Genre tags (0–100)" in joined and "Artist tags (0–100)" in joined
+            if (width, height) != (80, 32):
+                assert "Genre tags (0–100)" in joined and "Artist tags (0–100)" in joined
             assert "Rock" in joined and "100" in joined
             assert "Checking tracks" in joined and "Current item" in joined
             assert "Overall progress" in lines[-1]
@@ -1006,14 +1009,14 @@ def test_progress_options_and_live_adjustments(terminal, monkeypatch):
         assert not dl.Progress._operation.rate_samples
         clock[0] += 1
         lines = phase.render_lines(120, 32)
-        assert "(2s samples)" in lines[0]
-        assert "150.0/min" in lines[1] and lines[2][-1] == "#"
+        assert "(2s samples)" in lines[1]
+        assert "150.0/min" in lines[2] and lines[3][-2] == "#"
         dl.Progress.adjust_graph(b"+")
         assert dl.Progress.RATE_SAMPLE_SECONDS == 1
         assert not dl.Progress._operation.rate_samples
         phase.advance(2)
         clock[0] += 1
-        assert "120.0/min" in phase.render_lines(120, 32)[1]
+        assert "120.0/min" in phase.render_lines(120, 32)[2]
         dl.Progress.adjust_graph(b"]")
         assert dl.Progress.RATE_HISTORY_SIZE == 40
         dl.Progress.adjust_graph(b"[")
@@ -1043,7 +1046,7 @@ def test_progress_options_and_live_adjustments(terminal, monkeypatch):
         dl.Progress.adjust_graph(b"a")
         assert dl.Progress.GRAPH_ALIGN
         assert phase.dashboard_layout(120, 32)[3] == 4
-        assert phase.dashboard_lines(120, 32)[2][-1] == "⢸"
+        assert phase.dashboard_lines(120, 32)[3][-2] == "⢸"
         assert len(phase.render_lines(120, 32)) == 32
 
 
@@ -1099,20 +1102,20 @@ def test_dashboard_uses_fixed_height_and_preserves_workers(terminal, monkeypatch
     with dl.Progress.operation(), dl.Progress("Work") as phase:
         for height in (32, 40, 60):
             rows, start, offset, graph_height = phase.dashboard_layout(120, height)
-            assert start == 2 and offset == 0
+            assert start == 3 and offset == 1
             assert graph_height == 4
-            assert len(rows) == 6
+            assert len(rows) == 8
             lines = phase.render_lines(120, height)
-            assert lines[6] == ""
-            assert "Work" in lines[7]
+            assert lines[8] == ""
+            assert "Work" in lines[9]
         phase.note_rows([f"Worker {i}" for i in range(12)])
         lines = phase.render_lines(120, 40)
         assert len(lines) == 40
         assert all(f"Worker {i}" in "\n".join(lines) for i in range(12))
         assert lines[-1].find("Overall progress") >= 0
         assert phase.dashboard_layout(120, 40)[3] == 4
-        assert lines[6] == ""
-        assert "Work" in lines[7] and "Worker 0" in lines[8]
+        assert lines[8] == ""
+        assert "Work" in lines[9] and "Worker 0" in lines[10]
 
 
 def test_single_line_taste_tags_and_daily_counts(terminal, monkeypatch):
@@ -1195,7 +1198,7 @@ def test_dashboard_sections_and_graph_key_legend(terminal, monkeypatch):
             m.setattr(dl.Progress, "_key_state", (0, None))
             for width in (80, 112, 160):
                 dashboard, start, offset, plot_height = phase.dashboard_layout(width, 50)
-                assert plot_height == (4 if width < 112 else len(dashboard) - start)
+                assert plot_height == (4 if width < 112 else len(dashboard) - start - 1)
                 assert "h/H rows g mode a fit" in dashboard[start - 1]
                 assert "Refresh [<] 0.125s [>] | Sample [-] 5s [+]" in dashboard[start - 2]
                 assert all(dl.terminal_cells(row) <= width for row in dashboard)
@@ -1257,7 +1260,7 @@ def test_graph_refresh_controls_and_mouse_events(terminal, monkeypatch):
     monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: 40)
     with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
         control = phase.refresh_control_line()
-        phase._refresh_targets = phase.refresh_targets(["heading", "stats | " + control])
+        phase._refresh_targets = phase.refresh_targets(["heading", "stats │" + control + "   │"], 7)
         assert len(phase._refresh_targets) == 12
         phase.drawn_rows, phase.drawn_width = 40, 120
         assert dl.Progress._visible
@@ -1296,25 +1299,64 @@ def test_aligned_graph_and_active_phase_are_stable(terminal, monkeypatch):
     })
     with dl.Progress.operation(), dl.Progress("Checking tracks") as phase:
         for height in (32, 50, 80):
-            stats = phase.collection_lines(160, height, display_width=80)
+            stats = phase.collection_lines(160, height, display_width=80,
+                                           max_rows=height - phase.diagnostic_capacity(height) - 6)
             assert "" in stats
             dl.Progress._operation.rate_samples[:] = [100]
             dashboard, start, offset, plot_height = phase.dashboard_layout(160, height)
-            assert offset == 83 and start == 2
-            assert len(dashboard) == len(stats) == start + plot_height
-            assert all(row.endswith("⢸") for row in dashboard[start:])
+            assert offset == 82 and start == 3
+            assert len(dashboard) == len(stats) + 2 == start + plot_height + 1
+            assert all(row.endswith("⢸│") for row in dashboard[start:-1])
             for count in (0, 3, 20, 0):
                 phase.note_rows([f"Worker {i}" for i in range(count)])
                 dl.Progress.remember_diagnostic(f"Warning {count}")
                 lines = phase.render_lines(160, height)
                 assert len(lines) == height
-                assert lines[len(stats)] == ""
-                assert "Checking tracks" in lines[len(stats) + 1]
+                assert lines[len(dashboard)] == ""
+                assert "Checking tracks" in lines[len(dashboard) + 1]
                 if count:
-                    assert "Worker 0" in lines[len(stats) + 2]
+                    assert "Worker 0" in lines[len(dashboard) + 2]
                 assert "Warning" in "\n".join(lines[-13:-1])
                 assert "Overall progress" in lines[-1]
         snapshot.assert_called_once_with()
+
+
+def test_dashboard_box_borders_and_control_coordinates(terminal, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {
+        "cached_audio_records": 10, "song_title_credit_pairs": 9,
+        "album_credit_title_year_groups": 2, "artist_names": 3, "distinct_genres": 4,
+    })
+    monkeypatch.setattr(dl, "taste_progress_snapshot", lambda: {
+        "prose": "Leading artists include Björk and 東京.",
+        "tags": [("Artists", [("東京", 100)])],
+    })
+    with dl.Progress.operation(), dl.Progress("Work") as phase:
+        with monkeypatch.context() as m:
+            m.setattr(dl.Progress, "_key_state", (0, None))
+            for width in (72, 80, 112, 160):
+                rows, start, offset, plot_height = phase.dashboard_layout(width, 50)
+                assert rows[0][0] == "┌" and rows[0][-1] == "┐"
+                assert rows[-1][0] == "└" and rows[-1][-1] == "┘"
+                assert all(dl.terminal_cells(row) == width for row in rows)
+                assert start + plot_height == len(rows) - 1
+                targets = phase.refresh_targets(rows, offset)
+                assert len(targets) == 12
+                for (y, x), key in targets.items():
+                    assert y == start - 1
+                    assert dl.progress_width(rows[y - 1], x)[-1] in "[]<>+-"
+                if width >= 112:
+                    assert "┬" in rows[0] and "┴" in rows[-1]
+                    assert all(dl.progress_width(row, offset)[-1] == "│" for row in rows[1:-1])
+                else:
+                    assert any(row.startswith("├") and row.endswith("┤") for row in rows)
+            m.setattr(phase, "stream", SimpleNamespace(encoding="ascii"))
+            rows, start, offset, plot_height = phase.dashboard_layout(120, 50)
+            assert rows[0].startswith("+") and rows[-1].endswith("+")
+            assert all(row.startswith("|") and row.endswith("|") for row in rows[1:-1])
+            assert len(phase.refresh_targets(rows, offset)) == 12
+        monkeypatch.delenv("NO_COLOR")
+        assert phase.styled_line("│⣿│", graph=(1, 0, 1)) == "│\x1b[35m⣿\x1b[0m│"
 
 
 def test_daily_aggregate_retains_only_recent_observed_utc_days(monkeypatch):
