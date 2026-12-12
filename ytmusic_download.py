@@ -6588,7 +6588,8 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
             raise DownloadError("Audio changed since preview; originals retained.")
         if scan_playlists() != (playlists, set()):
             raise DownloadError("Playlists changed since preview; originals retained.")
-        for source, target in progress_iter(mapping.items(), "Publishing numbered filenames", lambda pair: pair[0].name):
+        Progress.plan_overall(2 * len(mapping) + len(playlists))
+        for source, target in progress_iter(mapping.items(), "Publishing numbered filenames", lambda pair: pair[0].name, track_overall=True):
             if stamp(source)[:4] != snapshots[source][:4]:
                 raise DownloadError("Audio changed while renaming; originals retained.")
             if not target.exists() and not target.is_symlink():
@@ -6598,7 +6599,7 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
         if scan_playlists() != (playlists, set()):
             raise DownloadError("Playlists changed while renaming; originals retained.")
         for path, (original, mode, payload) in progress_iter(
-                playlists.items(), "Updating playlist references", lambda pair: pair[0].name):
+                playlists.items(), "Updating playlist references", lambda pair: pair[0].name, track_overall=True):
             if payload is None:
                 continue
             fd, temporary = tempfile.mkstemp(prefix=".track-rename-", dir=path.parent)
@@ -6619,7 +6620,7 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
         final_playlists, protected = scan_playlists()
         if protected or any(row[2] is not None for row in final_playlists.values()):
             raise DownloadError("Playlist references remain; originals retained.")
-        for source, target in progress_iter(mapping.items(), "Removing superseded filenames", lambda pair: pair[0].name):
+        for source, target in progress_iter(mapping.items(), "Removing superseded filenames", lambda pair: pair[0].name, track_overall=True):
             if stamp(source)[:4] != snapshots[source][:4] or stamp(target)[:4] != snapshots[source][:4]:
                 raise DownloadError("Audio changed; remaining originals retained.")
             source.unlink()
@@ -8166,6 +8167,9 @@ def benchmark_genres(model, args, *, root=None):
     if len(jobs) < 12:
         raise DownloadError("Benchmark requires at least 12 distinct tagged albums.")
     sizes = [size for size in (4, 8, 16, 32, 64, 128) if size <= len(jobs)]
+    benchmark_phases = tuple(f"Benchmark batch {size}" for size in sizes) + ("Repeat benchmark batch 4",)
+    Progress.plan_phases(("Sampling album contexts", "Warming model") + benchmark_phases)
+    Progress.start_phase("Warming model")
     print(f"Genre benchmark: {len(jobs)} distinct local albums; sizes {', '.join(map(str, sizes))}.")
     print("Local AI only; no Last.fm/MusicBrainz requests, audio edits or persistent genre-cache writes.")
     model.prepare()
@@ -8190,6 +8194,7 @@ def benchmark_genres(model, args, *, root=None):
         print("Genre temperature: 0.0; repeating batch 4 after the comparison.")
         # Warm the already-loaded model before starting timed runs.
         resolver.classify(*jobs[0])
+        Progress.plan_overall(len(jobs) * len(benchmark_phases))
         for index, size in enumerate(sizes + [4]):
             repeated = index == len(sizes)
             stats = {"fallbacks": 0, "splits": 0}
@@ -8198,7 +8203,7 @@ def benchmark_genres(model, args, *, root=None):
             started = time.monotonic()
             genres = []
             phase = "Repeat benchmark batch 4" if repeated else f"Benchmark batch {size}"
-            with Progress(phase, len(jobs)) as progress:
+            with Progress(phase, len(jobs), track_overall=True) as progress:
                 for offset in range(0, len(jobs), size):
                     chunk = jobs[offset:offset + size]
                     genres.extend(resolver.classify_batch(chunk, stats=stats))
