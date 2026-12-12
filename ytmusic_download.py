@@ -230,13 +230,14 @@ class Progress:
         return (f"Refresh [<] {self.REFRESH_SECONDS:.3g}s [>] | "
                 f"Sample [-] {self.RATE_SAMPLE_SECONDS:.3g}s [+]")
 
-    def refresh_targets(self, dashboard):
-        """Map visible ASCII buttons to 1-based terminal cells."""
+    def refresh_targets(self, dashboard, graph_offset=0):
+        """Map the visible graph-cell buttons to 1-based terminal cells."""
         control = self.refresh_control_line()
         for row, line in enumerate(dashboard, 1):
-            if line.endswith(control):
-                offset = terminal_cells(line) - len(control)
-                return {(row, offset + control.index(button) + 1 + cell): key
+            prefix = progress_width(line, graph_offset)
+            content = line[len(prefix):]
+            if content.startswith(control) and content[len(control):].rstrip(" │|") == "":
+                return {(row, graph_offset + control.index(button) + 1 + cell): key
                         for button, key in (("[<]", b"<"), ("[>]", b">"),
                                             ("[-]", b"-"), ("[+]", b"+"))
                         for cell in range(3)}
@@ -757,30 +758,48 @@ class Progress:
         return headers + plot
 
     def dashboard_layout(self, width, height):
-        """Size the dashboard from cached stats, not from changing worker counts."""
+        """Frame the compact dashboard; return plot coordinates inside the borders."""
         if (Progress._operation is None or height < self.COLLECTION_MIN_HEIGHT
                 or width < self.COLLECTION_MIN_WIDTH):
             return [], None, 0, 0
-        available = height - self.diagnostic_capacity(height) - 1
+        # Reserve diagnostics, footer, phase header, active item, separator,
+        # and two outer borders. A stacked divider uses one more content row.
+        budget = max(0, height - self.diagnostic_capacity(height) - 6)
         keys = Progress._key_state is not None
         graph_enabled = self.GRAPH_STYLE != "off"
         header_rows = 2 + 2 * int(keys) if graph_enabled else 3 if keys else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
         graph_budget = header_rows + plot_rows
-        # Reserve a blank separator, a phase header and an active item
-        # regardless of how many workers are currently visible.
-        budget = max(0, available - 3)
-        left_width = max(60, width // 2) if width >= 112 else width
+        inner_width = width - 2
+        wide = width >= 112
+        left_width = max(60, width // 2) if wide else inner_width
+        # The divider itself occupies one cell between the two panels.
+        right_width = inner_width - left_width - 1 if wide else inner_width
+        try:
+            "─│┌┐└┘┬┴├┤".encode(getattr(self.stream, "encoding", None) or "utf-8")
+            h, v, tl, tr, bl, br, tm, bm, ml, mr = "─│┌┐└┘┬┴├┤"
+        except (UnicodeError, LookupError):
+            h, v, tl, tr, bl, br, tm, bm, ml, mr = "-|++++++++"
+
+        def cell(line, size):
+            line = progress_width(line, size)
+            return line + " " * (size - terminal_cells(line))
+
+        def single_row(line):
+            return v + cell(line, inner_width) + v
+
         if not graph_budget:
-            return self.collection_lines(width, height, display_width=width, max_rows=budget), None, 0, 0
+            collection = self.collection_lines(width, height, display_width=inner_width, max_rows=budget)
+            if not collection:
+                return [], None, 0, 0
+            return [tl + h * inner_width + tr] + [single_row(line) for line in collection] + [
+                bl + h * inner_width + br], None, 0, 0
+
         graph_height = min(plot_rows, max(0, budget - header_rows))
         graph_size = header_rows + graph_height
-        collection_budget = budget if width >= 112 else max(0, budget - graph_size)
+        collection_budget = budget if wide else max(0, budget - graph_size - 1)
         collection = self.collection_lines(width, height, display_width=left_width, max_rows=collection_budget)
-        if graph_enabled and self.GRAPH_ALIGN and width >= 112 and collection:
-            # Include every rendered stats row, even blank section separators.
-            # The graph heading, metrics and optional legend share that height.
-            # A very short stats block still needs at least one plot row.
+        if graph_enabled and self.GRAPH_ALIGN and wide and collection:
             graph_height = min(max(1, len(collection) - header_rows), budget - header_rows)
 
         def graph_lines(graph_width):
@@ -789,23 +808,25 @@ class Progress:
             return [progress_width(line, graph_width) for line in
                     ("Processing graph: off (g to show)", self.refresh_control_line(), self.graph_key_line())]
 
-        if not collection or width < 112:
-            if collection and len(collection) < collection_budget:
-                collection.append("")
-            graph = graph_lines(width)
-            rows = collection + graph
-            start = len(collection) + header_rows if graph_enabled else None
-            return rows, start, 0, graph_height
-        offset = left_width + 3
-        graph = graph_lines(width - offset)
-        rows = []
+        if not collection or not wide:
+            rows = [tl + h * inner_width + tr]
+            if collection:
+                rows.extend(single_row(line) for line in collection)
+                rows.append(ml + h * inner_width + mr)
+            start = len(rows) + header_rows if graph_enabled else None
+            rows.extend(single_row(line) for line in graph_lines(inner_width))
+            rows.append(bl + h * inner_width + br)
+            return rows, start, 1, graph_height
+
+        offset = left_width + 2
+        graph = graph_lines(right_width)
+        rows = [tl + h * left_width + tm + h * right_width + tr]
         for index in range(max(len(collection), len(graph))):
-            left = progress_width(collection[index] if index < len(collection) else "", left_width)
-            if index < len(graph):
-                rows.append(left + " " * (left_width - terminal_cells(left)) + " | " + graph[index])
-            else:
-                rows.append(left)
-        return rows, header_rows if graph_enabled else None, offset, graph_height
+            left = cell(collection[index] if index < len(collection) else "", left_width)
+            right = cell(graph[index] if index < len(graph) else "", right_width)
+            rows.append(v + left + v + right + v)
+        rows.append(bl + h * left_width + bm + h * right_width + br)
+        return rows, header_rows + 1 if graph_enabled else None, offset, graph_height
 
     def dashboard_lines(self, width, height):
         return self.dashboard_layout(width, height)[0]
@@ -902,11 +923,13 @@ class Progress:
             # active, without writing into the last physical terminal column.
             return "\x1b[7m" + line + "\x1b[K\x1b[0m"
         if graph is not None:
-            offset, level = graph
+            offset, level, *extent = graph
             left = progress_width(line, offset)
             right = line[len(left):]
-            # Four ANSI colors from high (magenta) to low (green).
-            return left + paint(right, ("35", "34", "36", "32")[level]) if right.strip() else line
+            plot = progress_width(right, extent[0]) if extent else right
+            # Keep the border outside the colored plot.
+            suffix = right[len(plot):]
+            return left + paint(plot, ("35", "34", "36", "32")[level]) + suffix if plot.strip() else line
         if not header:
             return re.sub(r"^(\s*)([•>])", lambda m: m[1] + paint(m[2], "36"), line)
         # Match only renderer-generated fields. No external ANSI sequences are accepted.
@@ -951,7 +974,8 @@ class Progress:
                 lines = [self.styled_line(line,
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
                                           overall=(footer and index == len(lines) - 1), width=width,
-                                          graph=(graph_offset, min(3, (index - graph_start) * 4 // graph_height))
+                                          graph=(graph_offset, min(3, (index - graph_start) * 4 // graph_height),
+                                                 width - graph_offset - 1)
                                           if graph_start is not None and graph_start <= index < graph_start + graph_height
                                           else None)
                          for index, line in enumerate(lines)]
@@ -986,7 +1010,7 @@ class Progress:
                 self.drawn_rows = len(lines)
                 self.drawn_lines = tuple(lines)
                 self.drawn_width = width
-                self._refresh_targets = self.refresh_targets(dashboard) if Progress._mouse_active else {}
+                self._refresh_targets = self.refresh_targets(dashboard, graph_offset) if Progress._mouse_active else {}
                 self.shown = Progress._visible = True
             except (OSError, ValueError):
                 self.stop.set()

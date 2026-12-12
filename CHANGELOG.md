@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Frame the live statistics and throughput graph with Unicode box-drawing borders, responsive dividers and ASCII fallback; preserve graph alignment and clickable controls.
+
 - Display live graph refresh and sampling interval controls, support unshifted keyboard shortcuts and opt-in clickable terminal buttons, and keep input handling separate from provider pacing.
 
 - Separate the statistics/graph dashboard from active progress with one full-width blank row, without changing graph alignment or the bottom footer.
