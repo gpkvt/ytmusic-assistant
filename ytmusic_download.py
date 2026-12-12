@@ -461,30 +461,43 @@ class Progress:
         overall.rate_sample_started = now
 
     def throughput_lines(self, width):
-        """Plot the active phase's recent completions on a fixed-height chart."""
+        """Draw a right-aligned, btop-style history with two samples per Braille cell."""
         samples = Progress._operation.rate_samples
         heading = "Processing rate / minute (5s samples)"
         height = self.RATE_GRAPH_ROWS
-        if not samples:
+        if not samples or width < 1:
             return [progress_width(heading, width), progress_width("Collecting samples...", width)] + [""] * height
-        latest = samples[-1]
-        peak = max(samples)
+        latest, peak = samples[-1], max(samples)
         try:
-            "·▁▂▃▄▅▆▇█".encode(getattr(self.stream, "encoding", None) or "utf-8")
-            levels = " ▁▂▃▄▅▆▇█"
-            idle = "·"
+            "⣿⡇⢸".encode(getattr(self.stream, "encoding", None) or "utf-8")
+            braille = True
         except (UnicodeError, LookupError):
-            levels = " .:--=+##"
-            idle = "."
-        # One column per measured interval; the peak defines the vertical scale.
-        visible = samples[-max(1, width):]
-        heights = [max(1, min(height * 8, round(height * 8 * value / peak)))
-                   if value > 0 else 0 for value in visible]
+            braille = False
+        resolution = 4 if braille else 8
+        capacity = width * (2 if braille else 1)
+        visible = samples[-capacity:]
+        # Blank history is not measured zero; zeros have a baseline dot.
+        values = [None] * (capacity - len(visible)) + [
+            max(2, min(height * resolution, round(height * resolution * value / peak)))
+            if value > 0 else 0 for value in visible]
         plot = []
         for row in reversed(range(height)):
-            plot.append("".join(idle if row == 0 and value == 0 else
-                                levels[max(0, min(8, value - row * 8))]
-                                for value in heights).rstrip())
+            if braille:
+                cells = []
+                for index in range(0, capacity, 2):
+                    mask = 0
+                    for value, bits in zip(values[index:index + 2], ((6, 2, 1, 0), (7, 5, 4, 3))):
+                        if value is None:
+                            continue
+                        count = 1 if value == 0 and row == 0 else max(0, min(4, value - row * 4))
+                        for bit in bits[:count]:
+                            mask |= 1 << bit
+                    cells.append(chr(0x2800 + mask) if mask else " ")
+                plot.append("".join(cells))
+            else:
+                levels = " .:--=+##"
+                plot.append("".join(" " if value is None else "." if row == 0 and value == 0 else
+                                    levels[max(0, min(8, value - row * 8))] for value in values))
         return [progress_width(heading, width),
                 progress_width(f"Now {latest:,.1f}/min | Peak {peak:,.1f}/min", width)] + plot
 
@@ -573,7 +586,7 @@ class Progress:
         return [progress_width(prefix, width)] + [
             progress_width(" " * indent + row, width) for row in rows]
 
-    def styled_line(self, line, *, header=False, status=None, overall=False, width=None):
+    def styled_line(self, line, *, header=False, status=None, overall=False, width=None, graph=None):
         """Apply ANSI only after display-cell clipping; never style captured stdout."""
         encoding = getattr(self.stream, "encoding", None)
         if encoding:
@@ -599,6 +612,12 @@ class Progress:
             # Erase the reserved wrap-guard cell while reverse video is
             # active, without writing into the last physical terminal column.
             return "\x1b[7m" + line + "\x1b[K\x1b[0m"
+        if graph is not None:
+            offset, level = graph
+            left = progress_width(line, offset)
+            right = line[len(left):]
+            # Four ANSI colors from high (magenta) to low (green).
+            return left + paint(right, ("35", "34", "36", "32")[level]) if right.strip() else line
         if not header:
             return re.sub(r"^(\s*)([•>])", lambda m: m[1] + paint(m[2], "36"), line)
         # Match only renderer-generated fields. No external ANSI sequences are accepted.
@@ -637,11 +656,20 @@ class Progress:
                 height = self.terminal_height()
                 lines = self.render_lines(width, height)
                 footer = Progress._operation is not None and height >= 2
-                first_header = (len(self.dashboard_lines(width, height))
-                                + self.diagnostic_capacity(height)) if footer else 0
+                dashboard = self.dashboard_lines(width, height) if footer else []
+                first_header = len(dashboard) + self.diagnostic_capacity(height) if footer else 0
+                graph_start, graph_offset = None, 0
+                if dashboard:
+                    if width >= 112 and not dashboard[0].startswith("Processing rate / minute"):
+                        graph_start, graph_offset = 2, max(60, width // 2) + 3
+                    else:
+                        graph_start = len(dashboard) - self.RATE_GRAPH_ROWS
                 lines = [self.styled_line(line,
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
-                                          overall=(footer and index == len(lines) - 1), width=width)
+                                          overall=(footer and index == len(lines) - 1), width=width,
+                                          graph=(graph_offset, index - graph_start)
+                                          if graph_start is not None and graph_start <= index < graph_start + self.RATE_GRAPH_ROWS
+                                          else None)
                          for index, line in enumerate(lines)]
                 # Keep the allocated frame and untouched text on screen.
                 # Paint changed rows before erasing their obsolete suffixes;

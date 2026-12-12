@@ -731,16 +731,17 @@ def test_throughput_graph_measures_intervals_and_keeps_footer(terminal, monkeypa
         clock[0] += 5
         lines = phase.render_lines(120, 32)
         assert "Now 120.0/min" in lines[1]
-        assert lines[2:6] == ["█"] * 4
+        assert [row[-1] for row in lines[2:6]] == ["⢸"] * 4
+        assert all(len(row) == 120 for row in lines[2:6])
         phase.advance(5)
         clock[0] += 5
         lines = phase.render_lines(120, 32)
         assert "Now 60.0/min" in lines[1]
-        assert lines[2:6] == ["█", "█", "██", "██"]
+        assert [row[-1] for row in lines[2:6]] == ["⡇", "⡇", "⣿", "⣿"]
         clock[0] += 5
         lines = phase.render_lines(120, 32)
         assert "Now 0.0/min" in lines[1]
-        assert lines[2:6] == ["█", "█", "██", "██·"]
+        assert [row[-2:] for row in lines[2:6]] == ["⢸ ", "⢸ ", "⢸⡇", "⢸⣇"]
         assert len(lines) == 32 and "Overall progress" in lines[-1]
         assert lines[6:18] == [""] * 12
         for _ in range(70):
@@ -826,7 +827,8 @@ def test_multiline_rate_chart_ascii_fallback():
         dl.Progress._operation.rate_samples[:] = [120, 60, 0]
         rows = phase.throughput_lines(12)
         assert len(rows) == 6
-        assert rows[2:] == ["#", "#", "##", "##."]
+        assert rows[2:] == [" " * 9 + "#  ", " " * 9 + "#  ",
+                            " " * 9 + "## ", " " * 9 + "##."]
         assert all(row.isascii() and len(row) <= 12 for row in rows)
 
 
@@ -956,3 +958,17 @@ def test_taste_cloud_consumption_respects_dashboard_budget(terminal, monkeypatch
             assert "Overall progress" in lines[-1]
             assert lines.index("Error 1") + 12 < len(lines) - 1
         snapshot.assert_called_once_with()
+
+
+
+def test_braille_rate_chart_uses_two_samples_per_cell_and_color(terminal, monkeypatch):
+    monkeypatch.delenv("NO_COLOR")
+    with dl.Progress.operation(), dl.Progress("Work") as phase:
+        dl.Progress._operation.rate_samples[:] = [100, 25, 50, 0, 100]
+        rows = phase.throughput_lines(2)
+        assert len(rows) == 6
+        # The oldest of five samples falls outside the two-cell/four-sample window.
+        assert [row for row in rows[2:]] == [" ⢸", " ⢸", "⢸⢸", "⣿⣸"]
+        assert phase.styled_line("left | ⣿", graph=(7, 0)) == "left | \x1b[35m⣿\x1b[0m"
+        monkeypatch.setenv("NO_COLOR", "1")
+        assert phase.styled_line("left | ⣿", graph=(7, 0)) == "left | ⣿"
