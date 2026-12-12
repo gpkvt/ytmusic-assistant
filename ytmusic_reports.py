@@ -425,6 +425,9 @@ details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-ch
 
 
 
+TASTE_CLOUD_MARKER = "<!-- ytmusic-assistant: taste-cloud v1 -->"
+TASTE_CLOUD_FILENAME = "taste-cloud.html"
+
 TASTE_CLOUD_SOURCES = {
     "lastfm-live": "Last.fm (live)",
     "lastfm-csv": "Last.fm (CSV)",
@@ -531,13 +534,26 @@ def render_taste_cloud(profiles):
                      f'<div class="grid">{"".join(sections)}</div></article>')
 
     return f"""<!doctype html>
+{TASTE_CLOUD_MARKER}
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Your music taste · Tag cloud</title>
-<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <style>
-:root{{color-scheme:light dark;--bg:#f4f3ef;--surface:#fff;--ink:#17202a;--muted:#505b68;--line:#d4d8df;--accent:#225c84;--secondary:#345e4f;--strong:#783f75;--negative:#9b3d3d}}
-@media(prefers-color-scheme:dark){{:root{{--bg:#131821;--surface:#202835;--ink:#eef1f7;--muted:#bbc6d5;--line:#435064;--accent:#9bcef0;--secondary:#9bdec1;--strong:#efb6e8;--negative:#f6b1b1}}}}
-*{{box-sizing:border-box}}html{{scroll-behavior:smooth}}body{{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}}main{{max-width:1240px;margin:auto;padding:clamp(16px,4vw,48px)}}h1{{font-size:clamp(2rem,6vw,4rem);line-height:1.04;letter-spacing:-.05em;margin:.2em 0}}h2,h3{{line-height:1.2;margin:.2em 0}}.eyebrow{{font-size:.8rem;text-transform:uppercase;letter-spacing:.13em;color:var(--muted)}}.muted,header p,footer{{color:var(--muted)}}nav{{display:flex;flex-wrap:wrap;gap:.5rem;margin:1.4rem 0 2rem}}nav a{{color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:.4rem .7rem;text-decoration:none}}nav a:hover,nav a:focus-visible{{text-decoration:underline}}.profile{{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:clamp(12px,3vw,26px);margin:1rem 0 1.7rem;scroll-margin-top:1rem}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:1rem}}.cloud{{border:1px solid var(--line);border-radius:12px;padding:1rem;min-width:0}}.cloud h3{{font-size:1.1rem}}.cloud p{{font-size:.84rem;margin:.25rem 0 1rem}}ul{{list-style:none;padding:0;margin:0;display:flex;flex-wrap:wrap;justify-content:center;align-items:baseline;gap:.65rem 1rem}}.tag{{display:inline-flex;flex-wrap:wrap;align-items:baseline;justify-content:center;gap:.3em;max-width:100%;overflow-wrap:anywhere;line-height:1.12;font-weight:650;text-align:center}}.tag span{{min-width:0;overflow-wrap:anywhere}}.tag small{{font-size:.72rem;color:var(--muted);font-weight:500;white-space:nowrap}}.tier-0{{color:var(--muted)}}.tier-1{{color:var(--secondary)}}.tier-2{{color:var(--accent)}}.tier-3{{color:var(--strong)}}.negative .tag{{color:var(--negative)}}footer{{font-size:.9rem;border-top:1px solid var(--line);padding-top:1rem}}@media print{{nav{{display:none}}.profile{{break-inside:avoid}}}}
+*{{box-sizing:border-box}}body{{margin:0;background:#111719;color:#edf4f1;font:16px/1.5 system-ui,sans-serif}}
+main{{max-width:1120px;margin:auto;padding:32px 24px 60px}}main>header{{border-top:5px solid #63d8b8;padding:26px 0 18px}}
+h1{{font-size:clamp(34px,6vw,72px);line-height:1.04;margin:12px 0}}h2{{font-size:20px;margin:0 0 16px}}h3{{font-size:14px;letter-spacing:.13em;text-transform:uppercase;color:#92c6b8;margin:0 0 12px}}
+a{{color:#74e0bd}}p,small,footer{{color:#a5b7b2}}.eyebrow{{letter-spacing:.16em;color:#74e0bd;font-size:13px;font-weight:700}}
+nav{{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 24px}}nav a{{border:1px solid #334346;border-radius:8px;padding:7px 12px;text-decoration:none}}nav a:hover,nav a:focus-visible{{text-decoration:underline}}
+.profile{{background:#1c2528;border:1px solid #334346;border-radius:12px;padding:20px;margin:16px 0;scroll-margin-top:16px}}.profile header p{{font-size:13px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:12px}}
+.cloud{{background:#202b2e;border:1px solid #405052;border-radius:12px;padding:20px;min-width:0}}.cloud p{{font-size:13px;margin:0 0 16px}}
+ul{{list-style:none;padding:0;margin:0;display:flex;flex-wrap:wrap;justify-content:center;align-items:baseline;gap:10px 16px}}
+.tag{{display:inline-flex;flex-wrap:wrap;align-items:baseline;justify-content:center;gap:.3em;max-width:100%;overflow-wrap:anywhere;line-height:1.12;font-weight:650;text-align:center}}.tag span{{min-width:0;overflow-wrap:anywhere}}
+.tag small{{font-size:12px;font-weight:500;white-space:nowrap;font-variant-numeric:tabular-nums}}
+.tier-0{{color:#a5b7b2}}.tier-1{{color:#edf4f1}}.tier-2{{color:#92c6b8}}.tier-3{{color:#74e0bd}}.negative .tag{{color:#f0a9a9}}
+footer{{margin-top:24px;font-size:13px}}
+@media(max-width:600px){{main{{padding:20px 10px 36px}}.profile,.cloud{{padding:12px}}}}
+@media print{{body{{background:#fff;color:#111}}nav{{display:none}}.profile,.cloud{{background:#f4f4f4;border-color:#ccc}}.cloud{{break-inside:avoid}}p,small,footer,.tag small,.tier-0,.tier-1{{color:#444}}.eyebrow,h3,a,.tier-2,.tier-3{{color:#17634f}}.negative .tag{{color:#923d3d}}}}
 </style></head><body><main>
 <header><div class="eyebrow">YTMusic Assistant · Private local taste report</div><h1>Your music taste</h1>
 <p>Explore the genres, artists, songs and albums in your saved taste profiles. Larger type means a higher cached count within that cloud; exact counts appear beside every tag.</p>
@@ -553,14 +569,14 @@ def export_taste_cloud(config, args):
            ("lastfm_file", "limusic_db", "listenbrainz_file", "stats_timezone")):
         raise DownloadError("The taste tag cloud reads saved profiles only; source and timezone options are not supported.")
     requested = getattr(args, "stats_output", None)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    output = Path(requested).expanduser() if requested else Path(config) / "stats" / f"taste-cloud-{stamp}.html"
+    output = Path(requested).expanduser() if requested else Path(config) / "stats" / TASTE_CLOUD_FILENAME
     if output.name == "index.html":
         raise DownloadError("index.html is reserved for the stats overview; choose another HTML filename.")
     if output.suffix.lower() not in (".html", ".htm"):
         raise DownloadError("--stats-output must be an HTML filename.")
     if output.exists() or output.is_symlink():
-        raise DownloadError("Report already exists; choose a different --stats-output (no overwrite).")
+        if owned_taste_cloud(output, allow_legacy=True) is None:
+            raise DownloadError("Cannot replace unrelated taste cloud output; choose another HTML filename.")
     with Progress("Reading cached music taste"):
         try:
             with inspect_connection(config, "taste.sqlite3") as db:
@@ -576,7 +592,7 @@ def export_taste_cloud(config, args):
     if args.dry_run:
         print(f"Preview: {len(profiles)} taste profiles; would export {progress_text(output)}.")
     else:
-        publish_report(output, html)
+        result["retired_clouds"] = publish_taste_cloud(output, html)
         print(f"Saved taste tag cloud: {progress_text(output)}")
         result["overview"] = refresh_overview(output.parent)
     record_json_result("taste_tag_cloud", result)
@@ -770,20 +786,104 @@ def read_report_html(path):
         return data.decode("utf-8")
 
 
+def taste_cloud_info(html):
+    """Recognize the original generated format and its new explicit marker."""
+    if ('<title>Your music taste · Tag cloud</title>' not in html
+            or '<div class="eyebrow">YTMusic Assistant · Private local taste report</div><h1>Your music taste</h1>' not in html
+            or not html.rstrip().endswith("</main></body></html>")):
+        return None
+    profiles = len(re.findall(r'<article class="profile(?: negative)?" id="profile-[1-9][0-9]*">', html))
+    return profiles or None
+
+
+def file_identity(info):
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def owned_taste_cloud(path, *, allow_legacy=False):
+    """Return a revalidated owned regular generated file, never a link."""
+    try:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1):
+            return None
+        html = read_report_html(path)
+        if not taste_cloud_info(html):
+            return None
+        marked = html.startswith("<!doctype html>\n" + TASTE_CLOUD_MARKER + "\n")
+        if not marked and not (allow_legacy and html.startswith("<!doctype html>\n<html lang=\"en\">")):
+            return None
+        if file_identity(info) != file_identity(path.lstat()):
+            return None
+        return info
+    except (OSError, ValueError):
+        return None
+
+
+def publish_taste_cloud(output, html):
+    """Keep one current managed cloud per output directory; retire only verified exports."""
+    retired = 0
+    directory = output.parent
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if output.exists() or output.is_symlink():
+                original = owned_taste_cloud(output, allow_legacy=True)
+                if original is None:
+                    raise DownloadError("Cannot replace unrelated taste cloud output; choose another HTML filename.")
+                temporary = None
+                try:
+                    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
+                        temporary = Path(stream.name)
+                        stream.write(html)
+                    if file_identity(original) != file_identity(output.lstat()):
+                        raise DownloadError("Taste cloud changed while publishing; rerun the command.")
+                    os.replace(temporary, output)
+                finally:
+                    if temporary is not None:
+                        temporary.unlink(missing_ok=True)
+            else:
+                publish_report(output, html)
+            # Publish first. A failed cleanup cannot destroy the last current cloud.
+            for path in sorted(directory.iterdir()):
+                if path == output or path.suffix.lower() not in (".html", ".htm") or path.name == "index.html":
+                    continue
+                legacy = bool(re.fullmatch(r"taste-cloud-[0-9]{8}T[0-9]{6}Z\.html", path.name))
+                original = owned_taste_cloud(path, allow_legacy=legacy)
+                if original is None:
+                    continue
+                try:
+                    if file_identity(original) == file_identity(path.lstat()):
+                        path.unlink()
+                        retired += 1
+                except OSError:
+                    print(f"Warning: could not retire old taste cloud: {progress_text(path)}")
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        raise DownloadError("Cannot publish managed taste cloud; check output directory.") from None
+    return retired
+
+
 def overview_report(path):
     """Read only known aggregate fields, including legacy generated reports."""
     try:
         html = read_report_html(path)
     except (OSError, ValueError):
         return None
-    # Recognize the original taste-cloud HTML even with a custom filename.
-    # Do not copy its HTML or musical tags into the index.
-    if ('<title>Your music taste · Tag cloud</title>' in html
-            and '<div class="eyebrow">YTMusic Assistant · Private local taste report</div><h1>Your music taste</h1>' in html):
-        profiles = len(re.findall(r'<article class="profile(?: negative)?" id="profile-[1-9][0-9]*">', html))
-        if profiles:
-            return {"filename": path.name, "kind": "taste-cloud", "profiles": profiles}
-        return None
+    profiles = taste_cloud_info(html)
+    if profiles is not None:
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                return None
+        except OSError:
+            return None
+        return {"filename": path.name, "kind": "taste-cloud", "profiles": profiles,
+                "managed": html.startswith("<!doctype html>\n" + TASTE_CLOUD_MARKER + "\n"),
+                "modified": info.st_mtime_ns}
     title = re.search(r"<title>([0-9]{4}(?:-(?:W[0-9]{2}|[0-9]{2}))?) · Listening report</title>", html)
     header = re.search(
         r'<div class="eyebrow">YTMusic Assistant · ([^<]+)</div><h1>Your (weekly|monthly|yearly) in music</h1>\s*'
@@ -883,7 +983,7 @@ def render_overview(rows):
             links.append(f'<li><a href="{escape(href, quote=True)}">Open taste tag cloud</a> '
                          f'<span>· {number(row["profiles"])} cached profiles</span>'
                          f'<small>{safe(row["filename"])}</small></li>')
-        cloud_section = (f'<section><h2 id="taste-cloud-heading">Music taste tag clouds · {len(clouds)}</h2>'
+        cloud_section = (f'<section><h2 id="taste-cloud-heading">Music taste tag cloud</h2>'
                          '<p>Saved genre, artist, song and album clouds, separate from calendar statistics.</p>'
                          '<ul class="cloud-links" aria-labelledby="taste-cloud-heading">' + "".join(links) + "</ul></section>")
     calendar_count = len(rows) - len(clouds)
@@ -916,7 +1016,7 @@ tbody th{{font-weight:600}}footer{{color:#a5b7b2;font-size:13px}}
 @media(max-width:600px){{main{{padding:20px 10px 36px}}section{{padding:12px}}th,td{{padding:10px 12px}}}}
 @media print{{.scroll{{overflow:visible;max-height:none;border:0}}table{{min-width:0}}thead{{display:table-header-group}}thead th{{position:static}}th,td{{padding:5px;font-size:9pt}}}}
 </style></head><body><main><header><small>YTMusic Assistant · Private local index</small>
-<h1>Listening reports</h1><p>{calendar_count:,} exported reports · newest periods first{f" · {len(clouds):,} taste tag clouds" if clouds else ""}</p>
+<h1>Listening reports</h1><p>{calendar_count:,} exported reports · newest periods first{f" · Music taste tag cloud" if clouds else ""}</p>
 <p>Compare reports within the same calendar period and timezone, or open them in separate tabs.
 Sources count different events and may overlap; never add their totals. Missing or partial history is not proof of no listening.</p></header>
 {content}<footer>* Artist overlap is the report's comparison with its own preceding period, not cross-service overlap.
@@ -936,7 +1036,13 @@ def scan_report_directory(directory, output):
             if row is not None:
                 rows.append(row)
             progress.advance()
-    return rows
+    # Show the current managed cloud, or the newest legacy export before migration.
+    clouds = [row for row in rows if row["kind"] == "taste-cloud"]
+    calendar_rows = [row for row in rows if row["kind"] != "taste-cloud"]
+    if clouds:
+        calendar_rows.append(max(clouds, key=lambda row: (
+            row["managed"], row["modified"], row["filename"] == TASTE_CLOUD_FILENAME, row["filename"])))
+    return calendar_rows
 
 
 def export_overview(directory, *, preview=False, record=True):
