@@ -1033,7 +1033,6 @@ class Progress:
             match = re.match(r"^(Genre|Artist|Song|Album) tags \(0[–-]100\): ", cell)
             if not match:
                 return text
-            color = {"Genre": "36", "Artist": "35", "Song": "32", "Album": "33"}[match[1]]
             # The renderer separates sanitized tags by two spaces. Keep
             # separators, padding and labels plain; emphasize larger weights.
             body = cell[match.end():]
@@ -1041,7 +1040,10 @@ class Progress:
                 weight = re.search(r" ([█#]{1,5}) (?:<1|\d{1,3})$", part)
                 if weight is None:
                     return part
-                return paint(part, "1;" + color if len(weight[1]) >= 4 else color)
+                # Same low-to-high scale for every category, keyed to the
+                # displayed bar weight rather than the category or tag name.
+                color = ("34", "36", "32", "1;33", "1;31")[len(weight[1]) - 1]
+                return paint(part, color)
             colored = "  ".join(style_tag(part) for part in body.rstrip().split("  "))
             return cell[:match.end()] + colored + body[len(body.rstrip()):] + text[len(cell):]
 

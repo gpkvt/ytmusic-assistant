@@ -1851,12 +1851,12 @@ def test_terminal_taste_tags_colored_without_changing_layout(terminal, monkeypat
     with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
         phase._render()
         colored = phase.drawn_lines[:]
-        for category, name, color in (("Genre", "Rock", "36"), ("Artist", "Björk", "35"),
-                                      ("Song", "Song", "32"), ("Album", "Album", "33")):
+        for category, name, color in (("Genre", "Rock", "31"), ("Artist", "Björk", "31"),
+                                      ("Song", "Song", "31"), ("Album", "Album", "31")):
             row = next(line for line in colored if line.startswith(category + " tags"))
             assert f"\x1b[1;{color}m{name} " in row
         genre = next(line for line in colored if line.startswith("Genre tags"))
-        assert "\x1b[36mJazz " in genre
+        assert "\x1b[34mJazz " in genre
         if style != "off" and width >= 112:
             assert "\x1b[0m" in genre.split("╎")[0]
             assert "\x1b[" not in genre.split("╎")[0].split("\x1b[0m")[-1]
@@ -1867,3 +1867,19 @@ def test_terminal_taste_tags_colored_without_changing_layout(terminal, monkeypat
                 assert "\x1b[" not in row
                 original = next(line for line in colored if line.startswith(row.split(" tags")[0] + " tags"))
                 assert re.sub(r"\x1b\[[0-9;]*m", "", original) == row
+
+
+@pytest.mark.parametrize("category", ["Genre", "Artist", "Song", "Album"])
+@pytest.mark.parametrize("symbol", ["█", "#"])
+def test_tag_color_depends_only_on_displayed_weight(terminal, monkeypatch, category, symbol):
+    monkeypatch.delenv("NO_COLOR")
+    with dl.Progress("Work") as phase, dl.Progress._lock:
+        prefix = f"{category} tags (0-100): "
+        tags = [f"Tag{i} {symbol * i} {i * 20}" for i in range(1, 6)]
+        line = prefix + "  ".join(tags)
+        colors = ("34", "36", "32", "1;33", "1;31")
+        expected = prefix + "  ".join(
+            f"\x1b[{color}m{tag}\x1b[0m" for color, tag in zip(colors, tags))
+        assert phase.styled_line(line, tag_width=120) == expected
+        monkeypatch.setenv("TERM", "dumb")
+        assert phase.styled_line(line, tag_width=120) == line
