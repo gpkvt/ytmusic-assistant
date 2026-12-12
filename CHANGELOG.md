@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add a private offline HTML taste tag cloud with independently weighted genre, artist, song and album rankings per saved source/scope, exact count units, refresh/coverage notes, separate negative song feedback, responsive light/dark styling and safe no-overwrite publication. Support dry-run and structured JSON results without inference or service refreshes.
+
 - Refresh all configured taste services concurrently with up to three workers, clearer per-service phase and entry progress, serialized aggregate publication and cooperative cancellation. Increase the combined recent Last.fm target to 10,000 scrobbles and the ListenBrainz sample to at most ten 1,000-row pages with safe timestamp boundaries; keep complete paginated feedback and offline inputs separate.
 
 - Add a combined `Refresh taste` command for all configured taste sources, including Last.fm recent/loved/all-time history, ListenBrainz recent and feedback, and Limusic time windows. Support local source overrides, dry-run, JSON outcomes and independent failure handling without inference.
