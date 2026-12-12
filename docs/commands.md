@@ -609,6 +609,18 @@ The `Show` variants use the same read-only data, with headings, formatted counts
 
 #### Refresh and inspect personal taste
 
+Export your saved taste profiles as an offline HTML tag cloud:
+
+```sh
+ytmusic-assistant 'Generate taste tag cloud as HTML'
+```
+
+```sh
+ytmusic-assistant --stats-output "$HOME/music-taste.html" 'Export taste tag cloud'
+```
+
+Use `--dry-run` to preview without creating a file and `--json` for the structured `taste_tag_cloud` result (path, profile count and preview flag). The default output is a timestamped `taste-cloud-*.html` file in the private configuration `stats/` directory. Existing files are never overwritten. The export only reads saved aggregate profiles; it does not refresh services or require inference or authentication. Each source and scope has its own independently scaled genre, artist, song and album clouds, using up to ten cached tags per category with visible exact counts and units. Hated-track feedback has a separate song-only cloud. Overlapping histories are never added together. Source and timezone overrides are not supported for this cache-only export.
+
 Refresh all configured taste sources without inference or YouTube Music authentication:
 
 ```sh
