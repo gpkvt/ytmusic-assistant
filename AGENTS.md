@@ -100,6 +100,7 @@
 - Preserve legitimate Unicode characters in filenames and metadata.
 - Never invent catalogue identifiers, release dates or recording information.
 - Preserve valid M3U playlists and consistent directory structures.
+- Explicit album filename numbering must use verified local title, album and positive track/disc tags, never infer missing positions or number unrelated playlist directories. Keep album directories, extensions and original basename (remove a recognized prefix only when the remainder matches the title); use zero-padded track prefixes and disc-track prefixes for known multi-disc releases. Reuse read-only audio-tag inspection, skip ambiguous metadata and case-insensitive collisions, preserve audio bytes and inode, publish new no-clobber hardlinks before atomically updating all affected local M3U/M3U8 references and only remove old names after rechecking playlists. Retain originals on uncertain references or failures; support safe reruns after interrupted publication, confirmation, dry-run, progress and structured JSON. Do not edit external player databases or playlists outside the library; recognize verified numbered filenames in future download/retry checks without guessing ambiguous matches.
 
 ## Local AI
 
