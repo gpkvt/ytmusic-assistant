@@ -19,10 +19,14 @@ import fcntl
 from ytmusic_download import (DownloadError, Progress, progress_print as print,
                               inspect_connection, limusic_database_path, limusic_music_metadata,
                               validate_limusic_schema, norm, taste_genre_lookup, progress_text,
-                              record_json_result, listenbrainz_export_events, listenbrainz_window)
+                              record_json_result, listenbrainz_export_events, listenbrainz_window,
+                              database_status_stats)
 
 
 def report_plan(command):
+    if re.fullmatch(r"(?:export|generate)\s+(?:music(?:al)?\s+)?taste\s+tag\s+cloud(?:\s+(?:as\s+)?(?:website|html))?[.!]?",
+                    command.strip(), re.I):
+        return "taste-cloud", None, None
     if re.fullmatch(r"(?:export|generate|rebuild)\s+(?:stats|listening\s+reports?)\s+overview(?:\s+(?:website|html))?",
                     command.strip(), re.I):
         return "overview", None, None
@@ -420,8 +424,165 @@ details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-ch
 </main></body></html>"""
 
 
+
+TASTE_CLOUD_SOURCES = {
+    "lastfm-live": "Last.fm (live)",
+    "lastfm-csv": "Last.fm (CSV)",
+    "listenbrainz": "ListenBrainz",
+    "limusic": "Limusic",
+}
+TASTE_CLOUD_SCOPES = {
+    "recent": "Recent listening",
+    "all-time": "All-time listening",
+    "loved": "Loved tracks",
+    "hated": "Hated tracks",
+    "export-history": "Imported listening history",
+    "last-30-days": "Last 30 days",
+}
+
+
+def taste_cloud_rows(summary, key, *, observed=False):
+    """Use only the cached ranking, without extrapolating beyond its coverage."""
+    rows = summary.get(key, [])
+    if not isinstance(rows, list):
+        raise DownloadError("Invalid cached taste ranking.")
+    result = []
+    for row in rows[:10]:
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+            raise DownloadError("Invalid cached taste tag.")
+        name = row["name"].strip()
+        if key in ("top_songs", "top_albums"):
+            artist = row.get("artist")
+            if not isinstance(artist, str):
+                raise DownloadError("Invalid cached taste artist credit.")
+            if artist.strip():
+                name += " — " + artist.strip()
+        count = row.get("scrobbles" if observed else "count")
+        if type(count) is not int or count < 0:
+            raise DownloadError("Invalid cached taste tag count.")
+        if name:
+            result.append((name, count))
+    return sorted(result, key=lambda row: (-row[1], row[0].casefold(), row[0]))
+
+
+def render_taste_cloud(profiles):
+    """Accessible offline tag clouds, scaled independently within each ranking."""
+    from math import sqrt
+
+    def cloud(heading, rows, unit):
+        if not rows:
+            return f'<section class="cloud"><h3>{escape(heading)}</h3><p class="muted">No cached tags.</p></section>'
+        maximum = max(count for _, count in rows)
+        tags = []
+        for name, count in rows:
+            size = 0.94 + 1.86 * sqrt(count / maximum) if maximum else 0.94
+            tier = min(3, int(4 * count / maximum)) if maximum else 0
+            tags.append(f'<li class="tag tier-{tier}" style="font-size:{size:.2f}rem">'
+                        f'<span>{escape(name)}</span><small>{count:,}</small></li>')
+        return (f'<section class="cloud"><h3>{escape(heading)}</h3><p class="muted">{escape(unit)}</p>'
+                f'<ul aria-label="{escape(heading + " — " + unit, quote=True)}">{"".join(tags)}</ul></section>')
+
+    cards = []
+    links = []
+    for index, profile in enumerate(profiles, 1):
+        source, scope, summary = profile["source"], profile["scope"], profile["summary"]
+        if not isinstance(summary, dict) or source not in TASTE_CLOUD_SOURCES or scope not in TASTE_CLOUD_SCOPES:
+            raise DownloadError("Invalid or unsupported cached taste profile.")
+        total = summary.get("music_entries")
+        if type(total) is not int or total < 0:
+            raise DownloadError("Invalid cached taste entry count.")
+        title = TASTE_CLOUD_SOURCES[source] + " · " + TASTE_CLOUD_SCOPES[scope]
+        try:
+            checked = datetime.fromtimestamp(profile["checked"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        except (ValueError, TypeError, OverflowError, OSError):
+            checked = "Unknown"
+        negative = scope == "hated"
+        feedback = scope in ("loved", "hated")
+        ranked_loved = scope == "loved" and isinstance(summary.get("loved_history_entries"), int)
+        unit = ("Hated-track entries, not plays" if negative else "Loved-track entries, not plays" if feedback
+                else "Scrobbles" if source.startswith("lastfm-") else "Listens" if source == "listenbrainz"
+                else "Recorded music playback events")
+        details = [f"Cache updated: {checked}", f"{total:,} music entries"]
+        coverage = summary.get("genre_coverage")
+        if isinstance(coverage, dict) and type(coverage.get("present")) is int and type(coverage.get("total")) is int:
+            details.append(f"Known genre evidence: {coverage['present']:,}/{coverage['total']:,}")
+        requested = profile.get("requested_count")
+        if type(requested) is int and scope == "recent":
+            details.append(f"Requested sample: {requested:,}")
+        if scope == "export-history":
+            details.append("Export coverage may be incomplete.")
+        if summary.get("bounded_live_sample"):
+            details.append("Bounded live sample; not full history.")
+        if negative:
+            details.append("Negative preferences apply only to songs.")
+        if ranked_loved:
+            details.append("Loved songs ranked by observed history scrobbles; zero does not establish never played.")
+        sections = []
+        for key, heading in (("top_genres", "Genres"), ("top_artists", "Artists"),
+                             ("top_songs", "Songs"), ("top_albums", "Albums")):
+            if negative and key != "top_songs":
+                continue
+            observed = ranked_loved and key == "top_songs"
+            sections.append(cloud(heading, taste_cloud_rows(summary, key, observed=observed),
+                                  "Observed scrobbles of loved songs" if observed else unit))
+        links.append(f'<a href="#profile-{index}">{escape(title)}</a>')
+        cards.append(f'<article class="profile{" negative" if negative else ""}" id="profile-{index}">'
+                     f'<header><h2>{escape(title)}</h2><p>{escape(" · ".join(details))}</p></header>'
+                     f'<div class="grid">{"".join(sections)}</div></article>')
+
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your music taste · Tag cloud</title>
+<meta name="color-scheme" content="light dark">
+<style>
+:root{{color-scheme:light dark;--bg:#f4f3ef;--surface:#fff;--ink:#17202a;--muted:#505b68;--line:#d4d8df;--accent:#225c84;--secondary:#345e4f;--strong:#783f75;--negative:#9b3d3d}}
+@media(prefers-color-scheme:dark){{:root{{--bg:#131821;--surface:#202835;--ink:#eef1f7;--muted:#bbc6d5;--line:#435064;--accent:#9bcef0;--secondary:#9bdec1;--strong:#efb6e8;--negative:#f6b1b1}}}}
+*{{box-sizing:border-box}}html{{scroll-behavior:smooth}}body{{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}}main{{max-width:1240px;margin:auto;padding:clamp(16px,4vw,48px)}}h1{{font-size:clamp(2rem,6vw,4rem);line-height:1.04;letter-spacing:-.05em;margin:.2em 0}}h2,h3{{line-height:1.2;margin:.2em 0}}.eyebrow{{font-size:.8rem;text-transform:uppercase;letter-spacing:.13em;color:var(--muted)}}.muted,header p,footer{{color:var(--muted)}}nav{{display:flex;flex-wrap:wrap;gap:.5rem;margin:1.4rem 0 2rem}}nav a{{color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:.4rem .7rem;text-decoration:none}}nav a:hover,nav a:focus-visible{{text-decoration:underline}}.profile{{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:clamp(12px,3vw,26px);margin:1rem 0 1.7rem;scroll-margin-top:1rem}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:1rem}}.cloud{{border:1px solid var(--line);border-radius:12px;padding:1rem;min-width:0}}.cloud h3{{font-size:1.1rem}}.cloud p{{font-size:.84rem;margin:.25rem 0 1rem}}ul{{list-style:none;padding:0;margin:0;display:flex;flex-wrap:wrap;justify-content:center;align-items:baseline;gap:.65rem 1rem}}.tag{{display:inline-flex;flex-wrap:wrap;align-items:baseline;justify-content:center;gap:.3em;max-width:100%;overflow-wrap:anywhere;line-height:1.12;font-weight:650;text-align:center}}.tag span{{min-width:0;overflow-wrap:anywhere}}.tag small{{font-size:.72rem;color:var(--muted);font-weight:500;white-space:nowrap}}.tier-0{{color:var(--muted)}}.tier-1{{color:var(--secondary)}}.tier-2{{color:var(--accent)}}.tier-3{{color:var(--strong)}}.negative .tag{{color:var(--negative)}}footer{{font-size:.9rem;border-top:1px solid var(--line);padding-top:1rem}}@media print{{nav{{display:none}}.profile{{break-inside:avoid}}}}
+</style></head><body><main>
+<header><div class="eyebrow">YTMusic Assistant · Private local taste report</div><h1>Your music taste</h1>
+<p>Explore the genres, artists, songs and albums in your saved taste profiles. Larger type means a higher cached count within that cloud; exact counts appear beside every tag.</p>
+<p class="muted">Only the up to ten cached leaders per category are available. Each source and scope has its own scale; overlapping listening histories are never added together.</p></header>
+<nav aria-label="Taste profiles">{"".join(links)}</nav>
+{"".join(cards)}
+<footer>Generated offline from saved aggregate taste snapshots, not a live account lookup. Counts represent the units shown in each cloud; name-based identities are not verified recording IDs. Missing tags are not inferred. No third-party assets, scripts or raw listening history.</footer>
+</main></body></html>"""
+
+
+def export_taste_cloud(config, args):
+    if any(getattr(args, name, None) is not None for name in
+           ("lastfm_file", "limusic_db", "listenbrainz_file", "stats_timezone")):
+        raise DownloadError("The taste tag cloud reads saved profiles only; source and timezone options are not supported.")
+    requested = getattr(args, "stats_output", None)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    output = Path(requested).expanduser() if requested else Path(config) / "stats" / f"taste-cloud-{stamp}.html"
+    if output.suffix.lower() not in (".html", ".htm"):
+        raise DownloadError("--stats-output must be an HTML filename.")
+    if output.exists() or output.is_symlink():
+        raise DownloadError("Report already exists; choose a different --stats-output (no overwrite).")
+    with Progress("Reading cached music taste"):
+        try:
+            with inspect_connection(config, "taste.sqlite3") as db:
+                if db is None or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='taste_profiles' AND type='table'").fetchone():
+                    raise DownloadError("No saved taste profiles; run Refresh taste first.")
+                profiles = database_status_stats(db, "taste_profiles", False)["profiles"]
+        except (OSError, sqlite3.Error):
+            raise DownloadError("Cannot read saved taste profiles.") from None
+        if not profiles:
+            raise DownloadError("No saved taste profiles; run Refresh taste first.")
+        html = render_taste_cloud(profiles)
+    if args.dry_run:
+        print(f"Preview: {len(profiles)} taste profiles; would export {progress_text(output)}.")
+    else:
+        publish_report(output, html)
+        print(f"Saved taste tag cloud: {progress_text(output)}")
+    record_json_result("taste_tag_cloud", {"path": str(output), "preview": args.dry_run,
+                                          "profiles": len(profiles)})
+
+
 def export_report(config, plan, args, live_events):
     kind, period, source = plan
+    if kind == "taste-cloud":
+        return export_taste_cloud(config, args)
     if kind == "overview":
         if any(getattr(args, name, None) is not None for name in
                ("lastfm_file", "limusic_db", "listenbrainz_file", "stats_timezone")):
