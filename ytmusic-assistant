@@ -28,6 +28,7 @@ from ytmusic_download import begin_request_metrics, measured_request, finish_req
 from ytmusic_download import refresh_lastfm_taste, refresh_lastfm_loved_taste, refresh_limusic_taste, taste_context
 from ytmusic_reports import report_plan, export_report
 from ytmusic_download import listenbrainz_plan, refresh_listenbrainz_taste, limusic_database_path
+from ytmusic_download import collect_taste_profiles, check_taste_cancelled, save_taste_profiles
 from ytmusic_download import progress_print as print, progress_input as input
 from ytmusic_download import record_json_result, cache_json_value
 from ytmusic_download import api, DownloadError
@@ -2295,7 +2296,10 @@ def all_taste_request(command):
 
 
 def refresh_all_taste(args):
-    """Refresh independent taste snapshots through existing source handlers."""
+    """Read independent services concurrently and publish snapshots on the caller thread."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from threading import Event
+
     incompatible = ("refresh_tag_cache", "refresh_genres", "hardlink_identical",
                     "benchmark_genres", "download_artwork", "overwrite_tags",
                     "playlist_directory", "convert_mp3", "prefer_m4a", "select_albums")
@@ -2322,13 +2326,14 @@ def refresh_all_taste(args):
     def lastfm():
         if lastfm_file is None and not exists(CONFIG / "lastfm.json"):
             return "No Last.fm configuration or CSV."
-        plans = [("refresh", 1000, "Last.fm Recent 1000")]
+        plans = [("refresh", 10000, "Last.fm Recent 10000")]
         if lastfm_file is None:
             # This also refreshes the full-history profile in one pass.
             plans.append(("refresh", None, "Last.fm Loved Tracks"))
         else:
             plans.append(("refresh", "all", "Last.fm All-time History"))
         for plan in plans:
+            check_taste_cancelled()
             execute_lastfm(None, None, plan, args, input)
 
     def listenbrainz():
@@ -2336,7 +2341,7 @@ def refresh_all_taste(args):
             plan = ("export-history", None)
         elif (exists(CONFIG / "listenbrainz.json") or os.environ.get("LISTENBRAINZ_USER")
               or os.environ.get("LISTENBRAINZ_TOKEN")):
-            plan = ("combined", 1000)
+            plan = ("combined", 10000)
         else:
             return "No ListenBrainz configuration or ZIP."
         refresh_listenbrainz_taste(CONFIG, plan, listenbrainz_file, preview=preview)
@@ -2346,22 +2351,55 @@ def refresh_all_taste(args):
             return "Default Limusic database not found."
         refresh_limusic_taste(CONFIG, limusic_db, preview=preview)
 
-    outcomes = []
-    for service, refresh in (("Last.fm", lastfm), ("ListenBrainz", listenbrainz), ("Limusic", limusic)):
-        print(f"{'Previewing' if preview else 'Refreshing'} {service} taste...")
-        try:
-            skipped = refresh()
-        except (AssistantError, DownloadError) as exc:
-            status, reason = "failed", str(exc)
-        except Exception as exc:
-            # Never include raw provider errors, paths, or request details.
-            status, reason = "failed", f"Unexpected {type(exc).__name__}."
-        else:
-            status, reason = ("skipped", skipped) if skipped else ("previewed" if preview else "refreshed", None)
-        outcomes.append({"service": service, "status": status, "reason": reason})
-        print(f"{service}: {status}" + (f" — {reason}" if reason else ""),
-              file=sys.stderr if status == "failed" else sys.stdout)
+    cancel = Event()
+    services = (("Last.fm", lastfm), ("ListenBrainz", listenbrainz), ("Limusic", limusic))
 
+    def failure(exc):
+        return str(exc) if isinstance(exc, (AssistantError, DownloadError)) else f"Unexpected {type(exc).__name__}."
+
+    def read_service(service, refresh):
+        with collect_taste_profiles(cancel) as pending:
+            try:
+                check_taste_cancelled()
+                skipped = refresh()
+            except Exception as exc:
+                status, reason = "failed", failure(exc)
+            else:
+                status, reason = ("skipped", skipped) if skipped else ("previewed" if preview else "refreshed", None)
+            return {"service": service, "status": status, "reason": reason}, pending
+
+    completed = {}
+    with Progress("Refreshing music taste (3 services)" if not preview else "Previewing music taste (3 services)", len(services)) as progress:
+        with ThreadPoolExecutor(max_workers=len(services)) as pool:
+            futures = {}
+            try:
+                for service, refresh in services:
+                    future = progress.submit(pool, service, read_service, service, refresh)
+                    futures[future] = service
+                for future in as_completed(futures):
+                    result, pending = future.result()
+                    # Publish successful, completed aggregate batches serially.
+                    # A later read failure must not discard an earlier completed batch.
+                    try:
+                        if pending:
+                            progress.note(f"{'Previewing' if preview else 'Saving'} {result['service']} taste summaries")
+                        for config, profiles, is_preview in pending:
+                            save_taste_profiles(config, profiles, preview=is_preview)
+                    except Exception as exc:
+                        result.update(status="failed", reason=failure(exc))
+                    completed[result["service"]] = result
+                    progress.advance()
+                    progress.note("")
+                    service, status, reason = result["service"], result["status"], result["reason"]
+                    print(f"{service}: {status}" + (f" — {reason}" if reason else ""),
+                          file=sys.stderr if status == "failed" else sys.stdout)
+            except BaseException:
+                cancel.set()
+                for future in futures:
+                    future.cancel()
+                raise
+
+    outcomes = [completed[service] for service, _ in services]
     record_json_result("taste_refresh", {"preview": preview, "services": outcomes})
     if any(row["status"] == "failed" for row in outcomes):
         raise AssistantError("Some taste refreshes failed; successful snapshots were retained.")
@@ -2379,6 +2417,7 @@ def lastfm_config():
 
 def lastfm_page(method, user, key, page, cutoff=None, *, limit=50, since=None):
     """Read only documented history methods; never forward credentials on redirects."""
+    check_taste_cancelled()
     from urllib.parse import urlencode
     from urllib.request import HTTPRedirectHandler
     class NoRedirect(HTTPRedirectHandler):
@@ -2393,6 +2432,7 @@ def lastfm_page(method, user, key, page, cutoff=None, *, limit=50, since=None):
                       headers={"User-Agent": f"YTMusicAssistant/{application_version()}", "Accept": "application/json"})
     try:
         with provider_request_slot("lastfm") as defer, measured_request('lastfm_history') as api_error:
+            check_taste_cancelled()
             with build_opener(NoRedirect()).open(request, timeout=15) as response:
                 raw = response.read(4 * 1024 * 1024 + 1)
             if len(raw) > 4 * 1024 * 1024:
@@ -2440,7 +2480,9 @@ def iter_lastfm_live(count, *, window=None):
     collected = 0
     expected_pages = None
     page = 1
-    with Progress("Fetching Last.fm tracks", None if full else count) as progress:
+    phase = ("Last.fm loved tracks" if count is None else
+             "Last.fm all-time scrobbles" if full else "Last.fm recent scrobbles")
+    with Progress(phase, None if full else count) as progress:
         while True:
             # lastfm_page enforces the shared Last.fm provider pacing.
             # Full history uses the documented getRecentTracks maximum of 200.
@@ -2448,7 +2490,8 @@ def iter_lastfm_live(count, *, window=None):
                 data = lastfm_page(method, user, key, page, cutoff, limit=200, since=window[0] - 1)
             else:
                 data = (lastfm_page(method, user, key, page, cutoff, limit=200)
-                        if full else lastfm_page(method, user, key, page, cutoff))
+                        if full or (isinstance(count, int) and count > 1000)
+                        else lastfm_page(method, user, key, page, cutoff))
             try:
                 payload = data[container]
                 rows = payload["track"]
@@ -2475,6 +2518,7 @@ def iter_lastfm_live(count, *, window=None):
                     album = album_data.get("#text") or album_data.get("name") or ""
                     if not all(isinstance(value, str) for value in (title, artist, album)) or not title.strip() or not artist.strip():
                         raise ValueError
+                    check_taste_cancelled()
                     collected += 1
                     if not full and collected > 100000:
                         raise AssistantError("Last.fm collection exceeds the 100000-track safety limit.")
@@ -2521,7 +2565,8 @@ def iter_lastfm_csv(path, count):
             album = fields.get("album") or fields.get("album name")
             if not artist or not title:
                 raise AssistantError("Last.fm CSV requires artist and title (or track) column headers.")
-            for row in progress_iter(reader, "Reading exported tracks", lambda row: row.get(title) or ""):
+            for row in progress_iter(reader, "Last.fm CSV tracks", lambda row: row.get(title) or ""):
+                check_taste_cancelled()
                 name, credit = (row.get(title) or "").strip(), (row.get(artist) or "").strip()
                 if not name or not credit:
                     raise AssistantError("Last.fm CSV contains an incomplete track; nothing imported.")

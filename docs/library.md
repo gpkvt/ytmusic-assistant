@@ -349,6 +349,12 @@ sources together, including Last.fm, ListenBrainz and Limusic, use:
 ytmusic-assistant 'Refresh taste'
 ```
 
+The three independent services run concurrently, with provider-specific pacing
+and serialized aggregate-cache publication. The combined command targets 10,000
+recent Last.fm scrobbles and at most ten 1,000-row ListenBrainz listens pages;
+this is a bounded sample, not full ListenBrainz history. The loved and hated
+collections remain separately paginated within their existing safety limits.
+Progress rows show the active source and phase, processed entries or current track.
 See the [command guide](commands.md#refresh-and-inspect-personal-taste) for
 source selection, offline inputs, partial failures and dry-run behavior.
 Individual source commands remain available:

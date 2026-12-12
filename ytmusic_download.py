@@ -97,6 +97,8 @@ class Progress:
                 pass
 
     def __enter__(self):
+        if getattr(self._worker, "activity", None) is not None:
+            self.note("")
         if (not self.enabled or os.environ.get("YTMUSIC_PROGRESS") == "0"
                 or threading.current_thread() is not threading.main_thread()
                 or not sys.stderr.isatty() or os.environ.get("TERM") == "dumb"):
@@ -200,6 +202,15 @@ class Progress:
             self._render()
 
     def note(self, item):
+        worker = getattr(self._worker, "activity", None)
+        if self.stream is None and worker is not None and worker[0] is not self:
+            phase = self.title
+            if phase.startswith(worker[2] + " "):
+                phase = phase[len(worker[2]) + 1:]
+            count = (f" ({self.completed:,}/{self.total:,})" if self.total is not None
+                     else f" ({self.completed:,} processed)" if self.completed else "")
+            worker[0].note(phase + count + (f" — {item}" if item else ""))
+            return
         if self.stream is not None:
             with self._lock:
                 worker = getattr(self._worker, "activity", None)
@@ -250,13 +261,13 @@ class Progress:
         return pool.submit(run)
 
     def advance(self, count=1):
-        if self.stream is not None:
+        if self.stream is not None or getattr(self._worker, "activity", None) is not None:
             with self._lock:
                 self.completed += count
 
     def items(self, iterable, label=None):
         for item in iterable:
-            if label is not None and self.stream is not None:
+            if label is not None and (self.stream is not None or getattr(self._worker, "activity", None) is not None):
                 try:
                     self.note(label(item))
                 except Exception:
@@ -4770,6 +4781,7 @@ def summarize_taste(entries, lookup, *, listening_seconds=None, playback_events=
     artist_names, song_names, album_names = {}, {}, {}
     total = known = 0
     for title, credits, album, weight, seconds in entries:
+        check_taste_cancelled()
         credit_keys, title_key = taste_song_key(title, credits)
         if not credit_keys or not title_key or weight <= 0:
             continue
@@ -4882,9 +4894,35 @@ def taste_context(config):
             "listenbrainz_export_history", "limusic_all_time") if key in profiles}
 
 
+_taste_worker = threading.local()
+
+
+@contextmanager
+def collect_taste_profiles(cancel):
+    """Stage only bounded aggregate snapshots in a service worker for caller publication."""
+    pending = []
+    _taste_worker.state = (cancel, pending)
+    try:
+        yield pending
+    finally:
+        del _taste_worker.state
+
+
+def check_taste_cancelled():
+    state = getattr(_taste_worker, "state", None)
+    if state is not None and state[0].is_set():
+        raise DownloadError("Taste refresh interrupted; unfinished snapshots not saved.")
+
+
 def save_taste_profiles(config, profiles, *, preview=False):
     """Atomically replace aggregate source/scope snapshots, not raw listening events."""
     import json
+
+    check_taste_cancelled()
+    state = getattr(_taste_worker, "state", None)
+    if state is not None:
+        state[1].append((config, list(profiles), preview))
+        return
 
     if not preview:
         db = open_sqlite_cache(Path(config) / "taste.sqlite3", TASTE_SCHEMA)
@@ -5035,6 +5073,7 @@ def read_listenbrainz_config(config):
 
 def listenbrainz_get(endpoint, params, token=None):
     """Bounded, read-only requests to the official API, with no redirects."""
+    check_taste_cancelled()
     import json
     from urllib.error import HTTPError
     from urllib.parse import urlencode
@@ -5060,6 +5099,7 @@ def listenbrainz_get(endpoint, params, token=None):
 
     try:
         with provider_request_slot("listenbrainz") as defer, measured_request("listenbrainz_history"):
+            check_taste_cancelled()
             try:
                 with build_opener(NoRedirect()).open(request, timeout=15) as response:
                     respect_limit(response.headers, defer)
@@ -5136,9 +5176,13 @@ def listenbrainz_window(config, since, until, *, recent_sample=False):
     An exclusive timestamp cursor can otherwise lose plays at a page boundary.
     Defer the oldest second of full pages and read it again on the next page.
     """
+    user, token = read_listenbrainz_config(config)
+    yield from _listenbrainz_window(user, token, since, until, recent_sample=recent_sample)
+
+
+def _listenbrainz_window(user, token, since, until, *, recent_sample=False):
     from collections import Counter
 
-    user, token = read_listenbrainz_config(config)
     cutoff = until
     pending = Counter()
 
@@ -5181,7 +5225,7 @@ def listenbrainz_feedback(user, token, score, lookup):
 
     def entries():
         nonlocal offset, expected, missing
-        with Progress("Fetching ListenBrainz feedback") as progress:
+        with Progress("ListenBrainz loved tracks" if score == 1 else "ListenBrainz hated tracks") as progress:
             while True:
                 data = listenbrainz_get(f"feedback/user/{quote(user, safe='')}/get-feedback",
                                         {"score": score, "count": 100, "offset": offset, "metadata": "true"}, token)
@@ -5285,14 +5329,26 @@ def refresh_listenbrainz_taste(config, plan, path=None, *, preview=False):
             raise DownloadError("--listenbrainz-file requires Refresh taste from ListenBrainz export.")
         user, token = read_listenbrainz_config(config)
         if scope in ("combined", "recent"):
-            with Progress("Fetching recent ListenBrainz listens", count) as progress:
+            with Progress("ListenBrainz recent listens (10-page sample)" if count == 10000
+                          else "ListenBrainz recent listens", None if count == 10000 else count) as progress:
                 def entries():
-                    for entry in listenbrainz_recent(user, token, count):
+                    if count == 10000:
+                        # Reuse the bounded ten-page cursor implementation. A final
+                        # unresolved timestamp is excluded instead of guessing its size.
+                        source = ((title, credits, album, 1, None)
+                                  for _, title, credits, album, _ in _listenbrainz_window(
+                                      user, token, 0, int(time.time()) + 1, recent_sample=True))
+                    else:
+                        source = listenbrainz_recent(user, token, count)
+                    for entry in source:
                         progress.note(f"{entry[1][0]} — {entry[0]}")
                         progress.advance()
                         yield entry
 
                 summary = summarize_taste(entries(), lookup)
+            if count == 10000:
+                summary["bounded_live_sample"] = True
+                summary["live_page_limit"] = 10
             profiles.append(("listenbrainz", "recent", count, summary))
         for feedback_scope, score in (("loved", 1), ("hated", -1)):
             if scope in ("combined", feedback_scope):
@@ -5344,6 +5400,7 @@ def limusic_taste_entries(db, since, now):
     entries = []
     events = seconds = skipped = 0
     for index, row in enumerate(rows):
+        check_taste_cancelled()
         if index >= 100000:
             raise DownloadError("Limusic taste exceeds the 100000-song safety limit.")
         plays, heard = row["plays"], row["seconds"]
@@ -5387,8 +5444,9 @@ def refresh_limusic_taste(config, path=None, *, preview=False):
             db.execute("BEGIN")
             validate_limusic_schema(db)
             for scope, since in (("all-time", 0), ("last-30-days", now - 30 * 86400)):
-                entries, events, seconds, skipped = limusic_taste_entries(db, since, now)
-                summary = summarize_taste(entries, lookup, listening_seconds=seconds, playback_events=events)
+                with Progress("Limusic all-time playback" if scope == "all-time" else "Limusic last 30 days"):
+                    entries, events, seconds, skipped = limusic_taste_entries(db, since, now)
+                    summary = summarize_taste(entries, lookup, listening_seconds=seconds, playback_events=events)
                 summary["excluded_playback_events"] = skipped
                 profiles.append(("limusic", scope, None, summary))
     except (OSError, sqlite3.Error) as exc:
@@ -5575,6 +5633,8 @@ def format_status_report(payload):
                     metric("Count basis", "Listens in imported sample")
                     if profile["scope"] == "export-history":
                         lines.append("  Export coverage may be partial; not verified all-time history.")
+                    elif data.get("bounded_live_sample"):
+                        lines.append("  Bounded live sample (at most ten pages); final unresolved second excluded. Not full history.")
                 elif scrobbles:
                     metric("Count basis", "Scrobbles in imported history")
                 if listenbrainz and (loved or hated):

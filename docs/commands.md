@@ -616,8 +616,16 @@ ytmusic-assistant 'Refresh taste'
 ```
 
 `Refresh Taste status` and `Refresh taste from all services` are aliases. The command
-refreshes Last.fm recent (1,000), loved and all-time profiles, ListenBrainz recent
-(up to 1,000) and love/hate feedback, and both Limusic time windows. Missing
+refreshes Last.fm recent (up to 10,000 scrobbles), loved and all-time profiles,
+ListenBrainz recent (up to ten pages of 1,000 listens) and love/hate feedback, and
+both Limusic time windows. Independent services run concurrently with at most three
+workers; requests within each provider still obey its pacing and cooldowns, and
+completed aggregate snapshots are saved serially. Progress identifies the service,
+current phase, processed count or musical item, and completed service count.
+ListenBrainz's bounded live sample may contain fewer than 10,000 listens, excludes
+any unresolved final second at the page cap, and is not full history. Use a history
+ZIP for more. Loved/hated collections are separately paginated, not limited to
+1,000 favorites. Standalone smaller recent commands are unchanged. Missing
 unconfigured sources are reported as skipped; failures do not prevent the remaining
 services from being attempted and produce a nonzero exit code. Already saved
 snapshots are retained. If no source is configured, the command also fails.
