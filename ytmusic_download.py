@@ -973,7 +973,13 @@ class Progress:
         capacity = self.diagnostic_capacity(height)
         if overall is None or not capacity:
             return []
-        return [progress_width(line, width) for line in overall.diagnostics[-capacity:]]
+        rows = []
+        for line in overall.diagnostics[-capacity:]:
+            severity = diagnostic_status(line)
+            if severity:
+                line = terminal_status_marker(severity, self.stream, styled=False) + " " + line
+            rows.append(progress_width(line, width))
+        return rows
 
     def phase_lines(self, width, height):
         """Keep the entire task-name column available and stack active items below."""
@@ -1010,7 +1016,7 @@ class Progress:
             progress_width(" " * indent + row, width) for row in rows]
 
     def styled_line(self, line, *, header=False, status=None, overall=False, width=None, graph=None,
-                    control_offset=None, app_header=False):
+                    control_offset=None, app_header=False, diagnostic=False):
         """Apply ANSI only after display-cell clipping; never style captured stdout."""
         encoding = getattr(self.stream, "encoding", None)
         if encoding:
@@ -1059,6 +1065,12 @@ class Progress:
                     last = start + len(button)
                 pieces.append(content[last:])
                 return "".join(pieces)
+        if diagnostic:
+            for severity in ("warning", "failure"):
+                marker = terminal_status_marker(severity, self.stream, styled=False)
+                if line.startswith(marker + " ") or line == marker:
+                    return terminal_status_marker(severity, self.stream) + line[len(marker):]
+            return line
         if not header:
             return re.sub(r"^(\s*)([•>])", lambda m: m[1] + paint(m[2], "36"), line)
         # Match only renderer-generated fields. No external ANSI sequences are accepted.
@@ -1101,12 +1113,15 @@ class Progress:
                     self.dashboard_layout(width, height) if footer else ([], None, 0, 0))
                 app_rows = self.application_header_rows(height)
                 first_header = app_rows + ((len(dashboard) + 1 if dashboard else self.diagnostic_capacity(height)) if footer else 0)
+                reserved = self.diagnostic_capacity(height) if footer else 0
+                diagnostic_start = height - 1 - reserved if dashboard else app_rows
                 if graph_start is not None:
                     graph_start += app_rows
                 lines = [self.styled_line(line,
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
                                           overall=(footer and index == len(lines) - 1), width=width,
                                           app_header=(index < app_rows),
+                                          diagnostic=(diagnostic_start <= index < diagnostic_start + reserved),
                                           control_offset=graph_offset if app_rows <= index < app_rows + len(dashboard) and Progress._key_state is not None else None,
                                           graph=(graph_offset, min(3, (index - graph_start) * 4 // graph_height),
                                                  width - graph_offset)
@@ -1454,21 +1469,31 @@ def timed_progress(title):
     return decorate
 
 
-def terminal_status_marker(status, stream=None):
+def diagnostic_status(line):
+    """Identify explicit severity labels without classifying ordinary messages."""
+    label = line.lstrip().casefold()
+    if label.startswith("warning:"):
+        return "warning"
+    if label.startswith(("error:", "failed:")):
+        return "failure"
+    return None
+
+
+def terminal_status_marker(status, stream=None, *, styled=True):
     """Style only a trusted status glyph, never captured JSON or redirected logs."""
     if stream is None:
         stream = sys.stdout
     marker, fallback, color = {
         "info": ("⠿⠇", ">", "97"),
         "success": ("✓", "+", "32"),
-        "warning": ("!", "!", "33"),
+        "warning": ("⠿⠇", "!", "33"),
         "failure": ("×", "x", "31"),
     }[status]
     try:
         marker.encode(getattr(stream, "encoding", None) or "utf-8")
     except (UnicodeError, LookupError):
         marker = fallback
-    if (stream.isatty() and "NO_COLOR" not in os.environ
+    if (styled and stream.isatty() and "NO_COLOR" not in os.environ
             and os.environ.get("TERM") != "dumb"
             and not hasattr(sys.stdout, "record_result")):
         return "\x1b[" + color + "m" + marker + "\x1b[0m"
@@ -1505,8 +1530,8 @@ def progress_print(*args, **kwargs):
             kwargs.setdefault("flush", True)
         message = " ".join(map(str, args))
         plain = re.sub(r"\x1b\[[0-9;]*m", "", message)
-        if (kwargs.get("file") is sys.stderr
-                or plain.lstrip().casefold().startswith(("error:", "warning:", "failed:"))):
+        severity = diagnostic_status(plain)
+        if kwargs.get("file") is sys.stderr or severity:
             # Status messages above are already recorded; avoid duplicating
             # their marked form while keeping ordinary stderr diagnostics.
             if not plain.startswith(("!", "×", "x ", "✓", "⠿⠇")):
@@ -1514,6 +1539,12 @@ def progress_print(*args, **kwargs):
         diagnostic = getattr(sys.stdout, "record_diagnostic", None)
         if diagnostic is not None and kwargs.get("file") is sys.stderr:
             diagnostic(*args, sep=kwargs.get("sep"), end=kwargs.get("end"))
+        # Explicit diagnostic lines from providers also use the shared glyphs
+        # on terminals; preserve redirected and JSON output verbatim.
+        stream = kwargs.get("file") or sys.stdout
+        if (severity and len(args) == 1 and isinstance(args[0], str)
+                and stream.isatty() and not hasattr(sys.stdout, "record_result")):
+            args = (terminal_status_marker(severity, stream) + " " + args[0],)
         return builtins.print(*args, **kwargs)
 
 

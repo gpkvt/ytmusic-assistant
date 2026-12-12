@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Use yellow Braille dot rectangles for warnings and red crosses for errors in terminal status messages and live diagnostics.
 - Prevent duplicate warning and error severity prefixes in shared status messages and live progress diagnostics.
 - Label the graph's measured interval average as Avg and clarify that Peak is the maximum sampled interval average; cover burst, idle and delayed sampling.
 - Invert the entire fixed application header, matching the bottom status row.
