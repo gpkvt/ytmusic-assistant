@@ -1080,7 +1080,7 @@ def test_dashboard_uses_available_height_and_preserves_workers(terminal, monkeyp
         assert phase.dashboard_layout(120, 40)[3] == 12
 
 
-def test_multiline_taste_tags_and_daily_counts(terminal, monkeypatch):
+def test_single_line_taste_tags_and_daily_counts(terminal, monkeypatch):
     categories = [("Genres", [(f"Genre {i}", 100 - i) for i in range(10)]),
                   ("Artists", [(f"Artist {i}", 90 - i) for i in range(10)])]
     monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
@@ -1091,18 +1091,49 @@ def test_multiline_taste_tags_and_daily_counts(terminal, monkeypatch):
     })
     with dl.Progress.operation(), dl.Progress("Work") as phase:
         tags = phase.taste_tag_lines(categories, 60)
-        assert sum(row.startswith("Genre tags") for row in tags) > 1
-        assert "Genre 9" in "\n".join(tags)
-        assert "Artist 9" in "\n".join(tags)
+        assert len(tags) == 2
+        assert tags[0].startswith("Genre tags") and "Genre 0" in tags[0]
+        assert tags[1].startswith("Artist tags") and "Artist 0" in tags[1]
+        assert "Genre 9" not in tags[0] and "Artist 9" not in tags[1]
         assert all(dl.terminal_cells(row) <= 60 for row in tags)
         for width, height in ((80, 32), (120, 32), (160, 60)):
             lines = phase.render_lines(width, height)
             joined = "\n".join(lines)
             assert "Daily UTC 2026-12-12: FM 15 | LB - | LM 10" in joined
+            assert "Daily UTC 2026-12-11: FM - | LB 20 | LM -" in joined
             assert "Genre tags" in joined and "Artist tags" in joined
+            assert joined.index("Daily UTC 2026-12-11") < joined.index("Genre tags")
+            assert joined.count("Genre tags") == joined.count("Artist tags") == 1
             assert len(lines) == height
             assert all(dl.terminal_cells(line) <= width for line in lines)
             assert "Overall progress" in lines[-1]
+
+
+def test_daily_dates_take_priority_over_tag_rows(terminal, monkeypatch):
+    daily = [(f"2026-12-{day:02d}", {"Last.fm": day}) for day in range(12, 5, -1)]
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {
+        "cached_audio_records": 10, "song_title_credit_pairs": 9,
+        "album_credit_title_year_groups": 2, "artist_names": 3, "distinct_genres": 4,
+    })
+    monkeypatch.setattr(dl, "taste_progress_snapshot", lambda: {
+        "prose": "Leading genre is Rock.",
+        "tags": [("Genres", [("Rock", 100)]), ("Artists", [("Artist", 90)])],
+        "consumption": [
+            {"label": "Last.fm (recent)", "count": 100, "unit": "scrobbles"},
+            {"label": "ListenBrainz (recent sample)", "count": 50, "unit": "listens"},
+            {"label": "Limusic (all-time)", "count": 30, "unit": "music plays"},
+        ],
+        "daily": daily,
+    })
+    with dl.Progress.operation(), dl.Progress("Work") as phase:
+        phase.note("Current item")
+        narrow = phase.collection_lines(80, 32, max_rows=11)
+        assert [row for row in narrow if row.startswith("Daily UTC")] == phase.daily_listen_lines(daily[:4])
+        assert not any("tags (0" in row for row in narrow)
+        assert any(row.startswith("Musical taste") for row in narrow)
+        wide = "\n".join(phase.render_lines(160, 50))
+        assert all(row in wide for row in phase.daily_listen_lines(daily))
+        assert wide.index("Daily UTC 2026-12-06") < wide.index("Genre tags")
 
 
 def test_daily_aggregate_retains_only_recent_observed_utc_days(monkeypatch):

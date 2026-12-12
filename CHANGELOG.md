@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Limit live taste tags to one row per category and prioritize daily listening dates over optional tag rows on constrained terminals.
+
 - Wrap ranked taste tags across multiple lines, expand throughput graphs into available terminal height, and display bounded UTC daily listening aggregates from dated taste refreshes.
 
 - Add shared graph interval, history, screen refresh and style options plus opt-in live keyboard controls for both the assistant and NAS sync.

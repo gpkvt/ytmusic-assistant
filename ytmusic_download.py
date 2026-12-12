@@ -505,23 +505,18 @@ class Progress:
                     part = part[:boundary]
                 prose.append(part)
                 remaining = remaining[len(part):].lstrip()
-        # At minimum preserve the phase header and a current item after the
-        # twelve diagnostic rows and the footer. Prioritize a count per service
-        # and a compact genre/artist cloud over extra category/detail rows.
+        # Reserve diagnostics, the phase and its active item, and the footer.
+        # Show daily listening dates before optional tag rows and details.
         limit = max_rows if max_rows is not None else height - self.diagnostic_capacity(height) - 3
         consumption = self.consumption_lines(taste.get("consumption", ()), width)
         tags = self.taste_tag_lines(taste.get("tags", ()), width)
-        # Three source totals and at least two taste categories fit on a
-        # 32-row stacked dashboard, even with the three-line taste portrait.
         daily = self.daily_listen_lines(taste.get("daily", ()))
         lines.extend(consumption[:3])
         lines.extend(daily[:1])
         lines.extend(prose[:1])
-        lines.extend(tags[:2])
-        lines.extend(prose[1:])
-        lines.extend(tags[2:4])
         lines.extend(daily[1:])
-        lines.extend(tags[4:])
+        lines.extend(prose[1:])
+        lines.extend(tags)
         lines.extend(consumption[3:])
         return [progress_width(line, width) for line in lines[:max(0, limit)]]
 
@@ -550,8 +545,8 @@ class Progress:
         return totals + details
 
     def taste_tag_lines(self, categories, width):
-        """Wrap ranked tags by display cells; show each category's first row first."""
-        groups = []
+        """Show only the leading tags that fit one display-cell-aware row per category."""
+        lines = []
         full = "█" if self.unicode_symbols() else "#"
         for label, rows in categories:
             if not rows:
@@ -561,7 +556,6 @@ class Progress:
             capacity = width - terminal_cells(prefix)
             if capacity < 12:
                 continue
-            group = []
             line = ""
             for name, score in rows:
                 weight = full * max(1, min(5, round(score / 20)))
@@ -573,16 +567,11 @@ class Progress:
                     name = progress_width(name, max(0, room - 1)) + ("…" if self.unicode_symbols() else "~")
                 tag = name + tail
                 if line and terminal_cells(line + "  " + tag) > capacity:
-                    group.append(prefix + line)
-                    line = ""
+                    break
                 line += ("  " if line else "") + tag
             if line:
-                group.append(prefix + line)
-            groups.append(group)
-        # Interleave category rows so constrained viewports show each category
-        # rather than spending every available row on the first genre list.
-        return [group[index] for index in range(max(map(len, groups), default=0))
-                for group in groups if index < len(group)]
+                lines.append(prefix + line)
+        return lines
 
     def daily_listen_lines(self, rows):
         """One observed date per row; missing evidence is never rendered as zero."""
