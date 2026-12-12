@@ -102,16 +102,19 @@ class Progress:
                             metavar="SAMPLES", help="Retained samples per phase, 10–240 (default 60)")
         parser.add_argument("--progress-refresh", type=bounded(float, 0.05, 2), default=0.125,
                             metavar="SECONDS", help="Live display refresh interval, 0.05–2 s (default 0.125)")
+        parser.add_argument("--graph-height", type=bounded(int, 2, 12), default=4,
+                            metavar="ROWS", help="Fixed throughput plot height, 2–12 rows (default 4)")
         parser.add_argument("--graph-style", choices=("braille", "ascii", "off"), default="braille",
                             help="Throughput graph style (default braille)")
         parser.add_argument("--progress-keys", action="store_true",
-                            help="Enable live progress keys on a foreground terminal (+/- sample interval, [/] history, </> refresh, g graph style)")
+                            help="Enable live progress keys on a foreground terminal (+/- sample interval, [/] history, </> refresh, h/H height, g graph style)")
 
     @classmethod
     def configure_options(cls, args):
         cls.RATE_SAMPLE_SECONDS = args.graph_interval
         cls.RATE_HISTORY_SIZE = args.graph_history
         cls.REFRESH_SECONDS = args.progress_refresh
+        cls.RATE_GRAPH_ROWS = args.graph_height
         cls.GRAPH_STYLE = args.graph_style
         cls.KEYS_ENABLED = args.progress_keys
 
@@ -173,6 +176,10 @@ class Progress:
                 cls.REFRESH_SECONDS = min(2, cls.REFRESH_SECONDS * 2)
             elif key == b">":
                 cls.REFRESH_SECONDS = max(0.05, cls.REFRESH_SECONDS / 2)
+            elif key == b"h":
+                cls.RATE_GRAPH_ROWS = max(2, cls.RATE_GRAPH_ROWS - 1)
+            elif key == b"H":
+                cls.RATE_GRAPH_ROWS = min(12, cls.RATE_GRAPH_ROWS + 1)
             elif key == b"g":
                 styles = ("braille", "ascii", "off")
                 cls.GRAPH_STYLE = styles[(styles.index(cls.GRAPH_STYLE) + 1) % len(styles)]
@@ -511,14 +518,23 @@ class Progress:
         consumption = self.consumption_lines(taste.get("consumption", ()), width)
         tags = self.taste_tag_lines(taste.get("tags", ()), width)
         daily = self.daily_listen_lines(taste.get("daily", ()))
-        lines.extend(consumption[:3])
-        lines.extend(daily[:1])
-        lines.extend(prose[:1])
-        lines.extend(daily[1:])
-        lines.extend(prose[1:])
-        lines.extend(tags)
-        lines.extend(consumption[3:])
-        return [progress_width(line, width) for line in lines[:max(0, limit)]]
+        # Select rows by importance, then keep each section together. Blank
+        # separators use only spare space, never displacing a statistic.
+        priorities = [(0, lines), (1, consumption[:3]), (2, daily[:1]),
+                      (3, prose[:1]), (2, daily[1:]), (3, prose[1:]),
+                      (4, tags), (1, consumption[3:])]
+        selected = [(section, line) for section, rows in priorities for line in rows][:max(0, limit)]
+        spare = max(0, limit - len(selected))
+        result = []
+        for section in range(5):
+            group = [line for key, line in selected if key == section]
+            if not group:
+                continue
+            if result and spare:
+                result.append("")
+                spare -= 1
+            result.extend(group)
+        return [progress_width(line, width) for line in result]
 
     def consumption_lines(self, rows, width):
         """Show separate snapshot counts and only recorded Limusic duration."""
@@ -603,19 +619,27 @@ class Progress:
         overall.rate_sample_count = 0
         overall.rate_sample_started = now
 
+    def graph_key_line(self):
+        return "+/- sample [] history <> redraw h/H rows g mode"
+
     def throughput_lines(self, width, *, plot_rows=None):
         """Draw a right-aligned, btop-style history with two samples per Braille cell."""
         samples = Progress._operation.rate_samples
         heading = f"Processing rate / minute ({self.RATE_SAMPLE_SECONDS:g}s samples)"
-        if Progress._key_state is not None:
-            heading += " [+/-]"
+        height = self.RATE_GRAPH_ROWS if plot_rows is None else plot_rows
+        mode = f" | {self.GRAPH_STYLE} {height} rows"
+        if terminal_cells(heading + mode) <= width:
+            heading += mode
         metrics = f"Now {samples[-1]:,.1f}/min | Peak {max(samples):,.1f}/min" if samples else "Collecting samples..."
         controls = f" | {self.RATE_HISTORY_SIZE} samples | {self.REFRESH_SECONDS:g}s redraw"
         if terminal_cells(metrics + controls) <= width:
             metrics += controls
-        height = self.RATE_GRAPH_ROWS if plot_rows is None else plot_rows
+        headers = [heading, metrics]
+        if Progress._key_state is not None:
+            headers.append(self.graph_key_line())
+        headers = [progress_width(line, width) for line in headers]
         if not samples or width < 1:
-            return [progress_width(heading, width), progress_width(metrics, width)] + [""] * height
+            return headers + [""] * height
         peak = max(samples)
         try:
             "⣿⡇⢸".encode(getattr(self.stream, "encoding", None) or "utf-8")
@@ -647,7 +671,7 @@ class Progress:
                 levels = " .:--=+##"
                 plot.append("".join(" " if value is None else "." if row == 0 and value == 0 else
                                     levels[max(0, min(8, value - row * 8))] for value in values))
-        return [progress_width(heading, width), progress_width(metrics, width)] + plot
+        return headers + plot
 
     def dashboard_layout(self, width, height):
         """Allocate spare rows to the graph, never displacing visible active work."""
@@ -655,27 +679,46 @@ class Progress:
                 or width < self.COLLECTION_MIN_WIDTH):
             return [], None, 0, 0
         available = height - self.diagnostic_capacity(height) - 1
-        minimum_graph = self.RATE_GRAPH_ROWS + 2 if self.GRAPH_STYLE != "off" else 0
-        phase_rows = max(2, len(self.phase_lines(width, max(2, available - minimum_graph))))
+        keys = Progress._key_state is not None
+        graph_enabled = self.GRAPH_STYLE != "off"
+        header_rows = 2 + int(keys) if graph_enabled else 2 if keys else 0
+        plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
+        graph_budget = header_rows + plot_rows
+        phase_rows = max(2, len(self.phase_lines(width, max(2, available - graph_budget))))
         budget = max(0, available - phase_rows)
         left_width = max(60, width // 2) if width >= 112 else width
-        if self.GRAPH_STYLE == "off":
+        if not graph_budget:
             return self.collection_lines(width, height, display_width=width, max_rows=budget), None, 0, 0
-        collection_budget = budget if width >= 112 else max(0, budget - minimum_graph)
+        graph_height = min(plot_rows, max(0, budget - header_rows))
+        graph_size = header_rows + graph_height
+        collection_budget = budget if width >= 112 else max(0, budget - graph_size)
         collection = self.collection_lines(width, height, display_width=left_width, max_rows=collection_budget)
+
+        def graph_lines(graph_width):
+            if graph_enabled:
+                return self.throughput_lines(graph_width, plot_rows=graph_height)
+            return [progress_width(line, graph_width) for line in
+                    ("Processing graph: off (g to show)", self.graph_key_line())]
+
         if not collection or width < 112:
-            graph_height = max(1, budget - len(collection) - 2)
-            graph = self.throughput_lines(width, plot_rows=graph_height)
-            return collection + graph, len(collection) + 2, 0, graph_height
+            if collection and len(collection) < collection_budget:
+                collection.append("")
+            graph = graph_lines(width)
+            rows = collection + graph
+            start = len(collection) + header_rows if graph_enabled else None
+            # Keep the existing diagnostic/phase placement, but leave unused
+            # dashboard slots blank instead of stretching the plot into them.
+            return rows + [""] * (budget - len(rows)), start, 0, graph_height
         offset = left_width + 3
-        graph_height = max(1, budget - 2)
-        graph = self.throughput_lines(width - offset, plot_rows=graph_height)
+        graph = graph_lines(width - offset)
         rows = []
         for index in range(max(len(collection), len(graph))):
             left = progress_width(collection[index] if index < len(collection) else "", left_width)
-            right = graph[index] if index < len(graph) else ""
-            rows.append(left + " " * (left_width - terminal_cells(left)) + " | " + right)
-        return rows, 2, offset, graph_height
+            if index < len(graph):
+                rows.append(left + " " * (left_width - terminal_cells(left)) + " | " + graph[index])
+            else:
+                rows.append(left)
+        return rows + [""] * (budget - len(rows)), header_rows if graph_enabled else None, offset, graph_height
 
     def dashboard_lines(self, width, height):
         return self.dashboard_layout(width, height)[0]

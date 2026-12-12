@@ -731,17 +731,18 @@ def test_throughput_graph_measures_intervals_and_keeps_footer(terminal, monkeypa
         clock[0] += 5
         lines = phase.render_lines(120, 32)
         assert "Now 120.0/min" in lines[1]
-        assert [row[-1] for row in lines[2:17]] == ["⢸"] * 15
-        assert all(len(row) == 120 for row in lines[2:17])
+        assert [row[-1] for row in lines[2:6]] == ["⢸"] * 4
+        assert all(len(row) == 120 for row in lines[2:6])
+        assert lines[6:17] == [""] * 11
         phase.advance(5)
         clock[0] += 5
         lines = phase.render_lines(120, 32)
         assert "Now 60.0/min" in lines[1]
-        assert [row[-1] for row in lines[2:17]] == ["⡇"] * 7 + ["⣧"] + ["⣿"] * 7
+        assert [row[-1] for row in lines[2:6]] == ["⡇"] * 2 + ["⣿"] * 2
         clock[0] += 5
         lines = phase.render_lines(120, 32)
         assert "Now 0.0/min" in lines[1]
-        assert [row[-2:] for row in lines[2:17]] == ["⢸ "] * 7 + ["⢸⡄"] + ["⢸⡇"] * 6 + ["⢸⣇"]
+        assert [row[-2:] for row in lines[2:6]] == ["⢸ "] * 2 + ["⢸⡇", "⢸⣇"]
         assert len(lines) == 32 and "Overall progress" in lines[-1]
         assert lines[17:29] == [""] * 12
         for _ in range(70):
@@ -760,7 +761,8 @@ def test_dashboard_stacks_when_not_wide_enough(terminal, monkeypatch):
     with dl.Progress.operation(), dl.Progress("Checking tracks") as phase:
         lines = phase.render_lines(80, 32)
         assert "Music collection" in lines[0]
-        assert "Processing rate / minute" in lines[3]
+        assert lines[3] == ""
+        assert "Processing rate / minute" in lines[4]
         assert "Checking tracks" in lines[29]
         assert len(lines) == 32 and "Overall progress" in lines[-1]
         assert all(dl.terminal_cells(line) <= 80 for line in lines)
@@ -978,10 +980,12 @@ def test_progress_options_and_live_adjustments(terminal, monkeypatch):
     import argparse
     parser = argparse.ArgumentParser()
     dl.Progress.add_options(parser)
-    for name in ("RATE_SAMPLE_SECONDS", "RATE_HISTORY_SIZE", "REFRESH_SECONDS", "GRAPH_STYLE", "KEYS_ENABLED"):
+    for name in ("RATE_SAMPLE_SECONDS", "RATE_HISTORY_SIZE", "REFRESH_SECONDS", "GRAPH_STYLE",
+                 "RATE_GRAPH_ROWS", "KEYS_ENABLED"):
         monkeypatch.setattr(dl.Progress, name, getattr(dl.Progress, name))
     args = parser.parse_args(["--graph-interval", "2", "--graph-history", "20",
-                              "--progress-refresh", "0.5", "--graph-style", "ascii"])
+                              "--progress-refresh", "0.5", "--graph-style", "ascii",
+                              "--graph-height", "6"])
     dl.Progress.configure_options(args)
     clock = [100.0]
     monkeypatch.setattr(dl.time, "monotonic", lambda: clock[0])
@@ -1009,6 +1013,18 @@ def test_progress_options_and_live_adjustments(terminal, monkeypatch):
         assert dl.Progress.REFRESH_SECONDS == 0.25
         dl.Progress.adjust_graph(b"<")
         assert dl.Progress.REFRESH_SECONDS == 0.5
+        assert phase.dashboard_layout(120, 32)[3] == 6
+        dl.Progress.adjust_graph(b"h")
+        assert phase.dashboard_layout(120, 32)[3] == 5
+        dl.Progress.adjust_graph(b"H")
+        assert phase.dashboard_layout(120, 32)[3] == 6
+        for _ in range(20):
+            dl.Progress.adjust_graph(b"h")
+        assert dl.Progress.RATE_GRAPH_ROWS == 2
+        for _ in range(20):
+            dl.Progress.adjust_graph(b"H")
+        assert dl.Progress.RATE_GRAPH_ROWS == 12
+        assert phase.dashboard_layout(120, 32)[3] == 12
         dl.Progress.adjust_graph(b"g")
         assert dl.Progress.GRAPH_STYLE == "off"
         assert not phase.dashboard_lines(120, 32)
@@ -1022,6 +1038,7 @@ def test_progress_options_and_live_adjustments(terminal, monkeypatch):
     ["--graph-interval", "0"], ["--graph-interval", "nan"],
     ["--graph-history", "241"], ["--graph-history", "1.5"],
     ["--progress-refresh", "inf"], ["--graph-style", "invalid"],
+    ["--graph-height", "1"], ["--graph-height", "13"], ["--graph-height", "3.5"],
 ])
 def test_invalid_progress_options(argv):
     import argparse
@@ -1064,20 +1081,21 @@ def test_progress_keys_opt_in_and_tty_restore(terminal, monkeypatch):
         os.close(slave)
 
 
-def test_dashboard_uses_available_height_and_preserves_workers(terminal, monkeypatch):
+def test_dashboard_uses_fixed_height_and_preserves_workers(terminal, monkeypatch):
     monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
     with dl.Progress.operation(), dl.Progress("Work") as phase:
         for height in (32, 40, 60):
             rows, start, offset, graph_height = phase.dashboard_layout(120, height)
             assert start == 2 and offset == 0
-            assert graph_height == height - 17
+            assert graph_height == 4
             assert len(rows) == height - 15
+            assert rows[6:] == [""] * (height - 21)
         phase.note_rows([f"Worker {i}" for i in range(12)])
         lines = phase.render_lines(120, 40)
         assert len(lines) == 40
         assert all(f"Worker {i}" in "\n".join(lines) for i in range(12))
         assert lines[-1].find("Overall progress") >= 0
-        assert phase.dashboard_layout(120, 40)[3] == 12
+        assert phase.dashboard_layout(120, 40)[3] == 4
 
 
 def test_single_line_taste_tags_and_daily_counts(terminal, monkeypatch):
@@ -1134,6 +1152,40 @@ def test_daily_dates_take_priority_over_tag_rows(terminal, monkeypatch):
         wide = "\n".join(phase.render_lines(160, 50))
         assert all(row in wide for row in phase.daily_listen_lines(daily))
         assert wide.index("Daily UTC 2026-12-06") < wide.index("Genre tags")
+
+
+def test_dashboard_sections_and_graph_key_legend(terminal, monkeypatch):
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {
+        "cached_audio_records": 10, "song_title_credit_pairs": 9,
+        "album_credit_title_year_groups": 2, "artist_names": 3, "distinct_genres": 4,
+    })
+    monkeypatch.setattr(dl, "taste_progress_snapshot", lambda: {
+        "consumption": [{"label": "Last.fm (recent)", "count": 100, "unit": "scrobbles"}],
+        "daily": [("2026-12-12", {"Last.fm": 15}), ("2026-12-11", {"Last.fm": 20})],
+        "prose": "Leading genre is Rock.",
+        "tags": [("Genres", [("Rock", 100)])],
+    })
+    with dl.Progress.operation(), dl.Progress("Work") as phase:
+        rows = phase.collection_lines(80, 50)
+        assert [i for i, row in enumerate(rows) if not row] == [3, 5, 8, 10]
+        assert rows[6:8] == phase.daily_listen_lines(dl.Progress._operation.taste_snapshot["daily"])
+        assert "Rock" in rows[9] and "Genre tags" in rows[11]
+        compact = phase.collection_lines(80, 32, max_rows=7)
+        assert "" not in compact
+        assert all(row in compact for row in rows[6:8])
+        with monkeypatch.context() as m:
+            # Simulate the already-tested foreground-TTY opt-in state.
+            m.setattr(dl.Progress, "_key_state", (0, None))
+            for width in (80, 112, 160):
+                dashboard, start, offset, plot_height = phase.dashboard_layout(width, 50)
+                assert plot_height == 4
+                assert "h/H rows g mode" in dashboard[start - 1]
+                assert all(dl.terminal_cells(row) <= width for row in dashboard)
+            m.setattr(dl.Progress, "GRAPH_STYLE", "off")
+            dashboard, start, offset, plot_height = phase.dashboard_layout(120, 50)
+            assert start is None and plot_height == 0
+            assert "Processing graph: off (g to show)" in "\n".join(dashboard)
+            assert "h/H rows g mode" in "\n".join(dashboard)
 
 
 def test_daily_aggregate_retains_only_recent_observed_utc_days(monkeypatch):
