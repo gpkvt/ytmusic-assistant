@@ -3323,6 +3323,7 @@ def _main(*, json_output=False):
     maintenance.add_argument('--refresh-genres', action='store_true', help='Refresh genre tags only in ~/Music recursively; no downloads or playlist changes')
     maintenance.add_argument('--benchmark-genres', action='store_true', help='Compare local genre inference batch sizes 4, 8, 16, 32, 64 and 128 without audio/cache changes')
     maintenance.add_argument('--hardlink-identical', '--hardlink', dest='hardlink_identical', action='store_true', help='Hardlink byte-identical local files under ~/Music, preserving names and directories')
+    maintenance.add_argument('--complete-all-albums', action='store_true', help='Complete all discoverable local albums; prefer canonical album hardlinks')
     maintenance.add_argument('--complete-albums', type=int, metavar='N', help='Download verified albums with at least N distinct matching local songs in ~/Music')
     maintenance.add_argument('--number-album-tracks', action='store_true', help='Prefix existing album audio filenames with verified track/disc numbers and update local M3U playlists')
     maintenance.add_argument('--refresh-tag-cache', action='store_true', help='Refresh local SQLite audio tag cache without changing music files')
@@ -3361,9 +3362,13 @@ def _main(*, json_output=False):
     args=parser.parse_args()
     if args.json and not args.command and not any((
             args.refresh_genres, args.benchmark_genres, args.hardlink_identical,
-            args.complete_albums is not None, args.refresh_tag_cache, args.download_artwork, args.number_album_tracks)):
+            args.complete_albums is not None, args.complete_all_albums, args.refresh_tag_cache, args.download_artwork, args.number_album_tracks)):
         parser.error("--json requires a single command or maintenance action; use the interactive shell without --json")
     Progress.enabled = not args.no_progress
+    if args.complete_all_albums:
+        if args.command:
+            parser.error('--complete-all-albums cannot be combined with another music request')
+        args.command = ['Complete all albums']
     if args.complete_albums is not None:
         if not 1 <= args.complete_albums <= 999999:
             parser.error('--complete-albums requires a positive integer up to 999999')
