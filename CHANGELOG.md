@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use a white 3×3 Braille-style dot grid (⠿⠇) for informational status markers, matching the animated spinner’s dot style.
+
 - Anchor the overall progress footer to the terminal's bottom row, reserve blank diagnostic and item slots, and redraw the live frame in place instead of shifting it as workers change.
 
 - Expand the progress task-name column to the available terminal width without a fixed maximum, retain the aligned numeric and timing fields, and stack active items beneath the phase.
