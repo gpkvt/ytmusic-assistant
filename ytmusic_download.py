@@ -218,10 +218,19 @@ class Progress:
             return True
 
     def refresh_control_line(self):
-        return f"Graph [-] {self.RATE_SAMPLE_SECONDS * 1000:g}ms [+]"
+        return f"[-] {self.RATE_SAMPLE_SECONDS * 1000:g}ms [+]"
 
     def graph_control_rows(self):
         return ((self.refresh_control_line(), (("[-]", b"-"), ("[+]", b"+"))),)
+
+    def graph_control_positions(self, content):
+        """Locate the complete button group at the end of the metrics row."""
+        content = content.rstrip()
+        for control, buttons in self.graph_control_rows():
+            if content == control or content.endswith(" | " + control):
+                offset = terminal_cells(content) - terminal_cells(control)
+                return [(offset + control.index(button), button, key) for button, key in buttons]
+        return []
 
     def refresh_targets(self, dashboard, graph_offset=0):
         """Map complete, visible graph buttons to 1-based terminal cells."""
@@ -229,12 +238,9 @@ class Progress:
         for row, line in enumerate(dashboard, 1):
             prefix = progress_width(line, graph_offset)
             content = line[len(prefix):]
-            for control, buttons in self.graph_control_rows():
-                if content.rstrip() != control:
-                    continue
-                for button, key in buttons:
-                    start = graph_offset + control.index(button) + 1
-                    targets.update({(row, start + cell): key for cell in range(len(button))})
+            for offset, button, key in self.graph_control_positions(content):
+                start = graph_offset + offset + 1
+                targets.update({(row, start + cell): key for cell in range(len(button))})
         return targets
 
     def handle_progress_input(self, data):
@@ -773,16 +779,29 @@ class Progress:
             heading += mode
         metrics = f"Now {samples[-1]:,.1f}/min | Peak {peak:,.1f}/min" if samples else "Collecting samples..."
         refresh = f" | Refresh {self.REFRESH_SECONDS:.3g}s"
-        history = (f" | {self.RATE_HISTORY_SIZE} samples"
-                   if self.RATE_HISTORY_SIZE != 4096 else " | Full-width history")
-        if terminal_cells(metrics + refresh) <= width:
-            metrics += refresh
-        if terminal_cells(metrics + history) <= width:
-            metrics += history
-        headers = [heading, metrics]
         if Progress._key_state is not None:
-            headers.extend(line for line, _ in self.graph_control_rows())
-        headers = [progress_width(line, width) for line in headers]
+            control = self.refresh_control_line()
+            suffix = " | " + control
+            # Reserve the complete button group before optional metrics.
+            # The heading already identifies the rate unit on narrow panels.
+            if samples and terminal_cells(metrics + suffix) > width:
+                metrics = f"Now {samples[-1]:,.1f} | Peak {peak:,.1f}"
+            if samples and terminal_cells(metrics + suffix) > width:
+                metrics = f"Now {samples[-1]:.4g} | Peak {peak:.4g}"
+            if terminal_cells(metrics + refresh + suffix) <= width:
+                metrics += refresh
+            if terminal_cells(metrics + suffix) <= width:
+                metrics += suffix
+            else:
+                metrics = control  # Only possible on a very narrow plot.
+        else:
+            if terminal_cells(metrics + refresh) <= width:
+                metrics += refresh
+            if self.RATE_HISTORY_SIZE != 4096:
+                history = f" | {self.RATE_HISTORY_SIZE} samples"
+                if terminal_cells(metrics + history) <= width:
+                    metrics += history
+        headers = [progress_width(line, width) for line in (heading, metrics)]
         previous = Progress._operation.rate_previous_phases
         if (not samples and not previous) or width < 1:
             return headers + [""] * height
@@ -836,9 +855,8 @@ class Progress:
         # Reserve diagnostics, footer, phase header, active item, separator,
         # and one bottom rule. A stacked divider uses one more content row.
         budget = max(0, height - self.diagnostic_capacity(height) - 5)
-        keys = Progress._key_state is not None
         graph_enabled = self.GRAPH_STYLE != "off"
-        header_rows = 2 + int(keys) if graph_enabled else 0
+        header_rows = 2 if graph_enabled else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
         graph_budget = header_rows + plot_rows
         wide = width >= 112
@@ -996,16 +1014,17 @@ class Progress:
         if control_offset is not None:
             prefix = progress_width(line, control_offset)
             content = line[len(prefix):]
-            for control, buttons in self.graph_control_rows():
-                if content.rstrip() == control:
-                    positions = sorted((control.index(button), button) for button, _ in buttons)
-                    pieces = [prefix]
-                    last = 0
-                    for start, button in positions:
-                        pieces.extend((content[last:start], paint(button, "1;36")))
-                        last = start + len(button)
-                    pieces.append(content[last:])
-                    return "".join(pieces)
+            positions = self.graph_control_positions(content)
+            if positions:
+                pieces = [prefix]
+                last = 0
+                for start, button, _ in sorted(positions):
+                    # Convert terminal columns to string offsets before slicing.
+                    start = len(progress_width(content, start))
+                    pieces.extend((content[last:start], paint(button, "1;36")))
+                    last = start + len(button)
+                pieces.append(content[last:])
+                return "".join(pieces)
         if not header:
             return re.sub(r"^(\s*)([•>])", lambda m: m[1] + paint(m[2], "36"), line)
         # Match only renderer-generated fields. No external ANSI sequences are accepted.

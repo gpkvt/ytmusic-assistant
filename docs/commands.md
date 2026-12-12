@@ -109,10 +109,10 @@ The same options work with `python3 sync_mp3.py`. Use `--graph-style off` to hid
 On a foreground terminal only the graph sampling interval can be changed live:
 
 ```text
-Graph [-] 5000ms [+]
+Now 2,500.0/min | Peak 25,000.0/min | [-] 5000ms [+]
 ```
 
-Press or click `-` to subtract 100 ms (faster sampling), or `+` to add 100 ms (slower sampling). No extra flags are needed. Buttons are highlighted when color is enabled. Set history, graph height, graph style and screen redraw interval using their startup options. `--graph-style off` hides the graph and its controls. Use `--no-progress-mouse` for keyboard only, or `--no-progress-keys` to disable both (explicit `--progress-mouse` re-enables keyboard input). Input pauses during prompts, restores terminal settings on exit and never reads redirected stdin or background terminals. Ctrl+C retains its cancellation behavior. Changing graph sampling clears history, not provider pacing.
+The interval buttons sit on the current/peak metrics row instead of the full-width history label; on narrow panels repeated units and optional redraw information yield to the complete button group. Press or click `-` to subtract 100 ms (faster sampling), or `+` to add 100 ms (slower sampling). No extra flags are needed. Buttons are highlighted when color is enabled. Set history, graph height, graph style and screen redraw interval using their startup options. `--graph-style off` hides the graph and its controls. Use `--no-progress-mouse` for keyboard only, or `--no-progress-keys` to disable both (explicit `--progress-mouse` re-enables keyboard input). Input pauses during prompts, restores terminal settings on exit and never reads redirected stdin or background terminals. Ctrl+C retains its cancellation behavior. Changing graph sampling clears history, not provider pacing.
 
 ### Disable progress
 

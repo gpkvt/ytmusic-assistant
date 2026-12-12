@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Use robust phase-local throughput graph scaling to keep normal rates visible despite extreme peaks, retaining raw measured current/peak values and labeling clipped scales.
+- Use robust phase-local throughput graph scaling to keep normal rates visible despite extreme peaks, retaining raw measured current/peak values and labeling clipped scales. Move the interval buttons into the metrics row in place of the full-width history label.
 
 - Identify the installed build with a PR suffix in version and help displays while retaining the base release version.
 
