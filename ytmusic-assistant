@@ -3329,7 +3329,8 @@ def _main(*, json_output=False):
                         help='Local AI startup and per-request timeout in seconds (default: %(default)s)')
     parser.add_argument('--dry-run',action='store_true')
     parser.add_argument('--no-progress',action='store_true',help='Disable live terminal progress and retain ordinary logs')
-    parser.add_argument('--no-resume-notice', action='store_true', help='Do not announce saved download resume checkpoints on startup')
+    parser.add_argument('--no-resume-notice', '--no-resume', dest='no_resume_notice', action='store_true',
+                        help='Do not announce or automatically load saved download checkpoints on startup')
     Progress.add_options(parser)
     parser.add_argument('--json', action='store_true', help='Emit one JSON object on stdout; progress and prompts remain on stderr')
     parser.add_argument('--genre-batch-size', type=int, choices=range(1, 129), default=None, metavar='N', help='Local AI release batch size for genre refresh (1–128; default 4)')
@@ -3421,8 +3422,18 @@ def _main(*, json_output=False):
                     raise AssistantError("No saved download resume checkpoint found.")
                 args.command = ["Download retry file " + shlex.quote(str(checkpoints[0]))]
             elif checkpoints:
+                # A normal interactive launch continues the newest saved
+                # download, but explicit commands and maintenance win.
+                auto_resume = (not args.command and not args.json and sys.stdin.isatty()
+                               and not any((args.refresh_genres, args.benchmark_genres,
+                                            args.hardlink_identical, args.refresh_tag_cache,
+                                            args.download_artwork, args.number_album_tracks)))
+                if auto_resume:
+                    args.command = ["Download retry file " + shlex.quote(str(checkpoints[0]))]
+                action = ("Loading checkpoint; normal download confirmation applies."
+                          if auto_resume else "Use --resume to continue.")
                 status_print("info", f"Found {len(checkpoints)} download resume checkpoint(s); newest: "
-                             f"{progress_text(checkpoints[0])}. Use --resume to continue.", file=sys.stderr)
+                             f"{progress_text(checkpoints[0])}. {action}", file=sys.stderr)
         command = ' '.join(args.command)
         if args.recheck:
             from ytmusic_download import local_album_request

@@ -10219,6 +10219,12 @@ def write_resume_checkpoint(config, targets, fmt, args, *, path=None, minimum=No
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
+        # Never replace a usable checkpoint with a recipe startup cannot read.
+        from types import SimpleNamespace
+        try:
+            read_retry_file(temporary, SimpleNamespace(), automatic=True)
+        except DownloadError as exc:
+            raise OSError("Invalid resume checkpoint recipe") from exc
         if path is None:
             path = temporary.with_name(temporary.name[1:])
             os.link(temporary, path)
@@ -10804,6 +10810,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
     for artist, title, reason in failures:
         print(f"{terminal_failure_marker()} Skipped unresolved album: {summary_text(artist)} — {summary_text(title)} ({reason})")
     if failures:
+        args.resume_discovery_failed = True
         status_print("warning", f"Warning: {len(failures)} album searches or rankings could not be completed.")
     exclusions.report()
     status_print("success", f"Selected {len(chosen)} albums with at least {minimum} distinct local songs.")
@@ -10885,6 +10892,10 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     resume_identity = None
     previous_resume = Path(retry_file).expanduser() if retry else None
     previous_identity = resume_file_identity(previous_resume, config) if previous_resume is not None else None
+    # Replace a managed checkpoint in place on replay. A crash must not
+    # leave two competing recipes for the same operation.
+    if previous_identity is not None:
+        resume_path, resume_identity = previous_resume, previous_identity
     last_checkpoint = None
 
     def checkpoint(targets, *, discovery_minimum=None, force=True):
@@ -10902,6 +10913,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             resume_path = write_resume_checkpoint(config, targets, fmt, args, path=resume_path,
                                                   minimum=discovery_minimum, canonical=complete_all)
             resume_identity = resume_file_identity(resume_path, config)
+            if resume_identity is None:
+                raise OSError("Resume checkpoint could not be verified")
             last_checkpoint = now
             if first:
                 status_print("info", f"Resume checkpoint: {resume_path}")
@@ -10916,10 +10929,15 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         except OSError:
             status_print("warning", "Could not remove completed resume checkpoint.", flush=True)
 
+    def require_checkpoint(targets, *, discovery_minimum=None):
+        if not args.dry_run and (targets or discovery_minimum is not None):
+            if not checkpoint(targets, discovery_minimum=discovery_minimum):
+                raise DownloadError("Cannot continue safely without a valid resume checkpoint.")
+
     # Deterministic local discovery can safely be restarted before catalogue
     # targets exist. Do not persist arbitrary natural-language requests.
     if not retry and minimum is not None:
-        checkpoint([], discovery_minimum=minimum)
+        require_checkpoint([], discovery_minimum=minimum)
     if minimum is not None:
         discovery = ("Scanning local audio", "Matching loose songs", "Checking candidate albums",
                      "Selecting releases")
@@ -10937,25 +10955,36 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         else:
             selected_targets = local_album_targets(yt, model, minimum, args, confirm, config=config)
         if not selected_targets:
-            retire(resume_path, resume_identity)
             if not args.dry_run:
-                retire(previous_resume, previous_identity)
+                if retry or getattr(args, "resume_discovery_failed", False):
+                    status_print("warning", "No releases selected; resume checkpoint retained.")
+                else:
+                    retire(resume_path, resume_identity)
             return
     elif complete_all:
         # Rebuild fresh local evidence for the saved canonical album mode.
         local_album_tracks(Path.home() / "Music", preview=True, reuse_index=reuse_index)
     plans = []
     targets_to_resolve = list(selected_targets if selected_targets is not None else download_targets(yt, model, command, args, confirm))
-    if not retry:
-        known = [retry_target(target, target["kind"], target.get("id"))
-                 if target.get("kind") in ("song", "album", "playlist") else None
-                 for target in targets_to_resolve]
-        if known and all(known):
-            checkpoint(known)
+    # For new requests and replayed local discovery, save the full set of
+    # known target IDs before fetching track locations. Named requests may
+    # only acquire their catalogue IDs during resolution.
+    known = [retry_target(target, target["kind"], target.get("id"))
+             if target.get("kind") in ("song", "album", "playlist") else None
+             for target in targets_to_resolve]
+    save_selection = not retry or minimum is not None
+    if save_selection and known and all(known):
+        require_checkpoint(known)
+        save_selection = False
     Progress.start_phase("Resolving targets", phase_rate=True)
-    for target in progress_iter(targets_to_resolve, "Resolving download targets",
-                                lambda t: t.get('title') or t.get('id', ''), phase_rate=True):
+    for index, target in enumerate(progress_iter(targets_to_resolve, "Resolving download targets",
+                                lambda t: t.get('title') or t.get('id', ''), phase_rate=True)):
         kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
+        if save_selection:
+            known[index] = retry_target(target, kind, ident)
+            if all(known):
+                require_checkpoint(known)
+                save_selection = False
         entries = []
         for row, location in catalogue_results(yt, tracks, "Resolving track locations", music_location, label):
             folder, filename = location
@@ -10999,13 +11028,14 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         return
     initial_resume = failed_retry_targets(plans, {}, set(), set())
     if not retry:
-        checkpoint(initial_resume)
+        require_checkpoint(initial_resume)
     if not args.yes and confirm('Download selected audio? [y/N] ').strip().lower() not in ('y', 'yes'):
-        retire(resume_path, resume_identity)
+        if not retry:
+            retire(resume_path, resume_identity)
         status_print("info", 'Cancelled.')
         return
-    if retry and checkpoint(initial_resume):
-        retire(previous_resume, previous_identity)
+    if retry:
+        require_checkpoint(initial_resume)
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
     throttle = DownloadThrottle()
 

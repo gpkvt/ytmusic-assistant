@@ -31,7 +31,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--dry-run` | Preview planned actions |
 | `--no-progress` | Disable the live terminal status display; retain ordinary logs |
 | `--resume` | Resume the newest valid automatic download checkpoint |
-| `--no-resume-notice` | Suppress the startup resume-file announcement |
+| `--no-resume`, `--no-resume-notice` | Skip automatic resume and suppress the startup checkpoint announcement |
 | `--graph-interval SECONDS` | Throughput sampling interval, 0.25–60 seconds (default 5) |
 | `--graph-history SAMPLES` | Optional history limit, 10–240; default retains up to 4096 samples to fill the graph panel |
 | `--progress-refresh SECONDS` | Screen redraw interval, 0.05–2 seconds (default 0.125) |
@@ -160,7 +160,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--dry-run` | `ytmusic-assistant --dry-run 'Download album Showbiz by Muse'` |
 | `--no-progress` | `ytmusic-assistant --no-progress --refresh-tag-cache` |
 | `--resume` | `ytmusic-assistant --resume` |
-| `--no-resume-notice` | `ytmusic-assistant --no-resume-notice` |
+| `--no-resume`, `--no-resume-notice` | `ytmusic-assistant --no-resume` |
 | `--json` | `ytmusic-assistant --json 'Show Taste status'` |
 | `--yes` | `ytmusic-assistant --yes 'Download album Showbiz by Muse'` |
 | `--backend auto` | `ytmusic-assistant --backend auto --dry-run 'Create a Top 20 Indie Rock playlist'` |
@@ -548,7 +548,7 @@ ytmusic-assistant --dry-run 'Download https://youtu.be/VIDEO_ID_1 and https://yo
 ytmusic-assistant --resume
 ```
 
-Ctrl+C (Strg+C) stops an active download and preserves a private automatic checkpoint in the configuration directory. Checkpoints are written before deterministic local discovery or known-target resolution, before audio changes, periodically during post-processing and on interruption or failure. Successful runs remove their managed checkpoint; explicitly declining a new download removes its pre-confirmation checkpoint. Startup announces the newest valid checkpoint on stderr unless `--no-resume-notice` is set. `--resume` chooses the newest checkpoint, retains the saved format, canonical album mode and discovery selection/recheck options and requires ordinary confirmation unless `--yes` is given. During initial discovery, resume restarts discovery rather than serializing intermediate catalogue data; requests without known IDs or a deterministic local completion threshold cannot be checkpointed before resolution. No raw command text or credentials are saved. A hard kill can lose progress since the last checkpoint. Existing audio and partial files are revalidated on replay. Dry runs never write or retire checkpoints.
+Ctrl+C (Strg+C) stops an active download and preserves a private automatic checkpoint in the configuration directory. Checkpoints are written before deterministic local discovery or known-target resolution, before audio changes, periodically during post-processing and on interruption or failure. Successful runs remove their managed checkpoint; explicitly declining a new download removes its pre-confirmation checkpoint. A normal interactive startup without a command or maintenance action announces and loads the newest valid checkpoint on stderr, retaining ordinary download confirmation unless `--yes` is given. Explicit commands and noninteractive input are never replaced. Use `--no-resume` (or `--no-resume-notice`) to skip automatic resume and its announcement, or `--resume` to explicitly resume the newest checkpoint, including in scripts. Replay retains the saved format, canonical album mode and discovery selection/recheck options, updates a managed checkpoint in place and retains it if confirmation is declined. A staged checkpoint must pass the startup reader; if a required checkpoint cannot be saved, the download stops before audio changes. During initial discovery, resume restarts discovery rather than serializing intermediate catalogue data; requests without known IDs or a deterministic local completion threshold cannot be checkpointed before resolution. No raw command text or credentials are saved. A hard kill can lose progress since the last checkpoint. Existing audio and partial files are revalidated on replay. Dry runs never write or retire checkpoints.
 
 #### Retry only unfinished tracks from a saved retry recipe
 

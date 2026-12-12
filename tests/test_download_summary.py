@@ -389,3 +389,48 @@ def test_stopped_queue_keeps_unfinished_tracks_in_retry(fake_download, monkeypat
         dict(target, track_ids=[row["videoId"] for row in rows], unresolved=[], rebuild_manifest=True)]
     dl.write_album_m3u.assert_not_called()
     dl.MusicMetadataTagger.assert_not_called()
+
+
+def test_resume_checkpoint_write_failure_stops_before_audio_changes(fake_download, monkeypatch):
+    _, config, _ = fake_download
+    monkeypatch.setattr(dl, "write_resume_checkpoint", Mock(side_effect=OSError("disk full")))
+    with pytest.raises(dl.DownloadError, match="without a valid resume checkpoint"):
+        dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
+    dl.ensure_ytdlp_current.assert_not_called()
+    dl.repair_existing_filename.assert_not_called()
+
+
+def test_resumed_discovery_saves_selection_in_same_file_before_resolution(fake_download, monkeypatch):
+    _, config, target = fake_download
+    path = dl.write_resume_checkpoint(config, [], "original", options(), minimum=1)
+    monkeypatch.setattr(dl, "local_album_targets", Mock(return_value=[target]))
+    def interrupted(*args, **kwargs):
+        assert dl.find_resume_files(config) == [path]
+        assert json.loads(path.read_text())["targets"] == [target]
+        raise KeyboardInterrupt
+    monkeypatch.setattr(dl, "resolve", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        dl.download(Mock(), Mock(), f'Download retry file "{path}"', options(), Mock(), config)
+    assert dl.find_resume_files(config) == [path]
+
+
+def test_declined_resume_retains_checkpoint(fake_download):
+    _, config, target = fake_download
+    path = dl.write_resume_checkpoint(config, [target], "original", options())
+    before = path.read_bytes()
+    dl.download(Mock(), Mock(), f'Download retry file "{path}"',
+                options(yes=False), Mock(return_value="n"), config)
+    assert path.read_bytes() == before
+    assert dl.find_resume_files(config) == [path]
+    dl.ensure_ytdlp_current.assert_not_called()
+
+
+def test_invalid_checkpoint_update_preserves_previous_recipe(tmp_path):
+    target = {"kind": "song", "id": "a" * 11}
+    path = dl.write_resume_checkpoint(tmp_path, [target], "original", options())
+    before = path.read_bytes()
+    with pytest.raises(OSError, match="Invalid resume checkpoint recipe"):
+        dl.write_resume_checkpoint(tmp_path, [{"kind": "song", "id": "invalid"}],
+                                   "original", options(), path=path)
+    assert path.read_bytes() == before
+    assert dl.find_resume_files(tmp_path) == [path]

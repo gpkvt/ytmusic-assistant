@@ -149,3 +149,38 @@ raise SystemExit(app["main"]())
     payload = json.loads(result.stdout)
     assert payload["messages"] == ["Finished"]
     assert "native diagnostic" in result.stderr
+
+
+@pytest.mark.parametrize("flags,expected_resume", [
+    ([], True),
+    (["--no-resume"], False),
+    (["--no-resume-notice"], False),
+])
+def test_interactive_startup_uses_newest_resume(assistant, monkeypatch, tmp_path, flags, expected_resume):
+    import os
+    import shlex
+    import sys
+    from types import SimpleNamespace
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path)
+    auth = tmp_path / "browser.json"
+    auth.write_text("{}")
+    auth.chmod(0o600)
+    older = dl.write_resume_checkpoint(tmp_path, [{"kind": "song", "id": "a" * 11}], "original", SimpleNamespace())
+    newer = dl.write_resume_checkpoint(tmp_path, [{"kind": "song", "id": "b" * 11}], "original", SimpleNamespace())
+    os.utime(older, (1, 1))
+    os.utime(newer, (2, 2))
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setitem(sys.modules, "ytmusicapi", SimpleNamespace(YTMusic=Mock()))
+    monkeypatch.setattr(assistant, "browser_auth_snapshot", lambda text: None)
+    monkeypatch.setattr(assistant, "Model", Mock())
+    execute = Mock()
+    monkeypatch.setattr(assistant, "execute", execute)
+    monkeypatch.setattr(assistant, "input", Mock(return_value="quit"))
+    monkeypatch.setattr(sys, "argv", ["ytmusic-assistant", "--auth", str(auth), "--no-progress", *flags])
+    assert assistant.main() == 0
+    if expected_resume:
+        assert execute.call_args.args[2] == "Download retry file " + shlex.quote(str(newer))
+        assert not execute.call_args.args[3].yes
+    else:
+        execute.assert_not_called()
+    assert set(dl.find_resume_files(tmp_path)) == {older, newer}

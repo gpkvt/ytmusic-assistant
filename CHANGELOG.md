@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Load the newest private download checkpoint on normal interactive startup, preserve explicit commands and confirmation, validate checkpoint writes and update resumed recipes in place.
 - Use yellow Braille dot rectangles for warnings and red crosses for errors in terminal status messages and live diagnostics.
 - Prevent duplicate warning and error severity prefixes in shared status messages and live progress diagnostics.
 - Label the graph's measured interval average as Avg and clarify that Peak is the maximum sampled interval average; cover burst, idle and delayed sampling.
