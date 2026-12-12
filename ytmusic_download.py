@@ -337,7 +337,7 @@ class Progress:
         """Reserve twelve rows where possible, keeping two headers and an item."""
         return min(self.ERROR_ROWS, max(0, height - 3))
 
-    def collection_lines(self, width, height, *, display_width=None):
+    def collection_lines(self, width, height, *, display_width=None, max_rows=None):
         """Load read-only collection and taste snapshots once, only when there is room."""
         overall = Progress._operation
         if (overall is None or height < self.COLLECTION_MIN_HEIGHT
@@ -354,8 +354,9 @@ class Progress:
             f"Albums: {stats['album_credit_title_year_groups']:,}  |  Artists: {stats['artist_names']:,}  |  Genres: {stats['distinct_genres']:,}",
         ] if stats else []
         width = display_width if display_width is not None else width
-        if overall.taste_snapshot:
-            remaining = "Musical taste (cached): " + overall.taste_snapshot
+        taste = overall.taste_snapshot
+        if taste.get("prose"):
+            remaining = "Musical taste (cached): " + taste["prose"]
             # Reserve at most three lines for the prose; wrap by display cells.
             for index in range(3):
                 if terminal_cells(remaining) <= width:
@@ -371,7 +372,69 @@ class Progress:
                     part = part[:boundary]
                 lines.append(part)
                 remaining = remaining[len(part):].lstrip()
-        return [progress_width(line, width) for line in lines]
+        # At minimum preserve the phase header and a current item after the
+        # twelve diagnostic rows and the footer. Prioritize a count per service
+        # and a compact genre/artist cloud over extra category/detail rows.
+        limit = max_rows if max_rows is not None else height - self.diagnostic_capacity(height) - 3
+        consumption = self.consumption_lines(taste.get("consumption", ()), width)
+        tags = self.taste_tag_lines(taste.get("tags", ()), width)
+        # Three source totals and at least two taste categories fit on a
+        # 32-row stacked dashboard, even with the three-line taste portrait.
+        lines.extend(consumption[:3])
+        lines.extend(tags)
+        lines.extend(consumption[3:])
+        return [progress_width(line, width) for line in lines[:max(0, limit)]]
+
+    def consumption_lines(self, rows, width):
+        """Show separate snapshot counts and only recorded Limusic duration."""
+        totals, details = [], []
+        for row in rows:
+            text = f"{row['label']}: {row['count']:,} {row['unit']} (cached)"
+            if "listening_hours" in row:
+                duration = f" | {row['listening_hours']:,.1f} h recorded"
+                if terminal_cells(text + duration) <= width:
+                    text += duration
+                elif terminal_cells(text.removesuffix(" (cached)") + duration) <= width:
+                    text = text.removesuffix(" (cached)") + duration
+                else:
+                    details.append(row["label"] + duration)
+            counts = " | ".join(f"{row[key]:,} {label}" for key, label in
+                                 (("distinct_songs", "songs"), ("distinct_artists", "artists"),
+                                  ("distinct_albums", "albums")) if key in row)
+            if counts:
+                if terminal_cells(text + " | " + counts) <= width:
+                    text += " | " + counts
+                else:
+                    details.append(f"{row['label']}: {counts}")
+            totals.append(text)
+        return totals + details
+
+    def taste_tag_lines(self, categories, width):
+        """A terminal-sized tag cloud with explicit relative scores and weights."""
+        lines = []
+        full = "█" if self.unicode_symbols() else "#"
+        for label, rows in categories:
+            if not rows:
+                continue
+            category = {"Genres": "Genre", "Artists": "Artist", "Songs": "Song", "Albums": "Album"}[label]
+            prefix = f"{category} tags (0–100): " if self.unicode_symbols() else f"{category} tags (0-100): "
+            capacity = width - terminal_cells(prefix)
+            if capacity < 12:
+                continue
+            count = min(len(rows), 3 if capacity >= 70 else 2 if capacity >= 32 else 1)
+            cell = (capacity - 2 * (count - 1)) // count
+            tags = []
+            for name, score in rows[:count]:
+                weight = full * max(1, min(5, round(score / 20)))
+                value = "<1" if 0 < score < 0.5 else f"{score:.0f}"
+                tail = f" {weight} {value}"
+                name = progress_text(name, width=100)
+                room = cell - terminal_cells(tail)
+                if terminal_cells(name) > room:
+                    name = progress_width(name, max(0, room - 1)) + ("…" if self.unicode_symbols() else "~")
+                tags.append(name + tail)
+            lines.append(prefix + "  ".join(tags))
+        return lines
 
     def reset_rate_scope(self, scope):
         """Start a fresh sampling window for a different active phase."""
@@ -431,7 +494,12 @@ class Progress:
                 or width < self.COLLECTION_MIN_WIDTH):
             return []
         left_width = max(60, width // 2) if width >= 112 else width
-        collection = self.collection_lines(width, height, display_width=left_width)
+        # Reserve the graph's six rows in stacked layouts, plus twelve
+        # diagnostics, the phase header, one active item and the footer.
+        budget = height - self.diagnostic_capacity(height) - 3
+        if width < 112:
+            budget -= self.RATE_GRAPH_ROWS + 2
+        collection = self.collection_lines(width, height, display_width=left_width, max_rows=budget)
         if not collection:
             return self.throughput_lines(width)
         if width < 112:
@@ -5327,25 +5395,26 @@ def collection_progress_snapshot():
 
 
 def taste_progress_snapshot():
-    """Summarize saved positive rankings without reading history or starting AI."""
+    """Read the saved taste dashboard once, without history reads or AI."""
     import sqlite3
 
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant"
     try:
         # Import lazily to keep the shared progress renderer independent at import time.
-        from ytmusic_reports import overall_taste_clouds, overall_taste_prose
+        from ytmusic_reports import (overall_taste_clouds, overall_taste_prose,
+                                     cached_consumption_rows, TASTE_CLOUD_CATEGORIES)
         with inspect_connection(config, "taste.sqlite3", timeout=0.1) as db:
             if db is None:
-                return ""
+                return {}
             deadline = time.monotonic() + 0.5
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             profiles = database_status_stats(db, "taste_profiles", False)["profiles"]
         combined, _ = overall_taste_clouds(profiles)
-        if not any(rows for rows, _ in combined.values()):
-            return ""
-        return progress_text(overall_taste_prose(combined, compact=True), width=400)
-    except (OSError, sqlite3.Error, DownloadError, ImportError, ValueError, TypeError, KeyError, OverflowError):
-        return ""
+        return {"prose": progress_text(overall_taste_prose(combined, compact=True), width=400),
+                "tags": [(label, combined[key][0]) for key, label in TASTE_CLOUD_CATEGORIES],
+                "consumption": cached_consumption_rows(profiles)}
+    except (OSError, sqlite3.Error, DownloadError, ImportError, ValueError, TypeError, KeyError, OverflowError, AttributeError):
+        return {}
 
 
 def genre_catalogue_stats(db):

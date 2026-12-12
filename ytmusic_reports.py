@@ -523,9 +523,8 @@ TASTE_CLOUD_SERVICES = {"lastfm-live": "Last.fm", "lastfm-csv": "Last.fm",
 TASTE_HISTORY_PRIORITY = {"all-time": 3, "export-history": 3, "recent": 2, "last-30-days": 1}
 
 
-def overall_taste_clouds(profiles):
-    """Compare bounded positive rankings, not summed listening-event counts."""
-    from fractions import Fraction
+def select_taste_profiles(profiles):
+    """Pick one broad listening snapshot and one loved snapshot per service."""
     from math import isfinite
 
     selected = {}
@@ -548,6 +547,14 @@ def overall_taste_clouds(profiles):
         if key not in selected or rank > selected[key][0]:
             selected[key] = (rank, profile)
 
+    return selected
+
+
+def overall_taste_clouds(profiles):
+    """Compare bounded positive rankings, not summed listening-event counts."""
+    from fractions import Fraction
+
+    selected = select_taste_profiles(profiles)
     sources = []
     for (service, slot), (_, profile) in sorted(selected.items()):
         sources.append(f"{TASTE_CLOUD_SOURCES[profile['source']]}: {TASTE_CLOUD_SCOPES[profile['scope']]}")
@@ -581,6 +588,39 @@ def overall_taste_clouds(profiles):
         rows = [(labels[identity], float(score * 100 / len(by_service))) for identity, score in ranked]
         result[key] = (rows, tuple(sorted(by_service)))
     return result, sources
+
+
+def cached_consumption_rows(profiles):
+    """One labelled listening snapshot per service; never combine counts."""
+    from math import isfinite
+
+    rows = []
+    for (service, slot), (_, profile) in sorted(select_taste_profiles(profiles).items()):
+        if slot != "listening":
+            continue
+        data = profile["summary"]
+        total = data.get("music_entries")
+        if type(total) is not int or total < 0:
+            continue
+        scope = profile["scope"]
+        if data.get("bounded_live_sample"):
+            scope = "bounded sample"
+        elif scope == "export-history":
+            scope = "imported history"
+        elif scope == "recent":
+            scope = "recent sample"
+        unit = {"Last.fm": "scrobbles", "ListenBrainz": "listens", "Limusic": "music plays"}[service]
+        row = {"label": f"{service} ({scope})", "count": total, "unit": unit}
+        for key in ("distinct_songs", "distinct_artists", "distinct_albums"):
+            count = data.get(key)
+            if type(count) is int and count >= 0:
+                row[key] = count
+        seconds = data.get("listening_seconds")
+        if (service == "Limusic" and type(seconds) in (int, float)
+                and seconds >= 0 and isfinite(seconds)):
+            row["listening_hours"] = seconds / 3600
+        rows.append(row)
+    return rows
 
 
 def overall_taste_prose(combined, *, compact=False):

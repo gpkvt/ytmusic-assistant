@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add a compact scored taste tag cloud and separate cached listening-consumption statistics to the live collection dashboard without new requests or cache writes.
+
 - Invert the entire overall progress status row, including its text, timing fields and padding, without interrupting reverse video at the bar segments.
 
 - Reduce terminal flicker by updating only changed rows in the allocated progress frame and skipping identical redraws.

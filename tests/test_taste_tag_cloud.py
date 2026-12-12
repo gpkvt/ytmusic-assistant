@@ -372,3 +372,21 @@ def test_taste_prose_missing_positive_evidence():
     combined, _ = reports.overall_taste_clouds([
         profile("listenbrainz", "hated"), profile("limusic", "all-time", {"music_entries": 0})])
     assert reports.overall_taste_prose(combined) == "No positive ranked taste evidence is available in the saved profiles."
+
+
+
+def test_cached_consumption_separates_services_and_excludes_feedback():
+    profiles = [
+        profile("lastfm-live", "recent", {"music_entries": 300}),
+        profile("lastfm-csv", "all-time", {"music_entries": 1200, "distinct_songs": 100}),
+        profile("lastfm-live", "loved", {"music_entries": 20}),
+        profile("listenbrainz", "recent", {"music_entries": 100, "bounded_live_sample": True}),
+        profile("listenbrainz", "hated", {"music_entries": 9}),
+        profile("limusic", "all-time", {"music_entries": 500, "listening_seconds": 7200}),
+        profile("limusic", "last-30-days", {"music_entries": 100, "listening_seconds": 100}),
+    ]
+    assert reports.cached_consumption_rows(profiles) == [
+        {"label": "Last.fm (all-time)", "count": 1200, "unit": "scrobbles", "distinct_songs": 100},
+        {"label": "Limusic (all-time)", "count": 500, "unit": "music plays", "listening_hours": 2.0},
+        {"label": "ListenBrainz (bounded sample)", "count": 100, "unit": "listens"},
+    ]
