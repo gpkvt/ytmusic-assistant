@@ -200,6 +200,10 @@ def test_single_default_cloud_retires_verified_timestamped_exports(tmp_path, mon
     custom.write_text(legacy)
     symlink = directory / "taste-cloud-20261208T123456Z.html"
     symlink.symlink_to(custom)
+    hardlink = directory / "taste-cloud-20261207T123456Z.html"
+    hardlink.hardlink_to(custom)
+    managed_custom = directory / "previous-managed.html"
+    managed_custom.write_text(original)
     args = SimpleNamespace(dry_run=True)
     reports.export_taste_cloud(config, args)
     assert old.exists() and another.exists()
@@ -215,8 +219,9 @@ def test_single_default_cloud_retires_verified_timestamped_exports(tmp_path, mon
     assert current.stat().st_mode & 0o077 == 0
     assert not old.exists() and not another.exists()
     assert unrelated.read_text() == "Personal file"
-    assert custom.read_text() == legacy and symlink.is_symlink()
-    assert events[-1][1]["retired_clouds"] == 2
+    assert custom.read_text() == legacy and symlink.is_symlink() and hardlink.exists()
+    assert not managed_custom.exists()
+    assert events[-1][1]["retired_clouds"] == 3
     index = directory / "index.html"
     assert index.read_text().count("Open taste tag cloud") == 1
     assert 'href="./taste-cloud.html"' in index.read_text()
