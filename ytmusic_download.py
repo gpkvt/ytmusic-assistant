@@ -705,7 +705,7 @@ def terminal_status_marker(status, stream=None):
     if stream is None:
         stream = sys.stdout
     marker, fallback, color = {
-        "info": ("⬚", ">", "97"),
+        "info": ("⠿⠇", ">", "97"),
         "success": ("✓", "+", "32"),
         "warning": ("!", "!", "33"),
         "failure": ("×", "x", "31"),
@@ -745,7 +745,7 @@ def progress_print(*args, **kwargs):
                 or plain.lstrip().casefold().startswith(("error:", "warning:", "failed:"))):
             # Status messages above are already recorded; avoid duplicating
             # their marked form while keeping ordinary stderr diagnostics.
-            if not plain.startswith(("!", "×", "x ", "✓", "⬚")):
+            if not plain.startswith(("!", "×", "x ", "✓", "⠿⠇")):
                 Progress.remember_diagnostic(plain)
         diagnostic = getattr(sys.stdout, "record_diagnostic", None)
         if diagnostic is not None and kwargs.get("file") is sys.stderr:
