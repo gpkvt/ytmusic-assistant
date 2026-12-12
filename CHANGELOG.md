@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add offline album track-number filename maintenance (`--number-album-tracks`, `Rename album tracks`) with disc-aware zero-padded prefixes, no-clobber publication, playlist reference updates, safe reruns, dry-run/confirmation and verified numbered-file recognition during downloads.
+
 - Add overall cross-service genre, artist, song and album clouds using normalized positive listening and loved-track rankings with equal service weighting, no summed overlapping play counts, and explicit score/evidence labels.
 
 - Keep a single current managed HTML taste cloud per report directory, safely replace it and retire verified older exports, link only the current cloud in the index, and match the existing dark calendar-report design.
