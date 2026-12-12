@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Color terminal taste tags by category and emphasize high-weight tags without changing dashboard layout or adjacent graph colors.
 - Preserve current, archived and in-flight throughput measurements when changing graph speed; snap controls to the 100 ms grid above the 250 ms minimum.
 - Load the newest private download checkpoint on normal interactive startup, preserve explicit commands and confirmation, validate checkpoint writes and update resumed recipes in place.
 - Use yellow Braille dot rectangles for warnings and red crosses for errors in terminal status messages and live diagnostics.

@@ -1014,7 +1014,7 @@ class Progress:
             progress_width(" " * indent + row, width) for row in rows]
 
     def styled_line(self, line, *, header=False, status=None, overall=False, width=None, graph=None,
-                    control_offset=None, app_header=False, diagnostic=False):
+                    control_offset=None, app_header=False, diagnostic=False, tag_width=None):
         """Apply ANSI only after display-cell clipping; never style captured stdout."""
         encoding = getattr(self.stream, "encoding", None)
         if encoding:
@@ -1024,6 +1024,27 @@ class Progress:
             return line
         def paint(text, color):
             return "\x1b[" + color + "m" + text + "\x1b[0m"
+
+        def paint_tags(text):
+            if tag_width is None:
+                return text
+            # Color only the clipped stats cell, not the divider or graph.
+            cell = progress_width(text, tag_width)
+            match = re.match(r"^(Genre|Artist|Song|Album) tags \(0[–-]100\): ", cell)
+            if not match:
+                return text
+            color = {"Genre": "36", "Artist": "35", "Song": "32", "Album": "33"}[match[1]]
+            # The renderer separates sanitized tags by two spaces. Keep
+            # separators, padding and labels plain; emphasize larger weights.
+            body = cell[match.end():]
+            def style_tag(part):
+                weight = re.search(r" ([█#]{1,5}) (?:<1|\d{1,3})$", part)
+                if weight is None:
+                    return part
+                return paint(part, "1;" + color if len(weight[1]) >= 4 else color)
+            colored = "  ".join(style_tag(part) for part in body.rstrip().split("  "))
+            return cell[:match.end()] + colored + body[len(body.rstrip()):] + text[len(cell):]
+
         if overall or app_header:
             # One continuous inverted header/footer, including blank cells.
             # Keep reverse video enabled across the differently colored bar
@@ -1048,13 +1069,14 @@ class Progress:
             plot = progress_width(right, extent[0]) if extent else right
             # Keep the border outside the colored plot.
             suffix = right[len(plot):]
-            return left + paint(plot, ("35", "34", "36", "32")[level]) + suffix if plot.strip() else line
+            return (paint_tags(left) + paint(plot, ("35", "34", "36", "32")[level]) + suffix
+                    if plot.strip() else paint_tags(line))
         if control_offset is not None:
             prefix = progress_width(line, control_offset)
             content = line[len(prefix):]
             positions = self.graph_control_positions(content)
             if positions:
-                pieces = [prefix]
+                pieces = [paint_tags(prefix)]
                 last = 0
                 for start, button, _ in sorted(positions):
                     # Convert terminal columns to string offsets before slicing.
@@ -1070,7 +1092,7 @@ class Progress:
                     return terminal_status_marker(severity, self.stream) + line[len(marker):]
             return line
         if not header:
-            return re.sub(r"^(\s*)([•>])", lambda m: m[1] + paint(m[2], "36"), line)
+            return paint_tags(re.sub(r"^(\s*)([•>])", lambda m: m[1] + paint(m[2], "36"), line))
         # Match only renderer-generated fields. No external ANSI sequences are accepted.
         color = {"done": "32", "stopped": "33", "interrupted": "31"}.get(status, "36")
         if not line:
@@ -1120,6 +1142,8 @@ class Progress:
                                           overall=(footer and index == len(lines) - 1), width=width,
                                           app_header=(index < app_rows),
                                           diagnostic=(diagnostic_start <= index < diagnostic_start + reserved),
+                                          tag_width=(graph_offset - 3 if graph_offset else width)
+                                          if app_rows <= index < app_rows + len(dashboard) else None,
                                           control_offset=graph_offset if app_rows <= index < app_rows + len(dashboard) and Progress._key_state is not None else None,
                                           graph=(graph_offset, min(3, (index - graph_start) * 4 // graph_height),
                                                  width - graph_offset)
