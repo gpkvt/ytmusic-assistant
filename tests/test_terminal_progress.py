@@ -1098,36 +1098,15 @@ def test_progress_options_and_live_adjustments(terminal, monkeypatch):
         phase.advance(2)
         clock[0] += 2
         assert "60.0/min" in phase.render_lines(120, 32)[1]
-        dl.Progress.adjust_graph(b"]")
-        assert dl.Progress.RATE_HISTORY_SIZE == 40
-        dl.Progress.adjust_graph(b"[")
+        for key in (b"[", b"]", b"<", b">", b",", b".", b"h", b"H", b"a", b"g", b"="):
+            assert not dl.Progress.adjust_graph(key)
         assert dl.Progress.RATE_HISTORY_SIZE == 20
-        dl.Progress.adjust_graph(b">")
-        assert dl.Progress.REFRESH_SECONDS == 0.25
-        dl.Progress.adjust_graph(b"<")
         assert dl.Progress.REFRESH_SECONDS == 0.5
         assert phase.dashboard_layout(120, 32)[3] == 6
         assert not dl.Progress.GRAPH_ALIGN
-        dl.Progress.adjust_graph(b"h")
-        assert phase.dashboard_layout(120, 32)[3] == 5
-        dl.Progress.adjust_graph(b"H")
-        assert phase.dashboard_layout(120, 32)[3] == 6
-        for _ in range(20):
-            dl.Progress.adjust_graph(b"h")
-        assert dl.Progress.RATE_GRAPH_ROWS == 2
-        for _ in range(20):
-            dl.Progress.adjust_graph(b"H")
-        assert dl.Progress.RATE_GRAPH_ROWS == 12
-        assert phase.dashboard_layout(120, 32)[3] == 12
-        dl.Progress.adjust_graph(b"g")
-        assert dl.Progress.GRAPH_STYLE == "off"
-        assert not phase.dashboard_lines(120, 32)
-        dl.Progress.adjust_graph(b"g")
-        assert dl.Progress.GRAPH_STYLE == "braille"
-        dl.Progress.adjust_graph(b"a")
-        assert dl.Progress.GRAPH_ALIGN
-        assert phase.dashboard_layout(120, 32)[3] == 4
-        assert phase.dashboard_lines(120, 32)[2][-1] == "⢸"
+        assert dl.Progress.GRAPH_STYLE == "ascii"
+        dl.Progress.adjust_graph(b"+")
+        assert dl.Progress.RATE_SAMPLE_SECONDS == 2
         assert len(phase.render_lines(120, 32)) == 32
 
 
@@ -1281,15 +1260,14 @@ def test_dashboard_sections_and_graph_key_legend(terminal, monkeypatch):
             for width in (80, 112, 160):
                 dashboard, start, offset, plot_height = phase.dashboard_layout(width, 50)
                 assert plot_height == (4 if width < 112 else len(dashboard) - start - 1)
-                assert "Hist [[] 60 []] H [h] auto [H] [a] [g:braille]" in dashboard[start - 1]
-                assert "Graph [-] 5000ms [+] | Draw [<] 125ms [>]" in dashboard[start - 2]
+                assert "Graph [-] 5000ms [+]" in dashboard[start - 1]
+                assert "Hist [[" not in "\n".join(dashboard)
+                assert "Draw [<]" not in "\n".join(dashboard)
                 assert all(dl.terminal_cells(row) <= width for row in dashboard)
             m.setattr(dl.Progress, "GRAPH_STYLE", "off")
             dashboard, start, offset, plot_height = phase.dashboard_layout(120, 50)
             assert start is None and plot_height == 0
-            assert "Processing graph: off (g to show)" in "\n".join(dashboard)
-            assert "Hist [[] 60 []] H [h] auto [H] [a] [g:off]" in "\n".join(dashboard)
-            assert "Graph [-] 5000ms [+] | Draw [<] 125ms [>]" in "\n".join(dashboard)
+            assert "Graph [-]" not in "\n".join(dashboard)
 
 
 def test_progress_mouse_mode_restored_on_stop_and_exit(terminal, monkeypatch):
@@ -1399,24 +1377,24 @@ def test_graph_refresh_controls_and_mouse_events(terminal, monkeypatch):
         phase._render()
         control = phase.refresh_control_line()
         phase._refresh_targets = phase.refresh_targets(["heading", "stats ╎ " + control + "   "], 8)
-        assert len(phase._refresh_targets) == 12
+        assert len(phase._refresh_targets) == 6
         phase.drawn_rows, phase.drawn_width = 40, 120
         assert dl.Progress._visible
         monkeypatch.setattr(dl.Progress, "_mouse_active", True)
-        (y, x) = next(cell for cell, key in phase._refresh_targets.items() if key == b">")
+        (y, x) = next(cell for cell, key in phase._refresh_targets.items() if key == b"-")
         event = f"\x1b[<0;{x};{y}M".encode()
         assert not phase.handle_progress_input(event[:5])
         assert phase.handle_progress_input(event[5:])
-        assert dl.Progress.REFRESH_SECONDS == 0.0625
-        assert phase.handle_progress_input(b",")
+        assert dl.Progress.RATE_SAMPLE_SECONDS == 4.9
+        assert not phase.handle_progress_input(b",")
         assert dl.Progress.REFRESH_SECONDS == 0.125
         assert not phase.handle_progress_input(event[:-1] + b"m")
         assert not phase.handle_progress_input(b"\x1b[<0;1;1M")
         assert not phase.handle_progress_input(b"\x1b[1;5A")
         assert dl.Progress.REFRESH_SECONDS == 0.125
         assert phase.handle_progress_input(b"+")
-        assert dl.Progress.RATE_SAMPLE_SECONDS == 5.1
-        assert "Graph [-] 5100ms [+]" in phase.refresh_control_line()
+        assert dl.Progress.RATE_SAMPLE_SECONDS == 5
+        assert "Graph [-] 5000ms [+]" in phase.refresh_control_line()
         monkeypatch.setattr(dl.Progress, "_mouse_active", False)
         assert not phase.handle_progress_input(event)
         assert dl.Progress.REFRESH_SECONDS == 0.125
@@ -1481,20 +1459,15 @@ def test_graph_control_strip_all_buttons_and_live_values(terminal, monkeypatch):
             y, x = next(cell for cell, action in phase._refresh_targets.items() if action == key)
             assert phase.handle_progress_input(f"\x1b[<0;{x};{y}M".encode())
 
-        click(b"[")
-        assert dl.Progress.RATE_HISTORY_SIZE == 120
-        click(b"]")
+        monkeypatch.setattr(dl.Progress, "RATE_SAMPLE_SECONDS", 5)
+        click(b"-")
+        assert dl.Progress.RATE_SAMPLE_SECONDS == 4.9
+        click(b"+")
+        assert dl.Progress.RATE_SAMPLE_SECONDS == 5
+        assert not phase.refresh_targets([phase.refresh_control_line()[:-1]])
+        assert dl.Progress.GRAPH_ALIGN and dl.Progress.RATE_GRAPH_ROWS == 4
         assert dl.Progress.RATE_HISTORY_SIZE == 240
-        click(b"H")
-        assert not dl.Progress.GRAPH_ALIGN and dl.Progress.RATE_GRAPH_ROWS == 5
-        click(b"h")
-        assert dl.Progress.RATE_GRAPH_ROWS == 4
-        click(b"a")
-        assert dl.Progress.GRAPH_ALIGN
-        for mode in ("ascii", "off", "braille"):
-            click(b"g")
-            assert dl.Progress.GRAPH_STYLE == mode
-        assert not phase.refresh_targets([phase.graph_key_line()[:-1]])
+        assert dl.Progress.GRAPH_STYLE == "braille"
         monkeypatch.setattr(dl.Progress, "_mouse_active", False)
 
 
@@ -1520,10 +1493,10 @@ def test_dashboard_open_dividers_and_control_coordinates(terminal, monkeypatch):
                 assert all(dl.terminal_cells(row) == width for row in rows)
                 assert start + plot_height == len(rows) - 1
                 targets = phase.refresh_targets(rows, offset)
-                assert set(targets.values()) == {b"<", b">", b"-", b"+", b"[", b"]", b"h", b"H", b"a", b"g"}
+                assert set(targets.values()) == {b"-", b"+"}
                 for (y, x), key in targets.items():
-                    assert y in (start - 1, start)
-                    assert dl.progress_width(rows[y - 1], x)[-1] in "[]<>+-hHag:brile"
+                    assert y == start
+                    assert dl.progress_width(rows[y - 1], x)[-1] in "[]+-"
                 if width >= 112:
                     assert "┴" in rows[-1]
                     assert all(dl.progress_width(row, offset).endswith(" ╎ ") for row in rows[:-1])
@@ -1534,8 +1507,7 @@ def test_dashboard_open_dividers_and_control_coordinates(terminal, monkeypatch):
             assert rows[0].startswith("Music collection") and rows[-1].endswith("-")
             assert "+" in rows[-1]
             assert all(dl.progress_width(row, offset).endswith(" | ") for row in rows[:-1])
-            assert set(phase.refresh_targets(rows, offset).values()) == {
-                b"<", b">", b"-", b"+", b"[", b"]", b"h", b"H", b"a", b"g"}
+            assert set(phase.refresh_targets(rows, offset).values()) == {b"-", b"+"}
         monkeypatch.delenv("NO_COLOR")
         assert phase.styled_line("│⣿│", graph=(1, 0, 1)) == "│\x1b[35m⣿\x1b[0m│"
 

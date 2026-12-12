@@ -106,18 +106,13 @@ ytmusic-assistant --no-progress-keys --complete-all-albums
 
 The same options work with `python3 sync_mp3.py`. Use `--graph-style off` to hide the chart while keeping cached statistics and progress. Sampling counts completed work over actual elapsed time, not screen frames. Download release selection, target resolution, checking, transfers and post-processing preserve phase-local history across album/item scopes and nested tasks; only primary release groups, targets, checked entries, transfer outcomes or processed entries contribute respectively. Other independent progress scopes retain their own sampling windows. Changing the sample interval clears all graph history; a logical phase change starts a fresh peak and sample window without erasing the preceding phase's bars; changing history or redraw speed does not alter provider request limits.
 
-On a foreground terminal the controls are active by default, without any extra arguments. Use these single keys during progress:
+On a foreground terminal only the graph sampling interval can be changed live:
 
-| Key | Action |
-|---|---|
-| `-` / `+` | Decrease / increase graph sample interval by 100 ms |
-| `[` / `]` | Halve / double the retained sample count |
-| `>` / `<` (or `.` / `,`) | Halve / double the screen redraw interval |
-| `h` / `H` | Switch to fixed plot height and decrease / increase it by one row (2–12) |
-| `a` | Restore automatic stats alignment and four-row fallback |
-| `g` | Cycle Braille, ASCII and hidden graph |
+```text
+Graph [-] 5000ms [+]
+```
 
-The dashboard displays a compact two-row btop-inspired control strip with live millisecond intervals, history, height (H), auto-fit and graph mode, even when the graph is hidden. For example, `Graph [-] 5000ms [+] | Draw [<] 125ms [>]`. The minus and plus buttons subtract or add 100 ms to the graph sampling interval (shorter is faster). Each button is highlighted when color is enabled and is clickable on compatible terminals supporting SGR mouse reporting. No extra flags are needed. Use `--no-progress-mouse` to retain keyboard-only controls or `--no-progress-keys` to disable both (explicit `--progress-mouse` re-enables keyboard input). Screen refresh changes redraw frequency, while sampling changes the measured graph interval and clears its history. Keys respect the configured bounds and affect the current invocation only. Input capture pauses during confirmation prompts, restores normal terminal settings on exit, and does not use redirected stdin or background terminals. Ctrl+C retains its ordinary cancellation behavior.
+Press or click `-` to subtract 100 ms (faster sampling), or `+` to add 100 ms (slower sampling). No extra flags are needed. Buttons are highlighted when color is enabled. Set history, graph height, graph style and screen redraw interval using their startup options. `--graph-style off` hides the graph and its controls. Use `--no-progress-mouse` for keyboard only, or `--no-progress-keys` to disable both (explicit `--progress-mouse` re-enables keyboard input). Input pauses during prompts, restores terminal settings on exit and never reads redirected stdin or background terminals. Ctrl+C retains its cancellation behavior. Changing graph sampling clears history, not provider pacing.
 
 ### Disable progress
 

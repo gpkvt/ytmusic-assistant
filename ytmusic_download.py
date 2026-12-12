@@ -131,7 +131,8 @@ class Progress:
     @classmethod
     def start_keys(cls):
         """Enable single-key input only on the same foreground TTY as stderr."""
-        if not cls.KEYS_ENABLED or cls._paused or cls._key_state is not None or cls._operation is None:
+        if (not cls.KEYS_ENABLED or cls.GRAPH_STYLE == "off" or cls._paused
+                or cls._key_state is not None or cls._operation is None):
             return
         try:
             import termios
@@ -190,30 +191,10 @@ class Progress:
         """Change only renderer settings; never change workload/provider pacing."""
         with cls._lock:
             old_interval = cls.RATE_SAMPLE_SECONDS
-            if key in (b"+", b"="):
+            if key == b"+":
                 cls.RATE_SAMPLE_SECONDS = min(60, round(old_interval + 0.1, 3))
             elif key == b"-":
                 cls.RATE_SAMPLE_SECONDS = max(0.25, round(old_interval - 0.1, 3))
-            elif key == b"[":
-                cls.RATE_HISTORY_SIZE = max(10, cls.RATE_HISTORY_SIZE // 2)
-            elif key == b"]":
-                cls.RATE_HISTORY_SIZE = min(240, cls.RATE_HISTORY_SIZE * 2)
-            elif key in (b"<", b","):
-                cls.REFRESH_SECONDS = min(2, cls.REFRESH_SECONDS * 2)
-            elif key in (b">", b"."):
-                cls.REFRESH_SECONDS = max(0.05, cls.REFRESH_SECONDS / 2)
-            elif key == b"h":
-                cls.GRAPH_ALIGN = False
-                cls.RATE_GRAPH_ROWS = max(2, cls.RATE_GRAPH_ROWS - 1)
-            elif key == b"H":
-                cls.GRAPH_ALIGN = False
-                cls.RATE_GRAPH_ROWS = min(12, cls.RATE_GRAPH_ROWS + 1)
-            elif key == b"a":
-                cls.GRAPH_ALIGN = True
-                cls.RATE_GRAPH_ROWS = 4
-            elif key == b"g":
-                styles = ("braille", "ascii", "off")
-                cls.GRAPH_STYLE = styles[(styles.index(cls.GRAPH_STYLE) + 1) % len(styles)]
             else:
                 return
             overall = cls._operation
@@ -229,20 +210,10 @@ class Progress:
             return True
 
     def refresh_control_line(self):
-        return (f"Graph [-] {self.RATE_SAMPLE_SECONDS * 1000:g}ms [+] | "
-                f"Draw [<] {self.REFRESH_SECONDS * 1000:g}ms [>]")
+        return f"Graph [-] {self.RATE_SAMPLE_SECONDS * 1000:g}ms [+]"
 
     def graph_control_rows(self):
-        """Compact control groups and the keyboard action of each button."""
-        mode = f"[g:{self.GRAPH_STYLE}]"
-        rows = "auto" if self.GRAPH_ALIGN else str(self.RATE_GRAPH_ROWS)
-        return (
-            (self.refresh_control_line(),
-             (("[<]", b"<"), ("[>]", b">"), ("[-]", b"-"), ("[+]", b"+"))),
-            (f"Hist [[] {self.RATE_HISTORY_SIZE} []] H [h] {rows} [H] [a] {mode}",
-             (("[[]", b"["), ("[]]", b"]"), ("[h]", b"h"), ("[H]", b"H"),
-              ("[a]", b"a"), (mode, b"g"))),
-        )
+        return ((self.refresh_control_line(), (("[-]", b"-"), ("[+]", b"+"))),)
 
     def refresh_targets(self, dashboard, graph_offset=0):
         """Map complete, visible graph buttons to 1-based terminal cells."""
@@ -765,9 +736,6 @@ class Progress:
         overall.rate_sample_count = 0
         overall.rate_sample_started = now
 
-    def graph_key_line(self):
-        return self.graph_control_rows()[1][0]
-
     def throughput_lines(self, width, *, plot_rows=None):
         """Draw a right-aligned, btop-style history with two samples per Braille cell."""
         samples = Progress._operation.rate_samples
@@ -843,7 +811,7 @@ class Progress:
         budget = max(0, height - self.diagnostic_capacity(height) - 5)
         keys = Progress._key_state is not None
         graph_enabled = self.GRAPH_STYLE != "off"
-        header_rows = 2 + 2 * int(keys) if graph_enabled else 3 if keys else 0
+        header_rows = 2 + int(keys) if graph_enabled else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
         graph_budget = header_rows + plot_rows
         wide = width >= 112
@@ -874,10 +842,7 @@ class Progress:
             graph_height = min(max(1, len(collection) - header_rows), budget - header_rows)
 
         def graph_lines(graph_width):
-            if graph_enabled:
-                return self.throughput_lines(graph_width, plot_rows=graph_height)
-            return [progress_width(line, graph_width) for line in
-                    ("Processing graph: off (g to show)", *(line for line, _ in self.graph_control_rows()))]
+            return self.throughput_lines(graph_width, plot_rows=graph_height)
 
         if not collection or not wide:
             rows = [cell(line, width) for line in collection]
