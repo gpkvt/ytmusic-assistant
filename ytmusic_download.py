@@ -5834,6 +5834,278 @@ def inspect_database(request, config, *, limit=25, offset=0):
         print(json.dumps(payload, ensure_ascii=True, default=str, allow_nan=False))
 
 
+
+def track_filename_request(command):
+    return bool(re.fullmatch(
+        r"\s*(?:rename\s+(?:all\s+)?(?:album\s+)?(?:songs|tracks)(?:\s+(?:by|with)\s+track\s+numbers?)?|(?:prefix|number)\s+(?:all\s+)?album\s+tracks)\s*[.!]?\s*",
+        command, re.I))
+
+
+def track_tag_number(value):
+    """Accept positive numeric tags, including the usual N/total form."""
+    match = re.fullmatch(r"\s*([0-9]{1,4})(?:\s*/\s*([0-9]{1,4}))?\s*", str(value or ""))
+    if not match:
+        return None, None
+    number = int(match[1])
+    total = int(match[2]) if match[2] else None
+    if number < 1 or (total is not None and total < number):
+        return None, None
+    return number, total
+
+
+def track_filename_prefix(track, disc=1, multidisc=False, total=None):
+    width = max(2, len(str(total or track)))
+    number = f"{track:0{width}d}"
+    return (f"{disc:02d}-" if multidisc else "") + number + " - "
+
+
+def numbered_track_stem(path, tags, multidisc, width_total=None):
+    track, total = track_tag_number(tags.get("track"))
+    disc, _ = track_tag_number(tags.get("disc"))
+    if track is None or (tags.get("disc") and disc is None):
+        return None
+    title = clean(tags.get("title"))
+    stem = path.stem
+    # Strip only a recognized prefix whose remaining text matches the title tag.
+    match = re.fullmatch(r"(?:[0-9]{1,4}-)?[0-9]{1,4} - (.+)", stem)
+    if match and match[1] == title:
+        stem = match[1]
+    prefix = track_filename_prefix(track, disc or 1, multidisc, width_total or total)
+    # Preserve the existing basename; refuse oversized filesystem names rather than truncate.
+    result = prefix + stem
+    return result if len(os.fsencode(result + path.suffix)) <= 255 else None
+
+
+def rename_playlist_payload(path, mapping):
+    """Rewrite exact local paths, preserving comments, repetitions, BOM and line endings."""
+    from urllib.parse import unquote, urlsplit
+
+    raw = path.read_bytes()
+    if len(raw) > 16 * 1024 * 1024:
+        raise DownloadError("Playlist exceeds the rename size limit.")
+    bom = raw.startswith(b"\xef\xbb\xbf")
+    lines = raw.decode("utf-8-sig").splitlines(keepends=True)
+    changed = False
+    for index, line in enumerate(lines):
+        value = line.rstrip("\r\n")
+        ending = line[len(value):]
+        if not value.strip() or value.lstrip().startswith("#"):
+            continue
+        uri = bool(re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value))
+        if uri:
+            parsed = urlsplit(value)
+            if parsed.scheme.casefold() != "file":
+                continue
+            if parsed.netloc not in ("", "localhost") or parsed.query or parsed.fragment:
+                raise DownloadError("Unsupported local file URI in playlist.")
+            value = unquote(parsed.path, errors="strict")
+        if not value or "\x00" in value:
+            raise DownloadError("Invalid local playlist entry.")
+        candidate = Path(os.path.abspath(path.parent / value))
+        target = mapping.get(candidate)
+        if target is None:
+            # A symlink alias into the library must not be silently broken.
+            resolved = (path.parent / value).resolve()
+            if resolved in mapping:
+                raise DownloadError("Playlist references audio through a symbolic link; originals retained.")
+            continue
+        if uri:
+            replacement = target.as_uri()
+        elif Path(value).is_absolute():
+            replacement = str(target)
+        else:
+            replacement = os.path.relpath(target, path.parent)
+            if value.startswith("./") and not replacement.startswith("../"):
+                replacement = "./" + replacement
+        lines[index] = replacement + ending
+        changed = True
+    payload = (b"\xef\xbb\xbf" if bom else b"") + "".join(lines).encode("utf-8")
+    return payload if changed else None
+
+
+def rename_album_tracks(args, confirm=input, *, root=None, config=None):
+    """Add verified album track prefixes without changing audio or breaking local playlists."""
+    import stat
+    from collections import Counter
+
+    root = Path(root if root is not None else Path.home() / "Music").absolute()
+    if not root.is_dir() or root.is_symlink() or root.resolve() != root:
+        raise DownloadError("Music directory missing or a symbolic link.")
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise DownloadError("Album filename numbering requires ffprobe.")
+
+    def stamp(path):
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or path.resolve() != path):
+            raise DownloadError("Unsafe local file.")
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def scan_error(exc):
+        raise DownloadError("Cannot completely scan music directory; no originals removed.") from exc
+
+    groups = {}
+    skipped = Counter()
+    # Read-only cache mode even during a confirmed rename; stale entries revalidate on next use.
+    with AudioTagCache(root=root, config=config, preview=True) as cache:
+        for path, tags, error in iter_audio_tags(
+                cache, local_audio_paths(root, onerror=scan_error), ffprobe,
+                "Reading album track numbers", lambda path: path.relative_to(root)):
+            if error is not None:
+                skipped["unreadable"] += 1
+                continue
+            album = tags.get("album")
+            title = tags.get("title")
+            if not album or not title or norm(path.parent.name) != norm(clean(album)):
+                skipped["not_album_folder"] += 1
+                continue
+            track, total = track_tag_number(tags.get("track"))
+            disc, disc_total = track_tag_number(tags.get("disc"))
+            if track is None or (tags.get("disc") and disc is None):
+                skipped["missing_track_or_disc"] += 1
+                continue
+            try:
+                original = stamp(path)
+            except (OSError, DownloadError):
+                skipped["unsafe"] += 1
+                continue
+            groups.setdefault(path.parent, []).append((path, tags, original, track, total, disc, disc_total))
+
+    candidates = {}
+    snapshots = {}
+    for folder, entries in groups.items():
+        multidisc = any((disc or 1) > 1 or (disc_total or 1) > 1
+                        for _, _, _, _, _, disc, disc_total in entries)
+        width_total = max(max(track, total or 0) for _, _, _, track, total, _, _ in entries)
+        for path, tags, original, *_ in entries:
+            stem = numbered_track_stem(path, tags, multidisc, width_total)
+            if stem is None:
+                skipped["invalid_filename"] += 1
+                continue
+            target = path.with_name(stem + path.suffix)
+            if target == path:
+                skipped["already_numbered"] += 1
+                continue
+            candidates[path] = target
+            snapshots[path] = original
+
+    # No clobber, even on a case-insensitive destination; never choose one of two collisions.
+    destinations = Counter((target.parent, target.name.casefold()) for target in candidates.values())
+    directory_names = {}
+    mapping = {}
+    for source, target in candidates.items():
+        names = directory_names.setdefault(target.parent, None)
+        if names is None:
+            names = directory_names[target.parent] = {p.name.casefold(): p for p in target.parent.iterdir()}
+        existing = names.get(target.name.casefold())
+        if destinations[(target.parent, target.name.casefold())] != 1:
+            skipped["collision"] += 1
+            continue
+        if existing is not None:
+            try:
+                if existing != target or stamp(target)[:2] != snapshots[source][:2]:
+                    skipped["collision"] += 1
+                    continue
+            except (OSError, DownloadError):
+                skipped["collision"] += 1
+                continue
+        mapping[source] = target
+
+    def scan_playlists():
+        result = {}
+        for directory, dirs, names in os.walk(root, followlinks=False, onerror=scan_error):
+            base = Path(directory)
+            # Hidden playlists can still refer to the audio; inspect them too.
+            dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink())
+            for name in sorted(names):
+                path = base / name
+                if path.suffix.lower() not in (".m3u", ".m3u8"):
+                    continue
+                try:
+                    original = stamp(path)
+                    info = path.lstat()
+                    if info.st_size > 16 * 1024 * 1024 or info.st_nlink != 1:
+                        raise DownloadError("Unsafe or oversized playlist.")
+                    payload = rename_playlist_payload(path, mapping)
+                    if stamp(path) != original:
+                        raise DownloadError("Playlist changed during scan.")
+                    result[path] = (original, stat.S_IMODE(info.st_mode), payload)
+                except (OSError, UnicodeError, ValueError, DownloadError) as exc:
+                    raise DownloadError(f"Cannot safely inspect playlist {progress_text(path.relative_to(root))}; originals retained.") from exc
+        return result
+
+    result = {"planned": len(mapping), "renamed": 0, "playlists_updated": 0,
+              "skipped": dict(skipped), "preview": args.dry_run}
+    if not mapping:
+        print("No album tracks need renaming.")
+        record_json_result("album_track_rename", result)
+        return
+    with Progress("Checking local playlist references"):
+        playlists = scan_playlists()
+    for source, target in list(mapping.items())[:20]:
+        print(f"  {progress_text(source.relative_to(root))} -> {progress_text(target.name)}")
+    if len(mapping) > 20:
+        print(f"  ... and {len(mapping) - 20:,} more")
+    print(f"{len(mapping):,} tracks to rename; {sum(p[2] is not None for p in playlists.values()):,} playlists to update.")
+    for reason, count in sorted(skipped.items()):
+        print(f"  {reason.replace('_', ' ').capitalize()}: {count:,}")
+    if args.dry_run:
+        record_json_result("album_track_rename", result)
+        return
+    if not args.yes and confirm("Rename album files and update local playlists? [y/N] ").strip().lower() not in ("y", "yes"):
+        print("Cancelled.")
+        return
+
+    # Create all new names first, without changing audio bytes. If interrupted,
+    # old names remain usable and rerunning can finish a same-inode alias.
+    try:
+        if any(stamp(source) != snapshots[source] for source in mapping):
+            raise DownloadError("Audio changed since preview; originals retained.")
+        if scan_playlists() != playlists:
+            raise DownloadError("Playlists changed since preview; originals retained.")
+        for source, target in progress_iter(mapping.items(), "Publishing numbered filenames", lambda pair: pair[0].name):
+            if stamp(source)[:4] != snapshots[source][:4]:
+                raise DownloadError("Audio changed while renaming; originals retained.")
+            if not target.exists() and not target.is_symlink():
+                os.link(source, target, follow_symlinks=False)
+            if stamp(target)[:4] != snapshots[source][:4]:
+                raise DownloadError("Destination collision; originals retained.")
+        if scan_playlists() != playlists:
+            raise DownloadError("Playlists changed while renaming; originals retained.")
+        for path, (original, mode, payload) in progress_iter(
+                playlists.items(), "Updating playlist references", lambda pair: pair[0].name):
+            if payload is None:
+                continue
+            fd, temporary = tempfile.mkstemp(prefix=".track-rename-", dir=path.parent)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    os.fchmod(stream.fileno(), mode)
+                if stamp(path) != original or path.lstat().st_nlink != 1:
+                    raise DownloadError("Playlist changed while updating; originals retained.")
+                os.replace(temporary, path)
+                result["playlists_updated"] += 1
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+        # Re-scan before removing any old paths; no remaining playlist may reference them.
+        if any(row[2] is not None for row in scan_playlists().values()):
+            raise DownloadError("Playlist references remain; originals retained.")
+        for source, target in progress_iter(mapping.items(), "Removing superseded filenames", lambda pair: pair[0].name):
+            if stamp(source)[:4] != snapshots[source][:4] or stamp(target)[:4] != snapshots[source][:4]:
+                raise DownloadError("Audio changed; remaining originals retained.")
+            source.unlink()
+            result["renamed"] += 1
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise DownloadError(f"Album filename rename incomplete ({type(exc).__name__}); rerun to finish safely.") from None
+    finally:
+        record_json_result("album_track_rename", result)
+    print(f"Renamed {result['renamed']:,} tracks; updated {result['playlists_updated']:,} playlists.")
+    print("Rescan external music players or libraries that store absolute filenames.")
+
+
 def tag_cache_request(command):
     return bool(re.fullmatch(r"\s*(?:refresh|update|scan)\s+(?:the\s+)?(?:audio\s+)?tag\s+cache\s*[.!]?\s*", command, re.I))
 
