@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reduce audio download concurrency and request bursts, react to streaming HTTP 429 diagnostics with immediate admission cooldown and single-worker operation, stop on repeat limits or bot verification, preserve deferred retries/manifests, and summarize unfinished tracks by count instead of individual messages.
+
 - Replace the filled informational status square with a hollow dotted square (⬚), retaining existing colors and encoding fallbacks.
 
 - Cache unresolved album discovery exclusions in private SQLite with expiry, evidence-aware invalidation, read-only inspection, skip counts and a `--recheck` bypass/standalone shortcut. Keep failed transfers retryable.
