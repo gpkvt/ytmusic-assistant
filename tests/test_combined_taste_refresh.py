@@ -205,10 +205,11 @@ def test_full_listenbrainz_loved_collection_exceeds_1000(monkeypatch):
     assert result["music_entries"] == result["feedback_entries"] == 1201
 
 
-def test_worker_progress_names_include_phase_and_count():
+def test_worker_progress_names_include_phase_and_count(monkeypatch):
     import io
     import ytmusic_download as download
 
+    monkeypatch.setattr(download.Progress, "enabled", False)
     root = download.Progress("Taste", 3)
     root.stream = io.StringIO()
     with root.activity("Last.fm"):
