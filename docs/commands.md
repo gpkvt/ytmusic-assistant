@@ -44,6 +44,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--select-albums` | Interactively select artist releases or competing album-completion candidates |
 | `--complete-albums N` | Download verified albums with at least N distinct matching local songs |
 | `--complete-all-albums` | Complete all discoverable local albums; reuse verified local tracks and prefer canonical album hardlinks |
+| `--recheck` | Bypass saved album discovery exclusions; alone, complete all local albums |
 | `--number-album-tracks` | Prefix existing album audio filenames with verified track/disc numbers and update local M3U/M3U8 playlists |
 | `--refresh-tag-cache` | Update the local SQLite audio metadata cache |
 | `--download-artwork` | Download and cache missing album covers and artist photos in recognized library folders |
@@ -140,6 +141,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--hardlink` | `ytmusic-assistant --hardlink --dry-run` |
 | `--complete-albums N` | `ytmusic-assistant --complete-albums 3 --dry-run` |
 | `--complete-all-albums` | `ytmusic-assistant --complete-all-albums --dry-run` |
+| `--recheck` | `ytmusic-assistant --recheck --dry-run` |
 | `--number-album-tracks` | `ytmusic-assistant --number-album-tracks --dry-run` |
 | `--refresh-tag-cache` | `ytmusic-assistant --refresh-tag-cache --dry-run` |
 | `--download-artwork` | `ytmusic-assistant --download-artwork --dry-run` |
@@ -589,6 +591,22 @@ ytmusic-assistant --complete-all-albums --yes --json
 ```
 
 Complete every discoverable album represented by at least one distinct local song, retaining separately named qualifying releases and choosing among competing editions of the same artist/title with the existing ranker or `--select-albums`. Catalogue singles/EPs, unresolved or ambiguous album discoveries remain excluded; this is not an exhaustive discography download. Album folders are canonical. Before downloading a missing track, consider existing local paths only when fresh embedded album, album-artist, song, performer, track/disc position and known catalogue duration agree and audio integrity passes. Multiple candidate files must share an inode or be byte-identical with matching filesystem attributes; otherwise use the normal download path. This is conservative metadata-based reuse, not verified recording-ID identity. Existing destination paths (including dedicated playlist copies) are relinked from the canonical album only after full byte and attribute comparison; different recordings, playlist paths, and audio contents are preserved. Hardlinks share an inode and have no directional pointer. Unsupported filesystems, incompatible formats or incomplete metadata may require separate downloads; shared files are not retagged by this command. Do not combine with `--convert-mp3`, `--overwrite-tags` or `--playlist-directory`; use the normal download format setting or `Complete all albums as mp3`. Preview is read-only and lists catalogue candidates, not a confirmed link count; confirmed runs report reused, relinked, already shared and different copies. Rerun the same command to re-evaluate link candidates after partial failure. Normal download retries remain supported but do not perform the all-albums relinking pass.
+
+#### Recheck excluded album candidates
+
+```sh
+ytmusic-assistant --complete-all-albums --recheck --yes
+```
+
+```sh
+ytmusic-assistant --recheck --dry-run
+```
+
+```sh
+ytmusic-assistant 'Browse database album_exclusions'
+```
+
+Album completion remembers red-cross discovery exclusions in the private SQLite `album_exclusions` table (`album-exclusions.sqlite3`). Normal runs skip matching unexpired entries before catalogue requests; `--recheck` bypasses them and refreshes the outcomes. The standalone `--recheck` shortcut means `--complete-all-albums --recheck`; it can also accompany `--complete-albums N` or the corresponding natural-language command. Negative catalogue results expire after seven days; lookup and ranking errors expire after one hour. Scope keys include the threshold and completion mode, insufficient-overlap entries also depend on a digest of current local title/artist evidence, and ranking failures depend on the set of competing catalogue IDs. Explicit album selection bypasses ranking exclusions. Successful rechecks remove the corresponding exclusions. The cache stores only normalized names, fixed reason codes, scope, evidence digest and timestamps, capped at 100,000 rows, not audio paths, credentials or download outcomes. Dry runs read but never modify this cache; `--recheck --dry-run` bypasses it without writing. Actual download, audio integrity and filesystem failures remain retryable and are not blacklisted. The `album_exclusions` JSON result reports skipped and saved counts. Inspect saved rows with `Browse database album_exclusions` or `Search database album_exclusions artist:NAME`. No previous terminal logs are imported.
 
 #### Number existing album filenames
 
