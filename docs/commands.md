@@ -43,6 +43,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--timeout SECONDS` | Local AI startup and per-request timeout in seconds (default: 180) |
 | `--select-albums` | Interactively select artist releases or competing album-completion candidates |
 | `--complete-albums N` | Download verified albums with at least N distinct matching local songs |
+| `--complete-all-albums` | Complete all discoverable local albums; reuse verified local tracks and prefer canonical album hardlinks |
 | `--number-album-tracks` | Prefix existing album audio filenames with verified track/disc numbers and update local M3U/M3U8 playlists |
 | `--refresh-tag-cache` | Update the local SQLite audio metadata cache |
 | `--download-artwork` | Download and cache missing album covers and artist photos in recognized library folders |
@@ -63,7 +64,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--playlist-directory` | Store playlist tracks in a dedicated directory |
 | `--verbose-downloads` | Show complete yt-dlp output and active worker start/end messages |
 
-Compatible options can be combined. The maintenance flags (`--refresh-genres`, `--hardlink-identical`/`--hardlink`, `--complete-albums`, `--refresh-tag-cache`, `--download-artwork`, `--benchmark-genres`, `--number-album-tracks`) are mutually exclusive.
+Compatible options can be combined. The maintenance flags (`--refresh-genres`, `--hardlink-identical`/`--hardlink`, `--complete-albums`, `--complete-all-albums`, `--refresh-tag-cache`, `--download-artwork`, `--benchmark-genres`, `--number-album-tracks`) are mutually exclusive.
 
 The installed application's `--help` output is authoritative if options differ between versions.
 
@@ -138,6 +139,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--hardlink-identical` | `ytmusic-assistant --hardlink-identical --dry-run` |
 | `--hardlink` | `ytmusic-assistant --hardlink --dry-run` |
 | `--complete-albums N` | `ytmusic-assistant --complete-albums 3 --dry-run` |
+| `--complete-all-albums` | `ytmusic-assistant --complete-all-albums --dry-run` |
 | `--number-album-tracks` | `ytmusic-assistant --number-album-tracks --dry-run` |
 | `--refresh-tag-cache` | `ytmusic-assistant --refresh-tag-cache --dry-run` |
 | `--download-artwork` | `ytmusic-assistant --download-artwork --dry-run` |
@@ -150,7 +152,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--db-limit N` | `ytmusic-assistant --db-limit 10 'Browse database audio_tags'` |
 | `--db-offset N` | `ytmusic-assistant --db-offset 25 'Browse database audio_tags'` |
 
-`--refresh-genres`, `--hardlink-identical` (including `--hardlink`), `--complete-albums`, `--refresh-tag-cache`, `--download-artwork`, `--benchmark-genres` and `--number-album-tracks` are mutually exclusive. Maintenance flags do not need a positional music request. `--yes` skips supported confirmations, not ambiguity or safety checks. Explicit album selection can still prompt. Model/server options matter only when a command actually uses local AI. The server backend requires an already running local inference server. Examples containing `--dry-run` do not download audio or apply playlist/library changes.
+`--refresh-genres`, `--hardlink-identical` (including `--hardlink`), `--complete-albums`, `--complete-all-albums`, `--refresh-tag-cache`, `--download-artwork`, `--benchmark-genres` and `--number-album-tracks` are mutually exclusive. Maintenance flags do not need a positional music request. `--yes` skips supported confirmations, not ambiguity or safety checks. Explicit album selection can still prompt. Model/server options matter only when a command actually uses local AI. The server backend requires an already running local inference server. Examples containing `--dry-run` do not download audio or apply playlist/library changes.
 
 ### Interactive mode
 
@@ -571,6 +573,22 @@ ytmusic-assistant --refresh-tag-cache
 ytmusic-assistant --refresh-tag-cache --dry-run
 ytmusic-assistant 'Refresh audio tag cache'
 ```
+
+#### Complete all discoverable albums with canonical hardlinks
+
+```sh
+ytmusic-assistant --complete-all-albums --dry-run
+```
+
+```sh
+ytmusic-assistant 'Complete all albums'
+```
+
+```sh
+ytmusic-assistant --complete-all-albums --yes --json
+```
+
+Complete every discoverable album represented by at least one distinct local song, retaining separately named qualifying releases and choosing among competing editions of the same artist/title with the existing ranker or `--select-albums`. Catalogue singles/EPs, unresolved or ambiguous album discoveries remain excluded; this is not an exhaustive discography download. Album folders are canonical. Before downloading a missing track, consider existing local paths only when fresh embedded album, album-artist, song, performer, track/disc position and known catalogue duration agree and audio integrity passes. Multiple candidate files must share an inode or be byte-identical with matching filesystem attributes; otherwise use the normal download path. This is conservative metadata-based reuse, not verified recording-ID identity. Existing destination paths (including dedicated playlist copies) are relinked from the canonical album only after full byte and attribute comparison; different recordings, playlist paths, and audio contents are preserved. Hardlinks share an inode and have no directional pointer. Unsupported filesystems, incompatible formats or incomplete metadata may require separate downloads; shared files are not retagged by this command. Do not combine with `--convert-mp3`, `--overwrite-tags` or `--playlist-directory`; use the normal download format setting or `Complete all albums as mp3`. Preview is read-only and lists catalogue candidates, not a confirmed link count; confirmed runs report reused, relinked, already shared and different copies. Rerun the same command to re-evaluate link candidates after partial failure. Normal download retries remain supported but do not perform the all-albums relinking pass.
 
 #### Number existing album filenames
 
