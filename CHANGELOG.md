@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add overall cross-service genre, artist, song and album clouds using normalized positive listening and loved-track rankings with equal service weighting, no summed overlapping play counts, and explicit score/evidence labels.
+
 - Keep a single current managed HTML taste cloud per report directory, safely replace it and retire verified older exports, link only the current cloud in the index, and match the existing dark calendar-report design.
 
 - Include existing and newly exported HTML taste tag clouds in a separate stats overview section, refresh the managed index automatically after cloud exports, and preserve calendar-report counts and unrelated indexes.
