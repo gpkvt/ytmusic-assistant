@@ -866,6 +866,48 @@ def test_download_phase_history_survives_nested_and_repeated_items(terminal, mon
         assert overall.rate_scope is token
 
 
+def test_logical_phase_graph_preserves_scale_and_five_column_gap(terminal, monkeypatch):
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    monkeypatch.setattr(dl.Progress, "RATE_HISTORY_SIZE", 60)
+    with dl.Progress.operation(), dl.Progress("Outer") as outer:
+        dl.Progress.plan_phases(("First", "Second"))
+        dl.Progress.start_phase("First", phase_rate=True)
+        overall = dl.Progress._operation
+        overall.rate_samples[:] = [100, 50]
+        dl.Progress.start_phase("Second", phase_rate=True)
+        assert overall.rate_samples == []
+        assert overall.rate_previous_phases == [[1, 0.5]]
+        overall.rate_samples[:] = [10, 5]
+        for style, columns in (("braille", 1), ("ascii", 2)):
+            monkeypatch.setattr(dl.Progress, "GRAPH_STYLE", style)
+            plot = outer.throughput_lines(60, plot_rows=4)[-4:]
+            bottom = plot[-1]
+            assert bottom[-columns-5:-columns] == " " * 5
+            assert bottom[-columns-6] != " "
+            assert bottom[-1] != " "
+            assert "Peak 10.0/min" in outer.throughput_lines(60, plot_rows=4)[1]
+        dl.Progress.adjust_graph(b"+")
+        assert overall.rate_previous_phases == []
+
+
+def test_planned_phase_handoff_keeps_allocated_frame(terminal, monkeypatch):
+    monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: 40)
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    with dl.Progress.operation(), dl.Progress("Outer") as outer:
+        dl.Progress.plan_phases(("First", "Second"))
+        with dl.Progress("First") as first:
+            first._render()
+            assert dl.Progress._visible
+        before = len(terminal.getvalue())
+        with dl.Progress("Second") as second:
+            second._render()
+            assert second.drawn_rows == 40
+        outer._render()
+        redraw = terminal.getvalue()[before:]
+        assert "\x1b[2K" not in redraw and "\n" not in redraw
+        assert dl.Progress._visible
+
+
 def test_multiline_rate_chart_ascii_fallback():
     from types import SimpleNamespace
     with dl.Progress.operation():

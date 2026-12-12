@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Retain the graph across logical phases with independent peak scales and five-column gaps; reuse the live terminal frame across planned phase transitions.
+
 - Add a compact live graph control strip with clickable history length, height, auto-fit and graph mode alongside refresh and sampling controls.
 
 - Preserve throughput history across album/item boundaries and auxiliary nested progress in download selection, resolution, checking, transfer and processing stages; count only primary stage work.

@@ -221,9 +221,11 @@ class Progress:
                 if cls.RATE_SAMPLE_SECONDS != old_interval:
                     # Do not mix windows of different nominal lengths.
                     overall.rate_samples.clear()
+                    overall.rate_previous_phases.clear()
                     overall.rate_sample_count = 0
                     overall.rate_sample_started = time.monotonic()
                 del overall.rate_samples[:-cls.RATE_HISTORY_SIZE]
+                overall.trim_rate_history()
             return True
 
     def refresh_control_line(self):
@@ -318,6 +320,7 @@ class Progress:
         self.rate_phase_scope = None
         self.phase_rate = phase_rate
         self.rate_samples = []
+        self.rate_previous_phases = []
         self.rate_sample_started = None
         self.rate_sample_count = 0
         self.total = total
@@ -370,6 +373,7 @@ class Progress:
                 cls._operation.phase_names = tuple(names)
                 cls._operation.phase_index = 0
                 cls._operation.rate_phase_scope = None
+                cls._operation.rate_previous_phases.clear()
                 cls._operation.reset_rate_scope(None)
 
     @classmethod
@@ -379,9 +383,14 @@ class Progress:
             if overall is not None and name in overall.phase_names:
                 index = overall.phase_names.index(name) + 1
                 if index != overall.phase_index:
+                    if overall.phase_index and overall.rate_samples:
+                        peak = max(overall.rate_samples)
+                        overall.rate_previous_phases.append(
+                            [value / peak if peak else 0 for value in overall.rate_samples])
                     overall.phase_index = index
                     overall.rate_phase_scope = object() if phase_rate else None
                     overall.reset_rate_scope(None)
+                    overall.trim_rate_history()
                 elif phase_rate and overall.rate_phase_scope is None:
                     overall.rate_phase_scope = object()
                     overall.reset_rate_scope(None)
@@ -429,6 +438,14 @@ class Progress:
             except (OSError, ValueError):
                 pass
 
+    def inherit_frame(self, previous):
+        """Transfer ownership of an already allocated terminal frame."""
+        self.drawn_rows = previous.drawn_rows
+        self.drawn_lines = previous.drawn_lines
+        self.drawn_width = previous.drawn_width
+        self._refresh_targets = previous._refresh_targets
+        self.shown = previous.shown
+
     def __enter__(self):
         if getattr(self._worker, "activity", None) is not None:
             self.started = time.monotonic()
@@ -439,7 +456,11 @@ class Progress:
             return self
         with self._lock:
             self.parent = Progress._current
-            self.clear()
+            if (self.parent is not None and Progress._operation is not None
+                    and Progress._operation.phase_names and Progress._visible):
+                self.inherit_frame(self.parent)
+            else:
+                self.clear()
             Progress.start_phase(self.title, phase_rate=self.phase_rate)
             if self.phase_rate and Progress._operation is not None:
                 self.rate_phase_scope = Progress._operation.rate_phase_scope
@@ -454,6 +475,8 @@ class Progress:
             self.thread.start()
         except RuntimeError:
             with self._lock:
+                if self.parent is not None and Progress._visible:
+                    self.parent.inherit_frame(self)
                 Progress._current = self.parent
                 if self.parent is None:
                     Progress.stop_keys()
@@ -699,6 +722,17 @@ class Progress:
                 f"LB {counts.get('ListenBrainz', '-')} | LM {counts.get('Limusic', '-')}"
                 for day, counts in rows]
 
+    def trim_rate_history(self):
+        """Bound archived phase samples together with the live history."""
+        remaining = max(0, self.RATE_HISTORY_SIZE - len(self.rate_samples))
+        kept = []
+        for phase in reversed(self.rate_previous_phases):
+            if not remaining:
+                break
+            kept.append(phase[-remaining:])
+            remaining -= len(kept[-1])
+        self.rate_previous_phases = list(reversed(kept))
+
     def reset_rate_scope(self, scope):
         """Use a stable logical-phase token when repeated/nested scopes share a graph."""
         if self.rate_phase_scope is not None:
@@ -722,6 +756,7 @@ class Progress:
             return
         overall.rate_samples.append(60 * overall.rate_sample_count / elapsed)
         del overall.rate_samples[:-self.RATE_HISTORY_SIZE]
+        overall.trim_rate_history()
         overall.rate_sample_count = 0
         overall.rate_sample_started = now
 
@@ -747,20 +782,31 @@ class Progress:
         if Progress._key_state is not None:
             headers.extend(line for line, _ in self.graph_control_rows())
         headers = [progress_width(line, width) for line in headers]
-        if not samples or width < 1:
+        previous = Progress._operation.rate_previous_phases
+        if (not samples and not previous) or width < 1:
             return headers + [""] * height
-        peak = max(samples)
+        peak = max(samples, default=0)
         try:
             "⣿⡇⢸".encode(getattr(self.stream, "encoding", None) or "utf-8")
             braille = self.GRAPH_STYLE == "braille"
         except (UnicodeError, LookupError):
             braille = False
         resolution = 4 if braille else 8
-        capacity = width * (2 if braille else 1)
-        visible = samples[-capacity:]
+        per_cell = 2 if braille else 1
+        capacity = width * per_cell
+        # Freeze each completed phase's relative heights. Align each segment
+        # to whole cells, so the separator is exactly five blank columns.
+        normalized = []
+        for phase in (*previous, [value / peak if peak else 0 for value in samples]):
+            if normalized:
+                normalized.extend([None] * (5 * per_cell))
+            normalized.extend([None] * (-len(phase) % per_cell))
+            normalized.extend(phase)
+        visible = normalized[-capacity:]
         # Blank history is not measured zero; zeros have a baseline dot.
         values = [None] * (capacity - len(visible)) + [
-            max(2, min(height * resolution, round(height * resolution * value / peak)))
+            None if value is None else
+            max(2, min(height * resolution, round(height * resolution * value)))
             if value > 0 else 0 for value in visible]
         plot = []
         for row in reversed(range(height)):
@@ -1148,7 +1194,14 @@ class Progress:
         self.thread.join()
         with self._lock:
             if Progress._current is self:
-                self.clear()
+                overall = Progress._operation
+                keep_frame = (exc_type is None and self.parent is not None
+                              and overall is not None and overall.phase_names)
+                if keep_frame:
+                    if Progress._visible:
+                        self.parent.inherit_frame(self)
+                else:
+                    self.clear()
                 Progress._current = self.parent
                 if self.parent is None:
                     Progress.stop_keys()
@@ -1158,8 +1211,9 @@ class Progress:
                 if (exc_type is None and overall is not None
                         and overall.total is None and not overall.phase_names):
                     overall.completed += 1
-                if self.shown:
-                    # Retain one elapsed summary per slow phase, not per item.
+                if self.shown and not keep_frame:
+                    # Final or interrupted scopes retain the permanent summary;
+                    # ordinary planned transitions keep the live frame allocated.
                     suffix = " (interrupted)" if exc_type is KeyboardInterrupt else " (stopped)" if exc_type else ""
                     try:
                         width = self.terminal_width()
