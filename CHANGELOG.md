@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Keep a fixed overall progress row across command phases, use planned work counts when known, and stack active album/track entries directly below their checking, downloading or post-processing phase.
+- Keep the overall progress row as the last line across command phases, below active album/track entries. Show average observed processing rates in items or phases per minute when no total is known, numbered stages for album discovery and other multi-step operations, approximate remaining time for known work totals, and reserve up to twelve rows for recent interactive diagnostics.
 
 - Reduce audio download concurrency and request bursts, react to streaming HTTP 429 diagnostics with immediate admission cooldown and single-worker operation, stop on repeat limits or bot verification, preserve deferred retries/manifests, and summarize unfinished tracks by count instead of individual messages.
 
