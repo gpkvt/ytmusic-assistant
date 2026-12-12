@@ -5880,7 +5880,7 @@ def track_filename_prefix(track, disc=1, multidisc=False, total=None):
 def numbered_track_stem(path, tags, multidisc, width_total=None):
     track, total = track_tag_number(tags.get("track"))
     disc, _ = track_tag_number(tags.get("disc"))
-    if track is None or (tags.get("disc") and disc is None):
+    if track is None or (tags.get("disc") and disc is None) or (multidisc and disc is None):
         return None
     title = clean(tags.get("title"))
     stem = path.stem
@@ -6005,7 +6005,10 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
         multidisc = any((disc or 1) > 1 or (disc_total or 1) > 1
                         for _, _, _, _, _, disc, disc_total in entries)
         width_total = max(max(track, total or 0) for _, _, _, track, total, _, _ in entries)
-        for path, tags, original, *_ in entries:
+        for path, tags, original, _, _, disc, _ in entries:
+            if multidisc and disc is None:
+                skipped["missing_disc_in_multidisc_album"] += 1
+                continue
             stem = numbered_track_stem(path, tags, multidisc, width_total)
             if stem is None:
                 skipped["invalid_filename"] += 1
@@ -6073,6 +6076,8 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
               "skipped": dict(skipped), "preview": args.dry_run}
     if not mapping:
         print("No album tracks need renaming.")
+        for reason, count in sorted(skipped.items()):
+            print(f"  {reason.replace('_', ' ').capitalize()}: {count:,}")
         record_json_result("album_track_rename", result)
         return
     with Progress("Checking local playlist references"):
