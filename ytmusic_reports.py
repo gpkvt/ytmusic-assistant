@@ -739,11 +739,11 @@ def export_report(config, plan, args, live_events):
     events = (limusic_events(limusic_path, since, until, artist_identity=True) if source == "limusic" else
               listenbrainz_events() if source == "listenbrainz" else
               dated_csv(csv_path, since, until) if csv_path is not None else live_events(since, until))
-    Progress.plan_stages(("Read history", "Render report") + (() if args.dry_run else ("Publish report", "Update index")))
-    Progress.stage("Read history")
+    Progress.plan_phases(("Read history", "Render report") + (() if args.dry_run else ("Publish report", "Update index")))
+    Progress.start_phase("Read history")
     with closing(events):
         before, current = summarize_periods(events, zone, split, lookup)
-    Progress.stage("Render report")
+    Progress.start_phase("Render report")
     with Progress("Rendering listening report"):
         html = render_report(kind, label, source_name, zone_name, previous, start, end, partial, before, current)
     result = {"source": source_name, "period": label, "period_type": kind,
@@ -753,11 +753,11 @@ def export_report(config, plan, args, live_events):
         status_print("info", f"Preview: {current.plays:,} music plays in {label}; would export {progress_text(output)}.")
         record_json_result("listening_report", result)
         return
-    Progress.stage("Publish report")
+    Progress.start_phase("Publish report")
     with Progress("Publishing listening report"):
         publish_report(output, html)
     status_print("success", f"Saved listening report: {progress_text(output)}")
-    Progress.stage("Update index")
+    Progress.start_phase("Update index")
     result["overview"] = refresh_overview(output.parent)
     record_json_result("listening_report", result)
 
@@ -812,8 +812,8 @@ def export_all_months(config, args, zone, zone_name, source, live_events):
         source_events = dated_csv(csv_path, 1, cutoff) if csv_path is not None else live_events(1, cutoff)
     else:
         source_events = limusic_events(limusic_path, 1, cutoff, artist_identity=True)
-    Progress.plan_stages(("Read history", "Export months") + (() if args.dry_run else ("Update index",)))
-    Progress.stage("Read history")
+    Progress.plan_phases(("Read history", "Export months") + (() if args.dry_run else ("Update index",)))
+    Progress.start_phase("Read history")
     with closing(source_events) as events, Progress(f"Aggregating monthly {source_name} statistics") as progress:
         for event in events:
             if 1 <= event[0] < cutoff:
@@ -830,7 +830,7 @@ def export_all_months(config, args, zone, zone_name, source, live_events):
         status_print("warning", "Using a bounded recent ListenBrainz sample (up to 10,000 listens); older months may be missing.")
     results = []
     Progress.plan_overall(len(months))
-    Progress.stage("Export months")
+    Progress.start_phase("Export months")
     with Progress(f"Exporting monthly {source_name} reports", len(months), track_overall=True) as progress:
         for month in sorted(months):
             previous, start, end, label, _, _, _, partial = calendar_period(
@@ -865,7 +865,7 @@ def export_all_months(config, args, zone, zone_name, source, live_events):
     counts = Counter(item["status"] for item in results)
     print(f"{source_name} monthly reports: {counts['saved']} saved, {counts['preview']} planned, "
           f"{counts['skipped-existing']} existing skipped; {progress_text(directory)}")
-    Progress.stage("Update index")
+    Progress.start_phase("Update index")
     overview = None if args.dry_run else refresh_overview(directory)
     record_json_result("listening_reports", {"source": source_name, "period_type": "monthly",
                        "overview": overview,

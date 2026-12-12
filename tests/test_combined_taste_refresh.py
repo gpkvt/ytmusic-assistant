@@ -210,16 +210,13 @@ def test_worker_progress_names_include_phase_and_count(monkeypatch):
     import ytmusic_download as download
 
     monkeypatch.setattr(download.Progress, "enabled", False)
-    clock = [100.0]
-    monkeypatch.setattr(download.time, "monotonic", lambda: clock[0])
     root = download.Progress("Taste", 3)
     root.stream = io.StringIO()
     with root.activity("Last.fm"):
         with download.Progress("Last.fm loved tracks") as phase:
-            clock[0] += 30
             phase.advance(12)
             phase.note("Artist — Song")
-            assert "Last.fm — loved tracks (12 processed | 24.0 items/min) — Artist — Song" in root.activities[next(iter(root.activities))]
+            assert "Last.fm — loved tracks (12 processed) — Artist — Song" in root.activities[next(iter(root.activities))]
     assert not root.activities
 
 

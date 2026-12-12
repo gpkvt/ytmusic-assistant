@@ -212,6 +212,7 @@ def scan(source):
     def fail(error):
         raise error
 
+    Progress.start_phase("Scanning library")
     with Progress("Scanning music library") as progress:
         for directory, dirs, names in os.walk(source, onerror=fail, followlinks=False):
             folder = Path(directory)
@@ -233,9 +234,8 @@ def scan(source):
 def plan(source, root):
     pending, failures = [], []
     skipped = 0
-    Progress.stage("Scan library")
     groups = scan(source)
-    Progress.stage("Check destination")
+    Progress.start_phase("Checking destination")
     with Progress("Checking destination", len(groups)) as progress:
         for _, group in sorted(groups.items()):
             progress.note(group[0][1])
@@ -499,8 +499,8 @@ def main(argv=None):
         root = root.resolve(strict=True)
         if root == source or root.is_relative_to(source) or source.is_relative_to(root):
             raise RuntimeError("Source and destination must be separate directory trees")
-        Progress.plan_stages(("Scan library", "Check destination") +
-                             (() if args.dry_run else ("Sync files",)))
+        Progress.plan_phases(("Scanning library", "Checking destination") if args.dry_run else
+                             ("Scanning library", "Checking destination", "Syncing files"))
         pending, skipped, failures = plan(source, root)
         print(f"Source: {progress_text(source)}\nDestination: {progress_text(root)}")
         print(f"Missing: {len(pending)} | Existing: {skipped} | Conflicts: {len(failures)}")
@@ -523,7 +523,7 @@ def main(argv=None):
                 return int(bool(failures))
         status_print("info", f"Parallel workers: {args.workers}")
         Progress.plan_overall(len(pending))
-        Progress.stage("Sync files")
+        Progress.start_phase("Syncing files")
         with Progress("Syncing MP3 files", len(pending), track_overall=True) as progress:
             copied, newly_skipped, transfer_failures = sync_pending(
                 pending, source, root, identity, args.quality, args.workers, progress)

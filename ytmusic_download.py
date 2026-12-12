@@ -28,7 +28,6 @@ _sqlite_locks = threading.local()
 
 
 import builtins
-from collections import deque
 from functools import wraps
 import sys
 import time
@@ -77,15 +76,15 @@ class Progress:
         self.stack_items = stack_items
         self.track_overall = track_overall
         self.count_unit = "processed"
-        self.stages = ()
-        self.stage_index = -1
-        self.rate_started = None
+        self.phase_names = ()
+        self.phase_index = 0
+        self.work_started = None
+        self.diagnostics = []
         self.total = total
         self.completed = 0
         self.item = ""
         self.rows = ()
         self.activities = {}
-        self.errors = deque(maxlen=self.ERROR_ROWS)
         self.drawn_rows = 0
         self.started = 0.0
         self.parent = None
@@ -116,33 +115,21 @@ class Progress:
         finally:
             with cls._lock:
                 cls._operation = previous
-                # Preserve the last bounded set of diagnostics after the live block.
-                for line in overall.errors:
-                    builtins.print(overall.styled_line(line), file=sys.stderr)
 
     @classmethod
-    def plan_stages(cls, stages):
-        """Declare ordered operation stages without treating them as equal work."""
+    def plan_phases(cls, names):
+        """Declare ordered logical stages independently of item totals."""
         with cls._lock:
-            overall = cls._operation
-            if overall is not None:
-                overall.stages = tuple(stages)
-                overall.stage_index = -1
-                overall.completed = 0
+            if cls._operation is not None:
+                cls._operation.phase_names = tuple(names)
+                cls._operation.phase_index = 0
 
     @classmethod
-    def stage(cls, name):
+    def start_phase(cls, name):
         with cls._lock:
             overall = cls._operation
-            if overall is None or name not in overall.stages:
-                return
-            index = overall.stages.index(name)
-            if index <= overall.stage_index:
-                return
-            overall.stage_index = index
-            overall.title = f"Overall {index + 1}/{len(overall.stages)} {name}"
-            if overall.total is None:
-                overall.completed = index
+            if overall is not None and name in overall.phase_names:
+                overall.phase_index = overall.phase_names.index(name) + 1
 
     @classmethod
     def plan_overall(cls, total):
@@ -151,16 +138,27 @@ class Progress:
             if cls._operation is not None:
                 cls._operation.total = total
                 cls._operation.completed = 0
-                cls._operation.rate_started = time.monotonic()
-                cls._operation.count_unit = "processed"
-                if not cls._operation.stages:
-                    cls._operation.title = "Overall planned work"
+                cls._operation.title = "Overall planned work"
+                cls._operation.work_started = time.monotonic()
 
     @classmethod
     def advance_overall(cls, count=1):
         with cls._lock:
             if cls._operation is not None and cls._operation.total is not None:
                 cls._operation.completed += count
+
+    @classmethod
+    def remember_diagnostic(cls, message):
+        """Keep a bounded live view; the original diagnostic is still logged."""
+        with cls._lock:
+            overall = cls._operation
+            if overall is None or cls._current is None:
+                return
+            for line in str(message).splitlines():
+                line = progress_text(re.sub(r"\x1b\[[0-9;]*m", "", line))
+                if line:
+                    overall.diagnostics.append(line)
+                    del overall.diagnostics[:-cls.ERROR_ROWS]
 
     @classmethod
     def clear(cls):
@@ -185,6 +183,7 @@ class Progress:
         with self._lock:
             self.parent = Progress._current
             self.clear()
+            Progress.start_phase(self.title)
             self.stream = sys.stderr
             self.started = time.monotonic()
             Progress._current = self
@@ -214,57 +213,67 @@ class Progress:
         frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if unicode else "|/-" + chr(92)
         return frames[int(max(0, time.monotonic() - self.started) * 8) % len(frames)]
 
-    def processing_rate(self, elapsed):
-        """Average observed completions per minute, not a projected total."""
-        unit = "phases" if self.count_unit == "phases" else "items"
-        rate = f"{60 * self.completed / elapsed:.1f}" if elapsed >= 1 else "n/a"
-        return f"{rate} {unit}/min"
-
-    @staticmethod
-    def duration(seconds):
-        hours, remainder = divmod(max(0, int(seconds)), 3600)
-        minutes, seconds = divmod(remainder, 60)
-        return f"{hours:02}:{minutes:02}:{seconds:02}"
-
-    def rate_elapsed(self):
-        started = self.started if self.rate_started is None else self.rate_started
-        return max(0.0, time.monotonic() - started)
-
-    def estimate(self):
-        """Estimate remaining planned work from observed completions only."""
-        elapsed = self.rate_elapsed()
-        if (self.total is None or not 0 < self.completed < self.total
-                or elapsed < 1):
+    def rate_text(self, elapsed=None):
+        """Measured average completed items per second or minute, not an ETA."""
+        if elapsed is None:
+            elapsed = time.monotonic() - self.started
+        if elapsed < 1 or self.completed <= 0:
             return ""
-        remaining = (self.total - self.completed) * elapsed / self.completed
-        return f"ETA ~{self.duration(remaining)}"
+        rate = self.completed / elapsed
+        return f"{rate:.1f}/s" if rate >= 1 else f"{rate * 60:.1f}/min"
 
-    def prefix(self, width=None, *, status=None):
+    def eta_text(self, now):
+        """Approximate remaining time from observed work, never unknown totals."""
+        elapsed = now - (self.work_started if self.work_started is not None else self.started)
+        if self.total is None or not 0 < self.completed < self.total or elapsed < 5 or self.completed < 2:
+            return ""
+        remaining = int((self.total - self.completed) * elapsed / self.completed)
+        hours, remainder = divmod(remaining, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return f"ETA~{hours:02}:{minutes:02}:{seconds:02}"
+
+    def prefix(self, width=None, *, status=None, active_rate=""):
         # A shared display-cell column, independent of phase title and count.
         # Compact terminals reserve space for the bar, counts and timer first.
         if width is None:
             width = self.terminal_width()
         label_width = min(36, max(1, width - 49))
-        elapsed_seconds = max(0.0, time.monotonic() - self.started)
-        timer = self.duration(elapsed_seconds)
-        if self.total is None:
-            count = f"{self.completed:>4} {self.count_unit}"
-            rate = self.processing_rate(elapsed_seconds)
-            detail = f" | {count} | {timer} | {rate}"
-            # Reserve the rate and elapsed time before padding the title.
-            if terminal_cells(detail) + 3 > width:
-                detail = f" | {timer} | {rate}"
-            if terminal_cells(detail) + 3 > width:
-                detail = f" | {rate}"
-            label_width = min(label_width, max(1, width - terminal_cells(detail) - 2))
+        now = time.monotonic()
+        elapsed_exact = max(0.0, now - self.started)
+        elapsed = int(elapsed_exact)
+        hours, remainder = divmod(elapsed, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        timer = f"{hours:02}:{minutes:02}:{seconds:02}"
         title = self.title
+        if self.total is None:
+            count = (f"{self.completed:>4} {self.count_unit} | "
+                     if not self.phase_index and (self.completed or self.count_unit != "processed") else "")
+            rate = self.rate_text(elapsed_exact) if self.count_unit == "processed" else active_rate
+            if rate and self.count_unit != "processed":
+                rate = "phase " + rate
+            suffix = count + (rate + " | " if rate else "") + timer
+            if width < len(suffix) + 5 and rate:
+                suffix = count + timer
+            if width < len(suffix) + 5:
+                suffix = timer
+            label_width = min(36, max(1, width - len(suffix) - 5))
+        if self.phase_index:
+            fraction = f"{self.phase_index}/{len(self.phase_names)}"
+            short = f"Overall {fraction}"
+            full = f"Overall phase {fraction}"
+            if self.total is not None:
+                short = f"Work P{fraction}"
+                full = f"Overall work P{fraction}"
+            title = full if label_width >= len(full) else short if label_width >= len(short) else f"P{fraction}"
+            if label_width >= len(full) + 3:
+                title = full + ": " + self.phase_names[self.phase_index - 1]
         if terminal_cells(title) > label_width:
             ellipsis = "…" if self.unicode_symbols() else "~"
             title = progress_width(title, label_width - 1) + ellipsis
         title += " " * max(0, label_width - terminal_cells(title))
         title = self.indicator(status) + " " + title
         if self.total is None:
-            prefix = title + detail
+            prefix = f"{title} | {suffix}"
         else:
             ratio = min(1.0, self.completed / self.total) if self.total else 1.0
             digits = max(4, len(str(self.total)), len(str(self.completed)))
@@ -275,51 +284,44 @@ class Progress:
             bar = full * filled + empty * (bar_width - filled)
             percent = f"{ratio:.0%}"
             prefix = f"{title} [{bar}] {self.completed:>{digits}}/{self.total:>{digits}} {percent:>4} | {timer}"
-            if status is None and 0 < self.completed < self.total and self.rate_elapsed() >= 1:
-                eta = self.estimate()
-                rate = self.processing_rate(self.rate_elapsed())
-                suffix = f" | {rate}" + (f" | {eta}" if eta else "")
-                # Keep current items visible; the footer has no item text.
-                available = width - (3 + terminal_cells(self.item) if self.item and not self.stack_items else 0)
-                if self.activities or self.rows:
-                    available -= 34 if not self.stack_items else 0
-                if terminal_cells(prefix + suffix) > available:
-                    suffix = f" | {eta}" if eta else ""
-                if suffix and terminal_cells(prefix + suffix) <= available:
-                    prefix += suffix
+            eta = self.eta_text(now)
+            # Do not displace a bar, count or timer to make room for an estimate.
+            rate = self.rate_text(now - (self.work_started if self.work_started is not None else self.started))
+            for extra in (eta, rate):
+                if extra and terminal_cells(prefix) + len(extra) + 3 <= width:
+                    prefix += " | " + extra
+        # On very narrow terminals preserve the timer on this row.
+        if terminal_cells(prefix) > width and width >= len(timer):
+            head = prefix[:-len(timer)].rstrip()
+            space = width - len(timer)
+            return (progress_width(head, max(0, space - 1)) + " " if space else "") + timer
         return prefix
 
     def line(self, width=None, *, status=None):
         return self.prefix(width, status=status) + (f" | {self.item}" if self.item else "")
 
-    @classmethod
-    def record_error(cls, message, *, failure=False, stream=None):
-        """Bound interactive diagnostics without changing redirected or JSON output."""
-        with cls._lock:
-            current = cls._current
-            overall = cls._operation
-            stream = sys.stdout if stream is None else stream
-            if (current is None or overall is None or cls._paused
-                    or stream not in (sys.stdout, sys.stderr)
-                    or not stream.isatty() or not sys.stderr.isatty()
-                    or hasattr(sys.stdout, "record_diagnostic")):
-                return False
-            marker = ("×" if failure else "!") if current.unicode_symbols() else ("x" if failure else "!")
-            overall.errors.append(f"{marker} {progress_text(message)}")
-            return True
-
     def render_lines(self, width, height):
-        """Reserve the footer and a bounded diagnostic area before worker rows."""
+        """Reserve the last row for overall progress; phase items stay above it."""
         with self._lock:
             overall = Progress._operation
             if overall is not None and height >= 2:
-                # Retain the phase header and, if possible, at least one active item.
+                # Reserve up to twelve diagnostic slots, leaving the two
+                # headers and, when possible, one current-item row.
                 reserved = min(self.ERROR_ROWS, max(0, height - 3))
-                phase = self.phase_lines(width, height - 1 - reserved)
-                errors = tuple(overall.errors)[-reserved:] if reserved else ()
-                return (phase + [progress_width(line, width) for line in errors]
-                        + [progress_width(overall.prefix(width), width)])
+                errors = self.diagnostic_lines(width, height)
+                # For unplanned workflows show the active phase's measured
+                # throughput, without combining unlike counts or pretending
+                # that its total is the command-wide total.
+                return errors + self.phase_lines(width, height - 1 - reserved) + [
+                    progress_width(overall.prefix(width, active_rate=self.rate_text()), width)]
             return self.phase_lines(width, height)
+
+    def diagnostic_lines(self, width, height):
+        overall = Progress._operation
+        capacity = min(self.ERROR_ROWS, max(0, height - 3))
+        if overall is None or not capacity:
+            return []
+        return [progress_width(line, width) for line in overall.diagnostics[-capacity:]]
 
     def phase_lines(self, width, height):
         """Align active items after the elapsed time, or stack directly below."""
@@ -374,10 +376,6 @@ class Progress:
         def paint(text, color):
             return "\x1b[" + color + "m" + text + "\x1b[0m"
         if not header:
-            if line.startswith(("× ", "x ")):
-                return paint(line[0], "31") + line[1:]
-            if line.startswith("! "):
-                return paint(line[0], "33") + line[1:]
             return re.sub(r"^(\s*)([•>])", lambda m: m[1] + paint(m[2], "36"), line)
         # Match only renderer-generated fields. No external ANSI sequences are accepted.
         color = {"done": "32", "stopped": "33", "interrupted": "31"}.get(status, "36")
@@ -411,8 +409,9 @@ class Progress:
                 width = self.terminal_width()
                 height = self.terminal_height()
                 lines = self.render_lines(width, height)
-                footer = len(lines) - 1 if Progress._operation is not None and height >= 2 else -1
-                lines = [self.styled_line(line, header=(index == 0 or index == footer))
+                footer = Progress._operation is not None and height >= 2
+                first_header = len(self.diagnostic_lines(width, height)) if footer else 0
+                lines = [self.styled_line(line, header=(index == first_header or (footer and index == len(lines) - 1)))
                          for index, line in enumerate(lines)]
                 Progress.clear()
                 self.stream.write("\r\x1b[2K" + "\n\r\x1b[2K".join(lines))
@@ -432,9 +431,12 @@ class Progress:
             phase = self.title
             if phase.startswith(worker[2] + " "):
                 phase = phase[len(worker[2]) + 1:]
+            self.item = progress_text(item)
             count = (f" ({self.completed:,}/{self.total:,})" if self.total is not None
-                     else f" ({self.completed:,} processed | {self.processing_rate(max(0.0, time.monotonic() - self.started))})")
-            worker[0].note(phase + count + (f" — {item}" if item else ""))
+                     else f" ({self.completed:,} processed)" if self.completed else "")
+            rate = self.rate_text() if self.total is None and self.completed else ""
+            worker[0].note(phase + count + (f" — {rate}" if rate else "")
+                           + (f" — {self.item}" if self.item else ""))
             return
         if self.stream is not None:
             with self._lock:
@@ -491,6 +493,9 @@ class Progress:
                 self.completed += count
                 if self.track_overall:
                     self.advance_overall(count)
+                worker = getattr(self._worker, "activity", None)
+                if self.stream is None and worker is not None and worker[0] is not self:
+                    self.note(self.item)
 
     def items(self, iterable, label=None):
         for item in iterable:
@@ -512,8 +517,8 @@ class Progress:
                 self.clear()
                 Progress._current = self.parent
                 overall = Progress._operation
-                if (exc_type is None and overall is not None and overall.total is None
-                        and not overall.stages):
+                if (exc_type is None and overall is not None
+                        and overall.total is None and not overall.phase_names):
                     overall.completed += 1
                 if self.shown:
                     # Retain one elapsed summary per slow phase, not per item.
@@ -711,28 +716,27 @@ def terminal_failure_marker(stream=None):
 
 
 def status_print(status, message, **kwargs):
-    """Route interactive diagnostics to the bounded area; preserve other output."""
+    """Print a permanent human status line using the existing progress-safe path."""
     stream = kwargs.get("file")
-    if status in ("warning", "failure") and Progress.record_error(
-            message, failure=status == "failure", stream=stream):
-        return
+    if status in ("warning", "failure"):
+        Progress.remember_diagnostic(f"{'Warning' if status == 'warning' else 'Error'}: {message}")
     return progress_print(f"{terminal_status_marker(status, stream)} {message}", **kwargs)
 
 
 def progress_print(*args, **kwargs):
     # Application messages must not overwrite the transient stderr line.
     with Progress._lock:
-        if Progress._operation is not None and Progress._current is not None:
-            message = (kwargs.get("sep") or " ").join(map(str, args))
-            plain = re.sub(r"\x1b\[[0-9;]*m", "", message).strip()
-            failure = plain.startswith(("ERROR:", "Error:", "Failed:", "× ", "x "))
-            if (failure or plain.startswith(("WARNING:", "Warning:", "! "))
-                    or kwargs.get("file") is sys.stderr):
-                if Progress.record_error(plain, failure=failure, stream=kwargs.get("file")):
-                    return
         Progress.clear()
         if Progress._current is not None:
             kwargs.setdefault("flush", True)
+        message = " ".join(map(str, args))
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", message)
+        if (kwargs.get("file") is sys.stderr
+                or plain.lstrip().casefold().startswith(("error:", "warning:", "failed:"))):
+            # Status messages above are already recorded; avoid duplicating
+            # their marked form while keeping ordinary stderr diagnostics.
+            if not plain.startswith(("!", "×", "x ", "✓", "⬚")):
+                Progress.remember_diagnostic(plain)
         diagnostic = getattr(sys.stdout, "record_diagnostic", None)
         if diagnostic is not None and kwargs.get("file") is sys.stderr:
             diagnostic(*args, sep=kwargs.get("sep"), end=kwargs.get("end"))
@@ -2117,6 +2121,7 @@ def artist_download_request(command):
 
 
 def expand_artist_discography(yt, name, include_singles, args, confirm):
+    Progress.start_phase("Finding artist")
     print("Looking up artist:", name)
 
     rows = api(
@@ -2165,6 +2170,7 @@ def expand_artist_discography(yt, name, include_singles, args, confirm):
 
         ident, artist = choices[int(answer)-1]
 
+    Progress.start_phase("Reading discography")
     data = api(yt.get_artist, ident)
 
     if not isinstance(data, dict):
@@ -6374,7 +6380,6 @@ def rename_playlist_payload(path, mapping, *, read_path=None, references=None, b
     return bom + "".join(lines).encode(encoding) if changed else None
 
 
-@timed_progress("Numbering album tracks")
 def rename_album_tracks(args, confirm=input, *, root=None, config=None):
     """Add verified album track prefixes without changing audio or breaking local playlists."""
     import stat
@@ -6397,9 +6402,10 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
     def scan_error(exc):
         raise DownloadError("Cannot completely scan music directory; no originals removed.") from exc
 
-    Progress.plan_stages(("Read track numbers", "Check playlists") + (() if args.dry_run else
-                         ("Publish names", "Update playlists", "Remove old names")))
-    Progress.stage("Read track numbers")
+    Progress.plan_phases(("Reading album track numbers", "Checking local playlist references") if args.dry_run else
+                         ("Reading album track numbers", "Checking local playlist references",
+                          "Publishing numbered filenames", "Updating playlist references",
+                          "Removing superseded filenames"))
     groups = {}
     skipped = Counter()
     # Read-only cache mode even during a confirmed rename; stale entries revalidate on next use.
@@ -6550,7 +6556,6 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
             print(f"  {reason.replace('_', ' ').capitalize()}: {count:,}")
         record_json_result("album_track_rename", result)
         return
-    Progress.stage("Check playlists")
     with Progress("Checking local playlist references"):
         playlists, protected = scan_playlists(report=True)
         if protected:
@@ -6584,7 +6589,6 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
         if scan_playlists() != (playlists, set()):
             raise DownloadError("Playlists changed since preview; originals retained.")
         Progress.plan_overall(2 * len(mapping) + len(playlists))
-        Progress.stage("Publish names")
         for source, target in progress_iter(mapping.items(), "Publishing numbered filenames", lambda pair: pair[0].name, track_overall=True):
             if stamp(source)[:4] != snapshots[source][:4]:
                 raise DownloadError("Audio changed while renaming; originals retained.")
@@ -6594,7 +6598,6 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
                 raise DownloadError("Destination collision; originals retained.")
         if scan_playlists() != (playlists, set()):
             raise DownloadError("Playlists changed while renaming; originals retained.")
-        Progress.stage("Update playlists")
         for path, (original, mode, payload) in progress_iter(
                 playlists.items(), "Updating playlist references", lambda pair: pair[0].name, track_overall=True):
             if payload is None:
@@ -6617,7 +6620,6 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
         final_playlists, protected = scan_playlists()
         if protected or any(row[2] is not None for row in final_playlists.values()):
             raise DownloadError("Playlist references remain; originals retained.")
-        Progress.stage("Remove old names")
         for source, target in progress_iter(mapping.items(), "Removing superseded filenames", lambda pair: pair[0].name, track_overall=True):
             if stamp(source)[:4] != snapshots[source][:4] or stamp(target)[:4] != snapshots[source][:4]:
                 raise DownloadError("Audio changed; remaining originals retained.")
@@ -6666,6 +6668,8 @@ def refresh_tag_cache(args, *, root=None, config=None):
         nonlocal failures
         failures += 1
 
+    Progress.plan_phases(("Refreshing audio tag cache", "Removing stale cache rows"))
+    Progress.start_phase("Refreshing audio tag cache")
     status_print("info", "Scanning local audio metadata...", flush=True)
     with AudioTagCache(root=root, config=config, preview=args.dry_run) as cache:
         def unique_paths():
@@ -6685,6 +6689,7 @@ def refresh_tag_cache(args, *, root=None, config=None):
             if error is not None:
                 failures += 1
                 print(f"Could not read tags: {summary_text(path.relative_to(root))}")
+        Progress.start_phase("Removing stale cache rows")
         progress_note("Removing stale cache rows")
         removed = cache.prune(seen, started) if not failures else 0
         print(f"Audio tag cache: {cache.hits} hits; {cache.misses} probes; "
@@ -6779,8 +6784,8 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
     ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if not ffmpeg or not ffprobe:
         raise DownloadError("Genre refresh requires ffmpeg and ffprobe.")
-    Progress.plan_stages(("Find audio", "Read metadata", "Classify genres"))
-    Progress.stage("Find audio")
+    Progress.plan_phases(("Finding audio files", "Collecting album metadata", "Classifying genres"))
+    Progress.start_phase("Finding audio files")
     files = list(progress_iter(local_audio_paths(root, suffixes=GENRE_AUDIO_SUFFIXES),
                                "Finding audio files", lambda path: path.relative_to(root)))
     print(f"Genre refresh: {len(files)} audio files in {root}; no downloads or moves.")
@@ -6804,7 +6809,6 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
             if norm(artist) in {"various artists", "various", "unknown", "unknown artist"}:
                 artist = tags.get("artist", "")
             return norm(album), norm(artist), tags.get("date", "")[:4]
-        Progress.stage("Read metadata")
         for path, tags, error in iter_audio_tags(cache, files, ffprobe, "Collecting album metadata", lambda p: p.relative_to(root)):
             try:
                 if error is not None:
@@ -6815,7 +6819,6 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
             except Exception:
                 pass
         Progress.plan_overall(len(files))
-        Progress.stage("Classify genres")
         with Progress("Classifying genres", len(files), track_overall=True) as progress:
             def entries():
                 for path in files:
@@ -7759,9 +7762,10 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
         raise DownloadError("Artwork maintenance requires ffprobe and ffmpeg.")
     config = Path(config) if config is not None else Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant"
     directory = config / "artwork-cache"
-    Progress.plan_stages(("Scan library",) if args.dry_run else
-                         ("Scan library", "Fetch artwork", "Retry deferred", "Fill fallbacks"))
-    Progress.stage("Scan library")
+    Progress.plan_phases(("Inspecting artwork destinations",) if args.dry_run else
+                         ("Inspecting artwork destinations", "Fetching missing artwork",
+                          "Retrying deferred artwork", "Filling album display artwork"))
+    Progress.start_phase("Inspecting artwork destinations")
     artist_albums = {}
     with AudioTagCache(root=root, config=config, preview=True) as cache:
         targets = artwork_targets(root, cache, ffprobe, artist_albums)
@@ -7912,7 +7916,6 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                     break
                 batch, pending = pending, []
                 phase = "Fetching missing artwork" if pass_number == 0 else "Retrying deferred artwork"
-                Progress.stage("Fetch artwork" if pass_number == 0 else "Retry deferred")
                 with Progress(phase, len(batch)) as progress:
                     jobs, keys = {}, {}
 
@@ -8017,7 +8020,6 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                                 and len(target[0].relative_to(root).parts) == 2),
                                key=lambda target: target[0])
         last_parent, photo = None, None
-        Progress.stage("Fill fallbacks")
         with Progress("Filling album display artwork", len(album_targets)) as progress:
             for folder, _, title, artist, _ in album_targets:
                 progress.note(f"{artist} — {title} — local artist fallback")
@@ -8165,9 +8167,9 @@ def benchmark_genres(model, args, *, root=None):
     if len(jobs) < 12:
         raise DownloadError("Benchmark requires at least 12 distinct tagged albums.")
     sizes = [size for size in (4, 8, 16, 32, 64, 128) if size <= len(jobs)]
-    benchmark_stages = tuple(f"Batch {size}" for size in sizes) + ("Repeat batch 4",)
-    Progress.plan_stages(("Sample albums", "Warm model") + benchmark_stages)
-    Progress.stage("Warm model")
+    benchmark_phases = tuple(f"Benchmark batch {size}" for size in sizes) + ("Repeat benchmark batch 4",)
+    Progress.plan_phases(("Sampling album contexts", "Warming model") + benchmark_phases)
+    Progress.start_phase("Warming model")
     print(f"Genre benchmark: {len(jobs)} distinct local albums; sizes {', '.join(map(str, sizes))}.")
     print("Local AI only; no Last.fm/MusicBrainz requests, audio edits or persistent genre-cache writes.")
     model.prepare()
@@ -8192,9 +8194,8 @@ def benchmark_genres(model, args, *, root=None):
         print("Genre temperature: 0.0; repeating batch 4 after the comparison.")
         # Warm the already-loaded model before starting timed runs.
         resolver.classify(*jobs[0])
-        Progress.plan_overall(len(jobs) * len(benchmark_stages))
+        Progress.plan_overall(len(jobs) * len(benchmark_phases))
         for index, size in enumerate(sizes + [4]):
-            Progress.stage(benchmark_stages[index])
             repeated = index == len(sizes)
             stats = {"fallbacks": 0, "splits": 0}
             counted.calls = 0
@@ -8362,8 +8363,9 @@ def hardlink_library(args, confirm=input, *, root=None):
     def scan_error(exc):
         failures.append((getattr(exc, "filename", root), type(exc).__name__))
 
-    Progress.plan_stages(("Scan directories", "Compare files") + (() if args.dry_run else ("Apply hardlinks",)))
-    Progress.stage("Scan directories")
+    Progress.plan_phases(("Scanning directories", "Checking duplicate-size groups") if args.dry_run else
+                         ("Scanning directories", "Checking duplicate-size groups", "Applying hardlinks"))
+    Progress.start_phase("Scanning directories")
     for directory, dirs, names in progress_iter(os.walk(root, followlinks=False, onerror=scan_error),
                                                 "Scanning directories", lambda row: Path(row[0]).relative_to(root)):
         base = Path(directory)
@@ -8439,7 +8441,6 @@ def hardlink_library(args, confirm=input, *, root=None):
 
         return plan, estimated, already, incompatible, failures
 
-    Progress.stage("Compare files")
     for _, result in parallel_results(candidates, "Checking duplicate-size groups", inspect_group,
                                       lambda entries: f"{len(entries)} files — {entries[0][1].st_size:,} bytes",
                                       workers=2):
@@ -8462,8 +8463,8 @@ def hardlink_library(args, confirm=input, *, root=None):
             return
         try:
             Progress.plan_overall(len(plan))
-            Progress.stage("Apply hardlinks")
-            for source, target in progress_iter(plan, "Applying hardlinks", lambda pair: pair[1].relative_to(root), track_overall=True):
+            for source, target in progress_iter(plan, "Applying hardlinks", lambda pair: pair[1].relative_to(root),
+                                                track_overall=True):
                 try:
                     status, released = hardlink_compare(root, source, target, apply=True)
                     if status == "linked":
@@ -9615,7 +9616,7 @@ class AlbumExclusions:
 def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_index=None, config=None):
     """Discover exact tagged releases and verify against all local song tags."""
     root = Path(root if root is not None else Path.home() / "Music")
-    Progress.stage("Scan library")
+    Progress.start_phase("Scanning local audio")
     if reuse_index is None:
         songs, seeds, loose = local_album_tracks(root, preview=getattr(args, "dry_run", False))
     else:
@@ -9632,7 +9633,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
     qualified = {}
     # Loose tracks may have no album tag. Discover release hints only from exact
     # catalogue song matches, never from invented titles or IDs.
-    Progress.stage("Match loose songs")
+    Progress.start_phase("Matching loose songs")
     for ((artist_key, title_key), (artist, title)), rows in catalogue_results(
             yt, [item for item in sorted(loose.items()) if not exclusions.skip("loose", *item[0])], "Matching loose songs",
             lambda client, item: api(client.search, " ".join(item[1]), filter="songs", limit=20),
@@ -9659,7 +9660,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
         except DownloadError as exc:
             exclusions.remember("loose", artist, title, "lookup_failed")
             failures.append((artist, title, type(exc).__name__))
-    Progress.stage("Verify albums")
+    Progress.start_phase("Checking candidate albums")
     for ((artist_key, title_key), (artist, title)), rows in catalogue_results(
             yt, [item for item in sorted(seeds.items()) if not exclusions.skip("album", *item[0], evidence)], "Checking candidate albums",
             lambda client, item: api(client.search, " ".join(item[1]), filter="albums", limit=30),
@@ -9716,7 +9717,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
             exclusions.remember("album", artist, title, "lookup_failed")
             failures.append((artist, title, type(exc).__name__))
 
-    Progress.stage("Select releases")
+    Progress.start_phase("Selecting releases")
     groups = []
     for option in qualified.values():
         artist_key = norm(option["_local_artist"])
@@ -9841,11 +9842,17 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     if complete_all and any(getattr(args, flag, False) for flag in ("convert_mp3", "overwrite_tags", "playlist_directory")):
         raise DownloadError("Complete all albums cannot be combined with conversion, tag overwrite or playlist-directory options; shared audio must remain unchanged.")
     minimum = None if retry else local_album_request(command)
-    stages = ("Scan library", "Match loose songs", "Verify albums", "Select releases") if minimum is not None else ()
-    stages += ("Resolve targets",)
-    if not getattr(args, "dry_run", False):
-        stages += ("Check tracks", "Download tracks", "Process albums", "Finalize")
-    Progress.plan_stages(stages)
+    if minimum is not None:
+        discovery = ("Scanning local audio", "Matching loose songs", "Checking candidate albums",
+                     "Selecting releases")
+    elif not retry and selected_targets is None and artist_download_request(command):
+        discovery = ("Finding artist", "Reading discography")
+    else:
+        discovery = ("Selecting targets",)
+    stages = ("Resolving targets",) if args.dry_run else (
+        "Resolving targets", "Checking tracks", "Downloading tracks", "Processing audio")
+    Progress.plan_phases(discovery + stages)
+    Progress.start_phase(discovery[0])
     if minimum is not None:
         if complete_all:
             selected_targets = local_album_targets(yt, model, minimum, args, confirm, reuse_index=reuse_index, config=config)
@@ -9853,9 +9860,9 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             selected_targets = local_album_targets(yt, model, minimum, args, confirm, config=config)
         if not selected_targets:
             return
-    Progress.stage("Resolve targets")
     plans = []
     targets_to_resolve = selected_targets if selected_targets is not None else download_targets(yt, model, command, args, confirm)
+    Progress.start_phase("Resolving targets")
     for target in progress_iter(targets_to_resolve, "Resolving download targets", lambda t: t.get('title') or t.get('id', '')):
         kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
         entries = []
@@ -10179,7 +10186,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     # slots without a download. Each collection also reserves a manifest decision.
     entry_count = sum(len(entries) for _, _, entries, _, _ in plans)
     Progress.plan_overall(3 * entry_count + len(plans))
-    Progress.stage("Check tracks")
+    Progress.start_phase("Checking tracks")
     try:
         for kind, title, entries, unavailable, target in plans:
             manifest = []
@@ -10209,7 +10216,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 manifest.append(key)
             manifests.append((kind, title, entries, manifest, unavailable, target))
         Progress.advance_overall(entry_count - len(pending))
-        Progress.stage("Download tracks")
+        Progress.start_phase("Downloading tracks")
         if pending:
             executable = ensure_ytdlp_current()
             if not executable:
@@ -10245,7 +10252,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 for future in futures:
                     future.cancel()
                 raise
-        Progress.stage("Process albums")
+        Progress.start_phase("Processing audio")
         if any(job.audio is not None for job in jobs.values()):
             metadata_tagger = MusicMetadataTagger(yt)
             metadata_tagger.overwrite_tags = getattr(args, 'overwrite_tags', False)
@@ -10330,7 +10337,6 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 write_album_m3u(entries[0][1], title, ordered_audio)
             manifest_done.add(index)
             Progress.advance_overall()
-        Progress.stage("Finalize")
         if metadata_tagger:
             metadata_tagger.report()
     except KeyboardInterrupt:
