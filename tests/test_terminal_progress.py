@@ -775,6 +775,8 @@ def test_overall_bar_reverses_colors_only_on_footer(terminal, monkeypatch):
         footer = phase.styled_line(lines[-1], header=True, overall=True)
         assert "\x1b[32m" in active and "\x1b[7;" not in active
         assert "\x1b[7;32m" in footer and "\x1b[7;37m" in footer
+        assert footer.startswith("\x1b[7m") and footer.endswith("\x1b[K\x1b[0m")
+        assert footer.count("\x1b[0m") == 1
         phase._render()
         assert "\x1b[7;32m" in terminal.getvalue().split("\n")[-1]
         monkeypatch.setenv("NO_COLOR", "1")
@@ -879,3 +881,38 @@ def test_taste_progress_snapshot_is_read_only(tmp_path, monkeypatch):
     assert dl.taste_progress_snapshot() == "Leading genres include Rock."
     assert path.read_bytes() == original
     assert not (config / "sqlite-write.lock").exists()
+
+
+
+@pytest.mark.parametrize("planned", [False, True])
+def test_entire_overall_footer_is_inverted_and_padded(terminal, monkeypatch, planned):
+    import re
+    monkeypatch.delenv("NO_COLOR")
+    monkeypatch.setattr(dl.time, "monotonic", lambda: 100.0)
+    with dl.Progress.operation(), dl.Progress("Scanning") as phase:
+        if planned:
+            dl.Progress.plan_overall(10)
+            dl.Progress.advance_overall(5)
+        for width in (48, 120, 200):
+            plain = phase.render_lines(width, 24)[-1]
+            styled = phase.styled_line(plain, header=True, overall=True, width=width)
+            assert styled.startswith("\x1b[7m")
+            assert styled.endswith("\x1b[K\x1b[0m")
+            assert styled.count("\x1b[0m") == 1
+            visible = re.sub(r"\x1b\[[0-9;]*[mK]", "", styled)
+            assert visible.rstrip() == plain.rstrip()
+            assert dl.terminal_cells(visible) == width
+        with dl.Progress._lock:
+            phase._render()
+            before = len(terminal.getvalue())
+            if planned:
+                dl.Progress.advance_overall(1)
+            else:
+                dl.Progress._operation.completed += 1
+            phase._render()
+            redraw = terminal.getvalue()[before:]
+            assert "\x1b[7m" in redraw
+            assert "\x1b[K\x1b[0m\x1b[K" not in redraw
+            assert "\n" not in redraw
+        monkeypatch.setenv("NO_COLOR", "1")
+        assert phase.styled_line(plain, header=True, overall=True, width=200) == plain
