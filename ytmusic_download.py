@@ -97,6 +97,8 @@ class Progress:
                 pass
 
     def __enter__(self):
+        if getattr(self._worker, "activity", None) is not None:
+            self.note("")
         if (not self.enabled or os.environ.get("YTMUSIC_PROGRESS") == "0"
                 or threading.current_thread() is not threading.main_thread()
                 or not sys.stderr.isatty() or os.environ.get("TERM") == "dumb"):
@@ -202,7 +204,12 @@ class Progress:
     def note(self, item):
         worker = getattr(self._worker, "activity", None)
         if self.stream is None and worker is not None and worker[0] is not self:
-            worker[0].note(item)
+            phase = self.title
+            if phase.startswith(worker[2] + " "):
+                phase = phase[len(worker[2]) + 1:]
+            count = (f" ({self.completed:,}/{self.total:,})" if self.total is not None
+                     else f" ({self.completed:,} processed)" if self.completed else "")
+            worker[0].note(phase + count + (f" — {item}" if item else ""))
             return
         if self.stream is not None:
             with self._lock:
@@ -254,13 +261,13 @@ class Progress:
         return pool.submit(run)
 
     def advance(self, count=1):
-        if self.stream is not None:
+        if self.stream is not None or getattr(self._worker, "activity", None) is not None:
             with self._lock:
                 self.completed += count
 
     def items(self, iterable, label=None):
         for item in iterable:
-            if label is not None and self.stream is not None:
+            if label is not None and (self.stream is not None or getattr(self._worker, "activity", None) is not None):
                 try:
                     self.note(label(item))
                 except Exception:
@@ -5217,7 +5224,7 @@ def listenbrainz_feedback(user, token, score, lookup):
 
     def entries():
         nonlocal offset, expected, missing
-        with Progress("Fetching ListenBrainz feedback") as progress:
+        with Progress("ListenBrainz loved tracks" if score == 1 else "ListenBrainz hated tracks") as progress:
             while True:
                 data = listenbrainz_get(f"feedback/user/{quote(user, safe='')}/get-feedback",
                                         {"score": score, "count": 100, "offset": offset, "metadata": "true"}, token)
@@ -5321,7 +5328,8 @@ def refresh_listenbrainz_taste(config, plan, path=None, *, preview=False):
             raise DownloadError("--listenbrainz-file requires Refresh taste from ListenBrainz export.")
         user, token = read_listenbrainz_config(config)
         if scope in ("combined", "recent"):
-            with Progress("Fetching recent ListenBrainz listens", count) as progress:
+            with Progress("ListenBrainz recent listens (10-page sample)" if count == 10000
+                          else "ListenBrainz recent listens", None if count == 10000 else count) as progress:
                 def entries():
                     if count == 10000:
                         # Reuse the bounded ten-page cursor implementation. A final
@@ -5435,8 +5443,9 @@ def refresh_limusic_taste(config, path=None, *, preview=False):
             db.execute("BEGIN")
             validate_limusic_schema(db)
             for scope, since in (("all-time", 0), ("last-30-days", now - 30 * 86400)):
-                entries, events, seconds, skipped = limusic_taste_entries(db, since, now)
-                summary = summarize_taste(entries, lookup, listening_seconds=seconds, playback_events=events)
+                with Progress("Limusic all-time playback" if scope == "all-time" else "Limusic last 30 days"):
+                    entries, events, seconds, skipped = limusic_taste_entries(db, since, now)
+                    summary = summarize_taste(entries, lookup, listening_seconds=seconds, playback_events=events)
                 summary["excluded_playback_events"] = skipped
                 profiles.append(("limusic", scope, None, summary))
     except (OSError, sqlite3.Error) as exc:
