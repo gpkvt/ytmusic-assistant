@@ -47,6 +47,31 @@ def test_json_argument_errors(assistant, monkeypatch, capsys, args):
     assert "Error:" in err
 
 
+def test_resume_notice_keeps_json_stdout_clean(assistant, monkeypatch, tmp_path, capsys):
+    from types import SimpleNamespace
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path)
+    checkpoint = dl.write_resume_checkpoint(tmp_path,
+        [{"kind": "song", "id": "a" * 11, "track_ids": ["a" * 11]}],
+        "original", SimpleNamespace())
+    before = checkpoint.read_bytes()
+    code, payload, err = invoke(assistant, monkeypatch, capsys,
+                                "--json", "--dry-run", "Taste status")
+    assert code == 0 and payload["action"] == "status"
+    assert "Found 1 download resume checkpoint" in err
+    code, payload, err = invoke(assistant, monkeypatch, capsys,
+                                "--json", "--dry-run", "--no-resume-notice", "Taste status")
+    assert code == 0 and payload["action"] == "status"
+    assert "resume checkpoint" not in err
+    assert checkpoint.read_bytes() == before
+
+
+def test_resume_without_checkpoint_fails_before_auth(assistant, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path)
+    code, payload, err = invoke(assistant, monkeypatch, capsys, "--json", "--resume")
+    assert code == 1 and not payload["ok"]
+    assert "No saved download resume checkpoint found" in err
+
+
 def test_json_operational_failure(assistant, monkeypatch, capsys):
     code, payload, err = invoke(assistant, monkeypatch, capsys, "--json",
                                 "--db-limit", "1", "Taste status")

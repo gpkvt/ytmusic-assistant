@@ -9929,16 +9929,27 @@ def retry_target(target, kind, ident):
 
 
 RETRY_FLAGS = ("convert_mp3", "prefer_m4a", "playlist_directory", "overwrite_tags")
+RESUME_DISCOVERY_FLAGS = ("select_albums", "recheck")
 
 
-def read_retry_file(path, args):
+def read_retry_file(path, args, *, automatic=False):
     import json
+    import stat
     try:
         source = Path(path).expanduser()
-        if not source.is_file():
-            raise ValueError
-        with source.open("rb") as stream:
-            raw = stream.read(8 * 1024 * 1024 + 1)
+        if automatic:
+            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_nlink != 1 or info.st_mode & 0o077):
+                    raise ValueError
+                raw = stream.read(8 * 1024 * 1024 + 1)
+        else:
+            if not source.is_file():
+                raise ValueError
+            with source.open("rb") as stream:
+                raw = stream.read(8 * 1024 * 1024 + 1)
         if len(raw) > 8 * 1024 * 1024:
             raise ValueError
         data = json.loads(raw)
@@ -9950,11 +9961,18 @@ def read_retry_file(path, args):
             raise ValueError
         if any(type(options[name]) is not bool for name in RETRY_FLAGS):
             raise ValueError
+        if automatic and data["version"] != 3:
+            raise ValueError
         minimum, canonical = None, False
+        discovery_options = {}
         if data["version"] == 3:
-            if set(data) != {"version", "format", "targets", "options", "minimum", "canonical"}:
+            if set(data) != {"version", "format", "targets", "options", "minimum", "canonical", "discovery_options"}:
                 raise ValueError
             minimum, canonical = data["minimum"], data["canonical"]
+            discovery_options = data["discovery_options"]
+            if (not isinstance(discovery_options, dict) or set(discovery_options) != set(RESUME_DISCOVERY_FLAGS)
+                    or any(type(value) is not bool for value in discovery_options.values())):
+                raise ValueError
             if (type(canonical) is not bool
                     or (minimum is not None and (type(minimum) is not int or not 1 <= minimum <= 999999 or targets))
                     or (canonical and (minimum not in (None, 1) or any(options[f] for f in
@@ -9998,6 +10016,8 @@ def read_retry_file(path, args):
         setattr(args, name, options[name])
     args.resume_minimum = minimum
     args.resume_canonical = canonical
+    for name, value in discovery_options.items():
+        setattr(args, name, value)
     if data["version"] == 1:
         print("Legacy retry file has no failed-track IDs; whole targets will be checked as before.")
     return result, data["format"]
@@ -10047,19 +10067,17 @@ def find_resume_files(config):
     """Read-only startup discovery; ignore malformed, unsafe and legacy files."""
     from types import SimpleNamespace
     found = []
-    for path in Path(config).glob("download-resume-*.json"):
+    try:
+        paths = list(Path(config).glob("download-resume-*.json"))
+    except OSError:
+        return []
+    for path in paths:
         identity = resume_file_identity(path, config)
         if identity is None:
             continue
         try:
-            # Automatic checkpoints are exclusively version 3.
-            with path.open("rb") as stream:
-                import json
-                raw = stream.read(8 * 1024 * 1024 + 1)
-            if len(raw) > 8 * 1024 * 1024 or json.loads(raw).get("version") != 3:
-                continue
-            read_retry_file(path, SimpleNamespace())
-        except (DownloadError, OSError, ValueError, AttributeError):
+            read_retry_file(path, SimpleNamespace(), automatic=True)
+        except DownloadError:
             continue
         if resume_file_identity(path, config) == identity:
             found.append((identity[2], path))
@@ -10082,7 +10100,9 @@ def write_resume_checkpoint(config, targets, fmt, args, *, path=None, minimum=No
         return None
     payload = (json.dumps({"version": 3, "format": fmt, "targets": list(unique.values()),
                            "options": {flag: bool(getattr(args, flag, False)) for flag in RETRY_FLAGS},
-                           "minimum": minimum, "canonical": canonical},
+                           "minimum": minimum, "canonical": canonical,
+                           "discovery_options": {flag: bool(getattr(args, flag, False))
+                                                 for flag in RESUME_DISCOVERY_FLAGS}},
                           ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     if len(payload) > 8 * 1024 * 1024:
         raise OSError("Resume checkpoint exceeds retry size limit")
@@ -10096,7 +10116,8 @@ def write_resume_checkpoint(config, targets, fmt, args, *, path=None, minimum=No
             os.fsync(stream.fileno())
         if path is None:
             path = temporary.with_name(temporary.name[1:])
-            os.replace(temporary, path)
+            os.link(temporary, path)
+            temporary.unlink()
         else:
             if resume_file_identity(path, config) is None:
                 raise OSError("Unsafe or missing resume checkpoint")
@@ -10735,7 +10756,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     if retry:
         if targets_override is not None:
             raise DownloadError('Retry file cannot be combined with explicit targets.')
-        selected_targets, fmt = read_retry_file(retry_file, args)
+        managed = re.fullmatch(r"download-resume-[a-zA-Z0-9_-]+\.json", Path(retry_file).name)
+        selected_targets, fmt = read_retry_file(retry_file, args, automatic=bool(managed))
     else:
         selected_targets = targets_override
         fmt = setting(config, 'download-format', 'original').lower()

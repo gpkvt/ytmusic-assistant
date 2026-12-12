@@ -152,12 +152,14 @@ def test_resume_before_local_discovery_and_preview(tmp_path, monkeypatch):
         raise KeyboardInterrupt
     monkeypatch.setattr(dl, "local_album_targets", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        dl.download(Mock(), Mock(), "Complete all albums", options(), Mock(), config)
+        dl.download(Mock(), Mock(), "Complete all albums",
+                    options(select_albums=True, recheck=True), Mock(), config)
     path, = dl.find_resume_files(config)
     args = options()
     targets, fmt = dl.read_retry_file(path, args)
     assert targets == [] and fmt == "original"
     assert args.resume_minimum == 1 and args.resume_canonical
+    assert args.select_albums and args.recheck
     before = path.read_bytes()
     with pytest.raises(KeyboardInterrupt):
         dl.download(Mock(), Mock(), f'Download retry file "{path}"',
