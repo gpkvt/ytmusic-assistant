@@ -5889,7 +5889,7 @@ def numbered_track_stem(path, tags, multidisc, width_total=None):
     if match and match[1] == title:
         stem = match[1]
     prefix = track_filename_prefix(track, disc or 1, multidisc, width_total or total)
-    if path.stem.startswith(prefix):
+    if path.stem.startswith(prefix) and path.stem != title:
         return path.stem
     # Preserve the existing basename; refuse oversized filesystem names rather than truncate.
     result = prefix + stem
@@ -5900,7 +5900,13 @@ def rename_playlist_payload(path, mapping):
     """Rewrite exact local paths, preserving comments, repetitions, BOM and line endings."""
     from urllib.parse import unquote, urlsplit
 
-    raw = path.read_bytes()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        import stat
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024:
+            raise DownloadError("Unsafe or oversized playlist.")
+        raw = stream.read(16 * 1024 * 1024 + 1)
     if len(raw) > 16 * 1024 * 1024:
         raise DownloadError("Playlist exceeds the rename size limit.")
     bom = raw.startswith(b"\xef\xbb\xbf")
@@ -5923,11 +5929,12 @@ def rename_playlist_payload(path, mapping):
             raise DownloadError("Invalid local playlist entry.")
         candidate = Path(os.path.abspath(path.parent / value))
         target = mapping.get(candidate)
+        # A symlink alias into the library must not be silently broken, even
+        # when lexical '..' normalization hides a symlink component.
+        resolved = (path.parent / value).resolve()
+        if resolved != candidate and (target is not None or resolved in mapping):
+            raise DownloadError("Playlist references audio through a symbolic link; originals retained.")
         if target is None:
-            # A symlink alias into the library must not be silently broken.
-            resolved = (path.parent / value).resolve()
-            if resolved in mapping:
-                raise DownloadError("Playlist references audio through a symbolic link; originals retained.")
             continue
         if uri:
             replacement = target.as_uri()
@@ -6058,7 +6065,7 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
                     if stamp(path) != original:
                         raise DownloadError("Playlist changed during scan.")
                     result[path] = (original, stat.S_IMODE(info.st_mode), payload)
-                except (OSError, UnicodeError, ValueError, DownloadError) as exc:
+                except (OSError, UnicodeError, ValueError, RuntimeError, DownloadError) as exc:
                     raise DownloadError(f"Cannot safely inspect playlist {progress_text(path.relative_to(root))}; originals retained.") from exc
         return result
 
@@ -6125,7 +6132,7 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
                 raise DownloadError("Audio changed; remaining originals retained.")
             source.unlink()
             result["renamed"] += 1
-    except (OSError, UnicodeError, ValueError) as exc:
+    except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
         raise DownloadError(f"Album filename rename incomplete ({type(exc).__name__}); rerun to finish safely.") from None
     finally:
         record_json_result("album_track_rename", result)
