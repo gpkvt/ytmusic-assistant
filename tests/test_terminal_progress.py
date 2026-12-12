@@ -134,7 +134,7 @@ def test_tracked_workers_keep_independent_rows_and_clear(terminal):
         try:
             ready.wait(timeout=5)
             rows = progress.render_lines(160, 24)
-            assert len(rows) == 2
+            assert len(rows) == 3
             assert "Artist A — Song A — requesting" in "\n".join(rows)
             assert "Artist B — Song B — requesting" in "\n".join(rows)
             assert progress.completed == 0
@@ -216,7 +216,7 @@ def test_nested_scope_keeps_parent_worker_visible(terminal):
 @pytest.mark.parametrize("width", [48, 79, 120, 200])
 def test_phase_bars_share_display_column(width):
     titles = ["Publishing numbered filenames", "Updating playlist references",
-              "Removing superseded filenames", "短い名前", "A" * 100]
+              "Removing superseded filenames", "短い名前", "A" * 300]
     prefixes = []
     for title in titles:
         progress = dl.Progress(title, 6296)
@@ -242,9 +242,9 @@ def test_counts_keep_timer_column_stable():
     assert len(set(positions)) == 1
 
 
-@pytest.mark.parametrize("width,height,visible", [(160, 30, 30), (79, 30, 29),
-                                                    (160, 18, 18), (79, 2, 1),
-                                                    (79, 1, 0), (160, 1, 1)])
+@pytest.mark.parametrize("width,height,visible", [(160, 30, 29), (79, 30, 29),
+                                                    (160, 18, 17), (79, 2, 1),
+                                                    (79, 1, 0), (160, 1, 0)])
 def test_worker_rows_fill_current_viewport(width, height, visible):
     progress = dl.Progress("Parallel", 100)
     progress.started = dl.time.monotonic()
@@ -263,7 +263,7 @@ def test_worker_rows_expand_and_shrink_without_fixed_cap():
     progress.started = dl.time.monotonic()
     progress.rows = tuple(f"Worker {i:02d}" for i in range(24))
     assert len(progress.render_lines(160, 14)) == 14
-    assert len(progress.render_lines(160, 40)) == 24
+    assert len(progress.render_lines(160, 40)) == 25
     assert len(progress.render_lines(79, 40)) == 25
     assert "more active" not in "\n".join(progress.render_lines(79, 40))
     assert len(progress.render_lines(79, 5)) == 5
@@ -543,3 +543,37 @@ def test_diagnostics_reserve_twelve_lines_and_keep_footer_last(terminal):
             assert small[0:2] == ["Error 18", "Error 19"]
             assert "Checking tracks" in small[2]
             assert "Checking tracks" in phase.render_lines(120, 1)[0]
+
+
+def test_task_column_expands_without_changing_other_fields(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock[0])
+    title = "A deliberately long artist and album name with 日本語 characters and an extended edition"
+    bar = dl.Progress(title, 4000)
+    bar.started = clock[0]
+    bar.completed = 1000
+    clock[0] += 60
+    narrow, wide, wider = (bar.prefix(width) for width in (120, 160, 240))
+    assert dl.terminal_cells(narrow.split("[", 1)[0]) > 39
+    assert dl.terminal_cells(wide.split("[", 1)[0]) > dl.terminal_cells(narrow.split("[", 1)[0])
+    assert dl.terminal_cells(wider.split("[", 1)[0]) > dl.terminal_cells(wide.split("[", 1)[0])
+    assert wide.split("[", 1)[1] == wider.split("[", 1)[1]
+    assert "ETA~00:03:00" in wide and "16.7/s" in wide
+    assert title in wider
+    assert all(dl.terminal_cells(line) <= width for line, width in zip((narrow, wide, wider), (120, 160, 240)))
+
+
+def test_full_width_indeterminate_title_and_worker_rows(monkeypatch):
+    monkeypatch.setattr(dl.time, "monotonic", lambda: 160.0)
+    title = "Scanning " + "日本語" * 40
+    phase = dl.Progress(title)
+    phase.started = 100.0
+    phase.completed = 120
+    phase.item = "Current artist — album"
+    lines = phase.render_lines(240, 24)
+    assert len(lines) == 2
+    assert "2.0/s" in lines[0] and lines[0].endswith("00:01:00")
+    assert dl.terminal_cells(lines[0]) == 240
+    assert lines[1].endswith("Current artist — album")
+    assert "Current artist" not in lines[0]
+    assert dl.terminal_cells(phase.prefix(120)) <= 120

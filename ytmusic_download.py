@@ -72,7 +72,7 @@ class Progress:
     ERROR_ROWS = 12
 
     def __init__(self, title, total=None, *, stack_items=False, track_overall=False):
-        self.title = progress_text(title)
+        self.title = progress_text(title, width=None)
         self.stack_items = stack_items
         self.track_overall = track_overall
         self.count_unit = "processed"
@@ -237,7 +237,11 @@ class Progress:
         # Compact terminals reserve space for the bar, counts and timer first.
         if width is None:
             width = self.terminal_width()
-        label_width = min(36, max(1, width - 49))
+        # Reserve the existing bar/count/timer fields and, as space permits,
+        # up to 27 cells for the optional ETA and processing rate. Every
+        # remaining cell belongs to the task name, with no upper bound.
+        extra_width = min(27, max(0, width - 85))
+        label_width = max(1, width - 49 - extra_width)
         now = time.monotonic()
         elapsed_exact = max(0.0, now - self.started)
         elapsed = int(elapsed_exact)
@@ -256,7 +260,7 @@ class Progress:
                 suffix = count + timer
             if width < len(suffix) + 5:
                 suffix = timer
-            label_width = min(36, max(1, width - len(suffix) - 5))
+            label_width = max(1, width - len(suffix) - 5)
         if self.phase_index:
             fraction = f"{self.phase_index}/{len(self.phase_names)}"
             short = f"Overall {fraction}"
@@ -267,6 +271,8 @@ class Progress:
             title = full if label_width >= len(full) else short if label_width >= len(short) else f"P{fraction}"
             if label_width >= len(full) + 3:
                 title = full + ": " + self.phase_names[self.phase_index - 1]
+        if status is not None and self.item:
+            title += " — " + self.item
         if terminal_cells(title) > label_width:
             ellipsis = "…" if self.unicode_symbols() else "~"
             title = progress_width(title, label_width - 1) + ellipsis
@@ -298,7 +304,7 @@ class Progress:
         return prefix
 
     def line(self, width=None, *, status=None):
-        return self.prefix(width, status=status) + (f" | {self.item}" if self.item else "")
+        return self.prefix(width, status=status) + (f" | {self.item}" if self.item and status is None else "")
 
     def render_lines(self, width, height):
         """Reserve the last row for overall progress; phase items stay above it."""
@@ -324,28 +330,23 @@ class Progress:
         return [progress_width(line, width) for line in overall.diagnostics[-capacity:]]
 
     def phase_lines(self, width, height):
-        """Align active items after the elapsed time, or stack directly below."""
+        """Keep the entire task-name column available and stack active items below."""
         with self._lock:
             rows = tuple(row for activity in self.activities.values() for row in activity)
             parent = self.parent
             while parent is not None:
                 rows += tuple(row for activity in parent.activities.values() for row in activity)
                 parent = parent.parent
-            if (rows or self.stack_items) and self.item:
+            if self.item:
                 rows += (self.item,)
             rows += self.rows
         if not rows:
             return [progress_width(self.line(width), width)]
         prefix = self.prefix(width)
-        cells = terminal_cells(prefix)
-        indent = cells + 2
-        inline = not self.stack_items and width - indent >= 32
-        if not inline:
-            indent = min(2, max(0, width - 1))
-        # Use the actual viewport, not a fixed worker-row cap. Keep one
-        # header row when stacking; the inline header already contains a worker.
-        height = max(1, height)
-        capacity = height if inline else height - 1
+        indent = min(2, max(0, width - 1))
+        # Use the actual viewport, not a fixed worker-row cap. Reserve a
+        # header row so workers never shorten the task-name column.
+        capacity = max(1, height) - 1
         if capacity <= 0:
             return [progress_width(prefix, width)]
         count = len(rows)
@@ -359,9 +360,6 @@ class Progress:
                 rows[-1] = progress_width(rows[-1], available - terminal_cells(suffix)) + suffix
             else:
                 rows[-1] = f"+{count - capacity + 1} active"
-        if inline:
-            return [progress_width(prefix + "  " + rows[0], width)] + [
-                progress_width(" " * indent + row, width) for row in rows[1:]]
         return [progress_width(prefix, width)] + [
             progress_width(" " * indent + row, width) for row in rows]
 

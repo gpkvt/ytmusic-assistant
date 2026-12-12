@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Expand the progress task-name column to the available terminal width without a fixed maximum, retain the aligned numeric and timing fields, and stack active items beneath the phase.
+
 - Place the overall progress bar and elapsed timer on the last row, report explicit album-completion and discography stages, show measured throughput and approximate ETA where supported, and reserve up to twelve rows for recent diagnostics without truncating permanent logs.
 
 - Extend numbered phases and measurable work totals to report exports, track numbering and genre benchmarks; retain the shared footer and bounded live diagnostics.
