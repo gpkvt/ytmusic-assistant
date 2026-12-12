@@ -36,6 +36,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--graph-height auto\|ROWS` | Align to stats by default; use 4 rows when stacked or standalone, or fix at 2–12 plot rows |
 | `--graph-style {braille,ascii,off}` | Graph rendering mode (default Braille) |
 | `--progress-keys` | Opt into live terminal keyboard controls |
+| `--progress-mouse` | Opt into clickable graph refresh and sampling buttons on compatible terminals; implies keyboard controls |
 | `--json` | Emit a single strict JSON object on stdout for a command or maintenance action |
 | `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, batching distinct uncached releases per local AI request, without downloads or other tag edits |
 | `--genre-batch-size N` | Set genre refresh batch size to 1–128 (default 4) |
@@ -97,12 +98,12 @@ With `--progress-keys`, use these single keys during active progress in a foregr
 |---|---|
 | `+` / `-` | Halve / double the graph sampling interval |
 | `[` / `]` | Halve / double the retained sample count |
-| `>` / `<` | Halve / double the screen redraw interval |
+| `>` / `<` (or `.` / `,`) | Halve / double the screen redraw interval |
 | `h` / `H` | Switch to fixed plot height and decrease / increase it by one row (2–12) |
 | `a` | Restore automatic stats alignment and four-row fallback |
 | `g` | Cycle Braille, ASCII and hidden graph |
 
-The dashboard displays a compact key legend while keyboard controls are active, even when the graph is hidden. Keys respect the configured bounds and affect the current invocation only. Input capture is opt-in; it pauses during confirmation prompts, restores normal terminal settings on exit, and does not use redirected stdin. Ctrl+C retains its ordinary cancellation behavior.
+The dashboard displays the live `Refresh [<] 0.125s [>]` and `Sample [-] 5s [+]` controls plus a compact key legend while keyboard controls are active, even when the graph is hidden. With `--progress-mouse`, click the bracketed buttons in terminals supporting SGR mouse reporting; keyboard controls also remain available. Mouse capture is explicitly opt-in and disabled before prompts and on exit. Screen refresh changes redraw frequency, while sampling changes the measured graph interval and clears its history. Keys respect the configured bounds and affect the current invocation only. Input capture is opt-in; it pauses during confirmation prompts, restores normal terminal settings on exit, and does not use redirected stdin. Ctrl+C retains its ordinary cancellation behavior.
 
 ### Disable progress
 
