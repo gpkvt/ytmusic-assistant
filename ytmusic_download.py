@@ -121,7 +121,7 @@ class Progress:
         parser.add_argument("--graph-style", choices=("braille", "ascii", "off"), default="braille",
                             help="Throughput graph style (default braille)")
         parser.add_argument("--progress-keys", action=argparse.BooleanOptionalAction, default=True,
-                            help="Live foreground-terminal graph keys (enabled by default; --no-progress-keys disables input)")
+                            help="Live foreground-terminal keys (enabled by default; --no-progress-keys disables input)")
         parser.add_argument("--progress-mouse", action=argparse.BooleanOptionalAction, default=None,
                             help="Clickable graph controls (enabled by default with keys; --no-progress-mouse for keyboard only)")
 
@@ -139,7 +139,7 @@ class Progress:
     @classmethod
     def start_keys(cls):
         """Enable single-key input only on the same foreground TTY as stderr."""
-        if (not cls.KEYS_ENABLED or cls.GRAPH_STYLE == "off" or cls._paused
+        if (not cls.KEYS_ENABLED or cls._paused
                 or cls._key_state is not None or cls._operation is None):
             return
         try:
@@ -162,7 +162,7 @@ class Progress:
             termios.tcsetattr(fd, termios.TCSANOW, settings)
             cls._key_state = (fd, original)
             cls._key_buffer = b""
-            if cls.MOUSE_ENABLED:
+            if cls.MOUSE_ENABLED and cls.GRAPH_STYLE != "off":
                 # Use SGR coordinates and button press/release reporting,
                 # not motion events; never enable mouse reporting on a pipe.
                 cls._mouse_active = True
@@ -232,10 +232,10 @@ class Progress:
                 return [(offset + control.index(button), button, key) for button, key in buttons]
         return []
 
-    def refresh_targets(self, dashboard, graph_offset=0):
+    def refresh_targets(self, dashboard, graph_offset=0, row_offset=0):
         """Map complete, visible graph buttons to 1-based terminal cells."""
         targets = {}
-        for row, line in enumerate(dashboard, 1):
+        for row, line in enumerate(dashboard, 1 + row_offset):
             prefix = progress_width(line, graph_offset)
             content = line[len(prefix):]
             for offset, button, key in self.graph_control_positions(content):
@@ -252,7 +252,11 @@ class Progress:
                 if len(buffer) == 1:
                     break
                 if not buffer.startswith(b"\x1b["):
-                    buffer = buffer[1:]
+                    # Ignore Alt-key events and SS3 function/keypad sequences.
+                    size = 3 if buffer.startswith(b"\x1bO") else 2
+                    if len(buffer) < size:
+                        break
+                    buffer = buffer[size:]
                     continue
                 match = re.match(rb"\x1b\[[0-?]*[ -/]*[@-~]", buffer)
                 if match is None:
@@ -270,8 +274,17 @@ class Progress:
                     if key is not None:
                         changed = bool(Progress.adjust_graph(key)) or changed
                 continue
-            changed = bool(Progress.adjust_graph(buffer[:1])) or changed
-            buffer = buffer[1:]
+            key, buffer = buffer[:1], buffer[1:]
+            if key == b"q":
+                # The input reader runs on the rendering thread. Deliver the
+                # normal interrupt to the process so main-thread cleanup and
+                # download resume checkpoints follow the Ctrl+C path.
+                import signal
+                Progress._key_buffer = b""
+                os.kill(os.getpid(), signal.SIGINT)
+                return changed
+            if Progress.GRAPH_STYLE != "off":
+                changed = bool(Progress.adjust_graph(key)) or changed
         Progress._key_buffer = buffer
         return changed
 
@@ -336,6 +349,7 @@ class Progress:
             yield
             return
         overall = cls("Overall progress")
+        overall.application_label = "ytmusic-assistant " + application_version()
         overall.count_unit = "phases"
         overall.started = time.monotonic()
         overall.rate_sample_started = overall.started
@@ -581,9 +595,25 @@ class Progress:
     def line(self, width=None, *, status=None):
         return self.prefix(width, status=status) + (f" | {self.item}" if self.item and status is None else "")
 
+    @staticmethod
+    def application_header_rows(height):
+        """Prioritize the active phase, an item and footer on tiny viewports."""
+        return int(Progress._operation is not None and height >= 4)
+
+    def application_header(self, width):
+        title = Progress._operation.application_label
+        keys = Progress._key_state is not None
+        hint = "Strg+C or q to quit" if keys else "Strg+C to quit"
+        if terminal_cells(title) + 1 + len(hint) > width:
+            hint = "Strg+C/q" if keys else "Strg+C"
+        if width <= len(hint) + 1:
+            return progress_width(title, width)
+        title = progress_width(title, width - len(hint) - 1)
+        return title + " " * (width - terminal_cells(title) - len(hint)) + hint
+
     def diagnostic_capacity(self, height):
-        """Reserve twelve rows where possible, keeping two headers and an item."""
-        return min(self.ERROR_ROWS, max(0, height - 3))
+        """Reserve twelve rows where possible, keeping headers and an item."""
+        return min(self.ERROR_ROWS, max(0, height - 3 - self.application_header_rows(height)))
 
     def collection_lines(self, width, height, *, display_width=None, max_rows=None):
         """Load read-only collection and taste snapshots once, only when there is room."""
@@ -623,7 +653,7 @@ class Progress:
                 remaining = remaining[len(part):].lstrip()
         # Reserve diagnostics, the phase and its active item, and the footer.
         # Show daily listening dates before optional tag rows and details.
-        limit = max_rows if max_rows is not None else height - self.diagnostic_capacity(height) - 4
+        limit = max_rows if max_rows is not None else height - self.diagnostic_capacity(height) - 4 - self.application_header_rows(height)
         consumption = self.consumption_lines(taste.get("consumption", ()), width)
         tags = self.taste_tag_lines(taste.get("tags", ()), width)
         daily = self.daily_listen_lines(taste.get("daily", ()))
@@ -854,7 +884,7 @@ class Progress:
             return [], None, 0, 0
         # Reserve diagnostics, footer, phase header, active item, separator,
         # and one bottom rule. A stacked divider uses one more content row.
-        budget = max(0, height - self.diagnostic_capacity(height) - 5)
+        budget = max(0, height - self.diagnostic_capacity(height) - 5 - self.application_header_rows(height))
         graph_enabled = self.GRAPH_STYLE != "off"
         header_rows = 2 if graph_enabled else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
@@ -923,7 +953,8 @@ class Progress:
                 reserved = self.diagnostic_capacity(height)
                 errors = self.diagnostic_lines(width, height)
                 separator = [""] if collection else []
-                phase_height = height - 1 - reserved - len(collection) - len(separator)
+                header = [self.application_header(width)] if self.application_header_rows(height) else []
+                phase_height = height - 1 - reserved - len(collection) - len(separator) - len(header)
                 phase = self.phase_lines(width, phase_height)
                 # The dashboard is compact and stable; when present, anchor the
                 # active phase immediately beneath it. Keep diagnostics in fixed
@@ -932,7 +963,7 @@ class Progress:
                 phase_rows = phase + [""] * (phase_height - len(phase))
                 body = (collection + separator + phase_rows + diagnostic_rows if collection
                         else diagnostic_rows + phase_rows)
-                return body + [progress_width(overall.prefix(width, active_rate=self.rate_text()), width)]
+                return header + body + [progress_width(overall.prefix(width, active_rate=self.rate_text()), width)]
             return self.phase_lines(width, height)
 
     def diagnostic_lines(self, width, height):
@@ -1065,11 +1096,14 @@ class Progress:
                 footer = Progress._operation is not None and height >= 2
                 dashboard, graph_start, graph_offset, graph_height = (
                     self.dashboard_layout(width, height) if footer else ([], None, 0, 0))
-                first_header = (len(dashboard) + 1 if dashboard else self.diagnostic_capacity(height)) if footer else 0
+                app_rows = self.application_header_rows(height)
+                first_header = app_rows + ((len(dashboard) + 1 if dashboard else self.diagnostic_capacity(height)) if footer else 0)
+                if graph_start is not None:
+                    graph_start += app_rows
                 lines = [self.styled_line(line,
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
                                           overall=(footer and index == len(lines) - 1), width=width,
-                                          control_offset=graph_offset if index < len(dashboard) and Progress._key_state is not None else None,
+                                          control_offset=graph_offset if app_rows <= index < app_rows + len(dashboard) and Progress._key_state is not None else None,
                                           graph=(graph_offset, min(3, (index - graph_start) * 4 // graph_height),
                                                  width - graph_offset)
                                           if graph_start is not None and graph_start <= index < graph_start + graph_height
@@ -1106,7 +1140,7 @@ class Progress:
                 self.drawn_rows = len(lines)
                 self.drawn_lines = tuple(lines)
                 self.drawn_width = width
-                self._refresh_targets = self.refresh_targets(dashboard, graph_offset) if Progress._mouse_active else {}
+                self._refresh_targets = self.refresh_targets(dashboard, graph_offset, app_rows) if Progress._mouse_active else {}
                 self.shown = Progress._visible = True
             except (OSError, ValueError):
                 self.stop.set()
