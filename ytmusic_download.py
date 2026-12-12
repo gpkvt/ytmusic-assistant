@@ -78,8 +78,8 @@ class Progress:
     GRAPH_ALIGN = True
     REFRESH_SECONDS = 0.125
     GRAPH_STYLE = "braille"
-    KEYS_ENABLED = False
-    MOUSE_ENABLED = False
+    KEYS_ENABLED = True
+    MOUSE_ENABLED = True
     _key_state = None
     _mouse_active = False
     _key_buffer = b""
@@ -112,10 +112,10 @@ class Progress:
                             help="Align graph with stats (default auto; standalone 4 rows), or fix at 2–12 plot rows")
         parser.add_argument("--graph-style", choices=("braille", "ascii", "off"), default="braille",
                             help="Throughput graph style (default braille)")
-        parser.add_argument("--progress-keys", action="store_true",
-                            help="Enable live progress keys on a foreground terminal (+/- sample interval, [/] history, </> refresh, h/H height, g graph style, a auto height)")
-        parser.add_argument("--progress-mouse", action="store_true",
-                            help="Opt into terminal mouse buttons for graph refresh and sampling (implies --progress-keys)")
+        parser.add_argument("--progress-keys", action=argparse.BooleanOptionalAction, default=True,
+                            help="Live foreground-terminal graph keys (enabled by default; --no-progress-keys disables input)")
+        parser.add_argument("--progress-mouse", action=argparse.BooleanOptionalAction, default=None,
+                            help="Clickable graph controls (enabled by default with keys; --no-progress-mouse for keyboard only)")
 
     @classmethod
     def configure_options(cls, args):
@@ -125,12 +125,12 @@ class Progress:
         cls.GRAPH_ALIGN = args.graph_height is None
         cls.RATE_GRAPH_ROWS = args.graph_height if args.graph_height is not None else 4
         cls.GRAPH_STYLE = args.graph_style
-        cls.MOUSE_ENABLED = args.progress_mouse
+        cls.MOUSE_ENABLED = args.progress_keys if args.progress_mouse is None else args.progress_mouse
         cls.KEYS_ENABLED = args.progress_keys or cls.MOUSE_ENABLED
 
     @classmethod
     def start_keys(cls):
-        """Opt in to single-key input only on the same foreground TTY as stderr."""
+        """Enable single-key input only on the same foreground TTY as stderr."""
         if not cls.KEYS_ENABLED or cls._paused or cls._key_state is not None or cls._operation is None:
             return
         try:
@@ -154,8 +154,8 @@ class Progress:
             cls._key_state = (fd, original)
             cls._key_buffer = b""
             if cls.MOUSE_ENABLED:
-                # Mouse capture is separately opt-in; use SGR coordinates
-                # and button press/release reporting, not motion events.
+                # Use SGR coordinates and button press/release reporting,
+                # not motion events; never enable mouse reporting on a pipe.
                 cls._mouse_active = True
                 sys.stderr.write("\x1b[?1000h\x1b[?1006h")
                 sys.stderr.flush()
@@ -191,9 +191,9 @@ class Progress:
         with cls._lock:
             old_interval = cls.RATE_SAMPLE_SECONDS
             if key in (b"+", b"="):
-                cls.RATE_SAMPLE_SECONDS = max(0.25, old_interval / 2)
+                cls.RATE_SAMPLE_SECONDS = min(60, round(old_interval + 0.1, 3))
             elif key == b"-":
-                cls.RATE_SAMPLE_SECONDS = min(60, old_interval * 2)
+                cls.RATE_SAMPLE_SECONDS = max(0.25, round(old_interval - 0.1, 3))
             elif key == b"[":
                 cls.RATE_HISTORY_SIZE = max(10, cls.RATE_HISTORY_SIZE // 2)
             elif key == b"]":
@@ -229,8 +229,8 @@ class Progress:
             return True
 
     def refresh_control_line(self):
-        return (f"Refresh [<] {self.REFRESH_SECONDS:.3g}s [>] | "
-                f"Sample [-] {self.RATE_SAMPLE_SECONDS:.3g}s [+]")
+        return (f"Graph [-] {self.RATE_SAMPLE_SECONDS * 1000:g}ms [+] | "
+                f"Draw [<] {self.REFRESH_SECONDS * 1000:g}ms [>]")
 
     def graph_control_rows(self):
         """Compact control groups and the keyboard action of each button."""
@@ -966,7 +966,8 @@ class Progress:
         return [progress_width(prefix, width)] + [
             progress_width(" " * indent + row, width) for row in rows]
 
-    def styled_line(self, line, *, header=False, status=None, overall=False, width=None, graph=None):
+    def styled_line(self, line, *, header=False, status=None, overall=False, width=None, graph=None,
+                    control_offset=None):
         """Apply ANSI only after display-cell clipping; never style captured stdout."""
         encoding = getattr(self.stream, "encoding", None)
         if encoding:
@@ -1000,6 +1001,19 @@ class Progress:
             # Keep the border outside the colored plot.
             suffix = right[len(plot):]
             return left + paint(plot, ("35", "34", "36", "32")[level]) + suffix if plot.strip() else line
+        if control_offset is not None:
+            prefix = progress_width(line, control_offset)
+            content = line[len(prefix):]
+            for control, buttons in self.graph_control_rows():
+                if content.rstrip() == control:
+                    positions = sorted((control.index(button), button) for button, _ in buttons)
+                    pieces = [prefix]
+                    last = 0
+                    for start, button in positions:
+                        pieces.extend((content[last:start], paint(button, "1;36")))
+                        last = start + len(button)
+                    pieces.append(content[last:])
+                    return "".join(pieces)
         if not header:
             return re.sub(r"^(\s*)([•>])", lambda m: m[1] + paint(m[2], "36"), line)
         # Match only renderer-generated fields. No external ANSI sequences are accepted.
@@ -1044,6 +1058,7 @@ class Progress:
                 lines = [self.styled_line(line,
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
                                           overall=(footer and index == len(lines) - 1), width=width,
+                                          control_offset=graph_offset if index < len(dashboard) and Progress._key_state is not None else None,
                                           graph=(graph_offset, min(3, (index - graph_start) * 4 // graph_height),
                                                  width - graph_offset)
                                           if graph_start is not None and graph_start <= index < graph_start + graph_height

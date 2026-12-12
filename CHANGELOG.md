@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Enable graph keyboard and mouse controls by default on foreground terminals, display btop-style millisecond interval buttons, and adjust sampling in 100 ms steps.
+
 - Save automatic atomic download resume checkpoints, retain them on Ctrl+C and errors, announce them on startup, and support explicit --resume and --no-resume-notice.
 
 - Retain the graph across logical phases with independent peak scales and five-column gaps; reuse the live terminal frame across planned phase transitions.
