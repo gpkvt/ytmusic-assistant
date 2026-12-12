@@ -990,7 +990,7 @@ def test_progress_options_and_live_adjustments(terminal, monkeypatch):
     parser = argparse.ArgumentParser()
     dl.Progress.add_options(parser)
     for name in ("RATE_SAMPLE_SECONDS", "RATE_HISTORY_SIZE", "REFRESH_SECONDS", "GRAPH_STYLE",
-                 "RATE_GRAPH_ROWS", "GRAPH_ALIGN", "KEYS_ENABLED"):
+                 "RATE_GRAPH_ROWS", "GRAPH_ALIGN", "KEYS_ENABLED", "MOUSE_ENABLED"):
         monkeypatch.setattr(dl.Progress, name, getattr(dl.Progress, name))
     args = parser.parse_args(["--graph-interval", "2", "--graph-history", "20",
                               "--progress-refresh", "0.5", "--graph-style", "ascii",
@@ -1197,12 +1197,88 @@ def test_dashboard_sections_and_graph_key_legend(terminal, monkeypatch):
                 dashboard, start, offset, plot_height = phase.dashboard_layout(width, 50)
                 assert plot_height == (4 if width < 112 else len(dashboard) - start)
                 assert "h/H rows g mode a fit" in dashboard[start - 1]
+                assert "Refresh [<] 0.125s [>] | Sample [-] 5s [+]" in dashboard[start - 2]
                 assert all(dl.terminal_cells(row) <= width for row in dashboard)
             m.setattr(dl.Progress, "GRAPH_STYLE", "off")
             dashboard, start, offset, plot_height = phase.dashboard_layout(120, 50)
             assert start is None and plot_height == 0
             assert "Processing graph: off (g to show)" in "\n".join(dashboard)
             assert "h/H rows g mode a fit" in "\n".join(dashboard)
+            assert "Refresh [<] 0.125s [>] | Sample [-] 5s [+]" in "\n".join(dashboard)
+
+
+def test_progress_mouse_mode_restored_on_stop_and_exit(terminal, monkeypatch):
+    import os
+    import pty
+    import termios
+    from types import SimpleNamespace
+    master, slave = pty.openpty()
+    try:
+        original = termios.tcgetattr(slave)
+        stream = SimpleNamespace(isatty=lambda: True, fileno=lambda: slave,
+                                 write=terminal.write, flush=terminal.flush)
+        monkeypatch.setattr(dl.sys, "stdin", stream)
+        monkeypatch.setattr(dl.sys, "stderr", stream)
+        monkeypatch.setattr(dl.os, "tcgetpgrp", lambda fd: os.getpgrp())
+        monkeypatch.setattr(dl.Progress, "KEYS_ENABLED", True)
+        monkeypatch.setattr(dl.Progress, "MOUSE_ENABLED", True)
+        with dl.Progress.operation():
+            dl.Progress.start_keys()
+            assert dl.Progress._mouse_active
+            assert "\x1b[?1000h\x1b[?1006h" in terminal.getvalue()
+            dl.Progress.stop_keys()
+            assert not dl.Progress._mouse_active
+            assert dl.Progress._key_state is None
+            assert termios.tcgetattr(slave) == original
+            assert terminal.getvalue().endswith("\x1b[?1006l\x1b[?1000l")
+            dl.Progress.start_keys()
+            assert dl.Progress._mouse_active
+        assert not dl.Progress._mouse_active
+        assert dl.Progress._key_state is None
+        assert termios.tcgetattr(slave) == original
+        assert terminal.getvalue().endswith("\x1b[?1006l\x1b[?1000l")
+    finally:
+        dl.Progress.stop_keys()
+        os.close(master)
+        os.close(slave)
+
+
+def test_graph_refresh_controls_and_mouse_events(terminal, monkeypatch):
+    import argparse
+    parser = argparse.ArgumentParser()
+    dl.Progress.add_options(parser)
+    for name in ("RATE_SAMPLE_SECONDS", "RATE_HISTORY_SIZE", "REFRESH_SECONDS", "GRAPH_STYLE",
+                 "RATE_GRAPH_ROWS", "GRAPH_ALIGN", "KEYS_ENABLED", "MOUSE_ENABLED",
+                 "_mouse_active", "_key_buffer"):
+        monkeypatch.setattr(dl.Progress, name, getattr(dl.Progress, name))
+    dl.Progress.configure_options(parser.parse_args(["--progress-mouse"]))
+    assert dl.Progress.KEYS_ENABLED and dl.Progress.MOUSE_ENABLED
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: 40)
+    with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
+        control = phase.refresh_control_line()
+        phase._refresh_targets = phase.refresh_targets(["heading", "stats | " + control])
+        assert len(phase._refresh_targets) == 12
+        phase.drawn_rows, phase.drawn_width = 40, 120
+        assert dl.Progress._visible
+        monkeypatch.setattr(dl.Progress, "_mouse_active", True)
+        (y, x) = next(cell for cell, key in phase._refresh_targets.items() if key == b">")
+        event = f"\x1b[<0;{x};{y}M".encode()
+        assert not phase.handle_progress_input(event[:5])
+        assert phase.handle_progress_input(event[5:])
+        assert dl.Progress.REFRESH_SECONDS == 0.0625
+        assert phase.handle_progress_input(b",")
+        assert dl.Progress.REFRESH_SECONDS == 0.125
+        assert not phase.handle_progress_input(event[:-1] + b"m")
+        assert not phase.handle_progress_input(b"\x1b[<0;1;1M")
+        assert not phase.handle_progress_input(b"\x1b[1;5A")
+        assert dl.Progress.REFRESH_SECONDS == 0.125
+        assert phase.handle_progress_input(b"+")
+        assert dl.Progress.RATE_SAMPLE_SECONDS == 2.5
+        assert "Sample [-] 2.5s [+]" in phase.refresh_control_line()
+        monkeypatch.setattr(dl.Progress, "_mouse_active", False)
+        assert not phase.handle_progress_input(event)
+        assert dl.Progress.REFRESH_SECONDS == 0.125
 
 
 def test_aligned_graph_and_active_phase_are_stable(terminal, monkeypatch):

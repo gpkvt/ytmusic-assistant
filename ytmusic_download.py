@@ -79,7 +79,10 @@ class Progress:
     REFRESH_SECONDS = 0.125
     GRAPH_STYLE = "braille"
     KEYS_ENABLED = False
+    MOUSE_ENABLED = False
     _key_state = None
+    _mouse_active = False
+    _key_buffer = b""
 
     @staticmethod
     def add_options(parser):
@@ -111,6 +114,8 @@ class Progress:
                             help="Throughput graph style (default braille)")
         parser.add_argument("--progress-keys", action="store_true",
                             help="Enable live progress keys on a foreground terminal (+/- sample interval, [/] history, </> refresh, h/H height, g graph style, a auto height)")
+        parser.add_argument("--progress-mouse", action="store_true",
+                            help="Opt into terminal mouse buttons for graph refresh and sampling (implies --progress-keys)")
 
     @classmethod
     def configure_options(cls, args):
@@ -120,7 +125,8 @@ class Progress:
         cls.GRAPH_ALIGN = args.graph_height is None
         cls.RATE_GRAPH_ROWS = args.graph_height if args.graph_height is not None else 4
         cls.GRAPH_STYLE = args.graph_style
-        cls.KEYS_ENABLED = args.progress_keys
+        cls.MOUSE_ENABLED = args.progress_mouse
+        cls.KEYS_ENABLED = args.progress_keys or cls.MOUSE_ENABLED
 
     @classmethod
     def start_keys(cls):
@@ -146,8 +152,15 @@ class Progress:
             # Keep ISIG and all other original terminal flags.
             termios.tcsetattr(fd, termios.TCSANOW, settings)
             cls._key_state = (fd, original)
+            cls._key_buffer = b""
+            if cls.MOUSE_ENABLED:
+                # Mouse capture is separately opt-in; use SGR coordinates
+                # and button press/release reporting, not motion events.
+                cls._mouse_active = True
+                sys.stderr.write("\x1b[?1000h\x1b[?1006h")
+                sys.stderr.flush()
         except (termios.error, OSError, ValueError, AttributeError):
-            return
+            cls.stop_keys()
 
     @classmethod
     def stop_keys(cls):
@@ -157,11 +170,20 @@ class Progress:
         import termios
         fd, original = state
         try:
-            termios.tcsetattr(fd, termios.TCSANOW, original)
-        except (termios.error, OSError, ValueError):
-            return
+            if cls._mouse_active:
+                sys.stderr.write("\x1b[?1006l\x1b[?1000l")
+                sys.stderr.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
         finally:
-            cls._key_state = None
+            cls._mouse_active = False
+            cls._key_buffer = b""
+            try:
+                termios.tcsetattr(fd, termios.TCSANOW, original)
+            except (termios.error, OSError, ValueError):
+                pass
+            finally:
+                cls._key_state = None
 
     @classmethod
     def adjust_graph(cls, key):
@@ -176,9 +198,9 @@ class Progress:
                 cls.RATE_HISTORY_SIZE = max(10, cls.RATE_HISTORY_SIZE // 2)
             elif key == b"]":
                 cls.RATE_HISTORY_SIZE = min(240, cls.RATE_HISTORY_SIZE * 2)
-            elif key == b"<":
+            elif key in (b"<", b","):
                 cls.REFRESH_SECONDS = min(2, cls.REFRESH_SECONDS * 2)
-            elif key == b">":
+            elif key in (b">", b"."):
                 cls.REFRESH_SECONDS = max(0.05, cls.REFRESH_SECONDS / 2)
             elif key == b"h":
                 cls.GRAPH_ALIGN = False
@@ -202,6 +224,55 @@ class Progress:
                     overall.rate_sample_count = 0
                     overall.rate_sample_started = time.monotonic()
                 del overall.rate_samples[:-cls.RATE_HISTORY_SIZE]
+            return True
+
+    def refresh_control_line(self):
+        return (f"Refresh [<] {self.REFRESH_SECONDS:.3g}s [>] | "
+                f"Sample [-] {self.RATE_SAMPLE_SECONDS:.3g}s [+]")
+
+    def refresh_targets(self, dashboard):
+        """Map visible ASCII buttons to 1-based terminal cells."""
+        control = self.refresh_control_line()
+        for row, line in enumerate(dashboard, 1):
+            if line.endswith(control):
+                offset = terminal_cells(line) - len(control)
+                return {(row, offset + control.index(button) + 1 + cell): key
+                        for button, key in (("[<]", b"<"), ("[>]", b">"),
+                                            ("[-]", b"-"), ("[+]", b"+"))
+                        for cell in range(3)}
+        return {}
+
+    def handle_progress_input(self, data):
+        """Consume complete terminal events; retain a bounded partial CSI."""
+        buffer = Progress._key_buffer + data
+        changed = False
+        while buffer:
+            if buffer.startswith(b"\x1b"):
+                if len(buffer) == 1:
+                    break
+                if not buffer.startswith(b"\x1b["):
+                    buffer = buffer[1:]
+                    continue
+                match = re.match(rb"\x1b\[[0-?]*[ -/]*[@-~]", buffer)
+                if match is None:
+                    if len(buffer) > 64:
+                        buffer = b""
+                    break
+                event = match.group()
+                buffer = buffer[len(event):]
+                mouse = re.fullmatch(rb"\x1b\[<0;(\d{1,5});(\d{1,5})M", event)
+                if (mouse and Progress._mouse_active and Progress._visible
+                        and self.drawn_rows == self.terminal_height()
+                        and self.drawn_width == self.terminal_width()):
+                    x, y = map(int, mouse.groups())
+                    key = self._refresh_targets.get((y, x))
+                    if key is not None:
+                        changed = bool(Progress.adjust_graph(key)) or changed
+                continue
+            changed = bool(Progress.adjust_graph(buffer[:1])) or changed
+            buffer = buffer[1:]
+        Progress._key_buffer = buffer
+        return changed
 
     def poll_keys(self):
         """Never block the renderer or read from a prompt/redirected stream."""
@@ -213,8 +284,7 @@ class Progress:
             if os.tcgetpgrp(fd) != os.getpgrp():
                 return
             if select.select([fd], [], [], 0)[0]:
-                for byte in os.read(fd, 32):
-                    Progress.adjust_graph(bytes((byte,)))
+                return self.handle_progress_input(os.read(fd, 256))
         except (OSError, ValueError, ImportError):
             Progress.stop_keys()
 
@@ -241,6 +311,7 @@ class Progress:
         self.activities = {}
         self.drawn_rows = 0
         self.drawn_lines = ()
+        self._refresh_targets = {}
         self.drawn_width = None
         self.started = 0.0
         self.parent = None
@@ -640,12 +711,15 @@ class Progress:
         if terminal_cells(heading + mode) <= width:
             heading += mode
         metrics = f"Now {samples[-1]:,.1f}/min | Peak {max(samples):,.1f}/min" if samples else "Collecting samples..."
-        controls = f" | {self.RATE_HISTORY_SIZE} samples | {self.REFRESH_SECONDS:g}s redraw"
-        if terminal_cells(metrics + controls) <= width:
-            metrics += controls
+        refresh = f" | Refresh {self.REFRESH_SECONDS:.3g}s"
+        history = f" | {self.RATE_HISTORY_SIZE} samples"
+        if terminal_cells(metrics + refresh) <= width:
+            metrics += refresh
+        if terminal_cells(metrics + history) <= width:
+            metrics += history
         headers = [heading, metrics]
         if Progress._key_state is not None:
-            headers.append(self.graph_key_line())
+            headers.extend((self.refresh_control_line(), self.graph_key_line()))
         headers = [progress_width(line, width) for line in headers]
         if not samples or width < 1:
             return headers + [""] * height
@@ -690,7 +764,7 @@ class Progress:
         available = height - self.diagnostic_capacity(height) - 1
         keys = Progress._key_state is not None
         graph_enabled = self.GRAPH_STYLE != "off"
-        header_rows = 2 + int(keys) if graph_enabled else 2 if keys else 0
+        header_rows = 2 + 2 * int(keys) if graph_enabled else 3 if keys else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
         graph_budget = header_rows + plot_rows
         # Reserve a blank separator, a phase header and an active item
@@ -713,7 +787,7 @@ class Progress:
             if graph_enabled:
                 return self.throughput_lines(graph_width, plot_rows=graph_height)
             return [progress_width(line, graph_width) for line in
-                    ("Processing graph: off (g to show)", self.graph_key_line())]
+                    ("Processing graph: off (g to show)", self.refresh_control_line(), self.graph_key_line())]
 
         if not collection or width < 112:
             if collection and len(collection) < collection_budget:
@@ -912,6 +986,7 @@ class Progress:
                 self.drawn_rows = len(lines)
                 self.drawn_lines = tuple(lines)
                 self.drawn_width = width
+                self._refresh_targets = self.refresh_targets(dashboard) if Progress._mouse_active else {}
                 self.shown = Progress._visible = True
             except (OSError, ValueError):
                 self.stop.set()
@@ -920,14 +995,15 @@ class Progress:
         # Sampling can be faster than drawing; never fabricate samples by
         # splitting a completed interval or force extra screen writes.
         last_draw = time.monotonic()
-        while not self.stop.wait(min(self.REFRESH_SECONDS, self.RATE_SAMPLE_SECONDS)):
+        while not self.stop.wait(min(self.REFRESH_SECONDS, self.RATE_SAMPLE_SECONDS,
+                                     0.05 if Progress._key_state is not None else 2)):
             with self._lock:
                 if Progress._current is not self or Progress._paused:
                     continue
-                self.poll_keys()
+                changed = self.poll_keys()
                 self.sample_throughput()
                 now = time.monotonic()
-                if now - last_draw >= self.REFRESH_SECONDS:
+                if changed or now - last_draw >= self.REFRESH_SECONDS:
                     self._render()
                     last_draw = now
 
