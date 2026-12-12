@@ -70,3 +70,36 @@ def test_exclusion_table_is_inspectable(tmp_path, capsys):
         assert db.execute("SELECT artist,title,reason FROM album_exclusions").fetchall() == [
             ("artist", "release", "no_qualifying_release")]
     assert "album_exclusions" in dl.INSPECT_TABLES
+
+
+def test_completion_skips_cached_candidate_then_rechecks(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    songs = {"song": {"artist"}}
+    seeds = {("artist", "release"): ("Artist", "Release")}
+    monkeypatch.setattr(dl, "local_album_tracks", lambda *a, **k: (songs, dict(seeds), {}))
+    requests = []
+    catalogue = []
+    def results(yt, items, title, function, label, **kwargs):
+        for item in items:
+            requests.append(item)
+            yield item, list(catalogue)
+    monkeypatch.setattr(dl, "catalogue_results", results)
+    album = {"title": "Release", "type": "Album", "artists": [{"name": "Artist"}],
+             "tracks": [{"title": "Song", "artists": [{"name": "Artist"}], "videoId": "abcdefghijk"}]}
+    yt = SimpleNamespace(get_album=lambda ident: album)
+    def run(recheck=False, dry_run=False):
+        args = SimpleNamespace(dry_run=dry_run, recheck=recheck, select_albums=False)
+        return dl.local_album_targets(yt, None, 1, args, lambda _: "", root=tmp_path, config=tmp_path)
+    assert run() == []
+    assert len(requests) == 1
+    assert run() == []
+    assert len(requests) == 1
+    catalogue.append({"title": "Release", "artists": [{"name": "Artist"}], "browseId": "MPRE123", "type": "Album"})
+    assert run(recheck=True, dry_run=True) == [{"kind": "album", "id": "MPRE123"}]
+    assert len(requests) == 2
+    assert run() == []
+    assert len(requests) == 2
+    assert run(recheck=True) == [{"kind": "album", "id": "MPRE123"}]
+    assert len(requests) == 3
+    assert run() == [{"kind": "album", "id": "MPRE123"}]
+    assert len(requests) == 4
