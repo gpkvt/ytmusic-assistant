@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix album filename numbering aborting on unrelated readable linked playlists; protect only affected tracks from linked/non-owned or aliased references, preserve legacy M3U encodings, ignore remote file-share entries, and report specific blocking playlist inspection errors.
+
 - Add offline album track-number filename maintenance (`--number-album-tracks`, `Rename album tracks`) with disc-aware zero-padded prefixes, no-clobber publication, playlist reference updates, safe reruns, dry-run/confirmation and verified numbered-file recognition during downloads.
 
 - Add overall cross-service genre, artist, song and album clouds using normalized positive listening and loved-track rankings with equal service weighting, no summed overlapping play counts, and explicit score/evidence labels.

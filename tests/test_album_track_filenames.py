@@ -112,9 +112,9 @@ def test_collision_and_declined_confirmation(library):
 def test_unsafe_playlist_blocks_rename(library):
     root, add = library
     a = add("Artist/Album/First.webm")
-    bad = root / "bad.m3u"
+    bad = root / "bad.m3u8"
     bad.write_bytes(b"\xff")
-    with pytest.raises(download.DownloadError, match="Cannot safely inspect playlist"):
+    with pytest.raises(download.DownloadError, match="Unsupported playlist text encoding"):
         download.rename_album_tracks(options(), root=root)
     assert a.exists() and not a.with_name("01 - First.webm").exists()
 
@@ -170,3 +170,84 @@ def test_cli_bypasses_model_and_auth(tmp_path, monkeypatch):
     assert app.main() == 0
     maintenance.assert_called_once()
     assert maintenance.call_args.args[0].dry_run
+
+
+def test_linked_unrelated_playlist_does_not_block_numbering(library):
+    root, add = library
+    song = add("Artist/Album/First.webm")
+    loose = add("besonders/Other.webm", album="Another album")
+    manifest = loose.parent / "besonders.m3u"
+    manifest.write_text("./Other.webm\n")
+    alias = manifest.with_name("copy.m3u")
+    alias.hardlink_to(manifest)
+    symbolic = manifest.with_name("link.m3u")
+    symbolic.symlink_to(manifest)
+    download.rename_album_tracks(options(), root=root)
+    assert song.with_name("01 - First.webm").exists() and not song.exists()
+    assert manifest.samefile(alias) and symbolic.is_symlink()
+    assert manifest.read_text() == "./Other.webm\n"
+
+
+def test_linked_playlist_protects_only_affected_tracks(library):
+    root, add = library
+    first = add("Artist/Album/First.webm")
+    second = add("Artist/Album/Second.webm", track="2")
+    manifest = first.parent / "shared.m3u"
+    manifest.write_text("./First.webm\n")
+    alias = manifest.with_name("copy.m3u")
+    alias.hardlink_to(manifest)
+    normal = first.parent / "Album.m3u"
+    normal.write_text("./First.webm\n./Second.webm\n")
+    download.rename_album_tracks(options(), root=root)
+    assert first.exists() and not first.with_name("01 - First.webm").exists()
+    assert second.with_name("02 - Second.webm").exists() and not second.exists()
+    assert alias.samefile(manifest)
+    assert normal.read_text() == "./First.webm\n./02 - Second.webm\n"
+
+
+def test_symbolic_audio_reference_protects_only_affected_tracks(library):
+    root, add = library
+    first = add("Artist/Album/First.webm")
+    second = add("Artist/Album/Second.webm", track="2")
+    alias = root / "linked.webm"
+    alias.symlink_to(first)
+    manifest = root / "mix.m3u"
+    manifest.write_text("./linked.webm\n")
+    download.rename_album_tracks(options(), root=root)
+    assert alias.exists() and first.exists()
+    assert second.with_name("02 - Second.webm").exists()
+
+
+@pytest.mark.parametrize("encoding,bom", [("cp1252", b""), ("utf-16-le", b"\xff\xfe"),
+                                         ("utf-16-be", b"\xfe\xff")])
+def test_legacy_playlist_encoding_preserved(library, encoding, bom):
+    root, add = library
+    song = add("Artist/Album/Grüße.webm")
+    manifest = song.parent / "Album.m3u"
+    text = "#EXTM3U\r\n./Grüße.webm\r\n"
+    manifest.write_bytes(bom + text.encode(encoding))
+    download.rename_album_tracks(options(), root=root)
+    assert song.with_name("01 - Grüße.webm").exists()
+    assert not song.exists()
+    assert manifest.read_bytes() == bom + text.replace("./Grüße", "./01 - Grüße").encode(encoding)
+
+
+def test_external_playlist_symlink_stops_with_specific_reason(library, tmp_path):
+    root, add = library
+    song = add("Artist/Album/First.webm")
+    external = tmp_path / "external.m3u"
+    external.write_text(str(song) + "\n")
+    (root / "link.m3u").symlink_to(external)
+    with pytest.raises(download.DownloadError, match="Playlist symlink points outside"):
+        download.rename_album_tracks(options(), root=root)
+    assert song.exists()
+    assert not song.with_name("01 - First.webm").exists()
+
+
+def test_remote_file_share_is_unchanged(library):
+    root, add = library
+    song = add("Artist/Album/First.webm")
+    manifest = song.parent / "Album.m3u"
+    manifest.write_text("file://server/share/song.mp3\n./First.webm\n")
+    download.rename_album_tracks(options(), root=root)
+    assert manifest.read_text() == "file://server/share/song.mp3\n./01 - First.webm\n"
