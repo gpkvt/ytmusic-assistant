@@ -72,6 +72,8 @@ class Progress:
     ERROR_ROWS = 12
     COLLECTION_MIN_HEIGHT = 32
     COLLECTION_MIN_WIDTH = 72
+    RATE_SAMPLE_SECONDS = 5
+    RATE_HISTORY_SIZE = 60
 
     def __init__(self, title, total=None, *, stack_items=False, track_overall=False):
         self.title = progress_text(title, width=None)
@@ -83,6 +85,9 @@ class Progress:
         self.work_started = None
         self.diagnostics = []
         self.collection_snapshot = None
+        self.rate_samples = []
+        self.rate_sample_started = None
+        self.rate_sample_count = 0
         self.total = total
         self.completed = 0
         self.item = ""
@@ -110,6 +115,7 @@ class Progress:
         overall = cls("Overall progress")
         overall.count_unit = "phases"
         overall.started = time.monotonic()
+        overall.rate_sample_started = overall.started
         overall.stream = sys.stderr
         with cls._lock:
             cls._operation = overall
@@ -331,6 +337,59 @@ class Progress:
         ]
         return [progress_width(line, width) for line in lines]
 
+    def sample_throughput(self):
+        """Record observed completions in elapsed intervals, including idle intervals."""
+        overall = Progress._operation
+        if overall is None or overall.rate_sample_started is None:
+            return
+        now = time.monotonic()
+        elapsed = now - overall.rate_sample_started
+        if elapsed < self.RATE_SAMPLE_SECONDS:
+            return
+        overall.rate_samples.append(60 * overall.rate_sample_count / elapsed)
+        del overall.rate_samples[:-self.RATE_HISTORY_SIZE]
+        overall.rate_sample_count = 0
+        overall.rate_sample_started = now
+
+    def throughput_lines(self, width):
+        """Plot recent active-scope completions; samples are not unique songs."""
+        samples = Progress._operation.rate_samples
+        heading = "Processing rate / minute (5s samples)"
+        if not samples:
+            return [progress_width(heading, width), "Collecting samples...", ""]
+        latest = samples[-1]
+        peak = max(samples)
+        # Keep the horizontal scale stable when the terminal is resized.
+        visible = samples[-width:]
+        try:
+            "·▁▂▃▄▅▆▇█".encode(getattr(self.stream, "encoding", None) or "utf-8")
+            levels = "·▁▂▃▄▅▆▇█"
+        except (UnicodeError, LookupError):
+            levels = ".12345678"
+        plot = "".join(levels[0 if value <= 0 else max(1, min(8, round(8 * value / peak)))]
+                       for value in visible)
+        return [progress_width(heading, width),
+                progress_width(f"Now {latest:,.1f}/min | Peak {peak:,.1f}/min", width),
+                plot]
+
+    def dashboard_lines(self, width, height):
+        """Keep the rate chart next to cached statistics when space allows."""
+        if (Progress._operation is None or height < self.COLLECTION_MIN_HEIGHT
+                or width < self.COLLECTION_MIN_WIDTH):
+            return []
+        collection = self.collection_lines(width, height)
+        if not collection:
+            return self.throughput_lines(width)
+        if width < 112:
+            return collection + self.throughput_lines(width)
+        left_width = max(60, width // 2)
+        graph = self.throughput_lines(width - left_width - 3)
+        rows = []
+        for left, right in zip(collection, graph):
+            left = progress_width(left, left_width)
+            rows.append(left + " " * (left_width - terminal_cells(left)) + " | " + right)
+        return rows
+
     def render_lines(self, width, height):
         """Fill the viewport so the overall footer never moves between redraws."""
         with self._lock:
@@ -338,7 +397,8 @@ class Progress:
             if overall is not None and height >= 2:
                 # Reserve up to twelve diagnostic slots, leaving the two
                 # headers and, when possible, one current-item row.
-                collection = self.collection_lines(width, height)
+                self.sample_throughput()
+                collection = self.dashboard_lines(width, height)
                 reserved = self.diagnostic_capacity(height)
                 errors = self.diagnostic_lines(width, height)
                 phase_height = height - 1 - reserved - len(collection)
@@ -391,7 +451,7 @@ class Progress:
         return [progress_width(prefix, width)] + [
             progress_width(" " * indent + row, width) for row in rows]
 
-    def styled_line(self, line, *, header=False, status=None):
+    def styled_line(self, line, *, header=False, status=None, overall=False):
         """Apply ANSI only after display-cell clipping; never style captured stdout."""
         encoding = getattr(self.stream, "encoding", None)
         if encoding:
@@ -408,8 +468,11 @@ class Progress:
         if not line:
             return line
         line = paint(line[0], color) + line[1:]
+        def bar_color(part):
+            color = "32" if part[0][0] in "━#" else "2"
+            return paint(part[0], "7;" + color if overall else color)
         line = re.sub(r"\[([━─#-]+)\]", lambda m:
-                      "[" + re.sub(r"[━#]+|[─-]+", lambda part: paint(part[0], "32" if part[0][0] in "━#" else "2"), m[1]) + "]",
+                      "[" + re.sub(r"[━#]+|[─-]+", bar_color, m[1]) + "]",
                       line, count=1)
         line = re.sub(r"(?<= )(\d+%)(?= +\|)", lambda m: paint(m[1], "1;36"), line, count=1)
         line = re.sub(r"\b\d{2,}:\d{2}:\d{2}\b", lambda m: paint(m[0], "2"), line, count=1)
@@ -436,9 +499,11 @@ class Progress:
                 height = self.terminal_height()
                 lines = self.render_lines(width, height)
                 footer = Progress._operation is not None and height >= 2
-                first_header = (len(self.collection_lines(width, height))
+                first_header = (len(self.dashboard_lines(width, height))
                                 + self.diagnostic_capacity(height)) if footer else 0
-                lines = [self.styled_line(line, header=(index == first_header or (footer and index == len(lines) - 1)))
+                lines = [self.styled_line(line,
+                                          header=(index == first_header or (footer and index == len(lines) - 1)),
+                                          overall=(footer and index == len(lines) - 1))
                          for index, line in enumerate(lines)]
                 # Redraw an already allocated frame in one write from its
                 # first row. Avoid clearing the footer in a separate pass.
@@ -524,6 +589,11 @@ class Progress:
         if self.stream is not None or getattr(self._worker, "activity", None) is not None:
             with self._lock:
                 self.completed += count
+                overall = Progress._operation
+                # Count the displayed scope only, so parent/child updates
+                # cannot double-count the same concurrent completion.
+                if overall is not None and Progress._current is self:
+                    overall.rate_sample_count += max(0, count)
                 if self.track_overall:
                     self.advance_overall(count)
                 worker = getattr(self._worker, "activity", None)
