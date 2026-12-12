@@ -523,7 +523,7 @@ class Progress:
                 remaining = remaining[len(part):].lstrip()
         # Reserve diagnostics, the phase and its active item, and the footer.
         # Show daily listening dates before optional tag rows and details.
-        limit = max_rows if max_rows is not None else height - self.diagnostic_capacity(height) - 3
+        limit = max_rows if max_rows is not None else height - self.diagnostic_capacity(height) - 4
         consumption = self.consumption_lines(taste.get("consumption", ()), width)
         tags = self.taste_tag_lines(taste.get("tags", ()), width)
         daily = self.daily_listen_lines(taste.get("daily", ()))
@@ -693,9 +693,9 @@ class Progress:
         header_rows = 2 + int(keys) if graph_enabled else 2 if keys else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
         graph_budget = header_rows + plot_rows
-        # Reserve a phase header and an active item regardless of how many
-        # workers are currently visible. Their arrival must not move the header.
-        budget = max(0, available - 2)
+        # Reserve a blank separator, a phase header and an active item
+        # regardless of how many workers are currently visible.
+        budget = max(0, available - 3)
         left_width = max(60, width // 2) if width >= 112 else width
         if not graph_budget:
             return self.collection_lines(width, height, display_width=width, max_rows=budget), None, 0, 0
@@ -747,14 +747,15 @@ class Progress:
                 collection = self.dashboard_lines(width, height)
                 reserved = self.diagnostic_capacity(height)
                 errors = self.diagnostic_lines(width, height)
-                phase_height = height - 1 - reserved - len(collection)
+                separator = [""] if collection else []
+                phase_height = height - 1 - reserved - len(collection) - len(separator)
                 phase = self.phase_lines(width, phase_height)
                 # The dashboard is compact and stable; when present, anchor the
                 # active phase immediately beneath it. Keep diagnostics in fixed
                 # slots above the footer, without displacing active items.
                 diagnostic_rows = errors + [""] * (reserved - len(errors))
                 phase_rows = phase + [""] * (phase_height - len(phase))
-                body = (collection + phase_rows + diagnostic_rows if collection
+                body = (collection + separator + phase_rows + diagnostic_rows if collection
                         else diagnostic_rows + phase_rows)
                 return body + [progress_width(overall.prefix(width, active_rate=self.rate_text()), width)]
             return self.phase_lines(width, height)
@@ -872,7 +873,7 @@ class Progress:
                 footer = Progress._operation is not None and height >= 2
                 dashboard, graph_start, graph_offset, graph_height = (
                     self.dashboard_layout(width, height) if footer else ([], None, 0, 0))
-                first_header = (len(dashboard) if dashboard else self.diagnostic_capacity(height)) if footer else 0
+                first_header = (len(dashboard) + 1 if dashboard else self.diagnostic_capacity(height)) if footer else 0
                 lines = [self.styled_line(line,
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
                                           overall=(footer and index == len(lines) - 1), width=width,

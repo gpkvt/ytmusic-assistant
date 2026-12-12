@@ -660,14 +660,16 @@ def test_collection_header_only_on_large_viewport_and_read_once(terminal, monkey
         assert "Processing rate / minute" in lines[0]
         assert "12,345" in lines[1] and "12,000" in lines[1]
         assert "987" in lines[2] and "654" in lines[2] and "42" in lines[2]
-        assert "Checking tracks" in lines[3]
+        assert lines[3] == ""
+        assert "Checking tracks" in lines[4]
         assert lines[19:31] == [""] * 12
         assert "Overall progress" in lines[-1]
         phase.note("Artist — Album")
         dl.Progress.remember_diagnostic("Error 1")
         lines = phase.render_lines(120, 40)
         assert lines[27] == "Error 1"
-        assert "Checking tracks" in lines[3] and "Artist — Album" in lines[4]
+        assert lines[3] == ""
+        assert "Checking tracks" in lines[4] and "Artist — Album" in lines[5]
         assert "Overall progress" in lines[39]
         assert "Music collection" not in "\n".join(phase.render_lines(120, 24))
         snapshot.assert_called_once_with()
@@ -715,7 +717,8 @@ def test_missing_collection_snapshot_is_not_retried_each_redraw(terminal, monkey
             lines = phase.render_lines(120, 40)
             assert "Processing rate / minute" in lines[0]
             assert lines[27:39] == [""] * 12
-            assert "Work" in lines[6]
+            assert lines[6] == ""
+            assert "Work" in lines[7]
             assert "Overall progress" in lines[-1]
     snapshot.assert_called_once_with()
 
@@ -733,8 +736,9 @@ def test_throughput_graph_measures_intervals_and_keeps_footer(terminal, monkeypa
         assert "Now 120.0/min" in lines[1]
         assert [row[-1] for row in lines[2:6]] == ["⢸"] * 4
         assert all(len(row) == 120 for row in lines[2:6])
-        assert "Scanning" in lines[6]
-        assert lines[7:31] == [""] * 24
+        assert lines[6] == ""
+        assert "Scanning" in lines[7]
+        assert lines[8:31] == [""] * 23
         phase.advance(5)
         clock[0] += 5
         lines = phase.render_lines(120, 32)
@@ -764,7 +768,8 @@ def test_dashboard_stacks_when_not_wide_enough(terminal, monkeypatch):
         assert "Music collection" in lines[0]
         assert lines[3] == ""
         assert "Processing rate / minute" in lines[4]
-        assert "Checking tracks" in lines[10]
+        assert lines[10] == ""
+        assert "Checking tracks" in lines[11]
         assert len(lines) == 32 and "Overall progress" in lines[-1]
         assert all(dl.terminal_cells(line) <= 80 for line in lines)
 
@@ -960,7 +965,9 @@ def test_taste_cloud_consumption_respects_dashboard_budget(terminal, monkeypatch
             assert "Checking tracks" in joined and "Current item" in joined
             assert "Overall progress" in lines[-1]
             assert lines.index("Error 1") == height - 13
-            assert "Checking tracks" in lines[len(phase.dashboard_lines(width, height))]
+            end = len(phase.dashboard_lines(width, height))
+            assert lines[end] == ""
+            assert "Checking tracks" in lines[end + 1]
         snapshot.assert_called_once_with()
 
 
@@ -1095,14 +1102,17 @@ def test_dashboard_uses_fixed_height_and_preserves_workers(terminal, monkeypatch
             assert start == 2 and offset == 0
             assert graph_height == 4
             assert len(rows) == 6
-            assert "Work" in phase.render_lines(120, height)[6]
+            lines = phase.render_lines(120, height)
+            assert lines[6] == ""
+            assert "Work" in lines[7]
         phase.note_rows([f"Worker {i}" for i in range(12)])
         lines = phase.render_lines(120, 40)
         assert len(lines) == 40
         assert all(f"Worker {i}" in "\n".join(lines) for i in range(12))
         assert lines[-1].find("Overall progress") >= 0
         assert phase.dashboard_layout(120, 40)[3] == 4
-        assert "Work" in lines[6] and "Worker 0" in lines[7]
+        assert lines[6] == ""
+        assert "Work" in lines[7] and "Worker 0" in lines[8]
 
 
 def test_single_line_taste_tags_and_daily_counts(terminal, monkeypatch):
@@ -1222,9 +1232,10 @@ def test_aligned_graph_and_active_phase_are_stable(terminal, monkeypatch):
                 dl.Progress.remember_diagnostic(f"Warning {count}")
                 lines = phase.render_lines(160, height)
                 assert len(lines) == height
-                assert "Checking tracks" in lines[len(stats)]
+                assert lines[len(stats)] == ""
+                assert "Checking tracks" in lines[len(stats) + 1]
                 if count:
-                    assert "Worker 0" in lines[len(stats) + 1]
+                    assert "Worker 0" in lines[len(stats) + 2]
                 assert "Warning" in "\n".join(lines[-13:-1])
                 assert "Overall progress" in lines[-1]
         snapshot.assert_called_once_with()

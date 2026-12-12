@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Separate the statistics/graph dashboard from active progress with one full-width blank row, without changing graph alignment or the bottom footer.
+
 - Match the side-by-side throughput graph to the rendered statistics height (including separator rows) and anchor the active progress header immediately below the compact dashboard; retain the fixed overall footer and reserved diagnostics.
 
 - Separate cached statistics into sections with adaptive blank lines, add an on-screen graph-control legend and restrict throughput plots to a configurable fixed height.
