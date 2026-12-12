@@ -1008,7 +1008,7 @@ class Progress:
             progress_width(" " * indent + row, width) for row in rows]
 
     def styled_line(self, line, *, header=False, status=None, overall=False, width=None, graph=None,
-                    control_offset=None):
+                    control_offset=None, app_header=False):
         """Apply ANSI only after display-cell clipping; never style captured stdout."""
         encoding = getattr(self.stream, "encoding", None)
         if encoding:
@@ -1018,8 +1018,8 @@ class Progress:
             return line
         def paint(text, color):
             return "\x1b[" + color + "m" + text + "\x1b[0m"
-        if overall:
-            # One continuous inverted status line, including blank cells.
+        if overall or app_header:
+            # One continuous inverted header/footer, including blank cells.
             # Keep reverse video enabled across the differently colored bar
             # segments; reset only after painting the entire usable width.
             width = self.terminal_width() if width is None else width
@@ -1030,7 +1030,8 @@ class Progress:
                              "\x1b[7;32m" + part[0] if part[0][0] in "━#" else
                              "\x1b[7;37m" + part[0], match[1])
                 return "[" + bar + "\x1b[7;39m]"
-            line = re.sub(r"\[([━─#-]+)\]", inverted_bar, line, count=1)
+            if overall:
+                line = re.sub(r"\[([━─#-]+)\]", inverted_bar, line, count=1)
             # Erase the reserved wrap-guard cell while reverse video is
             # active, without writing into the last physical terminal column.
             return "\x1b[7m" + line + "\x1b[K\x1b[0m"
@@ -1103,6 +1104,7 @@ class Progress:
                 lines = [self.styled_line(line,
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
                                           overall=(footer and index == len(lines) - 1), width=width,
+                                          app_header=(index < app_rows),
                                           control_offset=graph_offset if app_rows <= index < app_rows + len(dashboard) and Progress._key_state is not None else None,
                                           graph=(graph_offset, min(3, (index - graph_start) * 4 // graph_height),
                                                  width - graph_offset)
@@ -1122,7 +1124,7 @@ class Progress:
                         delta = index - cursor
                         if delta:
                             chunks.append(f"\x1b[{abs(delta)}{'B' if delta > 0 else 'A'}")
-                        # The inverted footer already erased its suffix in
+                        # An inverted header/footer already erased its suffix in
                         # reverse video. Do not erase it again after reset.
                         suffix = "" if new.endswith("\x1b[K\x1b[0m") else "\x1b[K"
                         chunks.append("\r" + new + suffix)

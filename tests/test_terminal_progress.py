@@ -1688,3 +1688,24 @@ def test_quit_key_requests_normal_interrupt_even_without_graph(terminal, monkeyp
         phase.handle_progress_input(b"qq")
         kill.assert_called_once_with(dl.os.getpid(), signal.SIGINT)
         assert not dl.Progress._key_buffer
+
+
+
+def test_application_header_inverts_full_width_like_footer(terminal, monkeypatch):
+    monkeypatch.delenv("NO_COLOR")
+    with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
+        phase._render()
+        plain = phase.render_lines(120, 24)[0]
+        expected = "\x1b[7m" + plain + "\x1b[K\x1b[0m"
+        assert phase.drawn_lines[0] == expected
+        assert dl.terminal_cells(plain) == 120
+        assert phase.drawn_lines[-1].startswith("\x1b[7m")
+        assert not phase.drawn_lines[13].startswith("\x1b[7m")
+        # A compact row also fills all usable cells, even if its text is short.
+        assert phase.styled_line("app", app_header=True, width=8) == "\x1b[7mapp     \x1b[K\x1b[0m"
+        monkeypatch.setenv("NO_COLOR", "1")
+        phase._render()
+        assert phase.drawn_lines[0] == plain
+        monkeypatch.delenv("NO_COLOR")
+        monkeypatch.setenv("TERM", "dumb")
+        assert phase.styled_line(plain, app_header=True, width=120) == plain
