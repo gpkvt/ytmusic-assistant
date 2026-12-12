@@ -1443,23 +1443,28 @@ def resolve(yt, target, args, confirm):
 
     if kind == 'album':
         album_folder = apply_requested_album_artist(data, target)
-        positions = {}
-        for position, row in enumerate(rows, 1):
-            if isinstance(row, dict) and valid_id(row.get("videoId"), "song"):
-                vid = row["videoId"]
-                positions[vid] = position if vid not in positions else None
-        multidisc = any(isinstance(row, dict) and type(row.get("discNumber")) is int
-                        and row["discNumber"] > 1 for row in rows)
         tracks = [
             dict(track,
                  album_download_folder=str(album_folder),
-                 album_download_title=data.get('title') or title,
-                 completion_track_position=positions.get(track["videoId"]),
-                 completion_disc=track.get("discNumber") if multidisc else (track.get("discNumber") or 1),
-                 completion_multidisc=multidisc,
-                 completion_album_artists=credits(data))
+                 album_download_title=data.get('title') or title)
             for track in tracks
         ]
+        if target.get("canonical_completion"):
+            positions = {}
+            for position, row in enumerate(rows, 1):
+                if isinstance(row, dict) and valid_id(row.get("videoId"), "song"):
+                    vid = row["videoId"]
+                    positions[vid] = position if vid not in positions else None
+            multidisc = any(isinstance(row, dict) and type(row.get("discNumber")) is int
+                            and row["discNumber"] > 1 for row in rows)
+            tracks = [
+                dict(track,
+                     completion_track_position=positions.get(track["videoId"]),
+                     completion_disc=track.get("discNumber") if multidisc else (track.get("discNumber") or 1),
+                     completion_multidisc=multidisc,
+                     completion_album_artists=credits(data))
+                for track in tracks
+            ]
         title = data.get('title') or title
     return kind, title, ident, tracks, unavailable
 
@@ -9201,6 +9206,8 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
             else:
                 target = options[0]
             chosen[target["id"]] = {"kind": "album", "id": target["id"]}
+            if reuse_index is not None:
+                chosen[target["id"]]["canonical_completion"] = True
             print(f"Qualifying album: {summary_text(artist)} — {summary_text(target['title'])} "
                   f"({target['_local_matches']} distinct local songs; {target['id']})", flush=True)
         except DownloadError as exc:
