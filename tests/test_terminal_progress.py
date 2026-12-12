@@ -363,3 +363,38 @@ def test_failure_marker(monkeypatch, tty, encoding, no_color, term, expected):
     if no_color:
         monkeypatch.setenv("NO_COLOR", "")
     assert dl.terminal_failure_marker(stream) == expected
+
+
+@pytest.mark.parametrize("status,glyph,fallback,color", [
+    ("info", "■", ">", "97"),
+    ("success", "✓", "+", "32"),
+    ("warning", "!", "!", "33"),
+    ("failure", "×", "x", "31"),
+])
+def test_shared_status_markers(monkeypatch, status, glyph, fallback, color):
+    from types import SimpleNamespace
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    tty = SimpleNamespace(encoding="utf-8", isatty=lambda: True)
+    ascii_tty = SimpleNamespace(encoding="ascii", isatty=lambda: True)
+    redirected = SimpleNamespace(encoding="utf-8", isatty=lambda: False)
+    assert dl.terminal_status_marker(status, tty) == f"\x1b[{color}m{glyph}\x1b[0m"
+    assert dl.terminal_status_marker(status, ascii_tty) == f"\x1b[{color}m{fallback}\x1b[0m"
+    assert dl.terminal_status_marker(status, redirected) == glyph
+    monkeypatch.setenv("NO_COLOR", "")
+    assert dl.terminal_status_marker(status, tty) == glyph
+    assert dl.terminal_status_marker(status, ascii_tty) == fallback
+
+
+def test_status_print_preserves_json_diagnostic_and_progress_safe_path(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    tty = SimpleNamespace(encoding="utf-8", isatty=lambda: True)
+    captured = SimpleNamespace(record_result=Mock(), encoding="utf-8", isatty=lambda: False)
+    printer = Mock()
+    monkeypatch.setattr(dl, "progress_print", printer)
+    monkeypatch.setattr(dl.sys, "stdout", captured)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    dl.status_print("failure", "Error: example", file=tty, flush=True)
+    printer.assert_called_once_with("× Error: example", file=tty, flush=True)
