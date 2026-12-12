@@ -307,7 +307,7 @@ Repeat the original download command to continue recovery.
 
 ## Parallel downloads
 
-The downloader uses up to eight simultaneous workers.
+The downloader starts with at most two simultaneous workers and spaces new transfer or replacement-recording lookup admissions by at least three seconds. yt-dlp also uses one-second extractor-request spacing, a two-second pre-download delay, and at most one retry per configured HTTP, fragment and extractor retry category with a ten-second retry delay.
 
 Enable detailed yt-dlp output and active worker messages with:
 
@@ -320,9 +320,8 @@ By default, album download plans show one row per selected album with aligned co
 Example verbose output:
 
 ```text
-[ACTIVE 1/8] START: Sunburn — Muse
-[ACTIVE 2/8] START: Muscle Museum — Muse
-[ACTIVE 3/8] START: Fillip — Muse
+[ACTIVE 1/2] START: Sunburn — Muse
+[ACTIVE 2/2] START: Muscle Museum — Muse
 ```
 
 The actual number of active workers depends on the number of pending tracks.
@@ -331,7 +330,7 @@ Existing complete files do not require new download workers.
 
 YouTube does not provide a guaranteed safe concurrency limit. Rate limits depend on the account, IP address, request volume and other factors.
 
-Eight workers are a local configuration choice, not a guaranteed service limit.
+On the first observed HTTP 429, the affected extractor is terminated without retrying under another authentication mode, new admissions pause for at least 120 seconds, and concurrency drops to one for the rest of the invocation. Already-admitted work can finish. A second 429 or a bot-verification challenge stops the remaining queue and preserves existing files and partial data for later retry. The cooldown is invocation-local; wait before replaying a stopped run, and respect any longer service-specified wait. The conservative limits reduce request pressure but cannot guarantee that YouTube will not rate-limit a connection. Local NAS sync is independent.
 
 If YouTube reports rate limiting or bot verification, stop downloading and allow the restriction to clear.
 
@@ -351,7 +350,7 @@ Download summary
   - Missing Song [Album]: unavailable in catalogue
 ```
 
-File counts are unique download destinations within the run, not playlist occurrences. A recovered staged file is counted separately from a new download. A resume candidate means partial yt-dlp data existed when a transfer started; it does not prove that the server accepted a resume. Retried files are those with repeated transfer attempts, an authenticated retry or observed yt-dlp retry messages. Recovery and post-processing counts can overlap the file outcomes. Duration warnings are not classified as corrupt audio. Failure reasons are short categories rather than raw subprocess logs. An unsuccessful post-processing operation (including tagging or MP3 conversion) is reported separately; successful audio is retained, and the run reports incomplete.
+File counts are unique download destinations within the run, not playlist occurrences. A recovered staged file is counted separately from a new download. A resume candidate means partial yt-dlp data existed when a transfer started; it does not prove that the server accepted a resume. Retried files are those with repeated transfer attempts, an authenticated retry or observed yt-dlp retry messages. Recovery and post-processing counts can overlap the file outcomes. Duration warnings are not classified as corrupt audio. Failure reasons are short categories rather than raw subprocess logs. Unfinished/deferred tracks appear only in the not-completed count (including in JSON), not as individual issue lines. All unfinished IDs remain in the retry file. Existing collection manifests with deferred entries are retained. The structured throttle result reports observed 429 events, final concurrency limit, stopped state and deferred manifest count. An unsuccessful post-processing operation (including tagging or MP3 conversion) is reported separately; successful audio is retained, and the run reports incomplete.
 
 For incomplete or interrupted runs after planning and confirmation, a retry recipe is saved as `download-retry-*.json` under the application configuration directory (normally `~/.config/ytmusic-assistant/`), with permissions `0600`. The terminal prints the exact command to replay it. For example, replacing the filename with the actual reported path:
 
