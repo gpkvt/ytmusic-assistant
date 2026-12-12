@@ -342,7 +342,16 @@ Existing incorrectly encoded artist or album directory names may require manual 
 
 Liked-song curation reads the authenticated YouTube Music liked-songs playlist and uses local AI to select tracks for the requested theme. Catalogue results can supplement liked tracks unless the request explicitly restricts the selection to likes.
 
-Refresh a private aggregate taste profile explicitly:
+Refresh a private aggregate taste profile explicitly. To refresh all configured
+sources together, including Last.fm, ListenBrainz and Limusic, use:
+
+```sh
+ytmusic-assistant 'Refresh taste'
+```
+
+See the [command guide](commands.md#refresh-and-inspect-personal-taste) for
+source selection, offline inputs, partial failures and dry-run behavior.
+Individual source commands remain available:
 
 ```bash
 ytmusic-assistant 'Refresh taste from all my Last.fm tracks'
