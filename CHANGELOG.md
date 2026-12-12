@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Separate cached statistics into sections with adaptive blank lines, add an on-screen graph-control legend and restrict throughput plots to a configurable fixed height.
+
 - Limit live taste tags to one row per category and prioritize daily listening dates over optional tag rows on constrained terminals.
 
 - Wrap ranked taste tags across multiple lines, expand throughput graphs into available terminal height, and display bounded UTC daily listening aggregates from dated taste refreshes.
