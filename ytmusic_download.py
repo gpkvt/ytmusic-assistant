@@ -1456,6 +1456,7 @@ def resolve(yt, target, args, confirm):
                  album_download_title=data.get('title') or title,
                  completion_track_position=positions.get(track["videoId"]),
                  completion_disc=track.get("discNumber") if multidisc else (track.get("discNumber") or 1),
+                 completion_multidisc=multidisc,
                  completion_album_artists=credits(data))
             for track in tracks
         ]
@@ -8882,7 +8883,7 @@ def completion_identity(album, title, artists):
     return (norm(album), norm(title), names) if norm(album) and norm(title) and names else None
 
 
-def completion_candidates(root, row, index, fmt="original"):
+def completion_candidates(root, row, index, fmt="original", *, exclude=None):
     """Read fresh tags for same-release, same-position candidates; never guess editions."""
     key = completion_identity(row.get("album_download_title"), row.get("title"), credits(row))
     position = row.get("completion_track_position")
@@ -8894,6 +8895,8 @@ def completion_candidates(root, row, index, fmt="original"):
     if expected_audio_duration(row) is None:
         return
     for path in index.get(key, ()):
+        if path == exclude:
+            continue
         try:
             if fmt != "original" and path.suffix.lower() != "." + fmt:
                 continue
@@ -8913,7 +8916,7 @@ def completion_candidates(root, row, index, fmt="original"):
                 local_disc, disc_total = track_tag_number(tags.get("disc"))
                 if (local_key != key or local_album_artists != album_artists or track != position
                         or (local_disc or 1) != disc or (tags.get("disc") and local_disc is None)
-                        or (disc_total and disc_total > 1 and not local_disc)):
+                        or (row.get("completion_multidisc") and local_disc is None)):
                     continue
                 valid, duration = audio_integrity(path)
                 if not valid or not duration_matches(duration, row):
@@ -8958,20 +8961,19 @@ def completion_reuse(root, row, folder, filename, fmt, index):
         if before != hardlink_snapshot(source.lstat()):
             return None
         os.link(source, target, follow_symlinks=False)
-        after = hardlink_snapshot(target.lstat())
-        if after[:4] != before[:4] or after[5:8] != before[5:8]:
-            raise DownloadError("Canonical hardlink changed during publication.")
-        return target
     except (OSError, DownloadError):
         return None
+    # A successful publication must not fall through to a download on a race.
+    after = hardlink_snapshot(target.lstat())
+    if after[:4] != before[:4] or after[5:8] != before[5:8]:
+        raise DownloadError("Canonical hardlink changed during publication; inspect the album path before retrying.")
+    return target
 
 
 def completion_relink(root, canonical, row, index):
     """Prefer the album inode only for byte-identical existing same-release paths."""
     linked = already = different = 0
-    for destination, _ in completion_candidates(root, row, index, canonical.suffix.lower()[1:]):
-        if destination == canonical:
-            continue
+    for destination, _ in completion_candidates(root, row, index, canonical.suffix.lower()[1:], exclude=canonical):
         status, _ = hardlink_compare(root, canonical, destination, apply=True)
         if status == "linked":
             linked += 1
@@ -9595,7 +9597,9 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 for future in futures:
                     future.cancel()
                 raise
-        if any(job.audio is not None for job in jobs.values()):
+        if any(job.audio is not None and (not complete_all or
+                   (job.status != "linked" and job.audio.stat().st_nlink == 1))
+               for job in jobs.values()):
             metadata_tagger = MusicMetadataTagger(yt)
             metadata_tagger.overwrite_tags = getattr(args, 'overwrite_tags', False)
             metadata_tagger.genre_resolver = MusicGenreResolver(model)
