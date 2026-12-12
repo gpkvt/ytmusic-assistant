@@ -2933,7 +2933,8 @@ def download_restriction(line):
     lower = line.strip().casefold()
     if not lower.startswith(("warning:", "error:", "[download] got error", "[download] error", "[download] unable to")):
         return None
-    if any(marker in lower for marker in ("http error 429", "too many requests", "rate limit")):
+    if re.search(r"\b(?:http(?: error)?|status(?: code)?)[ :]+429\b", lower) or any(
+            marker in lower for marker in ("too many requests", "rate limit")):
         return "rate limited (HTTP 429)"
     if any(marker in lower for marker in ("confirm you're not a bot", "confirm you’re not a bot", "bot verification")):
         return "bot verification required"
@@ -3021,6 +3022,7 @@ def download_with_auth_fallback(cmd, folder, config):
             result = subprocess.CompletedProcess(command, 1)
             result.retry_events = 0
             result.reason = "deferred by download throttle"
+            result.deferred = True
             return result, ""
         try:
             return admitted_attempt(command)
@@ -8782,6 +8784,11 @@ def find_matching_recording(yt, row):
             limit=30
         )
     except Exception as exc:
+        throttle = getattr(_download_worker, "throttle", None)
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if throttle is not None and (status == 429 or download_restriction("ERROR: " + str(exc)) == "rate limited (HTTP 429)"):
+            throttle.limited()
+            return None
         print(
             "Recording lookup failed:",
             type(exc).__name__,
@@ -9795,6 +9802,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             )
 
             job.retry_events += getattr(result, 'retry_events', 0)
+            if getattr(result, "deferred", False):
+                job.attempts -= 1
             if result.returncode:
                 job.reason = getattr(result, 'reason', '') or f'yt-dlp exit code {result.returncode}'
                 return None
