@@ -68,9 +68,13 @@ class Progress:
     _paused = 0
     _visible = False
     _worker = threading.local()
+    _operation = None
 
-    def __init__(self, title, total=None):
+    def __init__(self, title, total=None, *, stack_items=False, track_overall=False):
         self.title = progress_text(title)
+        self.stack_items = stack_items
+        self.track_overall = track_overall
+        self.count_unit = "processed"
         self.total = total
         self.completed = 0
         self.item = ""
@@ -83,6 +87,44 @@ class Progress:
         self.stop = threading.Event()
         self.thread = None
         self.shown = False
+
+    @classmethod
+    @contextmanager
+    def operation(cls, *, reset=False):
+        """Keep an overall clock and work count across sequential and nested phases."""
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        previous = cls._operation
+        if previous is not None and not reset:
+            yield
+            return
+        overall = cls("Overall progress")
+        overall.count_unit = "phases"
+        overall.started = time.monotonic()
+        overall.stream = sys.stderr
+        with cls._lock:
+            cls._operation = overall
+        try:
+            yield
+        finally:
+            with cls._lock:
+                cls._operation = previous
+
+    @classmethod
+    def plan_overall(cls, total):
+        """Replace an unknown phase count with an explicitly planned work-unit total."""
+        with cls._lock:
+            if cls._operation is not None:
+                cls._operation.total = total
+                cls._operation.completed = 0
+                cls._operation.title = "Overall planned work"
+
+    @classmethod
+    def advance_overall(cls, count=1):
+        with cls._lock:
+            if cls._operation is not None and cls._operation.total is not None:
+                cls._operation.completed += count
 
     @classmethod
     def clear(cls):
@@ -152,7 +194,8 @@ class Progress:
         minutes, seconds = divmod(remainder, 60)
         timer = f"{hours:02}:{minutes:02}:{seconds:02}"
         if self.total is None:
-            count = f"{self.completed:>4} processed | " if self.completed else ""
+            count = (f"{self.completed:>4} {self.count_unit} | "
+                     if self.completed or self.count_unit != "processed" else "")
             prefix = f"{title} | {count}{timer}"
         else:
             ratio = min(1.0, self.completed / self.total) if self.total else 1.0
@@ -170,14 +213,22 @@ class Progress:
         return self.prefix(width, status=status) + (f" | {self.item}" if self.item else "")
 
     def render_lines(self, width, height):
-        """Align active items after the elapsed time; stack below on narrow terminals."""
+        """Reserve the first row for overall progress; the active phase owns its items."""
+        with self._lock:
+            overall = Progress._operation
+            if overall is not None and height >= 2:
+                return [progress_width(overall.prefix(width), width)] + self.phase_lines(width, height - 1)
+            return self.phase_lines(width, height)
+
+    def phase_lines(self, width, height):
+        """Align active items after the elapsed time, or stack directly below."""
         with self._lock:
             rows = tuple(row for activity in self.activities.values() for row in activity)
             parent = self.parent
             while parent is not None:
                 rows += tuple(row for activity in parent.activities.values() for row in activity)
                 parent = parent.parent
-            if rows and self.item:
+            if (rows or self.stack_items) and self.item:
                 rows += (self.item,)
             rows += self.rows
         if not rows:
@@ -185,7 +236,7 @@ class Progress:
         prefix = self.prefix(width)
         cells = terminal_cells(prefix)
         indent = cells + 2
-        inline = width - indent >= 32
+        inline = not self.stack_items and width - indent >= 32
         if not inline:
             indent = min(2, max(0, width - 1))
         # Use the actual viewport, not a fixed worker-row cap. Keep one
@@ -253,8 +304,10 @@ class Progress:
                 return
             try:
                 width = self.terminal_width()
-                lines = self.render_lines(width, self.terminal_height())
-                lines = [self.styled_line(line, header=(index == 0)) for index, line in enumerate(lines)]
+                height = self.terminal_height()
+                lines = self.render_lines(width, height)
+                headers = 2 if Progress._operation is not None and height >= 2 else 1
+                lines = [self.styled_line(line, header=(index < headers)) for index, line in enumerate(lines)]
                 Progress.clear()
                 self.stream.write("\r\x1b[2K" + "\n\r\x1b[2K".join(lines))
                 self.drawn_rows = len(lines)
@@ -330,6 +383,8 @@ class Progress:
         if self.stream is not None or getattr(self._worker, "activity", None) is not None:
             with self._lock:
                 self.completed += count
+                if self.track_overall:
+                    self.advance_overall(count)
 
     def items(self, iterable, label=None):
         for item in iterable:
@@ -350,6 +405,9 @@ class Progress:
             if Progress._current is self:
                 self.clear()
                 Progress._current = self.parent
+                overall = Progress._operation
+                if exc_type is None and overall is not None and overall.total is None:
+                    overall.completed += 1
                 if self.shown:
                     # Retain one elapsed summary per slow phase, not per item.
                     suffix = " (interrupted)" if exc_type is KeyboardInterrupt else " (stopped)" if exc_type else ""
@@ -363,14 +421,14 @@ class Progress:
                         pass
 
 
-def progress_iter(iterable, title, label=None, *, total=None):
+def progress_iter(iterable, title, label=None, *, total=None, stack_items=False, track_overall=False):
     """Count completed iterations, including skipped items; unknown totals use a timer."""
     if total is None:
         try:
             total = len(iterable)
         except TypeError:
             pass
-    with Progress(title, total) as progress:
+    with Progress(title, total, stack_items=stack_items, track_overall=track_overall) as progress:
         yield from progress.items(iterable, label)
 
 
@@ -514,7 +572,7 @@ def timed_progress(title):
                         if current.item == title:
                             current.note("")
                 return function(*args, **kwargs)
-            with Progress(title):
+            with Progress.operation(), Progress(title):
                 return function(*args, **kwargs)
         return wrapped
     return decorate
@@ -9692,7 +9750,12 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
 
     def download_job_label(job):
         row = job.row
-        text = ("; ".join(credits(row)) or "Unknown artist") + " — " + (row.get("title") or job.filename)
+        album = row.get("album")
+        album_name = album.get("name") if isinstance(album, dict) else album
+        text = ("; ".join(credits(row)) or "Unknown artist") + " — "
+        if isinstance(album_name, str) and album_name:
+            text += album_name + " — "
+        text += row.get("title") or job.filename
         if isinstance(row.get("genre"), str) and row["genre"]:
             text += " — " + row["genre"]
         return text
@@ -9954,11 +10017,18 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     incomplete = False
     metadata_tagger = None
     completion_counts = {"linked": 0, "already": 0, "different": 0}
+    # Each entry reserves one check, one transfer decision and one processing
+    # unit. Duplicate/already-present/non-retry entries resolve their transfer
+    # slots without a download. Each collection also reserves a manifest decision.
+    entry_count = sum(len(entries) for _, _, entries, _, _ in plans)
+    Progress.plan_overall(3 * entry_count + len(plans))
     try:
         for kind, title, entries, unavailable, target in plans:
             manifest = []
-            phase = album_display_name(title, entries) if kind == "album" else "Checking existing audio"
-            for row, folder, filename in progress_iter(entries, phase, lambda entry: label(entry[0])):
+            album = album_display_name(title, entries) if kind == "album" else title
+            for row, folder, filename in progress_iter(
+                    entries, "Checking tracks", lambda entry: f"{album} — {label(entry[0])}",
+                    stack_items=True, track_overall=True):
                 if not retry_selected(target or {}, row):
                     manifest.append(None)
                     continue
@@ -9980,6 +10050,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                         pending[key] = job
                 manifest.append(key)
             manifests.append((kind, title, entries, manifest, unavailable, target))
+        Progress.advance_overall(entry_count - len(pending))
         if pending:
             executable = ensure_ytdlp_current()
             if not executable:
@@ -9988,7 +10059,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 raise DownloadError('Install ffmpeg using APT.')
             runtime_options = downloader_js_runtime()
         status_print("info", f'{len(pending)} unique pending downloads; starting limit {DOWNLOAD_WORKERS} simultaneous downloads.', flush=True)
-        with Progress("Downloading tracks", len(pending)) as transfer, ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
+        with Progress("Downloading tracks", len(pending), stack_items=True, track_overall=True) as transfer, ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
             remaining = iter(pending.values())
             futures = set()
             exhausted = False
@@ -10033,7 +10104,9 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             missing_context = False
             deferred_context = False
             phase = ("Tags: " + album_display_name(title, entries)) if kind == "album" else "Tagging and processing audio"
-            for key, (row, folder, filename) in progress_iter(zip(manifest, entries), phase, lambda item: label(item[1][0]), total=len(entries)):
+            for key, (row, folder, filename) in progress_iter(
+                    zip(manifest, entries), phase, lambda item: label(item[1][0]),
+                    total=len(entries), stack_items=True, track_overall=True):
                 if key is None:
                     # Other collection entries are only inspected to preserve
                     # the complete manifest; never download, tag or convert them.
@@ -10081,10 +10154,12 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             if deferred_context and kind in ("album", "playlist"):
                 deferred_manifests += 1
                 manifest_problem = True
+                Progress.advance_overall()
                 continue
             if missing_context and kind in ("album", "playlist"):
                 status_print("warning", f"Manifest retained for {summary_text(title)}: non-retry audio is missing; rerun the original collection download to repair it.", flush=True)
                 manifest_problem = True
+                Progress.advance_overall()
                 continue
             if kind == 'playlist' and ordered_audio:
                 if getattr(args, 'playlist_directory', False):
@@ -10094,6 +10169,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             if kind == 'album' and ordered_audio:
                 write_album_m3u(entries[0][1], title, ordered_audio)
             manifest_done.add(index)
+            Progress.advance_overall()
         if metadata_tagger:
             metadata_tagger.report()
     except KeyboardInterrupt:

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep a fixed overall progress row across command phases, use planned work counts when known, and stack active album/track entries directly below their checking, downloading or post-processing phase.
+
 - Reduce audio download concurrency and request bursts, react to streaming HTTP 429 diagnostics with immediate admission cooldown and single-worker operation, stop on repeat limits or bot verification, preserve deferred retries/manifests, and summarize unfinished tracks by count instead of individual messages.
 
 - Replace the filled informational status square with a hollow dotted square (⬚), retaining existing colors and encoding fallbacks.

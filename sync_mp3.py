@@ -468,6 +468,7 @@ def worker_count(value):
     return count
 
 
+@Progress.operation()
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path.home() / "Music")
@@ -517,7 +518,8 @@ def main(argv=None):
             if input("Copy missing MP3 files? [y/N] ").strip().lower() not in {"y", "yes"}:
                 return int(bool(failures))
         status_print("info", f"Parallel workers: {args.workers}")
-        with Progress("Syncing MP3 files", len(pending)) as progress:
+        Progress.plan_overall(len(pending))
+        with Progress("Syncing MP3 files", len(pending), track_overall=True) as progress:
             copied, newly_skipped, transfer_failures = sync_pending(
                 pending, source, root, identity, args.quality, args.workers, progress)
         skipped += newly_skipped

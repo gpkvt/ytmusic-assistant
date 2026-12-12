@@ -398,3 +398,74 @@ def test_status_print_preserves_json_diagnostic_and_progress_safe_path(monkeypat
     monkeypatch.delenv("NO_COLOR", raising=False)
     dl.status_print("failure", "Error: example", file=tty, flush=True)
     printer.assert_called_once_with("× Error: example", file=tty, flush=True)
+
+
+def test_operation_survives_sequential_and_nested_phases(terminal, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock[0])
+    with dl.Progress.operation():
+        with dl.Progress("Scanning") as scan:
+            clock[0] += 10
+            lines = scan.render_lines(160, 24)
+            assert lines[0].startswith(scan.indicator() + " Overall progress")
+            assert "0 phases" in lines[0] and "00:00:10" in lines[0]
+        with dl.Progress("Checking tracks", 4, stack_items=True) as check:
+            check.note("Album — Artist — Track")
+            check.advance()
+            clock[0] += 5
+            lines = check.render_lines(160, 24)
+            assert "1 phases" in lines[0] and "00:00:15" in lines[0]
+            assert "Checking tracks" in lines[1] and "25%" in lines[1]
+            assert "Album — Artist — Track" in lines[2]
+            assert "Album" not in lines[0] and "Album" not in lines[1]
+            with dl.Progress("Nested") as inner:
+                assert "00:00:15" in inner.render_lines(160, 24)[0]
+    assert dl.Progress._operation is None
+
+
+def test_planned_work_is_not_reset_between_phases(terminal):
+    with dl.Progress.operation():
+        dl.Progress.plan_overall(10)
+        with dl.Progress("Checking tracks", 4, track_overall=True) as check:
+            check.advance(4)
+            assert "40%" in check.render_lines(160, 24)[0]
+        dl.Progress.advance_overall(2)
+        with dl.Progress("Downloading tracks", 2, stack_items=True, track_overall=True) as transfer:
+            transfer.advance()
+            transfer.note_rows(["Album A — Track A", "Album B — Track B"])
+            lines = transfer.render_lines(160, 24)
+            assert "70%" in lines[0] and "50%" in lines[1]
+            assert "Album A" in lines[2] and "Album B" in lines[3]
+            assert len(transfer.render_lines(79, 3)) == 3
+            assert "Downloading tracks" in transfer.render_lines(160, 1)[0]
+            transfer._render()
+            assert transfer.drawn_rows == 4
+            dl.Progress.clear()
+            assert transfer.drawn_rows == 0
+        with dl.Progress("Finishing", 3, track_overall=True) as finish:
+            finish.advance(3)
+            assert "100%" in finish.render_lines(160, 24)[0]
+
+
+def test_operation_reset_and_interruption(terminal):
+    with dl.Progress.operation():
+        first = dl.Progress._operation
+        with dl.Progress.operation():
+            assert dl.Progress._operation is first
+        with pytest.raises(KeyboardInterrupt):
+            with dl.Progress.operation(reset=True):
+                assert dl.Progress._operation is not first
+                with dl.Progress("Interrupted") as phase:
+                    phase._render()
+                    raise KeyboardInterrupt
+        assert dl.Progress._operation is first
+        assert first.completed == 0
+    assert dl.Progress._operation is None
+
+
+def test_operation_respects_disabled_progress(terminal, monkeypatch):
+    monkeypatch.setenv("YTMUSIC_PROGRESS", "0")
+    with dl.Progress.operation(), dl.Progress("Disabled", 3) as phase:
+        assert phase.thread is None
+        phase.advance()
+    assert not terminal.getvalue()

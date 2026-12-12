@@ -2369,7 +2369,9 @@ def refresh_all_taste(args):
             return {"service": service, "status": status, "reason": reason}, pending
 
     completed = {}
-    with Progress("Refreshing music taste (3 services)" if not preview else "Previewing music taste (3 services)", len(services)) as progress:
+    Progress.plan_overall(len(services))
+    with Progress("Refreshing music taste (3 services)" if not preview else "Previewing music taste (3 services)",
+                  len(services), track_overall=True) as progress:
         with ThreadPoolExecutor(max_workers=len(services)) as pool:
             futures = {}
             try:
@@ -3290,6 +3292,7 @@ def main():
     return code
 
 
+@Progress.operation()
 def _main(*, json_output=False):
     parser = (JsonArgumentParser if json_output else argparse.ArgumentParser)(description=__doc__)
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
@@ -3530,7 +3533,9 @@ def _main(*, json_output=False):
                 try:
                     command=input('ytmusic> ').strip()
                     if command.lower() in ('quit','exit'): break
-                    if command: execute(yt,model,command,args)
+                    if command:
+                        with Progress.operation(reset=True):
+                            execute(yt,model,command,args)
                 except EOFError: break
                 except AssistantError as e: status_print("failure", f'Error: {e}',file=sys.stderr)
         return 0
