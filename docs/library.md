@@ -38,6 +38,18 @@ Qualifying releases with different local-song evidence are downloaded separately
 
 The existing download pipeline is reused, including authentication, format options, dry-run, confirmation, metadata, album directories and M3U generation, validation/resumption and retry files. Existing valid files in the chosen album directory are reused; a copy only present in a different directory is not automatically moved, linked or reused across albums. No existing playlist or separate recording is removed. Local tags are read only during discovery. This mode requires authenticated YouTube Music catalogue access; local AI is used for competing release rankings and existing metadata fallback.
 
+## Complete all discoverable albums with canonical hardlinks
+
+```sh
+ytmusic-assistant --complete-all-albums --dry-run
+```
+
+```sh
+ytmusic-assistant 'Complete all albums' --yes
+```
+
+Complete every discoverable album represented by at least one distinct local song, retaining separately named qualifying releases and choosing among competing editions of the same artist/title with the existing ranker or `--select-albums`. Catalogue singles/EPs, unresolved or ambiguous album discoveries remain excluded; this is not an exhaustive discography download. Album folders are canonical. Before downloading a missing track, consider existing local paths only when fresh embedded album, album-artist, song, performer, track/disc position and known catalogue duration agree and audio integrity passes. Multiple candidate files must share an inode or be byte-identical with matching filesystem attributes; otherwise use the normal download path. This is conservative metadata-based reuse, not verified recording-ID identity. Existing destination paths (including dedicated playlist copies) are relinked from the canonical album only after full byte and attribute comparison; different recordings, playlist paths, and audio contents are preserved. Hardlinks share an inode and have no directional pointer. Unsupported filesystems, incompatible formats or incomplete metadata may require separate downloads; shared files are not retagged by this command. Do not combine with `--convert-mp3`, `--overwrite-tags` or `--playlist-directory`; use the normal download format setting or `Complete all albums as mp3`. Preview is read-only and lists catalogue candidates, not a confirmed link count; confirmed runs report reused, relinked, already shared and different copies. Rerun the same command to re-evaluate link candidates after partial failure. Normal download retries remain supported but do not perform the all-albums relinking pass.
+
 ## Number existing album filenames
 
 ```sh
