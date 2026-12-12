@@ -236,7 +236,7 @@ class Progress:
         for row, line in enumerate(dashboard, 1):
             prefix = progress_width(line, graph_offset)
             content = line[len(prefix):]
-            if content.startswith(control) and content[len(control):].rstrip(" │|") == "":
+            if content.startswith(control) and not content[len(control):].strip():
                 return {(row, graph_offset + control.index(button) + 1 + cell): key
                         for button, key in (("[<]", b"<"), ("[>]", b">"),
                                             ("[-]", b"-"), ("[+]", b"+"))
@@ -758,42 +758,37 @@ class Progress:
         return headers + plot
 
     def dashboard_layout(self, width, height):
-        """Frame the compact dashboard; return plot coordinates inside the borders."""
+        """Render an open dashboard; return plot coordinates beside the divider."""
         if (Progress._operation is None or height < self.COLLECTION_MIN_HEIGHT
                 or width < self.COLLECTION_MIN_WIDTH):
             return [], None, 0, 0
         # Reserve diagnostics, footer, phase header, active item, separator,
-        # and two outer borders. A stacked divider uses one more content row.
-        budget = max(0, height - self.diagnostic_capacity(height) - 6)
+        # and one bottom rule. A stacked divider uses one more content row.
+        budget = max(0, height - self.diagnostic_capacity(height) - 5)
         keys = Progress._key_state is not None
         graph_enabled = self.GRAPH_STYLE != "off"
         header_rows = 2 + 2 * int(keys) if graph_enabled else 3 if keys else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
         graph_budget = header_rows + plot_rows
-        inner_width = width - 2
         wide = width >= 112
-        left_width = max(60, width // 2) if wide else inner_width
-        # The divider itself occupies one cell between the two panels.
-        right_width = inner_width - left_width - 1 if wide else inner_width
+        left_width = max(60, width // 2) if wide else width
+        # A light dashed divider with a space on each side.
+        right_width = width - left_width - 3 if wide else width
         try:
-            "─│┌┐└┘┬┴├┤".encode(getattr(self.stream, "encoding", None) or "utf-8")
-            h, v, tl, tr, bl, br, tm, bm, ml, mr = "─│┌┐└┘┬┴├┤"
+            "─╎┴".encode(getattr(self.stream, "encoding", None) or "utf-8")
+            h, v, junction = "─╎┴"
         except (UnicodeError, LookupError):
-            h, v, tl, tr, bl, br, tm, bm, ml, mr = "-|++++++++"
+            h, v, junction = "-|+"
 
         def cell(line, size):
             line = progress_width(line, size)
             return line + " " * (size - terminal_cells(line))
 
-        def single_row(line):
-            return v + cell(line, inner_width) + v
-
         if not graph_budget:
-            collection = self.collection_lines(width, height, display_width=inner_width, max_rows=budget)
+            collection = self.collection_lines(width, height, display_width=width, max_rows=budget)
             if not collection:
                 return [], None, 0, 0
-            return [tl + h * inner_width + tr] + [single_row(line) for line in collection] + [
-                bl + h * inner_width + br], None, 0, 0
+            return [cell(line, width) for line in collection] + [h * width], None, 0, 0
 
         graph_height = min(plot_rows, max(0, budget - header_rows))
         graph_size = header_rows + graph_height
@@ -809,24 +804,23 @@ class Progress:
                     ("Processing graph: off (g to show)", self.refresh_control_line(), self.graph_key_line())]
 
         if not collection or not wide:
-            rows = [tl + h * inner_width + tr]
+            rows = [cell(line, width) for line in collection]
             if collection:
-                rows.extend(single_row(line) for line in collection)
-                rows.append(ml + h * inner_width + mr)
+                rows.append(h * width)
             start = len(rows) + header_rows if graph_enabled else None
-            rows.extend(single_row(line) for line in graph_lines(inner_width))
-            rows.append(bl + h * inner_width + br)
-            return rows, start, 1, graph_height
+            rows.extend(cell(line, width) for line in graph_lines(width))
+            rows.append(h * width)
+            return rows, start, 0, graph_height
 
-        offset = left_width + 2
+        offset = left_width + 3
         graph = graph_lines(right_width)
-        rows = [tl + h * left_width + tm + h * right_width + tr]
+        rows = []
         for index in range(max(len(collection), len(graph))):
             left = cell(collection[index] if index < len(collection) else "", left_width)
             right = cell(graph[index] if index < len(graph) else "", right_width)
-            rows.append(v + left + v + right + v)
-        rows.append(bl + h * left_width + bm + h * right_width + br)
-        return rows, header_rows + 1 if graph_enabled else None, offset, graph_height
+            rows.append(left + " " + v + " " + right)
+        rows.append(h * (left_width + 1) + junction + h * (right_width + 1))
+        return rows, header_rows if graph_enabled else None, offset, graph_height
 
     def dashboard_lines(self, width, height):
         return self.dashboard_layout(width, height)[0]
@@ -975,7 +969,7 @@ class Progress:
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
                                           overall=(footer and index == len(lines) - 1), width=width,
                                           graph=(graph_offset, min(3, (index - graph_start) * 4 // graph_height),
-                                                 width - graph_offset - 1)
+                                                 width - graph_offset)
                                           if graph_start is not None and graph_start <= index < graph_start + graph_height
                                           else None)
                          for index, line in enumerate(lines)]

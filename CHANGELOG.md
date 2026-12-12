@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Simplify the terminal dashboard with open top and sides, a lighter spaced vertical divider and a retained bottom rule.
+
 - Frame the live statistics and throughput graph with Unicode box-drawing borders, responsive dividers and ASCII fallback; preserve graph alignment and clickable controls.
 
 - Display live graph refresh and sampling interval controls, support unshifted keyboard shortcuts and opt-in clickable terminal buttons, and keep input handling separate from provider pacing.
