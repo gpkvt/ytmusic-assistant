@@ -895,6 +895,49 @@ def test_download_phase_history_survives_nested_and_repeated_items(terminal, mon
         assert overall.rate_scope is token
 
 
+def test_rate_plot_scale_resists_spikes_without_changing_samples():
+    scale = dl.Progress.rate_plot_scale
+    assert scale([]) == 0
+    assert scale([0] * 100) == 0
+    assert scale([100, 50]) == 100
+    assert scale([2500] * 4 + [25000]) == 5000
+    assert scale([2500, 0] * 20 + [25000]) == 5000
+    assert scale([2500] * 60 + [25000] * 60) == 25000
+    assert scale([2500] * 20) == 2500
+
+
+@pytest.mark.parametrize("style,cells", [("braille", 3), ("ascii", 6)])
+def test_graph_clips_outliers_but_preserves_raw_peak_and_archived_bars(terminal, monkeypatch, style, cells):
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    monkeypatch.setattr(dl.Progress, "GRAPH_STYLE", style)
+    with dl.Progress.operation(), dl.Progress("Outer") as phase:
+        dl.Progress.plan_phases(("First", "Second"))
+        dl.Progress.start_phase("First", phase_rate=True)
+        overall = dl.Progress._operation
+        measured = [2500] * 5 + [25000]
+        overall.rate_samples[:] = measured
+        lines = phase.throughput_lines(49, plot_rows=4)
+        assert "cap 5000" in lines[0]
+        assert "Now 25,000.0/min | Peak 25,000.0/min" in lines[1]
+        assert overall.rate_samples == measured
+        plot = lines[-4:]
+        # Ordinary samples fill the lower half, while the spike reaches the top.
+        assert all(row[-cells:-1].strip() == "" for row in plot[:2])
+        assert all(row[-1] != " " for row in plot)
+        assert all(row[-cells:].strip() for row in plot[2:])
+        assert all(row[-cells:-1].strip() for row in plot[2:])
+        dl.Progress.start_phase("Second", phase_rate=True)
+        assert overall.rate_previous_phases == [[0.5] * 5 + [1.0]]
+        overall.rate_samples[:] = [1000, 1000]
+        next_lines = phase.throughput_lines(49, plot_rows=4)
+        assert "cap " not in next_lines[0]
+        assert "Peak 1,000.0/min" in next_lines[1]
+        new_cells = 1 if style == "braille" else 2
+        for before, after in zip(plot, next_lines[-4:]):
+            assert after[-new_cells-5:-new_cells] == " " * 5
+            assert after[-new_cells-5-cells:-new_cells-5] == before[-cells:]
+
+
 def test_logical_phase_graph_preserves_scale_and_five_column_gap(terminal, monkeypatch):
     monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
     monkeypatch.setattr(dl.Progress, "RATE_HISTORY_SIZE", 60)
@@ -1288,14 +1331,16 @@ def test_dashboard_sections_and_graph_key_legend(terminal, monkeypatch):
             for width in (80, 112, 160):
                 dashboard, start, offset, plot_height = phase.dashboard_layout(width, 50)
                 assert plot_height == (4 if width < 112 else len(dashboard) - start - 1)
-                assert "Graph [-] 5000ms [+]" in dashboard[start - 1]
+                assert "[-] 5000ms [+]" in dashboard[start - 1]
+                assert "Collecting samples" in dashboard[start - 1]
+                assert "Full-width history" not in "\n".join(dashboard)
                 assert "Hist [[" not in "\n".join(dashboard)
                 assert "Draw [<]" not in "\n".join(dashboard)
                 assert all(dl.terminal_cells(row) <= width for row in dashboard)
             m.setattr(dl.Progress, "GRAPH_STYLE", "off")
             dashboard, start, offset, plot_height = phase.dashboard_layout(120, 50)
             assert start is None and plot_height == 0
-            assert "Graph [-]" not in "\n".join(dashboard)
+            assert "[-]" not in "\n".join(dashboard)
 
 
 def test_progress_mouse_mode_restored_on_stop_and_exit(terminal, monkeypatch):
@@ -1366,21 +1411,21 @@ def test_default_graph_controls_on_pty_without_flags(terminal, monkeypatch):
         with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
             phase._render()
             assert dl.Progress._key_state is not None and dl.Progress._mouse_active
-            assert "Graph [-] 5000ms [+]" in terminal.getvalue()
+            assert "[-] 5000ms [+]" in terminal.getvalue()
             assert "\x1b[?1000h\x1b[?1006h" in terminal.getvalue()
             os.write(master, b"-")
             assert select.select([slave], [], [], 1)[0]
             assert phase.poll_keys()
             assert dl.Progress.RATE_SAMPLE_SECONDS == 4.9
             phase._render()
-            assert "Graph [-] 4900ms [+]" in terminal.getvalue()
+            assert "[-] 4900ms [+]" in terminal.getvalue()
             y, x = next(cell for cell, key in phase._refresh_targets.items() if key == b"+")
             os.write(master, f"\x1b[<0;{x};{y}M".encode())
             assert select.select([slave], [], [], 1)[0]
             assert phase.poll_keys()
             assert dl.Progress.RATE_SAMPLE_SECONDS == 5
             phase._render()
-            assert "Graph [-] 5000ms [+]" in terminal.getvalue()
+            assert "[-] 5000ms [+]" in terminal.getvalue()
         assert dl.Progress._key_state is None and not dl.Progress._mouse_active
         assert termios.tcgetattr(slave) == original
     finally:
@@ -1404,7 +1449,7 @@ def test_graph_refresh_controls_and_mouse_events(terminal, monkeypatch):
     with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
         phase._render()
         control = phase.refresh_control_line()
-        phase._refresh_targets = phase.refresh_targets(["heading", "stats ╎ " + control + "   "], 8)
+        phase._refresh_targets = phase.refresh_targets(["heading", "stats ╎ Now 123/min | Peak 456/min | " + control + "   "], 8)
         assert len(phase._refresh_targets) == 6
         phase.drawn_rows, phase.drawn_width = 40, 120
         assert dl.Progress._visible
@@ -1422,7 +1467,7 @@ def test_graph_refresh_controls_and_mouse_events(terminal, monkeypatch):
         assert dl.Progress.REFRESH_SECONDS == 0.125
         assert phase.handle_progress_input(b"+")
         assert dl.Progress.RATE_SAMPLE_SECONDS == 5
-        assert "Graph [-] 5000ms [+]" in phase.refresh_control_line()
+        assert "[-] 5000ms [+]" in phase.refresh_control_line()
         monkeypatch.setattr(dl.Progress, "_mouse_active", False)
         assert not phase.handle_progress_input(event)
         assert dl.Progress.REFRESH_SECONDS == 0.125
@@ -1481,7 +1526,7 @@ def test_graph_control_strip_all_buttons_and_live_values(terminal, monkeypatch):
         monkeypatch.setattr(dl.Progress, "_mouse_active", True)
 
         def click(key):
-            rows = [line.ljust(49) for line, _ in phase.graph_control_rows()]
+            rows = ["Now 123/min | Peak 456/min | " + phase.refresh_control_line()]
             assert all(len(line) <= 49 for line in rows)
             phase._refresh_targets = phase.refresh_targets(rows)
             y, x = next(cell for cell, action in phase._refresh_targets.items() if action == key)
@@ -1497,6 +1542,32 @@ def test_graph_control_strip_all_buttons_and_live_values(terminal, monkeypatch):
         assert dl.Progress.RATE_HISTORY_SIZE == 240
         assert dl.Progress.GRAPH_STYLE == "braille"
         monkeypatch.setattr(dl.Progress, "_mouse_active", False)
+
+
+def test_inline_controls_preserve_peak_and_use_two_header_rows(terminal, monkeypatch):
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    with dl.Progress.operation(), dl.Progress("Work") as phase:
+        with monkeypatch.context() as m:
+            m.setattr(dl.Progress, "_key_state", (0, None))
+            overall = dl.Progress._operation
+            overall.rate_samples[:] = [2500] * 5 + [25000]
+            for width in (49, 80, 160):
+                rows = phase.throughput_lines(width, plot_rows=4)
+                assert len(rows) == 6
+                assert "cap 5000" in rows[0]
+                assert "Now 25,000.0" in rows[1] and "Peak 25,000.0" in rows[1]
+                assert rows[1].endswith("[-] 5000ms [+]")
+                assert "Full-width history" not in rows[1]
+                targets = phase.refresh_targets(rows)
+                assert len(targets) == 6 and {row for row, _ in targets} == {2}
+                for (row, column), key in targets.items():
+                    assert rows[row - 1][column - 1] in "[]+-"
+                assert not phase.refresh_targets([rows[1][:-1]])
+                m.delenv("NO_COLOR", raising=False)
+                styled = phase.styled_line(rows[1], control_offset=0)
+                assert "\x1b[1;36m[-]\x1b[0m" in styled
+                assert "\x1b[1;36m[+]\x1b[0m" in styled
+                m.setenv("NO_COLOR", "1")
 
 
 def test_dashboard_open_dividers_and_control_coordinates(terminal, monkeypatch):
