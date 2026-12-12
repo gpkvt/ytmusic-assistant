@@ -27,7 +27,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | Option | Description |
 |--------|-------------|
 | `-h`, `--help` | Display available options |
-| `--version` | Display the installed semantic version without authentication |
+| `--version` | Display the installed version with PR build suffix without authentication |
 | `--dry-run` | Preview planned actions |
 | `--no-progress` | Disable the live terminal status display; retain ordinary logs |
 | `--resume` | Resume the newest valid automatic download checkpoint |
