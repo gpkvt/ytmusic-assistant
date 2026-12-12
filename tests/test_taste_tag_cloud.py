@@ -257,3 +257,91 @@ def test_refuse_unrelated_cloud_target_and_preserve_legacy(tmp_path):
         reports.export_taste_cloud(config, SimpleNamespace(stats_output=output, dry_run=False))
     assert output.read_text() == "Unrelated HTML"
     assert old.exists()
+
+
+def test_overall_cloud_balances_services_not_play_counts():
+    first = {"music_entries": 100000, "top_artists": [
+        {"name": "Shared Artist", "count": 10000}, {"name": "Last.fm Artist", "count": 5000}]}
+    second = {"music_entries": 20, "top_artists": [
+        {"name": "shared artist", "count": 10}, {"name": "Limusic Artist", "count": 10}]}
+    third = {"music_entries": 2, "top_artists": [{"name": "ListenBrainz Artist", "count": 2}]}
+    profiles = [profile("lastfm-live", "all-time", first), profile("limusic", "all-time", second),
+                profile("listenbrainz", "recent", third)]
+    combined, sources = reports.overall_taste_clouds(profiles)
+    rows, services = combined["top_artists"]
+    scores = {name.casefold(): value for name, value in rows}
+    assert services == ("Last.fm", "Limusic", "ListenBrainz")
+    assert scores["shared artist"] == pytest.approx(200 / 3)
+    assert scores["limusic artist"] == pytest.approx(100 / 3)
+    assert scores["listenbrainz artist"] == pytest.approx(100 / 3)
+    assert scores["last.fm artist"] == pytest.approx(50 / 3)
+    assert len(sources) == 3
+    assert reports.overall_taste_clouds(list(reversed(profiles))) == (combined, sources)
+
+
+def test_overall_chooses_one_history_and_one_loved_profile_per_service():
+    def artists(*rows):
+        return {"music_entries": 100, "top_artists": [
+            {"name": name, "count": count} for name, count in rows]}
+
+    old = profile("lastfm-csv", "all-time", artists(("Old CSV", 100)))
+    old["checked"] = 1
+    current = profile("lastfm-live", "all-time", artists(("Shared", 10), ("Listening", 5)))
+    current["checked"] = 2
+    recent = profile("lastfm-live", "recent", artists(("Recent only", 100)))
+    recent["checked"] = 3
+    loved = profile("lastfm-live", "loved", artists(("Loved only", 5), ("Shared", 5)))
+    hated = profile("listenbrainz", "hated", artists(("Hated only", 100)))
+    window = profile("limusic", "last-30-days", artists(("Window only", 100)))
+    broad = profile("limusic", "all-time", artists(("Shared", 100)))
+    combined, sources = reports.overall_taste_clouds([old, current, recent, loved, hated, window, broad])
+    rows, services = combined["top_artists"]
+    assert dict(rows) == {"Shared": 100.0, "Loved only": 50.0, "Listening": 25.0}
+    assert services == ("Last.fm", "Limusic")
+    assert len(sources) == 3
+    assert not any("CSV" in source or "Recent" in source or "Hated" in source for source in sources)
+
+
+def test_overall_song_identity_and_membership_and_missing_categories():
+    first = {"music_entries": 10, "loved_history_entries": 50, "top_songs": [
+        {"name": "Same title", "artist": "Artist A", "count": 1, "scrobbles": 1000},
+        {"name": "Same title", "artist": "Artist B", "count": 1, "scrobbles": 0}]}
+    second = {"music_entries": 3, "top_songs": [
+        {"name": "SAME TITLE", "artist": "artist a", "count": 3}]}
+    hated = {"music_entries": 1, "top_songs": [
+        {"name": "Hated only", "artist": "Artist C", "count": 1}]}
+    profiles = [profile("lastfm-live", "loved", first), profile("listenbrainz", "recent", second),
+                profile("listenbrainz", "hated", hated), profile("limusic", "all-time", {"music_entries": 3})]
+    combined, _ = reports.overall_taste_clouds(profiles)
+    rows, services = combined["top_songs"]
+    assert {name.casefold(): score for name, score in rows} == {
+        "same title — artist a": 100.0, "same title — artist b": 50.0}
+    assert services == ("Last.fm", "ListenBrainz")
+    assert combined["top_genres"] == ([], ())
+    html = reports.render_taste_cloud(profiles)
+    overall = html.split('<article class="profile overall" id="overall">')[1].split("</article>")[0]
+    assert "Relative taste score (0–100), not plays" in overall
+    assert "<small>100.0</small>" in overall
+    assert "Hated only" not in overall
+    assert "1,000" not in overall
+    assert "No cached tags" in overall
+    assert html.index('id="overall"') < html.index('id="profile-1"')
+    assert reports.taste_cloud_info(html) == 4
+
+
+def test_overall_hated_only_and_empty_profiles():
+    profiles = [profile("listenbrainz", "hated"), profile("limusic", "all-time", {"music_entries": 0})]
+    combined, sources = reports.overall_taste_clouds(profiles)
+    assert not sources
+    assert all(rows == [] and services == () for rows, services in combined.values())
+    assert "No positive cached profiles available." in reports.render_taste_cloud(profiles)
+
+
+def test_overall_bounded_leaders_unicode_and_no_duplicate_service_votes():
+    first = {"music_entries": 10, "top_genres": [{"name": "ＲＯＣＫ", "count": 10},
+                                                  {"name": "rock", "count": 8}]}
+    second = {"music_entries": 5, "top_genres": [{"name": "Rock", "count": 5}]}
+    combined, _ = reports.overall_taste_clouds([profile("lastfm-live", "recent", first),
+                                                profile("listenbrainz", "export-history", second)])
+    assert len(combined["top_genres"][0]) == 1
+    assert combined["top_genres"][0][0][1] == 100
