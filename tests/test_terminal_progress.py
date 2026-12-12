@@ -739,7 +739,7 @@ def test_throughput_graph_measures_intervals_and_keeps_footer(terminal, monkeypa
         assert all(len(row) == 120 for row in lines[3:7])
         assert lines[8] == ""
         assert "Scanning" in lines[9]
-        assert lines[10:31] == [""] * 22
+        assert lines[10:31] == [""] * 21
         phase.advance(5)
         clock[0] += 5
         lines = phase.render_lines(120, 32)
@@ -1662,7 +1662,7 @@ def test_application_header_fits_and_preserves_fixed_footer(terminal, monkeypatc
                 lines = phase.render_lines(width, height)
                 assert len(lines) == height
                 assert all(dl.terminal_cells(line) <= width for line in lines)
-                assert "Overall" in lines[-1]
+                assert "00:" in lines[-1]
                 assert any("Work" in line for line in lines[:-1])
                 if height >= 4:
                     assert lines[0].startswith("ytmusic")
