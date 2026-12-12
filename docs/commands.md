@@ -609,6 +609,29 @@ The `Show` variants use the same read-only data, with headings, formatted counts
 
 #### Refresh and inspect personal taste
 
+Refresh all configured taste sources without inference or YouTube Music authentication:
+
+```sh
+ytmusic-assistant 'Refresh taste'
+```
+
+`Refresh Taste status` and `Refresh taste from all services` are aliases. The command
+refreshes Last.fm recent (1,000), loved and all-time profiles, ListenBrainz recent
+(up to 1,000) and love/hate feedback, and both Limusic time windows. Missing
+unconfigured sources are reported as skipped; failures do not prevent the remaining
+services from being attempted and produce a nonzero exit code. Already saved
+snapshots are retained. If no source is configured, the command also fails.
+
+```sh
+ytmusic-assistant --dry-run 'Refresh taste'
+ytmusic-assistant --json 'Refresh taste'
+```
+
+Optional `--lastfm-file` and `--listenbrainz-file` replace live access for their
+respective providers with local history imports (no loved/hated feedback is
+inferred from history). `--limusic-db` selects a non-default database. Status
+remains a separate read-only command.
+
 ```bash
 ytmusic-assistant 'Refresh taste from all my Last.fm tracks'
 ytmusic-assistant 'Refresh taste from the last 1000 Last.fm tracks'
