@@ -734,7 +734,7 @@ def test_throughput_graph_measures_intervals_and_keeps_footer(terminal, monkeypa
         phase.advance(10)
         clock[0] += 5
         lines = phase.render_lines(120, 32)
-        assert "Now 120.0/min" in lines[2]
+        assert "Avg 120.0/min" in lines[2]
         assert [row[-1] for row in lines[3:7]] == ["⢸"] * 4
         assert all(len(row) == 120 for row in lines[3:7])
         assert lines[8] == ""
@@ -743,11 +743,11 @@ def test_throughput_graph_measures_intervals_and_keeps_footer(terminal, monkeypa
         phase.advance(5)
         clock[0] += 5
         lines = phase.render_lines(120, 32)
-        assert "Now 60.0/min" in lines[2]
+        assert "Avg 60.0/min" in lines[2]
         assert [row[-1] for row in lines[3:7]] == ["⡇"] * 2 + ["⣿"] * 2
         clock[0] += 5
         lines = phase.render_lines(120, 32)
-        assert "Now 0.0/min" in lines[2]
+        assert "Avg 0.0/min" in lines[2]
         assert [row[-2:] for row in lines[3:7]] == ["⢸ "] * 2 + ["⢸⡇", "⢸⣇"]
         assert len(lines) == 32 and "Overall progress" in lines[-1]
         assert lines[19:31] == [""] * 12
@@ -918,7 +918,7 @@ def test_graph_clips_outliers_but_preserves_raw_peak_and_archived_bars(terminal,
         overall.rate_samples[:] = measured
         lines = phase.throughput_lines(49, plot_rows=4)
         assert "cap 5000" in lines[0]
-        assert "Now 25,000.0/min | Peak 25,000.0/min" in lines[1]
+        assert "Avg 25,000.0/min | Peak 25,000.0/min" in lines[1]
         assert overall.rate_samples == measured
         plot = lines[-4:]
         # Ordinary samples fill the lower half, while the spike reaches the top.
@@ -1452,7 +1452,7 @@ def test_graph_refresh_controls_and_mouse_events(terminal, monkeypatch):
     with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
         phase._render()
         control = phase.refresh_control_line()
-        phase._refresh_targets = phase.refresh_targets(["heading", "stats ╎ Now 123/min | Peak 456/min | " + control + "   "], 8)
+        phase._refresh_targets = phase.refresh_targets(["heading", "stats ╎ Avg 123/min | Peak 456/min | " + control + "   "], 8)
         assert len(phase._refresh_targets) == 6
         phase.drawn_rows, phase.drawn_width = 40, 120
         assert dl.Progress._visible
@@ -1529,7 +1529,7 @@ def test_graph_control_strip_all_buttons_and_live_values(terminal, monkeypatch):
         monkeypatch.setattr(dl.Progress, "_mouse_active", True)
 
         def click(key):
-            rows = ["Now 123/min | Peak 456/min | " + phase.refresh_control_line()]
+            rows = ["Avg 123/min | Peak 456/min | " + phase.refresh_control_line()]
             assert all(len(line) <= 49 for line in rows)
             phase._refresh_targets = phase.refresh_targets(rows)
             y, x = next(cell for cell, action in phase._refresh_targets.items() if action == key)
@@ -1558,7 +1558,7 @@ def test_inline_controls_preserve_peak_and_use_two_header_rows(terminal, monkeyp
                 rows = phase.throughput_lines(width, plot_rows=4)
                 assert len(rows) == 6
                 assert "cap 5000" in rows[0]
-                assert "Now 25,000.0" in rows[1] and "Peak 25,000.0" in rows[1]
+                assert "Avg 25,000.0" in rows[1] and "Peak 25,000.0" in rows[1]
                 assert rows[1].endswith("[-] 5000ms [+]")
                 assert "Full-width history" not in rows[1]
                 targets = phase.refresh_targets(rows)
@@ -1709,3 +1709,35 @@ def test_application_header_inverts_full_width_like_footer(terminal, monkeypatch
         monkeypatch.delenv("NO_COLOR")
         monkeypatch.setenv("TERM", "dumb")
         assert phase.styled_line(plain, app_header=True, width=120) == plain
+
+
+def test_graph_average_uses_complete_actual_intervals(terminal, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(dl.Progress, "RATE_SAMPLE_SECONDS", 5)
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
+        overall = dl.Progress._operation
+        # A burst followed by idle time is one interval average.
+        clock[0] += 1
+        phase.advance(100)
+        phase.sample_throughput()
+        assert overall.rate_samples == []
+        clock[0] += 4
+        phase.sample_throughput()
+        assert overall.rate_samples == [1200]
+        assert "Avg 1,200.0/min" in phase.throughput_lines(120)[1]
+        # An interval delayed by the scheduler uses actual elapsed seconds.
+        clock[0] += 2
+        phase.advance(20)
+        clock[0] += 4
+        phase.sample_throughput()
+        assert overall.rate_samples == [1200, 200]
+        assert "Avg 200.0/min | Peak 1,200.0/min" in phase.throughput_lines(120)[1]
+        # Redraws cannot create samples or turn a partial interval into a rate.
+        phase.sample_throughput()
+        assert len(overall.rate_samples) == 2
+        clock[0] += 5
+        phase.sample_throughput()
+        assert overall.rate_samples == [1200, 200, 0]
+        assert "Avg 0.0/min" in phase.throughput_lines(120)[1]
