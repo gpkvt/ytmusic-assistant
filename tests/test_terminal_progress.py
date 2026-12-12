@@ -1368,8 +1368,9 @@ def test_graph_control_strip_all_buttons_and_live_values(terminal, monkeypatch):
     monkeypatch.setattr(dl.Progress, "GRAPH_STYLE", "braille")
     monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: 40)
     with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
-        phase.drawn_rows, phase.drawn_width = 40, 120
-        monkeypatch.setattr(dl.Progress, "_visible", True)
+        phase._render()
+        assert dl.Progress._visible
+        assert phase.drawn_rows == 40 and phase.drawn_width == 120
         monkeypatch.setattr(dl.Progress, "_mouse_active", True)
 
         def click(key):
