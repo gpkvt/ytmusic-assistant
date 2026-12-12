@@ -5099,6 +5099,7 @@ def listenbrainz_get(endpoint, params, token=None):
 
     try:
         with provider_request_slot("listenbrainz") as defer, measured_request("listenbrainz_history"):
+            check_taste_cancelled()
             try:
                 with build_opener(NoRedirect()).open(request, timeout=15) as response:
                     respect_limit(response.headers, defer)
