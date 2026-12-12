@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add a compact live graph control strip with clickable history length, height, auto-fit and graph mode alongside refresh and sampling controls.
+
 - Preserve throughput history across album/item boundaries and auxiliary nested progress in download selection, resolution, checking, transfer and processing stages; count only primary stage work.
 
 - Simplify the terminal dashboard with open top and sides, a lighter spaced vertical divider and a retained bottom rule.

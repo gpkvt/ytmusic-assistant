@@ -1236,14 +1236,14 @@ def test_dashboard_sections_and_graph_key_legend(terminal, monkeypatch):
             for width in (80, 112, 160):
                 dashboard, start, offset, plot_height = phase.dashboard_layout(width, 50)
                 assert plot_height == (4 if width < 112 else len(dashboard) - start - 1)
-                assert "h/H rows g mode a fit" in dashboard[start - 1]
+                assert "Hist [[] 60 []] H [h] auto [H] [a] [g:braille]" in dashboard[start - 1]
                 assert "Refresh [<] 0.125s [>] | Sample [-] 5s [+]" in dashboard[start - 2]
                 assert all(dl.terminal_cells(row) <= width for row in dashboard)
             m.setattr(dl.Progress, "GRAPH_STYLE", "off")
             dashboard, start, offset, plot_height = phase.dashboard_layout(120, 50)
             assert start is None and plot_height == 0
             assert "Processing graph: off (g to show)" in "\n".join(dashboard)
-            assert "h/H rows g mode a fit" in "\n".join(dashboard)
+            assert "Hist [[] 60 []] H [h] auto [H] [a] [g:off]" in "\n".join(dashboard)
             assert "Refresh [<] 0.125s [>] | Sample [-] 5s [+]" in "\n".join(dashboard)
 
 
@@ -1358,6 +1358,44 @@ def test_aligned_graph_and_active_phase_are_stable(terminal, monkeypatch):
         snapshot.assert_called_once_with()
 
 
+def test_graph_control_strip_all_buttons_and_live_values(terminal, monkeypatch):
+    for name in ("RATE_SAMPLE_SECONDS", "RATE_HISTORY_SIZE", "REFRESH_SECONDS", "GRAPH_STYLE",
+                 "RATE_GRAPH_ROWS", "GRAPH_ALIGN", "_mouse_active", "_key_buffer"):
+        monkeypatch.setattr(dl.Progress, name, getattr(dl.Progress, name))
+    monkeypatch.setattr(dl.Progress, "RATE_HISTORY_SIZE", 240)
+    monkeypatch.setattr(dl.Progress, "RATE_GRAPH_ROWS", 4)
+    monkeypatch.setattr(dl.Progress, "GRAPH_ALIGN", True)
+    monkeypatch.setattr(dl.Progress, "GRAPH_STYLE", "braille")
+    monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: 40)
+    with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
+        phase.drawn_rows, phase.drawn_width = 40, 120
+        monkeypatch.setattr(dl.Progress, "_visible", True)
+        monkeypatch.setattr(dl.Progress, "_mouse_active", True)
+
+        def click(key):
+            rows = [line.ljust(49) for line, _ in phase.graph_control_rows()]
+            assert all(len(line) <= 49 for line in rows)
+            phase._refresh_targets = phase.refresh_targets(rows)
+            y, x = next(cell for cell, action in phase._refresh_targets.items() if action == key)
+            assert phase.handle_progress_input(f"\x1b[<0;{x};{y}M".encode())
+
+        click(b"[")
+        assert dl.Progress.RATE_HISTORY_SIZE == 120
+        click(b"]")
+        assert dl.Progress.RATE_HISTORY_SIZE == 240
+        click(b"H")
+        assert not dl.Progress.GRAPH_ALIGN and dl.Progress.RATE_GRAPH_ROWS == 5
+        click(b"h")
+        assert dl.Progress.RATE_GRAPH_ROWS == 4
+        click(b"a")
+        assert dl.Progress.GRAPH_ALIGN
+        for mode in ("ascii", "off", "braille"):
+            click(b"g")
+            assert dl.Progress.GRAPH_STYLE == mode
+        assert not phase.refresh_targets([phase.graph_key_line()[:-1]])
+        monkeypatch.setattr(dl.Progress, "_mouse_active", False)
+
+
 def test_dashboard_open_dividers_and_control_coordinates(terminal, monkeypatch):
     from types import SimpleNamespace
     monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {
@@ -1380,10 +1418,10 @@ def test_dashboard_open_dividers_and_control_coordinates(terminal, monkeypatch):
                 assert all(dl.terminal_cells(row) == width for row in rows)
                 assert start + plot_height == len(rows) - 1
                 targets = phase.refresh_targets(rows, offset)
-                assert len(targets) == 12
+                assert set(targets.values()) == {b"<", b">", b"-", b"+", b"[", b"]", b"h", b"H", b"a", b"g"}
                 for (y, x), key in targets.items():
-                    assert y == start - 1
-                    assert dl.progress_width(rows[y - 1], x)[-1] in "[]<>+-"
+                    assert y in (start - 1, start)
+                    assert dl.progress_width(rows[y - 1], x)[-1] in "[]<>+-hHag:brile"
                 if width >= 112:
                     assert "┴" in rows[-1]
                     assert all(dl.progress_width(row, offset).endswith(" ╎ ") for row in rows[:-1])
@@ -1394,7 +1432,8 @@ def test_dashboard_open_dividers_and_control_coordinates(terminal, monkeypatch):
             assert rows[0].startswith("Music collection") and rows[-1].endswith("-")
             assert "+" in rows[-1]
             assert all(dl.progress_width(row, offset).endswith(" | ") for row in rows[:-1])
-            assert len(phase.refresh_targets(rows, offset)) == 12
+            assert set(phase.refresh_targets(rows, offset).values()) == {
+                b"<", b">", b"-", b"+", b"[", b"]", b"h", b"H", b"a", b"g"}
         monkeypatch.delenv("NO_COLOR")
         assert phase.styled_line("│⣿│", graph=(1, 0, 1)) == "│\x1b[35m⣿\x1b[0m│"
 

@@ -230,18 +230,31 @@ class Progress:
         return (f"Refresh [<] {self.REFRESH_SECONDS:.3g}s [>] | "
                 f"Sample [-] {self.RATE_SAMPLE_SECONDS:.3g}s [+]")
 
+    def graph_control_rows(self):
+        """Compact control groups and the keyboard action of each button."""
+        mode = f"[g:{self.GRAPH_STYLE}]"
+        rows = "auto" if self.GRAPH_ALIGN else str(self.RATE_GRAPH_ROWS)
+        return (
+            (self.refresh_control_line(),
+             (("[<]", b"<"), ("[>]", b">"), ("[-]", b"-"), ("[+]", b"+"))),
+            (f"Hist [[] {self.RATE_HISTORY_SIZE} []] H [h] {rows} [H] [a] {mode}",
+             (("[[]", b"["), ("[]]", b"]"), ("[h]", b"h"), ("[H]", b"H"),
+              ("[a]", b"a"), (mode, b"g"))),
+        )
+
     def refresh_targets(self, dashboard, graph_offset=0):
-        """Map the visible graph-cell buttons to 1-based terminal cells."""
-        control = self.refresh_control_line()
+        """Map complete, visible graph buttons to 1-based terminal cells."""
+        targets = {}
         for row, line in enumerate(dashboard, 1):
             prefix = progress_width(line, graph_offset)
             content = line[len(prefix):]
-            if content.startswith(control) and not content[len(control):].strip():
-                return {(row, graph_offset + control.index(button) + 1 + cell): key
-                        for button, key in (("[<]", b"<"), ("[>]", b">"),
-                                            ("[-]", b"-"), ("[+]", b"+"))
-                        for cell in range(3)}
-        return {}
+            for control, buttons in self.graph_control_rows():
+                if content.rstrip() != control:
+                    continue
+                for button, key in buttons:
+                    start = graph_offset + control.index(button) + 1
+                    targets.update({(row, start + cell): key for cell in range(len(button))})
+        return targets
 
     def handle_progress_input(self, data):
         """Consume complete terminal events; retain a bounded partial CSI."""
@@ -713,7 +726,7 @@ class Progress:
         overall.rate_sample_started = now
 
     def graph_key_line(self):
-        return "+/- sample [] hist <> draw h/H rows g mode a fit"
+        return self.graph_control_rows()[1][0]
 
     def throughput_lines(self, width, *, plot_rows=None):
         """Draw a right-aligned, btop-style history with two samples per Braille cell."""
@@ -732,7 +745,7 @@ class Progress:
             metrics += history
         headers = [heading, metrics]
         if Progress._key_state is not None:
-            headers.extend((self.refresh_control_line(), self.graph_key_line()))
+            headers.extend(line for line, _ in self.graph_control_rows())
         headers = [progress_width(line, width) for line in headers]
         if not samples or width < 1:
             return headers + [""] * height
@@ -813,7 +826,7 @@ class Progress:
             if graph_enabled:
                 return self.throughput_lines(graph_width, plot_rows=graph_height)
             return [progress_width(line, graph_width) for line in
-                    ("Processing graph: off (g to show)", self.refresh_control_line(), self.graph_key_line())]
+                    ("Processing graph: off (g to show)", *(line for line, _ in self.graph_control_rows()))]
 
         if not collection or not wide:
             rows = [cell(line, width) for line in collection]
