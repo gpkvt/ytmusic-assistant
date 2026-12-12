@@ -370,7 +370,7 @@ ytmusic-assistant 'Refresh Limusic taste'
 ytmusic-assistant 'Show Taste status'
 ```
 
-Visualize saved taste as a private offline HTML document:
+Visualize saved taste as a private offline HTML document, including overall genre, artist, song and album clouds across saved services. Overall scores are relative (0–100), not combined play totals: the broadest available listening snapshot and newest loved snapshot per service contribute normalized rankings, with the highest score per service/tag averaged across contributing services. Last.fm live and CSV count as one service. Hated feedback remains separate; only cached leaders are compared. The original source-specific counts and clouds remain available:
 
 ```sh
 ytmusic-assistant 'Generate taste tag cloud as HTML'

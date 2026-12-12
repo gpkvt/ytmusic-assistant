@@ -444,7 +444,7 @@ TASTE_CLOUD_SCOPES = {
 }
 
 
-def taste_cloud_rows(summary, key, *, observed=False):
+def taste_cloud_entries(summary, key, *, observed=False):
     """Use only the cached ranking, without extrapolating beyond its coverage."""
     rows = summary.get(key, [])
     if not isinstance(rows, list):
@@ -454,25 +454,98 @@ def taste_cloud_rows(summary, key, *, observed=False):
         if not isinstance(row, dict) or not isinstance(row.get("name"), str):
             raise DownloadError("Invalid cached taste tag.")
         name = row["name"].strip()
+        identity = (norm(name),)
         if key in ("top_songs", "top_albums"):
             artist = row.get("artist")
             if not isinstance(artist, str):
                 raise DownloadError("Invalid cached taste artist credit.")
+            identity += (norm(artist),)
             if artist.strip():
                 name += " — " + artist.strip()
         count = row.get("scrobbles" if observed else "count")
         if type(count) is not int or count < 0:
             raise DownloadError("Invalid cached taste tag count.")
-        if name:
-            result.append((name, count))
-    return sorted(result, key=lambda row: (-row[1], row[0].casefold(), row[0]))
+        if identity[0]:
+            result.append((identity, name, count))
+    return sorted(result, key=lambda row: (-row[2], row[1].casefold(), row[1]))
+
+
+def taste_cloud_rows(summary, key, *, observed=False):
+    return [(name, count) for _, name, count in taste_cloud_entries(summary, key, observed=observed)]
+
+
+TASTE_CLOUD_CATEGORIES = (("top_genres", "Genres"), ("top_artists", "Artists"),
+                          ("top_songs", "Songs"), ("top_albums", "Albums"))
+TASTE_CLOUD_SERVICES = {"lastfm-live": "Last.fm", "lastfm-csv": "Last.fm",
+                       "listenbrainz": "ListenBrainz", "limusic": "Limusic"}
+TASTE_HISTORY_PRIORITY = {"all-time": 3, "export-history": 3, "recent": 2, "last-30-days": 1}
+
+
+def overall_taste_clouds(profiles):
+    """Compare bounded positive rankings, not summed listening-event counts."""
+    from fractions import Fraction
+    from math import isfinite
+
+    selected = {}
+    for profile in profiles:
+        source, scope, summary = profile["source"], profile["scope"], profile["summary"]
+        service = TASTE_CLOUD_SERVICES[source]
+        if scope == "hated" or not summary["music_entries"]:
+            continue
+        if scope == "loved":
+            slot, priority = "loved", 1
+        elif scope in TASTE_HISTORY_PRIORITY:
+            slot, priority = "listening", TASTE_HISTORY_PRIORITY[scope]
+        else:
+            continue
+        checked = profile.get("checked")
+        # Invalid timestamps do not outrank a valid refresh date.
+        checked = checked if type(checked) in (float, int) and isfinite(checked) else float("-inf")
+        rank = (priority, checked, source)
+        key = (service, slot)
+        if key not in selected or rank > selected[key][0]:
+            selected[key] = (rank, profile)
+
+    sources = []
+    for (service, slot), (_, profile) in sorted(selected.items()):
+        sources.append(f"{TASTE_CLOUD_SOURCES[profile['source']]}: {TASTE_CLOUD_SCOPES[profile['scope']]}")
+
+    result = {}
+    for key, _ in TASTE_CLOUD_CATEGORIES:
+        by_service = {}
+        labels = {}
+        for (service, slot), (_, profile) in sorted(selected.items()):
+            # For loved rankings use explicit membership counts, not play counts.
+            entries = taste_cloud_entries(profile["summary"], key)
+            # Uncredited song/album names cannot identify the same recording across sources.
+            if key in ("top_songs", "top_albums"):
+                entries = [entry for entry in entries if entry[0][1]]
+            maximum = max((count for _, _, count in entries), default=0)
+            if not maximum:
+                continue
+            scores = by_service.setdefault(service, {})
+            for identity, name, count in entries:
+                if not count:
+                    continue
+                value = Fraction(count, maximum)
+                scores[identity] = max(scores.get(identity, 0), value)
+                labels[identity] = min(labels.get(identity, name), name, key=lambda label: (label.casefold(), label))
+        combined = {}
+        for scores in by_service.values():
+            for identity, score in scores.items():
+                combined[identity] = combined.get(identity, 0) + score
+        # The denominator counts each contributing service once, not its events or scopes.
+        ranked = sorted(combined.items(), key=lambda row: (-row[1], row[0]))[:10]
+        rows = [(labels[identity], float(score * 100 / len(by_service))) for identity, score in ranked]
+        result[key] = (rows, tuple(sorted(by_service)))
+    return result, sources
 
 
 def render_taste_cloud(profiles):
     """Accessible offline tag clouds, scaled independently within each ranking."""
     from math import sqrt
 
-    def cloud(heading, rows, unit):
+    def cloud(heading, rows, unit, *, scores=False):
         if not rows:
             return f'<section class="cloud"><h3>{escape(heading)}</h3><p class="muted">No cached tags.</p></section>'
         maximum = max(count for _, count in rows)
@@ -480,8 +553,9 @@ def render_taste_cloud(profiles):
         for name, count in rows:
             size = 0.94 + 1.86 * sqrt(count / maximum) if maximum else 0.94
             tier = min(3, int(4 * count / maximum)) if maximum else 0
+            display = ("<0.1" if 0 < count < 0.05 else f"{count:.1f}") if scores else f"{count:,}"
             tags.append(f'<li class="tag tier-{tier}" style="font-size:{size:.2f}rem">'
-                        f'<span>{escape(name)}</span><small>{count:,}</small></li>')
+                        f'<span>{escape(name)}</span><small>{escape(display)}</small></li>')
         return (f'<section class="cloud"><h3>{escape(heading)}</h3><p class="muted">{escape(unit)}</p>'
                 f'<ul aria-label="{escape(heading + " — " + unit, quote=True)}">{"".join(tags)}</ul></section>')
 
@@ -521,8 +595,7 @@ def render_taste_cloud(profiles):
         if ranked_loved:
             details.append("Loved songs ranked by observed history scrobbles; zero does not establish never played.")
         sections = []
-        for key, heading in (("top_genres", "Genres"), ("top_artists", "Artists"),
-                             ("top_songs", "Songs"), ("top_albums", "Albums")):
+        for key, heading in TASTE_CLOUD_CATEGORIES:
             if negative and key != "top_songs":
                 continue
             observed = ranked_loved and key == "top_songs"
@@ -532,6 +605,26 @@ def render_taste_cloud(profiles):
         cards.append(f'<article class="profile{" negative" if negative else ""}" id="profile-{index}">'
                      f'<header><h2>{escape(title)}</h2><p>{escape(" · ".join(details))}</p></header>'
                      f'<div class="grid">{"".join(sections)}</div></article>')
+
+    combined, sources = overall_taste_clouds(profiles)
+    overall_sections = []
+    for key, heading in TASTE_CLOUD_CATEGORIES:
+        rows, services = combined[key]
+        unit = "Relative taste score (0–100), not plays"
+        if services:
+            unit += " · " + ", ".join(services)
+        overall_sections.append(cloud(heading, rows, unit, scores=True))
+    evidence = "; ".join(sources) if sources else "No positive cached profiles available."
+    overall = (
+        '<article class="profile overall" id="overall"><header><h2>Overall music taste</h2>'
+        '<p>Equal weight per contributing service, based on the broadest saved listening window '
+        'and saved loved-track membership. Within each ranking the highest count is 100; '
+        'each service contributes its highest normalized value for a tag, then service scores are averaged. '
+        'Hated feedback contributes no positive score or artist/genre penalties; listening and loved evidence remain independent. '
+        'A tag missing from a service ranking contributes zero to this score, not proof of no listening. '
+        'Only cached leaders are compared.</p>'
+        f'<p>Selected evidence: {escape(evidence)}</p></header>'
+        f'<div class="grid">{"".join(overall_sections)}</div></article>')
 
     return f"""<!doctype html>
 {TASTE_CLOUD_MARKER}
@@ -556,9 +649,10 @@ footer{{margin-top:24px;font-size:13px}}
 @media print{{body{{background:#fff;color:#111}}nav{{display:none}}.profile,.cloud{{background:#f4f4f4;border-color:#ccc}}.cloud{{break-inside:avoid}}p,small,footer,.tag small,.tier-0,.tier-1{{color:#444}}.eyebrow,h3,a,.tier-2,.tier-3{{color:#17634f}}.negative .tag{{color:#923d3d}}}}
 </style></head><body><main>
 <header><div class="eyebrow">YTMusic Assistant · Private local taste report</div><h1>Your music taste</h1>
-<p>Explore the genres, artists, songs and albums in your saved taste profiles. Larger type means a higher cached count within that cloud; exact counts appear beside every tag.</p>
-<p class="muted">Only the up to ten cached leaders per category are available. Each source and scope has its own scale; overlapping listening histories are never added together.</p></header>
-<nav aria-label="Taste profiles"><a href="./index.html">All reports</a>{"".join(links)}</nav>
+<p>Explore the genres, artists, songs and albums in your saved taste profiles. Larger type means a higher count or relative score within that cloud; the corresponding value appears beside every tag.</p>
+<p class="muted">Only the up to ten cached leaders per category are available. Overall scores compare normalized rankings; source-specific clouds retain their own counts and scales. Overlapping listening histories are never added together.</p></header>
+<nav aria-label="Taste profiles"><a href="./index.html">All reports</a><a href="#overall">Overall taste</a>{"".join(links)}</nav>
+{overall}
 {"".join(cards)}
 <footer>Generated offline from saved aggregate taste snapshots, not a live account lookup. Counts represent the units shown in each cloud; name-based identities are not verified recording IDs. Missing tags are not inferred. No third-party assets, scripts or raw listening history.</footer>
 </main></body></html>"""
