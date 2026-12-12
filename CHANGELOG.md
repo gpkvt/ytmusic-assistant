@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Invert the entire overall progress status row, including its text, timing fields and padding, without interrupting reverse video at the bar segments.
+
 - Reduce terminal flicker by updating only changed rows in the allocated progress frame and skipping identical redraws.
 
 - Show a completed-phase count bar before a work-unit total is known, reverse its filled and empty colors explicitly, and include a compact cached musical taste narrative in the live collection dashboard.

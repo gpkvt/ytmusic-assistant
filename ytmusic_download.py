@@ -505,7 +505,7 @@ class Progress:
         return [progress_width(prefix, width)] + [
             progress_width(" " * indent + row, width) for row in rows]
 
-    def styled_line(self, line, *, header=False, status=None, overall=False):
+    def styled_line(self, line, *, header=False, status=None, overall=False, width=None):
         """Apply ANSI only after display-cell clipping; never style captured stdout."""
         encoding = getattr(self.stream, "encoding", None)
         if encoding:
@@ -515,6 +515,22 @@ class Progress:
             return line
         def paint(text, color):
             return "\x1b[" + color + "m" + text + "\x1b[0m"
+        if overall:
+            # One continuous inverted status line, including blank cells.
+            # Keep reverse video enabled across the differently colored bar
+            # segments; reset only after painting the entire usable width.
+            width = self.terminal_width() if width is None else width
+            line = progress_width(line, width)
+            line += " " * max(0, width - terminal_cells(line))
+            def inverted_bar(match):
+                bar = re.sub(r"[━#]+|[─-]+", lambda part:
+                             "\x1b[7;32m" + part[0] if part[0][0] in "━#" else
+                             "\x1b[7;37m" + part[0], match[1])
+                return "[" + bar + "\x1b[7;39m]"
+            line = re.sub(r"\[([━─#-]+)\]", inverted_bar, line, count=1)
+            # Erase the reserved wrap-guard cell while reverse video is
+            # active, without writing into the last physical terminal column.
+            return "\x1b[7m" + line + "\x1b[K\x1b[0m"
         if not header:
             return re.sub(r"^(\s*)([•>])", lambda m: m[1] + paint(m[2], "36"), line)
         # Match only renderer-generated fields. No external ANSI sequences are accepted.
@@ -524,10 +540,6 @@ class Progress:
         line = paint(line[0], color) + line[1:]
         def bar_color(part):
             filled = part[0][0] in "━#"
-            if overall:
-                # Reverse explicit foreground colors into visible backgrounds;
-                # faint (SGR 2) has no reliable reverse-video effect.
-                return paint(part[0], "7;32" if filled else "7;37")
             return paint(part[0], "32" if filled else "2")
         line = re.sub(r"\[([━─#-]+)\]", lambda m:
                       "[" + re.sub(r"[━#]+|[─-]+", bar_color, m[1]) + "]",
@@ -561,7 +573,7 @@ class Progress:
                                 + self.diagnostic_capacity(height)) if footer else 0
                 lines = [self.styled_line(line,
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
-                                          overall=(footer and index == len(lines) - 1))
+                                          overall=(footer and index == len(lines) - 1), width=width)
                          for index, line in enumerate(lines)]
                 # Keep the allocated frame and untouched text on screen.
                 # Paint changed rows before erasing their obsolete suffixes;
@@ -576,7 +588,10 @@ class Progress:
                         delta = index - cursor
                         if delta:
                             chunks.append(f"\x1b[{abs(delta)}{'B' if delta > 0 else 'A'}")
-                        chunks.append("\r" + new + "\x1b[K")
+                        # The inverted footer already erased its suffix in
+                        # reverse video. Do not erase it again after reset.
+                        suffix = "" if new.endswith("\x1b[K\x1b[0m") else "\x1b[K"
+                        chunks.append("\r" + new + suffix)
                         cursor = index
                     if chunks:
                         if cursor != len(lines) - 1:
