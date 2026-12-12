@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep a single current managed HTML taste cloud per report directory, safely replace it and retire verified older exports, link only the current cloud in the index, and match the existing dark calendar-report design.
+
 - Include existing and newly exported HTML taste tag clouds in a separate stats overview section, refresh the managed index automatically after cloud exports, and preserve calendar-report counts and unrelated indexes.
 
 - Add a private offline HTML taste tag cloud with independently weighted genre, artist, song and album rankings per saved source/scope, exact count units, refresh/coverage notes, separate negative song feedback, responsive light/dark styling and safe no-overwrite publication. Support dry-run and structured JSON results without inference or service refreshes.

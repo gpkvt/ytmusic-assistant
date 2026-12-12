@@ -453,7 +453,7 @@ def test_overview_indexes_legacy_and_current_reports(tmp_path, monkeypatch):
     reports.export_report(tmp_path, plan, args, None)
     page = output.read_text()
     assert "2 exported reports" in page
-    assert "Music taste tag clouds · 1" in page
+    assert "Music taste tag cloud" in page
     assert 'href="./taste.html"' in page
     assert "1 cached profiles" in page
     assert 'role="region" aria-labelledby="monthly-heading" tabindex="0"' in page
