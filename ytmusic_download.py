@@ -520,19 +520,35 @@ def timed_progress(title):
     return decorate
 
 
-def terminal_failure_marker(stream=None):
-    """Style only the status glyph, never captured JSON or redirected logs."""
+def terminal_status_marker(status, stream=None):
+    """Style only a trusted status glyph, never captured JSON or redirected logs."""
     if stream is None:
         stream = sys.stdout
-    marker = "×"
+    marker, fallback, color = {
+        "info": ("■", ">", "97"),
+        "success": ("✓", "+", "32"),
+        "warning": ("!", "!", "33"),
+        "failure": ("×", "x", "31"),
+    }[status]
     try:
         marker.encode(getattr(stream, "encoding", None) or "utf-8")
     except (UnicodeError, LookupError):
-        marker = "x"
+        marker = fallback
     if (stream.isatty() and "NO_COLOR" not in os.environ
-            and os.environ.get("TERM") != "dumb"):
-        return "\x1b[31m" + marker + "\x1b[0m"
+            and os.environ.get("TERM") != "dumb"
+            and not hasattr(sys.stdout, "record_result")):
+        return "\x1b[" + color + "m" + marker + "\x1b[0m"
     return marker
+
+
+def terminal_failure_marker(stream=None):
+    return terminal_status_marker("failure", stream)
+
+
+def status_print(status, message, **kwargs):
+    """Print a permanent human status line using the existing progress-safe path."""
+    stream = kwargs.get("file")
+    return progress_print(f"{terminal_status_marker(status, stream)} {message}", **kwargs)
 
 
 def progress_print(*args, **kwargs):
@@ -1847,7 +1863,7 @@ def ensure_ytdlp_current():
         last_check = 0
 
     if not executable.is_file() or time.time() - last_check >= 86400:
-        print("Checking for yt-dlp updates...", flush=True)
+        status_print("info", "Checking for yt-dlp updates...", flush=True)
 
         result = subprocess.run(
             [
@@ -1997,7 +2013,7 @@ def expand_artist_discography(yt, name, include_singles, args, confirm):
         params = block.get("params")
 
         if browse_id and params:
-            print(f"Fetching complete {section} catalogue...")
+            status_print("info", f"Fetching complete {section} catalogue...")
 
             full = api(
                 yt.get_artist_albums,
@@ -6218,7 +6234,7 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
                     if playlist_state(path)[0] != original:
                         raise DownloadError("Playlist changed during scan.")
                     if blocked and report:
-                        print(f"Warning: retaining {len(blocked):,} referenced tracks for "
+                        status_print("warning", f"Warning: retaining {len(blocked):,} referenced tracks for "
                               f"{progress_text(path.relative_to(root))} (linked, non-owned or aliased references).")
                     protected.update(blocked)
                     result[path] = (original, mode, payload)
@@ -6265,7 +6281,7 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
         record_json_result("album_track_rename", result)
         return
     if not args.yes and confirm("Rename album files and update local playlists? [y/N] ").strip().lower() not in ("y", "yes"):
-        print("Cancelled.")
+        status_print("info", "Cancelled.")
         return
 
     # Create all new names first, without changing audio bytes. If interrupted,
@@ -6315,7 +6331,7 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
         raise DownloadError(f"Album filename rename incomplete ({type(exc).__name__}); rerun to finish safely.") from None
     finally:
         record_json_result("album_track_rename", result)
-    print(f"Renamed {result['renamed']:,} tracks; updated {result['playlists_updated']:,} playlists.")
+    status_print("success", f"Renamed {result['renamed']:,} tracks; updated {result['playlists_updated']:,} playlists.")
     print("Rescan external music players or libraries that store absolute filenames.")
 
 
@@ -6354,7 +6370,7 @@ def refresh_tag_cache(args, *, root=None, config=None):
         nonlocal failures
         failures += 1
 
-    print("Scanning local audio metadata...", flush=True)
+    status_print("info", "Scanning local audio metadata...", flush=True)
     with AudioTagCache(root=root, config=config, preview=args.dry_run) as cache:
         def unique_paths():
             nonlocal failures
@@ -6473,7 +6489,7 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
     if not files:
         return
     if not args.dry_run and not args.yes and confirm("Refresh genre tags only? [y/N] ").strip().lower() not in ("y", "yes"):
-        print("Cancelled.")
+        status_print("info", "Cancelled.")
         return
     resolver = MusicGenreResolver(model, preview=args.dry_run)
     resolver.overwrite_tags = True
@@ -7456,7 +7472,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
         print("Preview only; no provider requests or writes.")
         return
     if not args.yes and confirm("Download available artwork for these folders (use only where authorized)? [y/N] ").strip().lower() not in ("y", "yes"):
-        print("Cancelled.")
+        status_print("info", "Cancelled.")
         return
     from collections import Counter
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
@@ -7637,7 +7653,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                                     published = True
                                     provider = payload[2].get("provider", "unknown")
                                     saved_by_provider[provider] += 1
-                                    print(f"Saved {scope} artwork ({source}: {summary_text(provider)}): {summary_text(folder.relative_to(root))}")
+                                    status_print("success", f"Saved {scope} artwork ({source}: {summary_text(provider)}): {summary_text(folder.relative_to(root))}")
                                 else:
                                     skipped += 1
                             except expected_errors as exc:
@@ -7720,7 +7736,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                         continue
                     if publish_artist_fallback(root, folder, payload, ffmpeg):
                         fallback_saved += 1
-                        print(f"Saved artist display fallback: {summary_text(folder.relative_to(root))}")
+                        status_print("success", f"Saved artist display fallback: {summary_text(folder.relative_to(root))}")
                     else:
                         fallback_missing += 1
                 except expected_errors as exc:
@@ -8124,11 +8140,11 @@ def hardlink_library(args, confirm=input, *, root=None):
 
     print(f"Hardlink plan: {len(plan)} paths; {already} already linked; "
           f"{estimated / 1024**2:.2f} MiB logical duplicate bytes potentially freed.")
-    print("Hardlinks share content and inode metadata. In-place edits affect every linked name.")
+    status_print("info", "Hardlinks share content and inode metadata. In-place edits affect every linked name.")
     linked = saved = 0
     if plan and not args.dry_run:
         if not args.yes and confirm("Hardlink these identical files? [y/N] ").strip().lower() not in ("y", "yes"):
-            print("Cancelled.")
+            status_print("info", "Cancelled.")
             return
         try:
             for source, target in progress_iter(plan, "Applying hardlinks", lambda pair: pair[1].relative_to(root)):
@@ -8341,10 +8357,10 @@ def migrate_playlist(request, args, confirm, *, root=None):
         print(f"{len(entries)} entries, {len(sources)} unique audio files; "
               f"{sum(p in shared and mapping[p] != p for p in sources)} originals to retain.")
         if args.dry_run:
-            print("Dry run: no files changed.")
+            status_print("info", "Dry run: no files changed.")
             return
         if not args.yes and confirm("Migrate these files? [y/N] ").strip().lower() not in ("y", "yes"):
-            print("Cancelled.")
+            status_print("info", "Cancelled.")
             return
         if signature(manifest) != original or any(signature(p) != snapshots[p] for p in sources):
             raise DownloadError("Playlist or audio changed since preview; nothing moved.")
@@ -9108,7 +9124,7 @@ def local_album_tracks(root, *, preview=False, reuse_index=None):
     def names(value):
         return [v.strip() for v in value.split(";") if norm(v) not in unknown]
 
-    print("Scanning existing local audio tags...", flush=True)
+    status_print("info", "Scanning existing local audio tags...", flush=True)
     with AudioTagCache(root=root, preview=preview) as cache:
         for path, tags, error in iter_audio_tags(cache, local_audio_paths(root), ffprobe, "Reading local audio tags", lambda p: p.relative_to(root)):
             try:
@@ -9144,7 +9160,7 @@ def local_album_tracks(root, *, preview=False, reuse_index=None):
                     albums.setdefault((norm(artist), norm(album)), (artist, album))
             except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
                 skipped += 1
-    print(f"Local scan: {len(seen)} audio inodes; {len(songs)} distinct normalized titles; "
+    status_print("info", f"Local scan: {len(seen)} audio inodes; {len(songs)} distinct normalized titles; "
           f"{len(albums)} tagged album candidates; {len(loose)} loose song lookups; "
           f"{skipped} unreadable or incomplete tags.", flush=True)
     return songs, albums, loose
@@ -9175,7 +9191,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
     else:
         songs, seeds, loose = local_album_tracks(root, preview=True, reuse_index=reuse_index)
     if len(songs) < minimum:
-        print(f"No albums meet the minimum of {minimum} distinct local songs.")
+        status_print("warning", f"No albums meet the minimum of {minimum} distinct local songs.")
         return []
     chosen = {}
     failures = []
@@ -9276,7 +9292,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
         artist = options[0]["_local_artist"]
         try:
             if len(options) > 1:
-                print(f"{summary_text(artist)}: {len(options)} competing qualifying releases; ranking estimated commercial success.")
+                status_print("info", f"{summary_text(artist)}: {len(options)} competing qualifying releases; ranking estimated commercial success.")
                 if getattr(args, "select_albums", False):
                     for index, option in enumerate(options, 1):
                         print(f"  {index}. {summary_text(option['title'])} ({option.get('year') or '?'}) | {option['_local_matches']} local songs | {option['id']}")
@@ -9292,15 +9308,15 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
             if reuse_index is not None:
                 chosen[target["id"]]["canonical_completion"] = True
             if getattr(args, "verbose_downloads", False):
-                print(f"Qualifying album: {summary_text(artist)} — {summary_text(target['title'])} "
+                status_print("success", f"Qualifying album: {summary_text(artist)} — {summary_text(target['title'])} "
                       f"({target['_local_matches']} distinct local songs; {target['id']})", flush=True)
         except DownloadError as exc:
             failures.append((artist, options[0]["title"], type(exc).__name__))
     for artist, title, reason in failures:
         print(f"{terminal_failure_marker()} Skipped unresolved album: {summary_text(artist)} — {summary_text(title)} ({reason})")
     if failures:
-        print(f"Warning: {len(failures)} album searches or rankings could not be completed.")
-    print(f"Selected {len(chosen)} albums with at least {minimum} distinct local songs.")
+        status_print("warning", f"Warning: {len(failures)} album searches or rankings could not be completed.")
+    status_print("success", f"Selected {len(chosen)} albums with at least {minimum} distinct local songs.")
     return list(chosen.values())
 
 
@@ -9367,7 +9383,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         raise DownloadError('Invalid audio format.')
     if getattr(args, 'convert_mp3', False):
         fmt = 'original'
-        print('MP3 conversion enabled.')
+        status_print("info", 'MP3 conversion enabled.')
     complete_all = not retry and complete_all_albums_request(command)
     reuse_index = {} if complete_all else None
     if complete_all and any(getattr(args, flag, False) for flag in ("convert_mp3", "overwrite_tags", "playlist_directory")):
@@ -9414,19 +9430,19 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     if not getattr(args, 'verbose_downloads', False):
         print_album_plan(plans)
     if any(kind == 'playlist' for kind, _, _, _, _ in plans) and not getattr(args, 'playlist_directory', False):
-        print('Warning: playlist tracks will be stored by artist/album, with M3U8 files in ~/Music/Playlists/.', flush=True)
+        status_print("warning", 'Warning: playlist tracks will be stored by artist/album, with M3U8 files in ~/Music/Playlists/.', flush=True)
         if retry:
-            print('This retry uses its saved layout; start a new download with --playlist-directory to use ~/Music/<playlist>/.', flush=True)
+            status_print("info", 'This retry uses its saved layout; start a new download with --playlist-directory to use ~/Music/<playlist>/.', flush=True)
         else:
-            print('Use --playlist-directory to keep each playlist and its audio together in ~/Music/<playlist>/.', flush=True)
+            status_print("info", 'Use --playlist-directory to keep each playlist and its audio together in ~/Music/<playlist>/.', flush=True)
     if complete_all:
-        print("Album paths are canonical; verified local tracks may be hardlinked into missing album paths. Existing copies are relinked only if byte-identical with matching filesystem attributes.")
-        print("Hardlinks share audio bytes and metadata. No existing playlist paths are removed.")
+        status_print("info", "Album paths are canonical; verified local tracks may be hardlinked into missing album paths. Existing copies are relinked only if byte-identical with matching filesystem attributes.")
+        status_print("info", "Hardlinks share audio bytes and metadata. No existing playlist paths are removed.")
     if args.dry_run:
-        print('Dry run: no files written.')
+        status_print("info", 'Dry run: no files written.')
         return
     if not args.yes and confirm('Download selected audio? [y/N] ').strip().lower() not in ('y', 'yes'):
-        print('Cancelled.')
+        status_print("info", 'Cancelled.')
         return
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -9709,7 +9725,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             if fmt != 'original' and not shutil.which('ffmpeg'):
                 raise DownloadError('Install ffmpeg using APT.')
             runtime_options = downloader_js_runtime()
-        print(f'{len(pending)} unique pending downloads; maximum 8 simultaneous downloads.', flush=True)
+        status_print("info", f'{len(pending)} unique pending downloads; maximum 8 simultaneous downloads.', flush=True)
         with Progress("Downloading tracks", len(pending)) as transfer, ThreadPoolExecutor(max_workers=8) as pool:
             futures = {transfer.submit(pool, download_job_label(job), run_tracked_download, job): key
                        for key, job in pending.items()}
@@ -9783,7 +9799,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 ordered_audio.append(audio)
                 processed.add((index, key))
             if missing_context and kind in ("album", "playlist"):
-                print(f"Manifest retained for {summary_text(title)}: non-retry audio is missing; rerun the original collection download to repair it.", flush=True)
+                status_print("warning", f"Manifest retained for {summary_text(title)}: non-retry audio is missing; rerun the original collection download to repair it.", flush=True)
                 manifest_problem = True
                 continue
             if kind == 'playlist' and ordered_audio:
@@ -9810,7 +9826,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         incomplete = print_download_summary(jobs, unavailable_entries, interrupted)
         if complete_all:
             completion_counts["reused_into_album"] = sum(job.status == "linked" for job in jobs.values())
-            print("Canonical album hardlinks: " + ", ".join(f"{key}: {value}" for key, value in completion_counts.items()))
+            status_print("info", "Canonical album hardlinks: " + ", ".join(f"{key}: {value}" for key, value in completion_counts.items()))
             record_json_result("album_completion_links", completion_counts)
         if aborted:
             print("  Run stopped before all processing completed; see the error below.")
@@ -9820,10 +9836,10 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             try:
                 retry_path = write_retry_file(config, targets, fmt, args)
                 if retry_path:
-                    print(f"Retry file: {retry_path}")
+                    status_print("info", f"Retry file: {retry_path}")
                     request = "Download retry file " + shlex.quote(str(retry_path))
                     print("  ytmusic-assistant " + shlex.quote(request))
             except OSError:
-                print("Could not save retry file; retry the original download request.", flush=True)
+                status_print("warning", "Could not save retry file; retry the original download request.", flush=True)
     if incomplete:
         raise DownloadError('Download incomplete. Successful files retained.')
