@@ -630,3 +630,19 @@ def test_report_svg_bar_geometry_all_sources_and_periods(source, kind, label, st
     assert {(100, 0), (80, 20), (0, 100)}.issubset(vertical)
     assert all(0 <= y <= 100 and 0 <= h <= 100 and abs(y + h - 100) < 0.0002 for y, h in vertical)
     assert all(rect["fill"] == "#74e0bd" for _, rect in fills)
+
+
+
+@pytest.mark.parametrize("source", ["Last.fm CSV", "Last.fm", "Limusic", "ListenBrainz", "ListenBrainz live sample"])
+def test_period_taste_prose_all_sources(source):
+    previous, current = reports.PeriodStats(), reports.PeriodStats()
+    current.add((1704067200, "Song & More", ["Artist <one>"], "Album", None),
+                timezone.utc, lambda *_: ["Rock"])
+    html = reports.render_report("monthly", "2024-01", source, "UTC", date(2023, 12, 1),
+                                 date(2024, 1, 1), date(2024, 2, 1), False, previous, current)
+    prose = html.split("<h3>Musical taste this period</h3>", 1)[1].split("</section>", 1)[0]
+    assert "Rock" in prose and "Song &amp; More" in prose and "Artist &lt;one&gt;" in prose
+    assert "100.0%" in prose
+    assert "No comparable previous-period artist data" in prose
+    assert "limited" in reports.period_taste_prose(current, previous, comparison_limited=True)
+    assert "unavailable" in reports.period_taste_prose(previous, current)

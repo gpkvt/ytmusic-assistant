@@ -345,3 +345,30 @@ def test_overall_bounded_leaders_unicode_and_no_duplicate_service_votes():
                                                 profile("listenbrainz", "export-history", second)])
     assert len(combined["top_genres"][0]) == 1
     assert combined["top_genres"][0][0][1] == 100
+
+
+
+def test_taste_prose_uses_positive_normalized_leaders_and_escapes(tmp_path):
+    profiles = [profile("lastfm-live", "recent"),
+                profile("listenbrainz", "hated", {"music_entries": 1, "top_songs": [
+                    {"name": "Hated only", "artist": "Artist", "count": 1}]})]
+    html = reports.render_taste_cloud(profiles)
+    prose = html.split('<p id="taste-prose-v1">', 1)[1].split("</p>", 1)[0]
+    assert "Rock &amp; Roll" in prose and "Jazz" in prose
+    assert "Song — Artist" in prose and "Album — Artist" in prose
+    assert "&lt;script&gt;" in prose and "<script>" not in prose
+    assert "Hated only" not in prose
+    assert "not summed plays" in prose
+    output = tmp_path / "taste-cloud.html"
+    output.write_text(html)
+    reports.export_overview(tmp_path)
+    index = (tmp_path / "index.html").read_text()
+    assert "Musical taste in words" in index and "Rock &amp; Roll" in index
+    assert "<script>" not in index and "Hated only" not in index
+    assert 'class="tag tier-' not in index
+
+
+def test_taste_prose_missing_positive_evidence():
+    combined, _ = reports.overall_taste_clouds([
+        profile("listenbrainz", "hated"), profile("limusic", "all-time", {"music_entries": 0})])
+    assert reports.overall_taste_prose(combined) == "No positive ranked taste evidence is available in the saved profiles."

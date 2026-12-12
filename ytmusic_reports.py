@@ -283,6 +283,47 @@ def period_overlap(current, previous):
     return percent, f"{shared:,} shared / {combined:,} combined; {len(current):,} current, {len(previous):,} previous"
 
 
+def prose_names(rows, limit=3):
+    """Format positive ranked leaders as a short, bounded English list."""
+    names = [progress_text(name, 100) for name, count in rows if count > 0][:limit]
+    names = [name for name in names if name]
+    if len(names) <= 1:
+        return "".join(names)
+    if len(names) == 2:
+        return " and ".join(names)
+    return ", ".join(names[:-1]) + ", and " + names[-1]
+
+
+def period_taste_prose(current, previous, *, comparison_limited=False):
+    """Describe only observed music in this source and calendar period."""
+    if not current.plays:
+        return "There are no usable music plays in this period, so a musical taste summary is unavailable."
+    parts = [f"This period contains {current.plays:,} recorded music plays across "
+             f"{len(current.artists):,} observed artists and {len(current.tracks):,} distinct name-based tracks."]
+    for category, counter, phrase in (
+            ("genre", current.genres, "The leading known genres are"),
+            ("artist", current.artists, "The most frequently heard artists include"),
+            ("track", current.tracks, "The most frequently heard tracks include"),
+            ("album", current.albums, "The most frequently heard albums include")):
+        names = prose_names(current.top(category, counter))
+        if names:
+            parts.append(f"{phrase} {names}.")
+    if current.known:
+        parts.append(f"Cached genre evidence covers {current.known / current.plays:.1%} of recorded music plays.")
+    else:
+        parts.append("No cached genre evidence is available; genres cannot be characterized.")
+    if previous.artists and current.artists and not comparison_limited:
+        shared = len(current.artists.keys() & previous.artists.keys())
+        different = len(current.artists.keys() - previous.artists.keys())
+        parts.append(f"{shared:,} observed artist identities also appear in the preceding period; "
+                     f"{different:,} do not. This does not establish first-ever discoveries.")
+    elif comparison_limited:
+        parts.append("Previous-period coverage is limited, so changes in taste cannot be reliably characterized.")
+    else:
+        parts.append("No comparable previous-period artist data is available.")
+    return " ".join(parts)
+
+
 def render_report(kind, label, source, zone_name, previous_day, start, end, partial, previous, current,
                   *, coverage_note="", comparison_limited=False):
     def safe(value):
@@ -418,6 +459,7 @@ details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-ch
 {columns("Daily activity" if kind != "yearly" else "Monthly activity", activity)}
 {columns("Listening clock · local hours", [(f"{hour:02d}:00", current.hours[hour]) for hour in range(24)])}
 {bars("Weekday activity", [(calendar.day_name[day], current.weekdays[day]) for day in range(7)])}</div>
+<h3>Musical taste this period</h3><section><p>{escape(period_taste_prose(current, previous, comparison_limited=comparison_limited))}</p></section>
 <h3>Your favourites this period</h3><div class="charts">{cards}</div>
 <h3>Taste across your own periods</h3><div class="grid">{taste}</div>
 <footer>Private local report. Track and album counts use normalized names and credits, not verified recording IDs. Limusic artist counts use linked IDs when available and unambiguous name matching, with the lead artist for plain credits. Genre counts may overlap. Missing albums and genre evidence are not inferred. No comparisons with other accounts. {safe(f"Limusic: {current.events:,} recorded events, {current.events-current.plays:,} excluded from music rankings.") if source == "Limusic" else safe(listenbrainz_note) if listenbrainz_note else "Only completed scrobbles in the supplied history are counted; actual listening time is unavailable."} Source coverage may be incomplete.</footer>
@@ -541,6 +583,43 @@ def overall_taste_clouds(profiles):
     return result, sources
 
 
+def overall_taste_prose(combined, *, compact=False):
+    """Describe the same normalized positive rankings as the overall clouds."""
+    if compact:
+        genres = prose_names(combined["top_genres"][0], limit=2)
+        artists = prose_names(combined["top_artists"][0], limit=2)
+        parts = []
+        if genres:
+            parts.append(f"Leading genres include {genres}.")
+        if artists:
+            parts.append(f"Prominent artists include {artists}.")
+        if not parts:
+            songs = prose_names(combined["top_songs"][0], limit=2)
+            albums = prose_names(combined["top_albums"][0], limit=2)
+            if songs:
+                parts.append(f"Standout tracks include {songs}.")
+            elif albums:
+                parts.append(f"Prominent albums include {albums}.")
+        return " ".join(parts)
+    parts = []
+    for key, phrase in (
+            ("top_genres", "Your saved taste profile is led by"),
+            ("top_artists", "Prominent artists include"),
+            ("top_songs", "Standout tracks include"),
+            ("top_albums", "Prominent albums include")):
+        names = prose_names(combined[key][0])
+        if names:
+            parts.append(f"{phrase} {names}.")
+    if not parts:
+        return "No positive ranked taste evidence is available in the saved profiles."
+    if not combined["top_genres"][0]:
+        parts.append("There is not enough cached genre evidence to characterize your genre preferences.")
+    services = sorted({service for _, contributors in combined.values() for service in contributors})
+    parts.append("This portrait reflects bounded, normalized positive rankings from "
+                 + ", ".join(services) + ", not summed plays or a complete listening history.")
+    return " ".join(parts)
+
+
 def render_taste_cloud(profiles):
     """Accessible offline tag clouds, scaled independently within each ranking."""
     from math import sqrt
@@ -624,6 +703,8 @@ def render_taste_cloud(profiles):
         'A tag missing from a service ranking contributes zero to this score, not proof of no listening. '
         'Only cached leaders are compared.</p>'
         f'<p>Selected evidence: {escape(evidence)}</p></header>'
+        f'<section class="cloud"><h3>Musical taste in words</h3>'
+        f'<p id="taste-prose-v1">{escape(overall_taste_prose(combined))}</p></section>'
         f'<div class="grid">{"".join(overall_sections)}</div></article>')
 
     return f"""<!doctype html>
@@ -989,8 +1070,12 @@ def overview_report(path):
                 return None
         except OSError:
             return None
+        managed = html.startswith("<!doctype html>\n" + TASTE_CLOUD_MARKER + "\n")
+        # Only read the explicitly marked plain-text aggregate paragraph from
+        # managed exports, never copy arbitrary markup or the tag lists.
+        prose = re.search(r'<p id="taste-prose-v1">([^<]{1,12000})</p>', html) if managed else None
         return {"filename": path.name, "kind": "taste-cloud", "profiles": profiles,
-                "managed": html.startswith("<!doctype html>\n" + TASTE_CLOUD_MARKER + "\n"),
+                "managed": managed, "prose": progress_text(unescape(prose.group(1)), 2400) if prose else "",
                 "modified": info.st_mtime_ns}
     title = re.search(r"<title>([0-9]{4}(?:-(?:W[0-9]{2}|[0-9]{2}))?) · Listening report</title>", html)
     header = re.search(
@@ -1091,7 +1176,11 @@ def render_overview(rows):
             links.append(f'<li><a href="{escape(href, quote=True)}">Open taste tag cloud</a> '
                          f'<span>· {number(row["profiles"])} cached profiles</span>'
                          f'<small>{safe(row["filename"])}</small></li>')
+        prose = next((row.get("prose") for row in clouds if row.get("prose")), "")
+        narrative = (f'<h3>Musical taste in words</h3><p>{escape(prose)}</p>' if prose else
+                     '<p>Regenerate the taste tag cloud to include a written taste summary.</p>')
         cloud_section = (f'<section><h2 id="taste-cloud-heading">Music taste tag cloud</h2>'
+                         + narrative +
                          '<p>Saved genre, artist, song and album clouds, separate from calendar statistics.</p>'
                          '<ul class="cloud-links" aria-labelledby="taste-cloud-heading">' + "".join(links) + "</ul></section>")
     calendar_count = len(rows) - len(clouds)

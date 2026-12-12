@@ -22,6 +22,7 @@ def terminal(monkeypatch):
     monkeypatch.setenv("TERM", "xterm")
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setattr(dl.Progress, "terminal_width", lambda self: 120)
+    monkeypatch.setattr(dl, "taste_progress_snapshot", lambda: "")
     monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: 24)
     yield stream
     assert dl.Progress._current is None
@@ -489,7 +490,8 @@ def test_unknown_length_rate_and_footer(terminal, monkeypatch):
             assert lines[7].endswith("00:01:00")
             assert "Artist — Album" in lines[8]
             assert "Overall phase 1/3" in lines[-1] and "phase 2.0/s" in lines[-1]
-            assert lines[-1].endswith("00:01:00")
+            assert "00:01:00" in lines[-1]
+            assert "   0/   3   0%" in lines[-1]
             assert "ETA" not in lines[7] + lines[-1]
             narrow = phase.render_lines(48, 3)
             assert "2.0/s" in narrow[0] and narrow[0].endswith("00:01:00")
@@ -498,7 +500,9 @@ def test_unknown_length_rate_and_footer(terminal, monkeypatch):
             phase.advance(3)
             clock[0] += 30
             assert "6.0/min" in phase.prefix(120)
-            assert "Overall phase 2/3" in phase.render_lines(120, 10)[-1]
+            footer = phase.render_lines(120, 10)[-1]
+            assert "Overall phase 2/3" in footer and "   1/   3  33%" in footer
+            assert "ETA" not in footer
         dl.Progress.start_phase("Downloading")
         dl.Progress.plan_overall(20)
         with dl.Progress("Downloading tracks", 20, track_overall=True) as phase:
@@ -646,14 +650,14 @@ def test_collection_header_only_on_large_viewport_and_read_once(terminal, monkey
         assert "Processing rate / minute" in lines[0]
         assert "12,345" in lines[1] and "12,000" in lines[1]
         assert "987" in lines[2] and "654" in lines[2] and "42" in lines[2]
-        assert lines[3:15] == [""] * 12
-        assert "Checking tracks" in lines[15]
+        assert lines[6:18] == [""] * 12
+        assert "Checking tracks" in lines[18]
         assert "Overall progress" in lines[-1]
         phase.note("Artist — Album")
         dl.Progress.remember_diagnostic("Error 1")
         lines = phase.render_lines(120, 40)
-        assert lines[3] == "Error 1"
-        assert "Checking tracks" in lines[15] and "Artist — Album" in lines[16]
+        assert lines[6] == "Error 1"
+        assert "Checking tracks" in lines[18] and "Artist — Album" in lines[19]
         assert "Overall progress" in lines[39]
         assert "Music collection" not in "\n".join(phase.render_lines(120, 24))
         snapshot.assert_called_once_with()
@@ -700,8 +704,8 @@ def test_missing_collection_snapshot_is_not_retried_each_redraw(terminal, monkey
         for _ in range(3):
             lines = phase.render_lines(120, 40)
             assert "Processing rate / minute" in lines[0]
-            assert lines[3:15] == [""] * 12
-            assert "Work" in lines[15]
+            assert lines[6:18] == [""] * 12
+            assert "Work" in lines[18]
             assert "Overall progress" in lines[-1]
     snapshot.assert_called_once_with()
 
@@ -717,18 +721,18 @@ def test_throughput_graph_measures_intervals_and_keeps_footer(terminal, monkeypa
         clock[0] += 5
         lines = phase.render_lines(120, 32)
         assert "Now 120.0/min" in lines[1]
-        assert lines[2] == "█"
+        assert lines[2:6] == ["█"] * 4
         phase.advance(5)
         clock[0] += 5
         lines = phase.render_lines(120, 32)
         assert "Now 60.0/min" in lines[1]
-        assert lines[2] == "█▄"
+        assert lines[2:6] == ["█", "█", "██", "██"]
         clock[0] += 5
         lines = phase.render_lines(120, 32)
         assert "Now 0.0/min" in lines[1]
-        assert lines[2] == "█▄·"
+        assert lines[2:6] == ["█", "█", "██", "██·"]
         assert len(lines) == 32 and "Overall progress" in lines[-1]
-        assert lines[3:15] == [""] * 12
+        assert lines[6:18] == [""] * 12
         for _ in range(70):
             clock[0] += 5
             phase.render_lines(120, 24)
@@ -746,7 +750,7 @@ def test_dashboard_stacks_when_not_wide_enough(terminal, monkeypatch):
         lines = phase.render_lines(80, 32)
         assert "Music collection" in lines[0]
         assert "Processing rate / minute" in lines[3]
-        assert "Checking tracks" in lines[18]
+        assert "Checking tracks" in lines[21]
         assert len(lines) == 32 and "Overall progress" in lines[-1]
         assert all(dl.terminal_cells(line) <= 80 for line in lines)
 
@@ -760,8 +764,108 @@ def test_overall_bar_reverses_colors_only_on_footer(terminal, monkeypatch):
         active = phase.styled_line(lines[12], header=True)
         footer = phase.styled_line(lines[-1], header=True, overall=True)
         assert "\x1b[32m" in active and "\x1b[7;" not in active
-        assert "\x1b[7;32m" in footer and "\x1b[7;2m" in footer
+        assert "\x1b[7;32m" in footer and "\x1b[7;37m" in footer
         phase._render()
         assert "\x1b[7;32m" in terminal.getvalue().split("\n")[-1]
         monkeypatch.setenv("NO_COLOR", "1")
         assert phase.styled_line(lines[-1], header=True, overall=True) == lines[-1]
+
+
+
+def test_throughput_resets_for_each_phase_and_nested_scope(terminal, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    with dl.Progress.operation():
+        dl.Progress.plan_phases(("First", "Second"))
+        with dl.Progress("First") as first:
+            first.advance(10)
+            clock[0] += 5
+            first.render_lines(120, 32)
+            assert dl.Progress._operation.rate_samples == [120]
+            with dl.Progress("Nested") as inner:
+                assert not dl.Progress._operation.rate_samples
+                inner.advance(5)
+                clock[0] += 5
+                inner.render_lines(120, 32)
+                assert dl.Progress._operation.rate_samples == [60]
+            assert not dl.Progress._operation.rate_samples
+            first.advance(15)
+            clock[0] += 5
+            first.render_lines(120, 32)
+            assert dl.Progress._operation.rate_samples == [180]
+        with dl.Progress("Second") as second:
+            lines = second.render_lines(120, 32)
+            assert "Collecting samples" in lines[1]
+            assert lines[2:6] == [""] * 4
+            second.advance(1)
+            clock[0] += 5
+            lines = second.render_lines(120, 32)
+            assert "Peak 12.0/min" in lines[1]
+            assert "Overall phase 2/2" in lines[-1]
+            assert "   1/   2  50%" in lines[-1]
+
+
+def test_multiline_rate_chart_ascii_fallback():
+    from types import SimpleNamespace
+    with dl.Progress.operation():
+        phase = dl.Progress("Work")
+        phase.stream = SimpleNamespace(encoding="ascii")
+        dl.Progress._operation.rate_samples[:] = [120, 60, 0]
+        rows = phase.throughput_lines(12)
+        assert len(rows) == 6
+        assert rows[2:] == ["#", "#", "##", "##."]
+        assert all(row.isascii() and len(row) <= 12 for row in rows)
+
+
+
+def test_phase_count_footer_uses_reverse_video_and_no_eta(terminal, monkeypatch):
+    monkeypatch.delenv("NO_COLOR")
+    with dl.Progress.operation():
+        dl.Progress.plan_phases(("First", "Second", "Third"))
+        with dl.Progress("Second") as phase:
+            footer = phase.render_lines(120, 24)[-1]
+            assert "Overall phase 2/3" in footer and "33%" in footer
+            assert "ETA" not in footer
+            styled = phase.styled_line(footer, header=True, overall=True)
+            assert "\x1b[7;32m" in styled and "\x1b[7;37m" in styled
+
+
+def test_cached_taste_prose_in_terminal_dashboard(terminal, monkeypatch):
+    from unittest.mock import Mock
+    snapshot = Mock(return_value="Leading genres include Rock and Jazz. Prominent artists include Artist A.")
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    monkeypatch.setattr(dl, "taste_progress_snapshot", snapshot)
+    with dl.Progress.operation(), dl.Progress("Checking") as phase:
+        phase.render_lines(120, 24)
+        snapshot.assert_not_called()
+        for width in (80, 120, 160):
+            lines = phase.render_lines(width, 32)
+            assert len(lines) == 32
+            assert "Musical taste (cached):" in "\n".join(lines)
+            assert "Rock and Jazz" in "\n".join(lines)
+            assert "Overall progress" in lines[-1]
+            assert all(dl.terminal_cells(line) <= width for line in lines)
+        snapshot.assert_called_once_with()
+
+
+def test_taste_progress_snapshot_is_read_only(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    monkeypatch.setattr(dl.Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    config = tmp_path / "config" / "ytmusic-assistant"
+    assert dl.taste_progress_snapshot() == ""
+    assert not config.exists()
+    config.mkdir(parents=True)
+    path = config / "taste.sqlite3"
+    with sqlite3.connect(path) as db:
+        for statement in dl.TASTE_SCHEMA:
+            db.execute(statement)
+        db.execute("INSERT INTO taste_profiles VALUES (?, ?, ?, ?, ?)",
+                   ("limusic", "all-time", None, 0,
+                    json.dumps({"music_entries": 2, "top_genres": [{"name": "Rock", "count": 2}]})))
+    original = path.read_bytes()
+    assert dl.taste_progress_snapshot() == "Leading genres include Rock."
+    assert path.read_bytes() == original
+    assert not (config / "sqlite-write.lock").exists()
