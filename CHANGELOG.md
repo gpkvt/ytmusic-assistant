@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reduce terminal flicker by updating only changed rows in the allocated progress frame and skipping identical redraws.
+
 - Show a completed-phase count bar before a work-unit total is known, reverse its filled and empty colors explicitly, and include a compact cached musical taste narrative in the live collection dashboard.
 
 - Reset the live throughput history on active phase changes and render a four-row rate chart scaled to the current phase.

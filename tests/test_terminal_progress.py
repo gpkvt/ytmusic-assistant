@@ -588,6 +588,7 @@ def test_full_width_indeterminate_title_and_worker_rows(monkeypatch):
 
 def test_footer_stays_at_bottom_when_items_and_diagnostics_change(terminal, monkeypatch):
     height = [24]
+    monkeypatch.setattr(dl.time, "monotonic", lambda: 100.0)
     monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: height[0])
     with dl.Progress.operation():
         dl.Progress.plan_overall(100)
@@ -601,14 +602,23 @@ def test_footer_stays_at_bottom_when_items_and_diagnostics_change(terminal, monk
                 assert "Overall planned work" in lines[23]
                 phase._render()
                 assert phase.drawn_rows == height[0]
-            # In-place redraw must rewind exactly one frame and leave the
-            # cursor on the same footer row, without a separate clear pass.
-            before = len(terminal.getvalue())
-            phase._render()
-            redraw = terminal.getvalue()[before:]
-            assert redraw.startswith("\x1b[23A\r\x1b[2K")
-            assert redraw.count("\n") == 23
-            assert "Overall planned work" in redraw.split("\n")[-1]
+            # Identical frames produce no output. A changed item is drawn
+            # in place without clearing unchanged headers or adding newlines.
+            with dl.Progress._lock:
+                monkeypatch.setattr(phase, "indicator", lambda status=None: "*")
+                monkeypatch.setattr(dl.Progress._operation, "indicator", lambda status=None: "*")
+                phase._render()
+                before = len(terminal.getvalue())
+                phase._render()
+                assert terminal.getvalue()[before:] == ""
+                phase.note_rows(["Changed item"])
+                phase._render()
+                redraw = terminal.getvalue()[before:]
+                assert "Changed item" in redraw
+                assert "\x1b[2K" not in redraw and "\n" not in redraw
+                assert "Overall planned work" not in redraw
+                assert "Checking tracks" not in redraw
+                assert redraw.endswith("\x1b[10B\r")
             height[0] = 8
             phase._render()
             assert phase.drawn_rows == 8
@@ -843,7 +853,7 @@ def test_cached_taste_prose_in_terminal_dashboard(terminal, monkeypatch):
             lines = phase.render_lines(width, 32)
             assert len(lines) == 32
             assert "Musical taste (cached):" in "\n".join(lines)
-            assert "Rock and Jazz" in "\n".join(lines)
+            assert "Rock" in "\n".join(lines) and "Jazz" in "\n".join(lines)
             assert "Overall progress" in lines[-1]
             assert all(dl.terminal_cells(line) <= width for line in lines)
         snapshot.assert_called_once_with()

@@ -97,6 +97,8 @@ class Progress:
         self.rows = ()
         self.activities = {}
         self.drawn_rows = 0
+        self.drawn_lines = ()
+        self.drawn_width = None
         self.started = 0.0
         self.parent = None
         self.stream = None
@@ -183,6 +185,8 @@ class Progress:
                 current = cls._current
                 current.stream.write("\r\x1b[2K" + "\x1b[1A\r\x1b[2K" * max(0, min(current.drawn_rows, current.terminal_height()) - 1))
                 current.drawn_rows = 0
+                current.drawn_lines = ()
+                current.drawn_width = None
                 current.stream.flush()
             except (OSError, ValueError):
                 pass
@@ -559,16 +563,34 @@ class Progress:
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
                                           overall=(footer and index == len(lines) - 1))
                          for index, line in enumerate(lines)]
-                # Redraw an already allocated frame in one write from its
-                # first row. Avoid clearing the footer in a separate pass.
-                if Progress._visible and self.drawn_rows == len(lines):
-                    rewind = f"\x1b[{self.drawn_rows - 1}A" if self.drawn_rows > 1 else ""
+                # Keep the allocated frame and untouched text on screen.
+                # Paint changed rows before erasing their obsolete suffixes;
+                # move by cursor controls rather than scrolling the viewport.
+                if (Progress._visible and self.drawn_rows == len(lines)
+                        and self.drawn_width == width and len(self.drawn_lines) == len(lines)):
+                    cursor = len(lines) - 1
+                    chunks = []
+                    for index, (old, new) in enumerate(zip(self.drawn_lines, lines)):
+                        if old == new:
+                            continue
+                        delta = index - cursor
+                        if delta:
+                            chunks.append(f"\x1b[{abs(delta)}{'B' if delta > 0 else 'A'}")
+                        chunks.append("\r" + new + "\x1b[K")
+                        cursor = index
+                    if chunks:
+                        if cursor != len(lines) - 1:
+                            chunks.append(f"\x1b[{len(lines) - 1 - cursor}B")
+                        chunks.append("\r")
+                        self.stream.write("".join(chunks))
+                        self.stream.flush()
                 else:
                     Progress.clear()
-                    rewind = ""
-                self.stream.write(rewind + "\r\x1b[2K" + "\n\r\x1b[2K".join(lines))
+                    self.stream.write("\r\x1b[2K" + "\n\r\x1b[2K".join(lines))
+                    self.stream.flush()
                 self.drawn_rows = len(lines)
-                self.stream.flush()
+                self.drawn_lines = tuple(lines)
+                self.drawn_width = width
                 self.shown = Progress._visible = True
             except (OSError, ValueError):
                 self.stop.set()
