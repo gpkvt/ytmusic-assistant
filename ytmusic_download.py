@@ -830,7 +830,7 @@ def provider_request_slot(provider):
 
 
 def is_download_request(command):
-    if complete_all_albums_request(command):
+    if complete_all_albums_request(re.sub(r"\s+(?:as|in)\s+(?:mp3|m4a|original)\s*$", "", command, flags=re.I)):
         return True
     return bool(re.match(
         r"^\s*(?:(?:please|could you|can you|would you|i want to)\s+)*"
@@ -8913,7 +8913,7 @@ def completion_candidates(root, row, index, fmt="original", *, exclude=None):
                                                 tags.get("artist", "").split(";"))
                 local_album_artists = set(norm(name) for name in tags.get("album_artist", "").split(";") if norm(name))
                 track, _ = track_tag_number(tags.get("track"))
-                local_disc, disc_total = track_tag_number(tags.get("disc"))
+                local_disc, _ = track_tag_number(tags.get("disc"))
                 if (local_key != key or local_album_artists != album_artists or track != position
                         or (local_disc or 1) != disc or (tags.get("disc") and local_disc is None)
                         or (row.get("completion_multidisc") and local_disc is None)):
@@ -9597,9 +9597,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 for future in futures:
                     future.cancel()
                 raise
-        if any(job.audio is not None and (not complete_all or
-                   (job.status != "linked" and job.audio.stat().st_nlink == 1))
-               for job in jobs.values()):
+        if any(job.audio is not None for job in jobs.values()):
             metadata_tagger = MusicMetadataTagger(yt)
             metadata_tagger.overwrite_tags = getattr(args, 'overwrite_tags', False)
             metadata_tagger.genre_resolver = MusicGenreResolver(model)
