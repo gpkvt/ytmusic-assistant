@@ -236,3 +236,107 @@ def test_legacy_retry_file_is_still_readable(tmp_path, capsys):
     assert targets == [target]
     assert fmt == "original"
     assert "Legacy retry file" in capsys.readouterr().out
+
+
+def test_pending_tracks_are_counted_not_printed(tmp_path, capsys, monkeypatch):
+    captured = Mock()
+    monkeypatch.setattr(dl, "record_json_result", captured)
+    jobs = {str(i): dl.DownloadJob({"title": f"Pending song {i}"}, tmp_path, str(i),
+                                  status="pending", reason="deferred by download throttle")
+            for i in range(50)}
+    jobs["failed"] = dl.DownloadJob({"title": "Failed song"}, tmp_path, "failed",
+                                    status="failed", reason="network timeout")
+    assert dl.print_download_summary(jobs, [], interrupted=True)
+    output = capsys.readouterr().out
+    assert "50 not completed" in output and "Pending song" not in output
+    assert "Failed song" in output
+    summary = captured.call_args.args[1]
+    assert summary["files"]["pending"] == 50 and len(summary["issues"]) == 1
+
+
+def test_restriction_stops_subprocess_without_authentication(tmp_path, monkeypatch):
+    gate = dl.DownloadThrottle()
+    monkeypatch.setattr(dl._download_worker, "throttle", gate, raising=False)
+    monkeypatch.setattr(dl, "VERBOSE_DOWNLOADS", False)
+    process = Mock()
+    process.__enter__ = Mock(return_value=process)
+    process.__exit__ = Mock(return_value=False)
+    process.stdout = iter(["WARNING: [youtube] HTTP Error 429: Too Many Requests\n",
+                           "ERROR: Sign in to confirm your age\n"])
+    process.wait.return_value = -15
+    spawn = Mock(return_value=process)
+    auth = Mock()
+    monkeypatch.setattr(dl.subprocess, "Popen", spawn)
+    monkeypatch.setattr(dl, "downloader_authentication", auth)
+    result = dl.download_with_auth_fallback(["yt-dlp"], tmp_path, tmp_path)
+    assert result.returncode and result.reason == "rate limited (HTTP 429)"
+    assert gate.rate_limits == 1 and gate.limit == 1 and not gate.stopped
+    assert gate.cooldown > dl.time.monotonic() and gate.active == 0
+    process.terminate.assert_called_once()
+    spawn.assert_called_once()
+    auth.assert_not_called()
+
+
+def test_bot_challenge_stops_queue(tmp_path, monkeypatch):
+    gate = dl.DownloadThrottle()
+    monkeypatch.setattr(dl._download_worker, "throttle", gate, raising=False)
+    process = Mock()
+    process.__enter__ = Mock(return_value=process)
+    process.__exit__ = Mock(return_value=False)
+    process.stdout = iter(["ERROR: [youtube] Sign in to confirm you’re not a bot.\n"])
+    process.wait.return_value = -15
+    monkeypatch.setattr(dl.subprocess, "Popen", Mock(return_value=process))
+    auth = Mock()
+    monkeypatch.setattr(dl, "downloader_authentication", auth)
+    result = dl.download_with_auth_fallback(["yt-dlp"], tmp_path, tmp_path)
+    assert result.reason == "bot verification required" and gate.stopped
+    assert not gate.acquire()
+    auth.assert_not_called()
+
+
+def test_throttle_cooldown_and_single_worker(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.setattr(dl, "DOWNLOAD_COOLDOWN", 0.02)
+    monkeypatch.setattr(dl, "DOWNLOAD_START_SPACING", 0)
+    gate = dl.DownloadThrottle()
+    assert gate.acquire()
+    gate.limited()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(gate.acquire)
+        try:
+            assert gate.limit == 1 and not future.done()
+            gate.release()
+            assert future.result(timeout=2)
+            assert dl.time.monotonic() >= gate.cooldown
+            gate.release()
+            gate.limited()
+            assert gate.stopped and not gate.acquire()
+        finally:
+            gate.stop()
+
+
+def test_restriction_parser():
+    assert dl.download_restriction("[download] Got error: HTTP Error 429: Too Many Requests") == "rate limited (HTTP 429)"
+    assert dl.download_restriction("WARNING: [youtube] HTTP 429") == "rate limited (HTTP 429)"
+    assert dl.download_restriction("[youtube] Downloading Too Many Requests") is None
+    assert not dl.show_download_output("ERROR: Interrupted by user")
+
+
+def test_stopped_queue_keeps_unfinished_tracks_in_retry(fake_download, monkeypatch, capsys):
+    _, config, target = fake_download
+    rows = [{"title": f"Track {i}", "videoId": str(i).zfill(11)} for i in range(12)]
+    dl.resolve.return_value = ("album", "Album", target["id"], rows, [])
+    def restricted(cmd, folder, config):
+        dl._download_worker.throttle.stop()
+        return SimpleNamespace(returncode=1, retry_events=0, reason="bot verification required")
+    fetch = Mock(side_effect=restricted)
+    monkeypatch.setattr(dl, "download_with_auth_fallback", fetch)
+    with pytest.raises(dl.DownloadError, match="Download queue deferred"):
+        dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
+    assert 1 <= fetch.call_count <= dl.DOWNLOAD_WORKERS
+    output = capsys.readouterr().out
+    assert "12 not completed" in output and "Track 11 [Album]" not in output
+    assert json.loads(next(config.glob("download-retry-*.json")).read_text())["targets"] == [
+        dict(target, track_ids=[row["videoId"] for row in rows], unresolved=[], rebuild_manifest=True)]
+    dl.write_album_m3u.assert_not_called()
+    dl.MusicMetadataTagger.assert_not_called()
