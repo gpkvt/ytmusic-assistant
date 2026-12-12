@@ -24,6 +24,7 @@ ytmusic-assistant --dry-run 'Download album Showbiz by Muse'
 ytmusic-assistant --complete-albums 3 --dry-run
 ytmusic-assistant --refresh-tag-cache
 ytmusic-assistant 'Show Music status'
+ytmusic-assistant 'Refresh taste'
 ytmusic-assistant 'Refresh Limusic taste'
 ytmusic-assistant 'Refresh ListenBrainz taste'
 ytmusic-assistant 'Show Taste status'
