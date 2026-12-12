@@ -2931,7 +2931,7 @@ class DownloadThrottle:
 def download_restriction(line):
     """Recognize service restrictions in yt-dlp diagnostics, not ordinary titles."""
     lower = line.strip().casefold()
-    if not lower.startswith(("warning:", "error:")):
+    if not lower.startswith(("warning:", "error:", "[download] got error", "[download] error", "[download] unable to")):
         return None
     if any(marker in lower for marker in ("http error 429", "too many requests", "rate limit")):
         return "rate limited (HTTP 429)"
@@ -2990,6 +2990,7 @@ def download_failure_reason(output, returncode):
     output = output.casefold()
     categories = (
         (("http error 429", "too many requests", "rate limit"), "rate limited (HTTP 429)"),
+        (("interrupted by user",), "interrupted by user"),
         (("confirm you're not a bot", "bot verification"), "bot verification required"),
         (("sign in to confirm your age", "age-restricted"), "age restriction / authentication required"),
         (("this video is private", "private video"), "private video / access denied"),
@@ -8768,7 +8769,7 @@ def find_matching_recording(yt, row):
         album_name
     ]))
 
-    print(
+    progress_status(
         "Searching for matching album recording:",
         query,
         flush=True
@@ -8838,7 +8839,7 @@ def find_matching_recording(yt, row):
         matches[vid] = candidate
 
     if not matches:
-        print(
+        progress_status(
             "No matching album recording found.",
             flush=True
         )
@@ -8857,7 +8858,7 @@ def find_matching_recording(yt, row):
 
     candidate = ordered[0]
 
-    print(
+    progress_status(
         "Matching recording found:",
         label(candidate),
         f"({expected_audio_duration(candidate):.0f} seconds)",
@@ -9700,7 +9701,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             except Exception as exc:
                 job.status = 'failed'
                 job.reason = f'worker error ({type(exc).__name__})'
-            if job.status == 'failed' and job.reason in ('rate limited (HTTP 429)', 'bot verification required', 'deferred by download throttle'):
+            if job.status == 'failed' and job.reason in ('rate limited (HTTP 429)', 'bot verification required', 'deferred by download throttle', 'interrupted by user'):
                 job.status = 'pending'
             if job.status == 'downloaded' and job.attempts == 0:
                 job.status = 'recovered'
@@ -9935,6 +9936,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     processed = set()
     manifest_done = set()
     manifest_problem = False
+    deferred_manifests = 0
     interrupted = False
     aborted = False
     incomplete = False
@@ -9994,8 +9996,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                         if job.status != "pending":
                             transfer.advance()
                             progress_status(f'{job.status}: {label(job.row)}', flush=True)
-                if throttle.stopped:
-                    status_print("warning", "Remaining downloads deferred; successful and partial files retained.")
+                if throttle.stopped or time.monotonic() < throttle.cooldown:
+                    raise DownloadError("Download queue deferred by service restrictions; successful and partial files retained. Retry later.")
             except BaseException:
                 throttle.stop()
                 for future in futures:
@@ -10017,6 +10019,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
             ordered_audio = []
             missing_context = False
+            deferred_context = False
             phase = ("Tags: " + album_display_name(title, entries)) if kind == "album" else "Tagging and processing audio"
             for key, (row, folder, filename) in progress_iter(zip(manifest, entries), phase, lambda item: label(item[1][0]), total=len(entries)):
                 if key is None:
@@ -10035,6 +10038,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 job = jobs[key]
                 audio = job.audio
                 if audio is None:
+                    if job.status == "pending":
+                        deferred_context = True
                     continue
                 if not complete_all or (job.status != "linked" and audio.stat().st_nlink == 1):
                     tag(audio, row, job)
@@ -10061,6 +10066,10 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                         continue
                 ordered_audio.append(audio)
                 processed.add((index, key))
+            if deferred_context and kind in ("album", "playlist"):
+                deferred_manifests += 1
+                manifest_problem = True
+                continue
             if missing_context and kind in ("album", "playlist"):
                 status_print("warning", f"Manifest retained for {summary_text(title)}: non-retry audio is missing; rerun the original collection download to repair it.", flush=True)
                 manifest_problem = True
@@ -10087,6 +10096,12 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             if cache is not None:
                 cache.__exit__()
         incomplete = print_download_summary(jobs, unavailable_entries, interrupted)
+        if deferred_manifests:
+            status_print("warning", f"Collection manifests deferred: {deferred_manifests:,}.")
+        if throttle.rate_limits:
+            status_print("info", f"Rate-limit events: {throttle.rate_limits:,}; final concurrency limit: {throttle.limit}.")
+        record_json_result("download_throttle", {"rate_limits": throttle.rate_limits, "final_limit": throttle.limit,
+                                                 "deferred_manifests": deferred_manifests, "stopped": throttle.stopped})
         if complete_all:
             completion_counts["reused_into_album"] = sum(job.status == "linked" for job in jobs.values())
             status_print("info", "Canonical album hardlinks: " + ", ".join(f"{key}: {value}" for key, value in completion_counts.items()))
