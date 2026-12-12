@@ -877,7 +877,8 @@ def overview_report(path):
     if profiles is not None:
         try:
             info = path.lstat()
-            if not stat.S_ISREG(info.st_mode):
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1):
                 return None
         except OSError:
             return None
