@@ -524,7 +524,7 @@ The default directory is `$XDG_CONFIG_HOME/ytmusic-assistant/stats/` (or `~/.con
 ytmusic-assistant --stats-output "$HOME/listening-reports" 'Export stats overview website'
 ```
 
-The index scans regular HTML files in the chosen directory only, including legacy reports with custom filenames. It does not traverse subdirectories, follow file symlinks, import unrelated HTML or request live listening history. It replaces only its own marked generated index, never individual reports or an unrelated `index.html`. Use `--dry-run` to preview without writing and `--json` for the structured overview path and report count. No authentication, local inference or external resources are needed.
+The index scans regular HTML files in the chosen directory only, including legacy reports and taste tag clouds with custom filenames. Taste clouds have a separate section with links and cached profile counts. Generating a new taste cloud automatically refreshes its directory's managed index; rebuild the overview to discover older exports. The cloud itself remains a separate private HTML file. It does not traverse subdirectories, follow file symlinks, import unrelated HTML or request live listening history. It replaces only its own marked generated index, never individual reports or an unrelated `index.html`. Use `--dry-run` to preview without writing and `--json` for the structured overview path and report count. No authentication, local inference or external resources are needed.
 
 ## FRITZ!NAS MP3 sync
 
