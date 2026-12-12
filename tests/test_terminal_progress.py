@@ -22,6 +22,7 @@ def terminal(monkeypatch):
     monkeypatch.setenv("TERM", "xterm")
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setattr(dl.Progress, "terminal_width", lambda self: 120)
+    monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: 24)
     yield stream
     assert dl.Progress._current is None
     assert not dl.Progress._visible
@@ -407,7 +408,7 @@ def test_operation_survives_sequential_and_nested_phases(terminal, monkeypatch):
         with dl.Progress("Scanning") as scan:
             clock[0] += 10
             lines = scan.render_lines(160, 24)
-            assert "Scanning" in lines[0]
+            assert len(lines) == 24 and "Scanning" in lines[12]
             assert lines[-1].startswith(scan.indicator() + " Overall progress")
             assert "0 phases" in lines[-1] and "00:00:10" in lines[-1]
         with dl.Progress("Checking tracks", 4, stack_items=True) as check:
@@ -416,9 +417,9 @@ def test_operation_survives_sequential_and_nested_phases(terminal, monkeypatch):
             clock[0] += 5
             lines = check.render_lines(160, 24)
             assert "1 phases" in lines[-1] and "00:00:15" in lines[-1]
-            assert "Checking tracks" in lines[0] and "25%" in lines[0]
-            assert "Album — Artist — Track" in lines[1]
-            assert "Album" not in lines[0] and "Album" not in lines[-1]
+            assert "Checking tracks" in lines[12] and "25%" in lines[12]
+            assert "Album — Artist — Track" in lines[13]
+            assert "Album" not in lines[12] and "Album" not in lines[-1]
             with dl.Progress("Nested") as inner:
                 assert "00:00:15" in inner.render_lines(160, 24)[-1]
     assert dl.Progress._operation is None
@@ -435,12 +436,12 @@ def test_planned_work_is_not_reset_between_phases(terminal):
             transfer.advance()
             transfer.note_rows(["Album A — Track A", "Album B — Track B"])
             lines = transfer.render_lines(160, 24)
-            assert "70%" in lines[-1] and "50%" in lines[0]
-            assert "Album A" in lines[1] and "Album B" in lines[2]
+            assert "70%" in lines[-1] and "50%" in lines[12]
+            assert "Album A" in lines[13] and "Album B" in lines[14]
             assert len(transfer.render_lines(79, 3)) == 3
             assert "Downloading tracks" in transfer.render_lines(160, 1)[0]
             transfer._render()
-            assert transfer.drawn_rows == 4
+            assert transfer.drawn_rows == 24
             dl.Progress.clear()
             assert transfer.drawn_rows == 0
         with dl.Progress("Finishing", 3, track_overall=True) as finish:
@@ -484,12 +485,12 @@ def test_unknown_length_rate_and_footer(terminal, monkeypatch):
             phase.advance(120)
             clock[0] += 60
             lines = phase.render_lines(120, 10)
-            assert "120 processed" in lines[0] and "2.0/s" in lines[0]
-            assert lines[0].endswith("00:01:00")
-            assert "Artist — Album" in lines[1]
+            assert "120 processed" in lines[7] and "2.0/s" in lines[7]
+            assert lines[7].endswith("00:01:00")
+            assert "Artist — Album" in lines[8]
             assert "Overall phase 1/3" in lines[-1] and "phase 2.0/s" in lines[-1]
             assert lines[-1].endswith("00:01:00")
-            assert "ETA" not in lines[0] + lines[-1]
+            assert "ETA" not in lines[7] + lines[-1]
             narrow = phase.render_lines(48, 3)
             assert "2.0/s" in narrow[0] and narrow[0].endswith("00:01:00")
         dl.Progress.start_phase("Matching")
@@ -506,7 +507,7 @@ def test_unknown_length_rate_and_footer(terminal, monkeypatch):
             lines = phase.render_lines(160, 10)
             assert "Overall work P3/3" in lines[-1]
             assert "25%" in lines[-1] and "00:01:40" in lines[-1]
-            assert "ETA~00:00:30" in lines[0] and "ETA~00:00:30" in lines[-1]
+            assert "ETA~00:00:30" in lines[7] and "ETA~00:00:30" in lines[-1]
 
 
 def test_unknown_worker_rate_is_updated(terminal, monkeypatch):
@@ -529,7 +530,9 @@ def test_diagnostics_reserve_twelve_lines_and_keep_footer_last(terminal):
         with dl.Progress("Checking tracks", 20, stack_items=True) as phase:
             phase.note_rows([f"Track {i}" for i in range(50)])
             lines = phase.render_lines(120, 24)
-            assert len(lines) <= 12
+            assert len(lines) == 24
+            assert lines[:12] == [""] * 12
+            assert "Checking tracks" in lines[12]
             for i in range(20):
                 dl.Progress.remember_diagnostic(f"Error {i}")
             lines = phase.render_lines(120, 24)
@@ -577,3 +580,49 @@ def test_full_width_indeterminate_title_and_worker_rows(monkeypatch):
     assert lines[1].endswith("Current artist — album")
     assert "Current artist" not in lines[0]
     assert dl.terminal_cells(phase.prefix(120)) <= 120
+
+
+def test_footer_stays_at_bottom_when_items_and_diagnostics_change(terminal, monkeypatch):
+    height = [24]
+    monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: height[0])
+    with dl.Progress.operation():
+        dl.Progress.plan_overall(100)
+        with dl.Progress("Checking tracks", 20, stack_items=True) as phase:
+            for count in (0, 7, 1, 50, 0):
+                phase.note_rows([f"Track {i}" for i in range(count)])
+                dl.Progress.remember_diagnostic(f"Warning {count}")
+                lines = phase.render_lines(120, height[0])
+                assert len(lines) == height[0]
+                assert "Checking tracks" in lines[12]
+                assert "Overall planned work" in lines[23]
+                phase._render()
+                assert phase.drawn_rows == height[0]
+            # In-place redraw must rewind exactly one frame and leave the
+            # cursor on the same footer row, without a separate clear pass.
+            before = len(terminal.getvalue())
+            phase._render()
+            redraw = terminal.getvalue()[before:]
+            assert redraw.startswith("\x1b[23A\r\x1b[2K")
+            assert redraw.count("\n") == 23
+            assert "Overall planned work" in redraw.split("\n")[-1]
+            height[0] = 8
+            phase._render()
+            assert phase.drawn_rows == 8
+            assert "Overall planned work" in phase.render_lines(120, 8)[7]
+        with dl.Progress("Downloading tracks", 10) as phase:
+            phase._render()
+            assert phase.drawn_rows == 8
+            assert "Overall planned work" in phase.render_lines(120, 8)[7]
+
+
+def test_footer_frame_clears_for_permanent_messages(terminal, capsys):
+    with dl.Progress.operation(), dl.Progress("Scanning") as phase:
+        phase._render()
+        assert phase.drawn_rows == 24
+        dl.progress_print("Permanent log")
+        assert phase.drawn_rows == 0
+        assert not dl.Progress._visible
+        assert "Permanent log" in capsys.readouterr().out
+        phase._render()
+        assert phase.drawn_rows == 24
+        assert "Overall progress" in phase.render_lines(120, 24)[-1]

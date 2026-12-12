@@ -306,25 +306,31 @@ class Progress:
     def line(self, width=None, *, status=None):
         return self.prefix(width, status=status) + (f" | {self.item}" if self.item and status is None else "")
 
+    def diagnostic_capacity(self, height):
+        """Reserve twelve rows where possible, keeping two headers and an item."""
+        return min(self.ERROR_ROWS, max(0, height - 3))
+
     def render_lines(self, width, height):
-        """Reserve the last row for overall progress; phase items stay above it."""
+        """Fill the viewport so the overall footer never moves between redraws."""
         with self._lock:
             overall = Progress._operation
             if overall is not None and height >= 2:
                 # Reserve up to twelve diagnostic slots, leaving the two
                 # headers and, when possible, one current-item row.
-                reserved = min(self.ERROR_ROWS, max(0, height - 3))
+                reserved = self.diagnostic_capacity(height)
                 errors = self.diagnostic_lines(width, height)
-                # For unplanned workflows show the active phase's measured
-                # throughput, without combining unlike counts or pretending
-                # that its total is the command-wide total.
-                return errors + self.phase_lines(width, height - 1 - reserved) + [
-                    progress_width(overall.prefix(width, active_rate=self.rate_text()), width)]
+                phase_height = height - 1 - reserved
+                phase = self.phase_lines(width, phase_height)
+                # Empty slots stay allocated: neither disappearing workers
+                # nor newly arriving diagnostics may move the footer.
+                return (errors + [""] * (reserved - len(errors))
+                        + phase + [""] * (phase_height - len(phase))
+                        + [progress_width(overall.prefix(width, active_rate=self.rate_text()), width)])
             return self.phase_lines(width, height)
 
     def diagnostic_lines(self, width, height):
         overall = Progress._operation
-        capacity = min(self.ERROR_ROWS, max(0, height - 3))
+        capacity = self.diagnostic_capacity(height)
         if overall is None or not capacity:
             return []
         return [progress_width(line, width) for line in overall.diagnostics[-capacity:]]
@@ -408,11 +414,17 @@ class Progress:
                 height = self.terminal_height()
                 lines = self.render_lines(width, height)
                 footer = Progress._operation is not None and height >= 2
-                first_header = len(self.diagnostic_lines(width, height)) if footer else 0
+                first_header = self.diagnostic_capacity(height) if footer else 0
                 lines = [self.styled_line(line, header=(index == first_header or (footer and index == len(lines) - 1)))
                          for index, line in enumerate(lines)]
-                Progress.clear()
-                self.stream.write("\r\x1b[2K" + "\n\r\x1b[2K".join(lines))
+                # Redraw an already allocated frame in one write from its
+                # first row. Avoid clearing the footer in a separate pass.
+                if Progress._visible and self.drawn_rows == len(lines):
+                    rewind = f"\x1b[{self.drawn_rows - 1}A" if self.drawn_rows > 1 else ""
+                else:
+                    Progress.clear()
+                    rewind = ""
+                self.stream.write(rewind + "\r\x1b[2K" + "\n\r\x1b[2K".join(lines))
                 self.drawn_rows = len(lines)
                 self.stream.flush()
                 self.shown = Progress._visible = True
