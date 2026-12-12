@@ -1741,3 +1741,21 @@ def test_graph_average_uses_complete_actual_intervals(terminal, monkeypatch):
         phase.sample_throughput()
         assert overall.rate_samples == [1200, 200, 0]
         assert "Avg 0.0/min" in phase.throughput_lines(120)[1]
+
+
+@pytest.mark.parametrize("status,message,expected,printed", [
+    ("warning", "example", "Warning: example", "! example"),
+    ("warning", "Warning: example", "Warning: example", "! Warning: example"),
+    ("warning", "WARNING: warning: example", "Warning: example", "! Warning: example"),
+    ("warning", "  warning: WARNING: warning: example", "Warning: example", "! Warning: example"),
+    ("warning", "example contains warning: details", "Warning: example contains warning: details", "! example contains warning: details"),
+    ("failure", "Error: error: example", "Error: example", "× Error: example"),
+    ("failure", "Failed: example", "Error: Failed: example", "× Failed: example"),
+])
+def test_status_print_does_not_duplicate_severity(terminal, status, message, expected, printed):
+    with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
+        output = io.StringIO()
+        dl.status_print(status, message, file=output)
+        assert output.getvalue() == printed + "\n"
+        assert dl.Progress._operation.diagnostics == [expected]
+        assert expected in phase.render_lines(120, 24)

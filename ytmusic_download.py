@@ -1483,7 +1483,17 @@ def status_print(status, message, **kwargs):
     """Print a permanent human status line using the existing progress-safe path."""
     stream = kwargs.get("file")
     if status in ("warning", "failure"):
-        Progress.remember_diagnostic(f"{'Warning' if status == 'warning' else 'Error'}: {message}")
+        label = "Warning" if status == "warning" else "Error"
+        message = str(message)
+        # Callers may already supply a severity label. Normalize only
+        # repeated leading labels of the same severity, not message content.
+        prefix = re.match(rf"^[ \t]*(?:{label}:[ \t]*)+", message, re.IGNORECASE)
+        if prefix:
+            message = f"{label}: {message[prefix.end():]}"
+            diagnostic = message
+        else:
+            diagnostic = f"{label}: {message}"
+        Progress.remember_diagnostic(diagnostic)
     return progress_print(f"{terminal_status_marker(status, stream)} {message}", **kwargs)
 
 
