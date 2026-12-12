@@ -111,9 +111,9 @@ def test_failed_download_then_retry_reuses_existing_files(fake_download, monkeyp
     monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
     with pytest.raises(dl.DownloadError, match="Download incomplete"):
         dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
-    retry = next(config.glob("download-retry-*.json"))
+    retry = next(config.glob("download-resume-*.json"))
     recipe = json.loads(retry.read_text())
-    assert recipe["version"] == 2
+    assert recipe["version"] == 3
     assert recipe["targets"] == [dict(target, track_ids=["b" * 11], unresolved=[], rebuild_manifest=False)]
     assert "a" * 11 not in retry.read_text()
     output = capsys.readouterr().out
@@ -126,15 +126,64 @@ def test_failed_download_then_retry_reuses_existing_files(fake_download, monkeyp
     assert "1 downloaded | 0 skipped | 0 failed" in output
     assert "1 other entries for manifest context only" in output
     assert "1 resume candidates" in output
-    assert len(list(config.glob("download-retry-*.json"))) == 1
+    assert not list(config.glob("download-resume-*.json"))
     assert dl.download_with_auth_fallback.call_count == 3
     assert dl.write_album_m3u.call_args.args[2] == [music / "Good.webm", music / "Bad.webm"]
+
+
+def test_resume_checkpoint_exists_before_transfer_and_survives_interrupt(fake_download, monkeypatch):
+    _, config, target = fake_download
+    def interrupt():
+        paths = dl.find_resume_files(config)
+        assert len(paths) == 1
+        data = json.loads(paths[0].read_text())
+        assert data["targets"][0]["track_ids"] == ["a" * 11, "b" * 11]
+        assert paths[0].stat().st_mode & 0o777 == 0o600
+        raise KeyboardInterrupt
+    monkeypatch.setattr(dl, "ensure_ytdlp_current", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
+    assert len(dl.find_resume_files(config)) == 1
+
+
+def test_resume_before_local_discovery_and_preview(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(dl, "local_album_targets", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        dl.download(Mock(), Mock(), "Complete all albums",
+                    options(select_albums=True, recheck=True), Mock(), config)
+    path, = dl.find_resume_files(config)
+    args = options()
+    targets, fmt = dl.read_retry_file(path, args)
+    assert targets == [] and fmt == "original"
+    assert args.resume_minimum == 1 and args.resume_canonical
+    assert args.select_albums and args.recheck
+    before = path.read_bytes()
+    with pytest.raises(KeyboardInterrupt):
+        dl.download(Mock(), Mock(), f'Download retry file "{path}"',
+                    options(dry_run=True), Mock(), config)
+    assert path.read_bytes() == before
+    assert dl.find_resume_files(config) == [path]
+
+
+def test_resume_discovery_ignores_unsafe_and_invalid_files(tmp_path):
+    target = {"kind": "song", "id": "a" * 11, "track_ids": ["a" * 11]}
+    path = dl.write_resume_checkpoint(tmp_path, [target], "original", options())
+    (tmp_path / "download-resume-link.json").symlink_to(path)
+    (tmp_path / "download-resume-invalid.json").write_text("null")
+    (tmp_path / "download-resume-invalid.json").chmod(0o600)
+    assert dl.find_resume_files(tmp_path) == [path]
+    path.chmod(0o644)
+    assert not dl.find_resume_files(tmp_path)
 
 
 def test_dry_run_never_writes_retry_file(fake_download, monkeypatch):
     _, config, _ = fake_download
     writer = Mock()
     monkeypatch.setattr(dl, "write_retry_file", writer)
+    monkeypatch.setattr(dl, "write_resume_checkpoint", writer)
     dl.download(Mock(), Mock(), "Download album", options(dry_run=True), Mock(), config)
     writer.assert_not_called()
     dl.ensure_ytdlp_current.assert_not_called()
@@ -148,7 +197,7 @@ def test_retry_on_runtime_failure(fake_download, monkeypatch, capsys):
         dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
     output = capsys.readouterr().out
     assert "2 not completed" in output
-    assert json.loads(next(config.glob("download-retry-*.json")).read_text())["targets"] == [dict(target, track_ids=["a" * 11, "b" * 11], unresolved=[], rebuild_manifest=True)]
+    assert json.loads(next(config.glob("download-resume-*.json")).read_text())["targets"] == [dict(target, track_ids=["a" * 11, "b" * 11], unresolved=[], rebuild_manifest=True)]
 
 
 def test_catalogue_unavailable_names_are_retained(fake_download, monkeypatch, capsys):
@@ -157,7 +206,7 @@ def test_catalogue_unavailable_names_are_retained(fake_download, monkeypatch, ca
     with pytest.raises(dl.DownloadError, match="Download incomplete"):
         dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
     assert "Unavailable song [Album]: unavailable in catalogue" in capsys.readouterr().out
-    assert next(config.glob("download-retry-*.json")).is_file()
+    assert next(config.glob("download-resume-*.json")).is_file()
 
 
 @pytest.mark.parametrize("dedicated, warning", [(False, True), (True, False)])
@@ -212,7 +261,7 @@ def test_targeted_retry_never_downloads_unlisted_track(fake_download, monkeypatc
     dl.write_album_m3u.assert_not_called()
     dl.MusicMetadataTagger.return_value.apply.assert_called_once()
     assert "Manifest retained" in capsys.readouterr().out
-    recipes = [p for p in config.glob("download-retry-*.json") if p != retry]
+    recipes = list(config.glob("download-resume-*.json"))
     assert json.loads(recipes[0].read_text())["targets"] == [
         dict(target, track_ids=[], unresolved=[], rebuild_manifest=True)]
 
@@ -336,7 +385,7 @@ def test_stopped_queue_keeps_unfinished_tracks_in_retry(fake_download, monkeypat
     assert 1 <= fetch.call_count <= dl.DOWNLOAD_WORKERS
     output = capsys.readouterr().out
     assert "12 not completed" in output and "Track 11 [Album]" not in output
-    assert json.loads(next(config.glob("download-retry-*.json")).read_text())["targets"] == [
+    assert json.loads(next(config.glob("download-resume-*.json")).read_text())["targets"] == [
         dict(target, track_ids=[row["videoId"] for row in rows], unresolved=[], rebuild_manifest=True)]
     dl.write_album_m3u.assert_not_called()
     dl.MusicMetadataTagger.assert_not_called()

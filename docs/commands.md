@@ -30,6 +30,8 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--version` | Display the installed semantic version without authentication |
 | `--dry-run` | Preview planned actions |
 | `--no-progress` | Disable the live terminal status display; retain ordinary logs |
+| `--resume` | Resume the newest valid automatic download checkpoint |
+| `--no-resume-notice` | Suppress the startup resume-file announcement |
 | `--graph-interval SECONDS` | Throughput sampling interval, 0.25–60 seconds (default 5) |
 | `--graph-history SAMPLES` | Retained samples per phase, 10–240 (default 60) |
 | `--progress-refresh SECONDS` | Screen redraw interval, 0.05–2 seconds (default 0.125) |
@@ -154,6 +156,8 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--version` | `ytmusic-assistant --version` |
 | `--dry-run` | `ytmusic-assistant --dry-run 'Download album Showbiz by Muse'` |
 | `--no-progress` | `ytmusic-assistant --no-progress --refresh-tag-cache` |
+| `--resume` | `ytmusic-assistant --resume` |
+| `--no-resume-notice` | `ytmusic-assistant --no-resume-notice` |
 | `--json` | `ytmusic-assistant --json 'Show Taste status'` |
 | `--yes` | `ytmusic-assistant --yes 'Download album Showbiz by Muse'` |
 | `--backend auto` | `ytmusic-assistant --backend auto --dry-run 'Create a Top 20 Indie Rock playlist'` |
@@ -535,6 +539,14 @@ ytmusic-assistant --dry-run 'Download https://music.youtube.com/playlist?list=PL
 ytmusic-assistant --dry-run 'Download https://youtu.be/VIDEO_ID_1 and https://youtu.be/VIDEO_ID_2'
 ```
 
+#### Resume interrupted downloads
+
+```bash
+ytmusic-assistant --resume
+```
+
+Ctrl+C (Strg+C) stops an active download and preserves a private automatic checkpoint in the configuration directory. Checkpoints are written before deterministic local discovery or known-target resolution, before audio changes, periodically during post-processing and on interruption or failure. Successful runs remove their managed checkpoint; explicitly declining a new download removes its pre-confirmation checkpoint. Startup announces the newest valid checkpoint on stderr unless `--no-resume-notice` is set. `--resume` chooses the newest checkpoint, retains the saved format, canonical album mode and discovery selection/recheck options and requires ordinary confirmation unless `--yes` is given. During initial discovery, resume restarts discovery rather than serializing intermediate catalogue data; requests without known IDs or a deterministic local completion threshold cannot be checkpointed before resolution. No raw command text or credentials are saved. A hard kill can lose progress since the last checkpoint. Existing audio and partial files are revalidated on replay. Dry runs never write or retire checkpoints.
+
 #### Retry only unfinished tracks from a saved retry recipe
 
 ```bash
@@ -542,7 +554,7 @@ ytmusic-assistant --dry-run 'Download retry file "~/.config/ytmusic-assistant/do
 ytmusic-assistant 'Download retry file "~/.config/ytmusic-assistant/download-retry-EXAMPLE.json"'
 ```
 
-`VIDEO_ID` placeholders must be replaced with actual 11-character video IDs. Album and playlist identifiers likewise must come from real catalogue URLs. The local model estimates commercial success for ranked selections; it does not verify sales/chart figures. Retry files restore their saved download format and layout flags. Use the actual retry filename printed after an incomplete run.
+`VIDEO_ID` placeholders must be replaced with actual 11-character video IDs. Album and playlist identifiers likewise must come from real catalogue URLs. The local model estimates commercial success for ranked selections; it does not verify sales/chart figures. Retry files restore their saved download format and layout flags. Use the actual resume or retry filename printed during an incomplete run.
 
 ### Audio format and metadata combinations
 

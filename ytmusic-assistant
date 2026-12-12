@@ -3328,6 +3328,7 @@ def _main(*, json_output=False):
                         help='Local AI startup and per-request timeout in seconds (default: %(default)s)')
     parser.add_argument('--dry-run',action='store_true')
     parser.add_argument('--no-progress',action='store_true',help='Disable live terminal progress and retain ordinary logs')
+    parser.add_argument('--no-resume-notice', action='store_true', help='Do not announce saved download resume checkpoints on startup')
     Progress.add_options(parser)
     parser.add_argument('--json', action='store_true', help='Emit one JSON object on stdout; progress and prompts remain on stderr')
     parser.add_argument('--genre-batch-size', type=int, choices=range(1, 129), default=None, metavar='N', help='Local AI release batch size for genre refresh (1–128; default 4)')
@@ -3343,6 +3344,7 @@ def _main(*, json_output=False):
     parser.add_argument('--db-limit', type=int, default=None, metavar='N', help='Rows per local database browse/search page (1–200; default 25)')
     parser.add_argument('--db-offset', type=int, default=None, metavar='N', help='Skip N matching database rows (default 0)')
     maintenance = parser.add_mutually_exclusive_group()
+    maintenance.add_argument('--resume', action='store_true', help='Resume the newest saved download checkpoint (normal confirmation applies)')
     maintenance.add_argument('--refresh-genres', action='store_true', help='Refresh genre tags only in ~/Music recursively; no downloads or playlist changes')
     maintenance.add_argument('--benchmark-genres', action='store_true', help='Compare local genre inference batch sizes 4, 8, 16, 32, 64 and 128 without audio/cache changes')
     maintenance.add_argument('--hardlink-identical', '--hardlink', dest='hardlink_identical', action='store_true', help='Hardlink byte-identical local files under ~/Music, preserving names and directories')
@@ -3386,12 +3388,12 @@ def _main(*, json_output=False):
     args=parser.parse_args()
     if args.json and not args.command and not any((
             args.refresh_genres, args.benchmark_genres, args.hardlink_identical,
-            args.complete_albums is not None, args.complete_all_albums, args.refresh_tag_cache, args.download_artwork, args.number_album_tracks, args.recheck)):
+            args.complete_albums is not None, args.complete_all_albums, args.refresh_tag_cache, args.download_artwork, args.number_album_tracks, args.recheck, args.resume)):
         parser.error("--json requires a single command or maintenance action; use the interactive shell without --json")
     Progress.enabled = not args.no_progress
     Progress.configure_options(args)
     if args.recheck and any((args.refresh_genres, args.benchmark_genres, args.hardlink_identical,
-                             args.refresh_tag_cache, args.download_artwork, args.number_album_tracks)):
+                             args.refresh_tag_cache, args.download_artwork, args.number_album_tracks, args.resume)):
         parser.error('--recheck requires album completion')
     if args.recheck and not args.command and args.complete_albums is None:
         args.complete_all_albums = True
@@ -3405,8 +3407,21 @@ def _main(*, json_output=False):
         if args.command:
             parser.error('--complete-albums cannot be combined with another music request')
         args.command = ['Download albums with at least', str(args.complete_albums), 'local songs']
+    if args.resume and args.command:
+        parser.error('--resume cannot be combined with another music request')
     begin_request_metrics(not args.dry_run and not args.benchmark_genres)
     try:
+        if args.resume or not args.no_resume_notice:
+            from ytmusic_download import find_resume_files
+            import shlex
+            checkpoints = find_resume_files(CONFIG)
+            if args.resume:
+                if not checkpoints:
+                    raise AssistantError("No saved download resume checkpoint found.")
+                args.command = ["Download retry file " + shlex.quote(str(checkpoints[0]))]
+            elif checkpoints:
+                status_print("info", f"Found {len(checkpoints)} download resume checkpoint(s); newest: "
+                             f"{progress_text(checkpoints[0])}. Use --resume to continue.", file=sys.stderr)
         command = ' '.join(args.command)
         if args.recheck:
             from ytmusic_download import local_album_request

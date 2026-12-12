@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Save automatic atomic download resume checkpoints, retain them on Ctrl+C and errors, announce them on startup, and support explicit --resume and --no-resume-notice.
+
 - Retain the graph across logical phases with independent peak scales and five-column gaps; reuse the live terminal frame across planned phase transitions.
 
 - Add a compact live graph control strip with clickable history length, height, auto-fit and graph mode alongside refresh and sampling controls.
