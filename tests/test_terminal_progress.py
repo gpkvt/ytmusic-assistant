@@ -642,7 +642,8 @@ def test_collection_header_only_on_large_viewport_and_read_once(terminal, monkey
         snapshot.assert_not_called()
         lines = phase.render_lines(120, 32)
         assert len(lines) == 32
-        assert lines[0] == "Music collection (cached local metadata)"
+        assert lines[0].startswith("Music collection (cached local metadata)")
+        assert "Processing rate / minute" in lines[0]
         assert "12,345" in lines[1] and "12,000" in lines[1]
         assert "987" in lines[2] and "654" in lines[2] and "42" in lines[2]
         assert lines[3:15] == [""] * 12
@@ -698,7 +699,69 @@ def test_missing_collection_snapshot_is_not_retried_each_redraw(terminal, monkey
     with dl.Progress.operation(), dl.Progress("Work") as phase:
         for _ in range(3):
             lines = phase.render_lines(120, 40)
-            assert lines[:12] == [""] * 12
-            assert "Work" in lines[12]
+            assert "Processing rate / minute" in lines[0]
+            assert lines[3:15] == [""] * 12
+            assert "Work" in lines[15]
             assert "Overall progress" in lines[-1]
     snapshot.assert_called_once_with()
+
+
+def test_throughput_graph_measures_intervals_and_keeps_footer(terminal, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    with dl.Progress.operation(), dl.Progress("Scanning") as phase:
+        lines = phase.render_lines(120, 32)
+        assert "Collecting samples" in lines[1]
+        phase.advance(10)
+        clock[0] += 5
+        lines = phase.render_lines(120, 32)
+        assert "Now 120.0/min" in lines[1]
+        assert lines[2] == "█"
+        phase.advance(5)
+        clock[0] += 5
+        lines = phase.render_lines(120, 32)
+        assert "Now 60.0/min" in lines[1]
+        assert lines[2] == "█▄"
+        clock[0] += 5
+        lines = phase.render_lines(120, 32)
+        assert "Now 0.0/min" in lines[1]
+        assert lines[2] == "█▄·"
+        assert len(lines) == 32 and "Overall progress" in lines[-1]
+        assert lines[3:15] == [""] * 12
+        for _ in range(70):
+            clock[0] += 5
+            phase.render_lines(120, 24)
+        assert len(dl.Progress._operation.rate_samples) == dl.Progress.RATE_HISTORY_SIZE
+    with dl.Progress.operation(), dl.Progress("Other") as phase:
+        assert not dl.Progress._operation.rate_samples
+
+
+def test_dashboard_stacks_when_not_wide_enough(terminal, monkeypatch):
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {
+        "cached_audio_records": 10, "song_title_credit_pairs": 9,
+        "album_credit_title_year_groups": 2, "artist_names": 3, "distinct_genres": 4,
+    })
+    with dl.Progress.operation(), dl.Progress("Checking tracks") as phase:
+        lines = phase.render_lines(80, 32)
+        assert "Music collection" in lines[0]
+        assert "Processing rate / minute" in lines[3]
+        assert "Checking tracks" in lines[18]
+        assert len(lines) == 32 and "Overall progress" in lines[-1]
+        assert all(dl.terminal_cells(line) <= 80 for line in lines)
+
+
+def test_overall_bar_reverses_colors_only_on_footer(terminal, monkeypatch):
+    monkeypatch.delenv("NO_COLOR")
+    with dl.Progress.operation(), dl.Progress("Checking", 10, track_overall=True) as phase:
+        dl.Progress.plan_overall(10)
+        phase.advance(5)
+        lines = phase.render_lines(120, 24)
+        active = phase.styled_line(lines[12], header=True)
+        footer = phase.styled_line(lines[-1], header=True, overall=True)
+        assert "\x1b[32m" in active and "\x1b[7;" not in active
+        assert "\x1b[7;32m" in footer and "\x1b[7;2m" in footer
+        phase._render()
+        assert "\x1b[7;32m" in terminal.getvalue().split("\n")[-1]
+        monkeypatch.setenv("NO_COLOR", "1")
+        assert phase.styled_line(lines[-1], header=True, overall=True) == lines[-1]

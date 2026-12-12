@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add a live per-minute processing-rate graph beside collection statistics on large terminals, and reverse the overall progress bar colors.
+
 - Show a compact cached music collection summary above the live progress display on large terminals, without rescanning the library or moving the overall footer.
 
 - Use a white 3×3 Braille-style dot grid (⠿⠇) for informational status markers, matching the animated spinner’s dot style.
