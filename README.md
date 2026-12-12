@@ -23,6 +23,7 @@ ytmusic-assistant 'List my playlists'
 ytmusic-assistant --dry-run 'Download album Showbiz by Muse'
 ytmusic-assistant --complete-albums 3 --dry-run
 ytmusic-assistant --complete-all-albums --dry-run
+ytmusic-assistant --recheck --dry-run
 ytmusic-assistant --refresh-tag-cache
 ytmusic-assistant --number-album-tracks --dry-run
 ytmusic-assistant 'Show Music status'

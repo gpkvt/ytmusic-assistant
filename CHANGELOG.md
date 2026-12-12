@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Cache unresolved album discovery exclusions in private SQLite with expiry, evidence-aware invalidation, read-only inspection, skip counts and a `--recheck` bypass/standalone shortcut. Keep failed transfers retryable.
+
 - Use consistent white informational squares, green success checks, yellow warning markers and red failure crosses across download, library maintenance, playlist, report and NAS sync status messages, preserving color and encoding fallbacks.
 
 - Prefix unqualified and unresolved album messages with a red cross, with unstyled and ASCII fallbacks.

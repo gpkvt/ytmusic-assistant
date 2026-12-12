@@ -4655,6 +4655,7 @@ INSPECT_TABLES = {
     "release_years": ("release-years.sqlite3", ("id", "year", "checked"), ("id",)),
     "request_metrics": ("request-metrics.sqlite3", ("action", "attempts", "observations", "elapsed_seconds", "last_checked"), ("action",)),
     "taste_profiles": ("taste.sqlite3", ("source", "scope", "requested_count", "checked", "summary"), ("source", "scope")),
+    "album_exclusions": ("album-exclusions.sqlite3", ("phase", "artist", "title", "minimum", "mode", "evidence", "reason", "checked", "expires"), ("phase", "artist", "title", "minimum", "mode")),
 }
 
 
@@ -4678,7 +4679,7 @@ def database_request(command):
     parts = rest.split(maxsplit=1)
     table = parts[0].lower().replace("-", "_")
     if table not in INSPECT_TABLES and not (table == "all" and action == "inspect"):
-        raise DownloadError("Database table must be audio_tags, genres, genre_evidence, release_years, request_metrics or taste_profiles.")
+        raise DownloadError("Database table must be audio_tags, genres, genre_evidence, release_years, request_metrics, taste_profiles or album_exclusions.")
     if action != "search":
         if len(parts) != 1:
             raise DownloadError("Inspect and Browse database take only a table name.")
@@ -5590,6 +5591,9 @@ def refresh_limusic_taste(config, path=None, *, preview=False):
 
 
 def database_status_stats(db, table, technical):
+    if table == "album_exclusions":
+        return {"active": db.execute("SELECT COUNT(*) FROM album_exclusions WHERE expires>?", (int(time.time()),)).fetchone()[0],
+                "by_reason": dict(db.execute("SELECT reason, COUNT(*) FROM album_exclusions GROUP BY reason"))}
     if table == "taste_profiles":
         import json
         profiles = []
@@ -5697,6 +5701,7 @@ def format_status_report(payload):
         "audio_tags": "Local audio catalogue", "genres": "Genre knowledge",
         "genre_evidence": "Classification evidence", "release_years": "Release years",
         "request_metrics": "Request performance", "taste_profiles": "Personal listening taste",
+        "album_exclusions": "Album lookup exclusions",
     }
     for table in payload["tables"]:
         name = table["table"]
@@ -5740,6 +5745,10 @@ def format_status_report(payload):
         elif name == "release_years":
             metric("Cached identifiers", number(table["row_count"]))
             metric("Identifiers with year", number(stats["identifiers_with_year"]))
+        elif name == "album_exclusions":
+            metric("Saved exclusions", number(table["row_count"]))
+            metric("Unexpired exclusions", number(stats["active"]))
+            distribution("Records by reason", stats["by_reason"])
         elif name == "taste_profiles":
             if not stats["profiles"]:
                 lines.append("  No taste profiles yet.")
@@ -9182,8 +9191,114 @@ def local_album_overlap(data, songs):
     return frozenset(matched)
 
 
+ALBUM_EXCLUSION_DB = "album-exclusions.sqlite3"
+ALBUM_EXCLUSION_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS album_exclusions ("
+    "phase TEXT NOT NULL, artist TEXT NOT NULL, title TEXT NOT NULL, "
+    "minimum INTEGER NOT NULL, mode TEXT NOT NULL, evidence TEXT NOT NULL, "
+    "reason TEXT NOT NULL, checked INTEGER NOT NULL, expires INTEGER NOT NULL, "
+    "PRIMARY KEY (phase, artist, title, minimum, mode))",
+)
+
+
+def album_evidence_digest(value):
+    import hashlib
+    import json
+    return hashlib.sha256(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+class AlbumExclusions:
+    """Bounded negative catalogue knowledge, not an inventory of downloaded files."""
+
+    def __init__(self, config, minimum, mode, *, preview=False, recheck=False):
+        self.config = Path(config) if config is not None else None
+        self.minimum = minimum
+        self.mode = mode
+        self.preview = preview
+        self.recheck = recheck
+        self.rows = {}
+        self.skipped = 0
+        self.saved = 0
+        self.enabled = self.config is not None
+        if not self.enabled:
+            return
+        import sqlite3
+        try:
+            with inspect_connection(self.config, ALBUM_EXCLUSION_DB) as db:
+                if db is not None:
+                    for row in db.execute(
+                            "SELECT phase, artist, title, evidence, reason, checked, expires FROM album_exclusions "
+                            "WHERE minimum=? AND mode=? ORDER BY checked DESC LIMIT 100000",
+                            (minimum, mode)):
+                        self.rows[tuple(row[:3])] = tuple(row[3:])
+        except (OSError, sqlite3.Error, DownloadError):
+            self.disable()
+
+    def disable(self):
+        if self.enabled:
+            status_print("warning", "Album exclusion cache unavailable; continuing with live lookups.")
+        self.enabled = False
+        self.rows.clear()
+
+    def key(self, phase, artist, title):
+        return phase, norm(artist), norm(title)
+
+    def skip(self, phase, artist, title, evidence=""):
+        if not self.enabled or self.recheck:
+            return False
+        row = self.rows.get(self.key(phase, artist, title))
+        if row and row[3] > time.time() and (not row[0] or row[0] == evidence):
+            self.skipped += 1
+            return True
+        return False
+
+    def change(self, key, reason=None, evidence=""):
+        if not self.enabled or self.preview:
+            return
+        import sqlite3
+        from contextlib import closing
+        now = int(time.time())
+        try:
+            with closing(open_sqlite_cache(self.config / ALBUM_EXCLUSION_DB, ALBUM_EXCLUSION_SCHEMA)) as db:
+                with sqlite_write(db, self.config):
+                    if reason is None:
+                        db.execute("DELETE FROM album_exclusions WHERE phase=? AND artist=? AND title=? AND minimum=? AND mode=? AND checked<=?",
+                                   (*key, self.minimum, self.mode, now))
+                    else:
+                        expires = now + (3600 if reason in ("lookup_failed", "ranking_failed") else 7 * 86400)
+                        db.execute(
+                            "INSERT INTO album_exclusions VALUES (?,?,?,?,?,?,?,?,?) "
+                            "ON CONFLICT(phase,artist,title,minimum,mode) DO UPDATE SET "
+                            "evidence=excluded.evidence, reason=excluded.reason, checked=excluded.checked, expires=excluded.expires "
+                            "WHERE excluded.checked>=album_exclusions.checked",
+                            (*key, self.minimum, self.mode, evidence, reason, now, expires))
+                        db.execute("DELETE FROM album_exclusions WHERE expires<=?", (now,))
+                        db.execute("DELETE FROM album_exclusions WHERE rowid IN (SELECT rowid FROM album_exclusions "
+                                   "ORDER BY checked DESC, rowid DESC LIMIT -1 OFFSET 100000)")
+            if reason is None:
+                self.rows.pop(key, None)
+            else:
+                self.rows[key] = (evidence, reason, now, expires)
+                self.saved += 1
+        except (OSError, sqlite3.Error, DownloadError):
+            self.disable()
+
+    def remember(self, phase, artist, title, reason, evidence=""):
+        self.change(self.key(phase, artist, title), reason, evidence)
+
+    def resolved(self, phase, artist, title):
+        key = self.key(phase, artist, title)
+        if key in self.rows:
+            self.change(key)
+
+    def report(self):
+        status_print("info", f"Album exclusion cache: {self.skipped:,} skipped, {self.saved:,} saved.")
+        record_json_result("album_exclusions", {"skipped": self.skipped, "saved": self.saved,
+                                                "recheck": self.recheck, "preview": self.preview})
+
+
 @timed_progress("Discovering local albums")
-def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_index=None):
+def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_index=None, config=None):
     """Discover exact tagged releases and verify against all local song tags."""
     root = Path(root if root is not None else Path.home() / "Music")
     if reuse_index is None:
@@ -9193,6 +9308,9 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
     if len(songs) < minimum:
         status_print("warning", f"No albums meet the minimum of {minimum} distinct local songs.")
         return []
+    exclusions = AlbumExclusions(config, minimum, "all" if reuse_index is not None else "threshold",
+                                 preview=getattr(args, "dry_run", False), recheck=getattr(args, "recheck", False))
+    evidence = album_evidence_digest([(title, sorted(artists)) for title, artists in sorted(songs.items())])
     chosen = {}
     failures = []
     catalogue = {}
@@ -9200,7 +9318,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
     # Loose tracks may have no album tag. Discover release hints only from exact
     # catalogue song matches, never from invented titles or IDs.
     for ((artist_key, title_key), (artist, title)), rows in catalogue_results(
-            yt, sorted(loose.items()), "Matching loose songs",
+            yt, [item for item in sorted(loose.items()) if not exclusions.skip("loose", *item[0])], "Matching loose songs",
             lambda client, item: api(client.search, " ".join(item[1]), filter="songs", limit=20),
             lambda item: " — ".join(item[1]), capture_errors=True):
         try:
@@ -9221,10 +9339,12 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
                 if not isinstance(data, dict) or not isinstance(data.get("title"), str) or artist_key not in map(norm, credits(data)):
                     continue
                 seeds.setdefault((artist_key, norm(data["title"])), (artist, data["title"]))
+            exclusions.resolved("loose", artist, title)
         except DownloadError as exc:
+            exclusions.remember("loose", artist, title, "lookup_failed")
             failures.append((artist, title, type(exc).__name__))
     for ((artist_key, title_key), (artist, title)), rows in catalogue_results(
-            yt, sorted(seeds.items()), "Checking candidate albums",
+            yt, [item for item in sorted(seeds.items()) if not exclusions.skip("album", *item[0], evidence)], "Checking candidate albums",
             lambda client, item: api(client.search, " ".join(item[1]), filter="albums", limit=30),
             lambda item: " — ".join(item[1]), capture_errors=True):
         try:
@@ -9233,6 +9353,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
             if not isinstance(rows, list):
                 raise DownloadError("Unexpected album search response.")
             candidates = {}
+            insufficient = False
             # Include already verified album hints even when album search omits them.
             rows = rows + [dict(data, browseId=ident) for ident, data in catalogue.items()
                            if isinstance(data, dict) and norm(data.get("title")) == title_key
@@ -9255,6 +9376,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
                     continue
                 overlap = local_album_overlap(data, songs)
                 if len(overlap) < minimum:
+                    insufficient = True
                     continue
                 candidates[ident] = {"kind": "album", "id": ident,
                                      "title": title, "year": data.get("year") or row.get("year"),
@@ -9262,14 +9384,19 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
                                      "_local_matches": len(overlap), "_local_titles": overlap,
                                      "_local_artist": artist}
             if not candidates:
+                exclusions.remember("album", artist, title,
+                                    "insufficient_overlap" if insufficient else "no_qualifying_release",
+                                    evidence if insufficient else "")
                 print(f"{terminal_failure_marker()} No verified qualifying release: {summary_text(artist)} — {summary_text(title)}")
                 continue
             # Keep separately named releases with different matching songs, but
             # collapse catalogue editions or alternate albums backed by exactly
             # the same local songs for the same artist.
+            exclusions.resolved("album", artist, title)
             for ident, candidate in candidates.items():
                 qualified.setdefault(ident, candidate)
         except DownloadError as exc:
+            exclusions.remember("album", artist, title, "lookup_failed")
             failures.append((artist, title, type(exc).__name__))
 
     groups = []
@@ -9290,6 +9417,10 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
             groups.append([option])
     for options in progress_iter(groups, "Selecting competing releases", lambda group: group[0]["_local_artist"] + " — " + group[0]["title"]):
         artist = options[0]["_local_artist"]
+        rank_title = options[0]["title"]
+        rank_evidence = album_evidence_digest(sorted(option["id"] for option in options))
+        if len(options) > 1 and not getattr(args, "select_albums", False) and exclusions.skip("ranking", artist, rank_title, rank_evidence):
+            continue
         try:
             if len(options) > 1:
                 status_print("info", f"{summary_text(artist)}: {len(options)} competing qualifying releases; ranking estimated commercial success.")
@@ -9304,6 +9435,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
                     target = rank_artist_albums(model, options, 1, "most commercially successful", artist)[0]
             else:
                 target = options[0]
+            exclusions.resolved("ranking", artist, rank_title)
             chosen[target["id"]] = {"kind": "album", "id": target["id"]}
             if reuse_index is not None:
                 chosen[target["id"]]["canonical_completion"] = True
@@ -9311,11 +9443,13 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
                 status_print("success", f"Qualifying album: {summary_text(artist)} — {summary_text(target['title'])} "
                       f"({target['_local_matches']} distinct local songs; {target['id']})", flush=True)
         except DownloadError as exc:
+            exclusions.remember("ranking", artist, rank_title, "ranking_failed", rank_evidence)
             failures.append((artist, options[0]["title"], type(exc).__name__))
     for artist, title, reason in failures:
         print(f"{terminal_failure_marker()} Skipped unresolved album: {summary_text(artist)} — {summary_text(title)} ({reason})")
     if failures:
         status_print("warning", f"Warning: {len(failures)} album searches or rankings could not be completed.")
+    exclusions.report()
     status_print("success", f"Selected {len(chosen)} albums with at least {minimum} distinct local songs.")
     return list(chosen.values())
 
@@ -9391,9 +9525,9 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     minimum = None if retry else local_album_request(command)
     if minimum is not None:
         if complete_all:
-            selected_targets = local_album_targets(yt, model, minimum, args, confirm, reuse_index=reuse_index)
+            selected_targets = local_album_targets(yt, model, minimum, args, confirm, reuse_index=reuse_index, config=config)
         else:
-            selected_targets = local_album_targets(yt, model, minimum, args, confirm)
+            selected_targets = local_album_targets(yt, model, minimum, args, confirm, config=config)
         if not selected_targets:
             return
     plans = []
