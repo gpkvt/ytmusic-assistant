@@ -315,7 +315,7 @@ Enable detailed yt-dlp output and active worker messages with:
 ytmusic-assistant --verbose-downloads "Download album Showbiz by Muse"
 ```
 
-By default, album download plans show one row per selected album with aligned counts of tracks to check, unavailable entries and manifest-only context. The album title and its canonical folder artist identify each checking and post-processing phase. The preview does not inspect existing audio before confirmation, so the check count is not the number of missing tracks. Use `--verbose-downloads` for the previous detailed track/path preview and qualifying-release messages.
+By default, album download plans show one row per selected album with aligned counts of tracks to check, unavailable entries and manifest-only context. The album title and its canonical folder artist identify each checking and post-processing phase. The preview does not inspect existing audio before confirmation, so the check count is not the number of missing tracks. Use `--verbose-downloads` for the previous detailed track/path preview and qualifying-release messages. Unqualified or unresolved albums are marked with a red cross on interactive terminals (plain cross or ASCII `x` when color or Unicode is unavailable); these markers do not change download eligibility or exit status.
 
 Example verbose output:
 
