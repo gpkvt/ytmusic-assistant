@@ -345,3 +345,21 @@ def test_compact_album_plan(capsys):
     assert "Track name" not in "\n".join(lines)
     assert "Track filename" not in "\n".join(lines)
     assert "My list" not in "\n".join(lines)
+
+
+@pytest.mark.parametrize("tty,encoding,no_color,term,expected", [
+    (True, "utf-8", False, "xterm", "\x1b[31m×\x1b[0m"),
+    (True, "utf-8", True, "xterm", "×"),
+    (True, "utf-8", False, "dumb", "×"),
+    (False, "utf-8", False, "xterm", "×"),
+    (True, "ascii", False, "xterm", "\x1b[31mx\x1b[0m"),
+    (False, "ascii", False, "xterm", "x"),
+])
+def test_failure_marker(monkeypatch, tty, encoding, no_color, term, expected):
+    from types import SimpleNamespace
+    stream = SimpleNamespace(encoding=encoding, isatty=lambda: tty)
+    monkeypatch.setenv("TERM", term)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    if no_color:
+        monkeypatch.setenv("NO_COLOR", "")
+    assert dl.terminal_failure_marker(stream) == expected
