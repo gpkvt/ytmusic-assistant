@@ -9942,17 +9942,29 @@ def read_retry_file(path, args):
         if len(raw) > 8 * 1024 * 1024:
             raise ValueError
         data = json.loads(raw)
-        if not isinstance(data, dict) or data.get("version") not in (1, 2) or data.get("format") not in ("original", "mp3", "m4a"):
+        if not isinstance(data, dict) or data.get("version") not in (1, 2, 3) or data.get("format") not in ("original", "mp3", "m4a"):
             raise ValueError
         targets = data.get("targets")
         options = data.get("options")
-        if not isinstance(targets, list) or not targets or not isinstance(options, dict) or set(options) != set(RETRY_FLAGS):
+        if not isinstance(targets, list) or not isinstance(options, dict) or set(options) != set(RETRY_FLAGS):
             raise ValueError
         if any(type(options[name]) is not bool for name in RETRY_FLAGS):
             raise ValueError
+        minimum, canonical = None, False
+        if data["version"] == 3:
+            if set(data) != {"version", "format", "targets", "options", "minimum", "canonical"}:
+                raise ValueError
+            minimum, canonical = data["minimum"], data["canonical"]
+            if (type(canonical) is not bool
+                    or (minimum is not None and (type(minimum) is not int or not 1 <= minimum <= 999999 or targets))
+                    or (canonical and (minimum not in (None, 1) or any(options[f] for f in
+                                      ("convert_mp3", "overwrite_tags", "playlist_directory"))))):
+                raise ValueError
+        if not targets and minimum is None:
+            raise ValueError
         result = []
         for target in targets:
-            if not isinstance(target, dict) or set(target) - ({"kind", "id", "requested_artist"} | ({"track_ids", "unresolved", "rebuild_manifest"} if data["version"] == 2 else set())):
+            if not isinstance(target, dict) or set(target) - ({"kind", "id", "requested_artist"} | ({"track_ids", "unresolved", "rebuild_manifest"} if data["version"] in (2, 3) else set())):
                 raise ValueError
             kind, ident = target.get("kind"), target.get("id")
             if kind not in ("song", "album", "playlist") or not valid_id(ident, kind):
@@ -9961,7 +9973,9 @@ def read_retry_file(path, args):
             if artist is not None and (kind != "album" or not isinstance(artist, str) or not artist.strip() or len(artist) > 300):
                 raise ValueError
             item = retry_target(target, kind, ident)
-            if data["version"] == 2:
+            if canonical and kind != "album":
+                raise ValueError
+            if data["version"] == 2 or (data["version"] == 3 and "track_ids" in target):
                 ids = target.get("track_ids")
                 unresolved = target.get("unresolved", [])
                 rebuild = target.get("rebuild_manifest", False)
@@ -9973,11 +9987,17 @@ def read_retry_file(path, args):
                         or (kind == "song" and any(v != ident for v in ids))):
                     raise ValueError
                 item.update(track_ids=list(dict.fromkeys(ids)), unresolved=unresolved, rebuild_manifest=rebuild)
+            elif "unresolved" in target or "rebuild_manifest" in target:
+                raise ValueError
+            if canonical:
+                item["canonical_completion"] = True
             result.append(item)
     except (OSError, ValueError, TypeError):
         raise DownloadError("Invalid or unreadable download retry file.") from None
     for name in RETRY_FLAGS:
         setattr(args, name, options[name])
+    args.resume_minimum = minimum
+    args.resume_canonical = canonical
     if data["version"] == 1:
         print("Legacy retry file has no failed-track IDs; whole targets will be checked as before.")
     return result, data["format"]
@@ -10005,6 +10025,85 @@ def write_retry_file(config, targets, fmt, args):
     except BaseException:
         Path(name).unlink(missing_ok=True)
         raise
+
+
+def resume_file_identity(path, config):
+    """Recognize only private, application-owned automatic checkpoint names."""
+    import stat
+    try:
+        path = Path(path).expanduser()
+        if (path.parent.resolve() != Path(config).resolve()
+                or not re.fullmatch(r"download-resume-[a-zA-Z0-9_-]+\.json", path.name)):
+            return None
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+            return None
+        return info.st_dev, info.st_ino, info.st_mtime_ns
+    except (OSError, ValueError):
+        return None
+
+
+def find_resume_files(config):
+    """Read-only startup discovery; ignore malformed, unsafe and legacy files."""
+    from types import SimpleNamespace
+    found = []
+    for path in Path(config).glob("download-resume-*.json"):
+        identity = resume_file_identity(path, config)
+        if identity is None:
+            continue
+        try:
+            # Automatic checkpoints are exclusively version 3.
+            with path.open("rb") as stream:
+                import json
+                raw = stream.read(8 * 1024 * 1024 + 1)
+            if len(raw) > 8 * 1024 * 1024 or json.loads(raw).get("version") != 3:
+                continue
+            read_retry_file(path, SimpleNamespace())
+        except (DownloadError, OSError, ValueError, AttributeError):
+            continue
+        if resume_file_identity(path, config) == identity:
+            found.append((identity[2], path))
+    return [path for _, path in sorted(found, reverse=True)]
+
+
+def remove_resume_file(path, config, identity):
+    """Do not retire an unrelated or concurrently changed checkpoint."""
+    if path is not None and identity is not None and resume_file_identity(path, config) == identity:
+        Path(path).unlink(missing_ok=True)
+
+
+def write_resume_checkpoint(config, targets, fmt, args, *, path=None, minimum=None, canonical=False):
+    """Atomically publish only outstanding work; never record a success inventory."""
+    import json
+    config = Path(config)
+    unique = {json.dumps(target, sort_keys=True, ensure_ascii=False): target
+              for target in targets if target}
+    if not unique and minimum is None:
+        return None
+    payload = (json.dumps({"version": 3, "format": fmt, "targets": list(unique.values()),
+                           "options": {flag: bool(getattr(args, flag, False)) for flag in RETRY_FLAGS},
+                           "minimum": minimum, "canonical": canonical},
+                          ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(payload) > 8 * 1024 * 1024:
+        raise OSError("Resume checkpoint exceeds retry size limit")
+    config.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".download-resume-", suffix=".json", dir=config)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path is None:
+            path = temporary.with_name(temporary.name[1:])
+            os.replace(temporary, path)
+        else:
+            if resume_file_identity(path, config) is None:
+                raise OSError("Unsafe or missing resume checkpoint")
+            os.replace(temporary, path)
+        return path
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def unavailable_title(entry):
@@ -10649,11 +10748,51 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     if getattr(args, 'convert_mp3', False):
         fmt = 'original'
         status_print("info", 'MP3 conversion enabled.')
-    complete_all = not retry and complete_all_albums_request(command)
+    complete_all = (getattr(args, "resume_canonical", False) if retry
+                    else complete_all_albums_request(command))
     reuse_index = {} if complete_all else None
     if complete_all and any(getattr(args, flag, False) for flag in ("convert_mp3", "overwrite_tags", "playlist_directory")):
         raise DownloadError("Complete all albums cannot be combined with conversion, tag overwrite or playlist-directory options; shared audio must remain unchanged.")
-    minimum = None if retry else local_album_request(command)
+    minimum = getattr(args, "resume_minimum", None) if retry else local_album_request(command)
+    resume_path = None
+    resume_identity = None
+    previous_resume = Path(retry_file).expanduser() if retry else None
+    previous_identity = resume_file_identity(previous_resume, config) if previous_resume is not None else None
+    last_checkpoint = None
+
+    def checkpoint(targets, *, discovery_minimum=None, force=True):
+        nonlocal resume_path, resume_identity, last_checkpoint
+        if args.dry_run or (not targets and discovery_minimum is None):
+            return False
+        now = time.monotonic()
+        if not force and last_checkpoint is not None and now - last_checkpoint < 30:
+            return False
+        try:
+            if resume_path is not None and resume_file_identity(resume_path, config) != resume_identity:
+                resume_path = None
+                resume_identity = None
+            first = resume_path is None
+            resume_path = write_resume_checkpoint(config, targets, fmt, args, path=resume_path,
+                                                  minimum=discovery_minimum, canonical=complete_all)
+            resume_identity = resume_file_identity(resume_path, config)
+            last_checkpoint = now
+            if first:
+                status_print("info", f"Resume checkpoint: {resume_path}")
+            return True
+        except OSError:
+            status_print("warning", "Could not save resume checkpoint; any previous checkpoint was retained.", flush=True)
+            return False
+
+    def retire(path, identity):
+        try:
+            remove_resume_file(path, config, identity)
+        except OSError:
+            status_print("warning", "Could not remove completed resume checkpoint.", flush=True)
+
+    # Deterministic local discovery can safely be restarted before catalogue
+    # targets exist. Do not persist arbitrary natural-language requests.
+    if not retry and minimum is not None:
+        checkpoint([], discovery_minimum=minimum)
     if minimum is not None:
         discovery = ("Scanning local audio", "Matching loose songs", "Checking candidate albums",
                      "Selecting releases")
@@ -10671,9 +10810,21 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         else:
             selected_targets = local_album_targets(yt, model, minimum, args, confirm, config=config)
         if not selected_targets:
+            retire(resume_path, resume_identity)
+            if not args.dry_run:
+                retire(previous_resume, previous_identity)
             return
+    elif complete_all:
+        # Rebuild fresh local evidence for the saved canonical album mode.
+        local_album_tracks(Path.home() / "Music", preview=True, reuse_index=reuse_index)
     plans = []
-    targets_to_resolve = selected_targets if selected_targets is not None else download_targets(yt, model, command, args, confirm)
+    targets_to_resolve = list(selected_targets if selected_targets is not None else download_targets(yt, model, command, args, confirm))
+    if not retry:
+        known = [retry_target(target, target["kind"], target.get("id"))
+                 if target.get("kind") in ("song", "album", "playlist") else None
+                 for target in targets_to_resolve]
+        if known and all(known):
+            checkpoint(known)
     Progress.start_phase("Resolving targets", phase_rate=True)
     for target in progress_iter(targets_to_resolve, "Resolving download targets",
                                 lambda t: t.get('title') or t.get('id', ''), phase_rate=True):
@@ -10719,9 +10870,15 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     if args.dry_run:
         status_print("info", 'Dry run: no files written.')
         return
+    initial_resume = failed_retry_targets(plans, {}, set(), set())
+    if not retry:
+        checkpoint(initial_resume)
     if not args.yes and confirm('Download selected audio? [y/N] ').strip().lower() not in ('y', 'yes'):
+        retire(resume_path, resume_identity)
         status_print("info", 'Cancelled.')
         return
+    if retry and checkpoint(initial_resume):
+        retire(previous_resume, previous_identity)
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
     throttle = DownloadThrottle()
 
@@ -11132,6 +11289,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                         continue
                 ordered_audio.append(audio)
                 processed.add((index, key))
+                if last_checkpoint is None or time.monotonic() - last_checkpoint >= 30:
+                    checkpoint(failed_retry_targets(plans, jobs, processed, manifest_done), force=False)
             if deferred_context and kind in ("album", "playlist"):
                 deferred_manifests += 1
                 manifest_problem = True
@@ -11151,6 +11310,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 write_album_m3u(entries[0][1], title, ordered_audio)
             manifest_done.add(index)
             Progress.advance_overall()
+            if last_checkpoint is None or time.monotonic() - last_checkpoint >= 30:
+                checkpoint(failed_retry_targets(plans, jobs, processed, manifest_done), force=False)
         if metadata_tagger:
             metadata_tagger.report()
     except KeyboardInterrupt:
@@ -11160,6 +11321,15 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         aborted = True
         raise
     finally:
+        # Save before cleanup/reporting so Ctrl+C and ordinary exceptions
+        # leave the most precise available recipe.
+        remaining = failed_retry_targets(plans, jobs, processed, manifest_done)
+        if remaining:
+            checkpoint(remaining)
+        else:
+            retire(resume_path, resume_identity)
+            retire(previous_resume, previous_identity)
+            resume_path = None
         if metadata_tagger is not None:
             cache = getattr(metadata_tagger, "tag_cache", None)
             if cache is not None:
@@ -11178,15 +11348,14 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         if aborted:
             print("  Run stopped before all processing completed; see the error below.")
         incomplete = incomplete or manifest_problem
-        if incomplete or interrupted or aborted:
-            targets = failed_retry_targets(plans, jobs, processed, manifest_done)
-            try:
-                retry_path = write_retry_file(config, targets, fmt, args)
-                if retry_path:
-                    status_print("info", f"Retry file: {retry_path}")
-                    request = "Download retry file " + shlex.quote(str(retry_path))
-                    print("  ytmusic-assistant " + shlex.quote(request))
-            except OSError:
-                status_print("warning", "Could not save retry file; retry the original download request.", flush=True)
+        if remaining:
+            available_resume = resume_path or (previous_resume if previous_identity is not None else None)
+            if available_resume is not None:
+                status_print("info", f"Resume file: {available_resume}")
+                request = "Download retry file " + shlex.quote(str(available_resume))
+                print("  ytmusic-assistant " + shlex.quote(request))
+                record_json_result("download_resume", {"path": str(available_resume)})
+            else:
+                status_print("warning", "No resume checkpoint saved; retry the original download request.", flush=True)
     if incomplete:
         raise DownloadError('Download incomplete. Successful files retained.')
