@@ -3324,6 +3324,7 @@ def _main(*, json_output=False):
     maintenance.add_argument('--benchmark-genres', action='store_true', help='Compare local genre inference batch sizes 4, 8, 16, 32, 64 and 128 without audio/cache changes')
     maintenance.add_argument('--hardlink-identical', '--hardlink', dest='hardlink_identical', action='store_true', help='Hardlink byte-identical local files under ~/Music, preserving names and directories')
     maintenance.add_argument('--complete-albums', type=int, metavar='N', help='Download verified albums with at least N distinct matching local songs in ~/Music')
+    maintenance.add_argument('--number-album-tracks', action='store_true', help='Prefix existing album audio filenames with verified track/disc numbers and update local M3U playlists')
     maintenance.add_argument('--refresh-tag-cache', action='store_true', help='Refresh local SQLite audio tag cache without changing music files')
     maintenance.add_argument('--download-artwork', action='store_true', help='Download missing album covers and artist photos for existing library folders')
     parser.add_argument('--yes',action='store_true',help='Apply supported changes, downloads and migrations without confirmation')
@@ -3360,7 +3361,7 @@ def _main(*, json_output=False):
     args=parser.parse_args()
     if args.json and not args.command and not any((
             args.refresh_genres, args.benchmark_genres, args.hardlink_identical,
-            args.complete_albums is not None, args.refresh_tag_cache, args.download_artwork)):
+            args.complete_albums is not None, args.refresh_tag_cache, args.download_artwork, args.number_album_tracks)):
         parser.error("--json requires a single command or maintenance action; use the interactive shell without --json")
     Progress.enabled = not args.no_progress
     if args.complete_albums is not None:
@@ -3372,6 +3373,18 @@ def _main(*, json_output=False):
     begin_request_metrics(not args.dry_run and not args.benchmark_genres)
     try:
         command = ' '.join(args.command)
+        if args.number_album_tracks or _track_filename_request(command):
+            if ((args.number_album_tracks and command and not _track_filename_request(command)) or
+                    args.refresh_genres or args.benchmark_genres or args.hardlink_identical or
+                    args.complete_albums is not None or args.refresh_tag_cache or args.download_artwork or
+                    any(getattr(args, name, None) is not None for name in (
+                        'db_limit', 'db_offset', 'lastfm_file', 'listenbrainz_file', 'limusic_db',
+                        'stats_timezone', 'stats_output', 'letterboxd_file', 'steam_file',
+                        'steam_collections_file', 'steam_collection', 'genre_batch_size')) or
+                    args.overwrite_tags or args.playlist_directory or args.convert_mp3 or args.prefer_m4a or args.select_albums):
+                raise AssistantError('Album filename numbering is a standalone local maintenance operation.')
+            _rename_album_tracks(args, input, config=CONFIG)
+            return 0
         if all_taste_request(command):
             refresh_all_taste(args)
             return 0
@@ -3531,6 +3544,8 @@ from ytmusic_download import benchmark_genres as _benchmark_genres
 from ytmusic_download import download_library_artwork as _download_library_artwork
 from ytmusic_download import hardlink_request as _hardlink_request
 from ytmusic_download import hardlink_library as _hardlink_library
+from ytmusic_download import track_filename_request as _track_filename_request
+from ytmusic_download import rename_album_tracks as _rename_album_tracks
 from ytmusic_download import tag_cache_request as _tag_cache_request
 from ytmusic_download import refresh_tag_cache as _refresh_tag_cache
 from ytmusic_download import database_request as _database_request
@@ -3561,6 +3576,8 @@ def execute(yt, model, command, args, confirm=input):
         inspection = _database_request(command)
         if inspection:
             return _inspect_database(inspection, CONFIG)
+        if _track_filename_request(command):
+            return _rename_album_tracks(args, confirm, config=CONFIG)
         if _tag_cache_request(command):
             return _refresh_tag_cache(args, config=CONFIG)
         if _hardlink_request(command):
