@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Preserve throughput history across album/item boundaries and auxiliary nested progress in download selection, resolution, checking, transfer and processing stages; count only primary stage work.
+
 - Simplify the terminal dashboard with open top and sides, a lighter spaced vertical divider and a retained bottom rule.
 
 - Frame the live statistics and throughput graph with Unicode box-drawing borders, responsive dividers and ASCII fallback; preserve graph alignment and clickable controls.

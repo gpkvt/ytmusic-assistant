@@ -828,6 +828,44 @@ def test_throughput_resets_for_each_phase_and_nested_scope(terminal, monkeypatch
             assert "   1/   2  50%" in lines[-1]
 
 
+def test_download_phase_history_survives_nested_and_repeated_items(terminal, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    monkeypatch.setattr(dl.Progress, "RATE_SAMPLE_SECONDS", 5)
+    stages = ("Selecting releases", "Resolving targets", "Checking tracks",
+              "Downloading tracks", "Processing audio")
+    with dl.Progress.operation(), dl.Progress("Preparing downloads") as outer:
+        dl.Progress.plan_phases(stages)
+        overall = dl.Progress._operation
+        for stage in stages:
+            dl.Progress.start_phase(stage, phase_rate=True)
+            assert overall.rate_samples == []
+            token = overall.rate_scope
+            for index in range(3):
+                with dl.Progress(f"{stage}: album {index}", 2, phase_rate=True) as album:
+                    assert overall.rate_scope is token
+                    album.advance()
+                    with dl.Progress("Nested catalogue work", 20) as nested:
+                        nested.advance(20)
+                        assert overall.rate_scope is token
+                        clock[0] += 5
+                        nested.render_lines(120, 32)
+                        assert overall.rate_samples == [12] + [24] * index
+                    album.advance()
+                assert overall.rate_scope is token
+                outer.render_lines(120, 32)
+                assert overall.rate_sample_count == 1
+            dl.Progress.start_phase(stage, phase_rate=True)
+            assert overall.rate_scope is token
+            assert overall.rate_samples == [12, 24, 24]
+        # An explicit new sampling interval still clears the phase history.
+        dl.Progress.adjust_graph(b"+")
+        assert overall.rate_samples == []
+        assert overall.rate_sample_count == 0
+        assert overall.rate_scope is token
+
+
 def test_multiline_rate_chart_ascii_fallback():
     from types import SimpleNamespace
     with dl.Progress.operation():

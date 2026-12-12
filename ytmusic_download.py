@@ -290,7 +290,7 @@ class Progress:
             Progress.stop_keys()
 
 
-    def __init__(self, title, total=None, *, stack_items=False, track_overall=False):
+    def __init__(self, title, total=None, *, stack_items=False, track_overall=False, phase_rate=False):
         self.title = progress_text(title, width=None)
         self.stack_items = stack_items
         self.track_overall = track_overall
@@ -302,6 +302,8 @@ class Progress:
         self.collection_snapshot = None
         self.taste_snapshot = None
         self.rate_scope = None
+        self.rate_phase_scope = None
+        self.phase_rate = phase_rate
         self.rate_samples = []
         self.rate_sample_started = None
         self.rate_sample_count = 0
@@ -354,15 +356,21 @@ class Progress:
             if cls._operation is not None:
                 cls._operation.phase_names = tuple(names)
                 cls._operation.phase_index = 0
+                cls._operation.rate_phase_scope = None
+                cls._operation.reset_rate_scope(None)
 
     @classmethod
-    def start_phase(cls, name):
+    def start_phase(cls, name, *, phase_rate=False):
         with cls._lock:
             overall = cls._operation
             if overall is not None and name in overall.phase_names:
                 index = overall.phase_names.index(name) + 1
                 if index != overall.phase_index:
                     overall.phase_index = index
+                    overall.rate_phase_scope = object() if phase_rate else None
+                    overall.reset_rate_scope(None)
+                elif phase_rate and overall.rate_phase_scope is None:
+                    overall.rate_phase_scope = object()
                     overall.reset_rate_scope(None)
 
     @classmethod
@@ -419,7 +427,9 @@ class Progress:
         with self._lock:
             self.parent = Progress._current
             self.clear()
-            Progress.start_phase(self.title)
+            Progress.start_phase(self.title, phase_rate=self.phase_rate)
+            if self.phase_rate and Progress._operation is not None:
+                self.rate_phase_scope = Progress._operation.rate_phase_scope
             self.stream = sys.stderr
             self.started = time.monotonic()
             Progress._current = self
@@ -677,7 +687,9 @@ class Progress:
                 for day, counts in rows]
 
     def reset_rate_scope(self, scope):
-        """Start a fresh sampling window for a different active phase."""
+        """Use a stable logical-phase token when repeated/nested scopes share a graph."""
+        if self.rate_phase_scope is not None:
+            scope = self.rate_phase_scope
         if self.rate_scope is scope:
             return
         self.rate_scope = scope
@@ -1092,11 +1104,14 @@ class Progress:
             with self._lock:
                 self.completed += count
                 overall = Progress._operation
-                # Count the displayed scope only, so parent/child updates
-                # cannot double-count the same concurrent completion.
-                if overall is not None and Progress._current is self:
-                    overall.reset_rate_scope(self)
-                    overall.rate_sample_count += max(0, count)
+                # Phase-wide graphs count only explicitly designated primary
+                # work, not nested catalogue calls or unrelated wrapper steps.
+                if overall is not None:
+                    primary = (self.phase_rate and self.rate_phase_scope is overall.rate_phase_scope
+                               if overall.rate_phase_scope is not None else Progress._current is self)
+                    if primary:
+                        overall.reset_rate_scope(self)
+                        overall.rate_sample_count += max(0, count)
                 if self.track_overall:
                     self.advance_overall(count)
                 worker = getattr(self._worker, "activity", None)
@@ -1143,14 +1158,15 @@ class Progress:
                         pass
 
 
-def progress_iter(iterable, title, label=None, *, total=None, stack_items=False, track_overall=False):
+def progress_iter(iterable, title, label=None, *, total=None, stack_items=False, track_overall=False, phase_rate=False):
     """Count completed iterations, including skipped items; unknown totals use a timer."""
     if total is None:
         try:
             total = len(iterable)
         except TypeError:
             pass
-    with Progress(title, total, stack_items=stack_items, track_overall=track_overall) as progress:
+    with Progress(title, total, stack_items=stack_items, track_overall=track_overall,
+                  phase_rate=phase_rate) as progress:
         yield from progress.items(iterable, label)
 
 
@@ -10437,7 +10453,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
             exclusions.remember("album", artist, title, "lookup_failed")
             failures.append((artist, title, type(exc).__name__))
 
-    Progress.start_phase("Selecting releases")
+    Progress.start_phase("Selecting releases", phase_rate=True)
     groups = []
     for option in qualified.values():
         artist_key = norm(option["_local_artist"])
@@ -10454,7 +10470,9 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
             groups.append(combined)
         else:
             groups.append([option])
-    for options in progress_iter(groups, "Selecting competing releases", lambda group: group[0]["_local_artist"] + " — " + group[0]["title"]):
+    for options in progress_iter(groups, "Selecting competing releases",
+                                 lambda group: group[0]["_local_artist"] + " — " + group[0]["title"],
+                                 phase_rate=True):
         artist = options[0]["_local_artist"]
         rank_title = options[0]["title"]
         rank_evidence = album_evidence_digest(sorted(option["id"] for option in options))
@@ -10582,8 +10600,9 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             return
     plans = []
     targets_to_resolve = selected_targets if selected_targets is not None else download_targets(yt, model, command, args, confirm)
-    Progress.start_phase("Resolving targets")
-    for target in progress_iter(targets_to_resolve, "Resolving download targets", lambda t: t.get('title') or t.get('id', '')):
+    Progress.start_phase("Resolving targets", phase_rate=True)
+    for target in progress_iter(targets_to_resolve, "Resolving download targets",
+                                lambda t: t.get('title') or t.get('id', ''), phase_rate=True):
         kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
         entries = []
         for row, location in catalogue_results(yt, tracks, "Resolving track locations", music_location, label):
@@ -10906,14 +10925,14 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     # slots without a download. Each collection also reserves a manifest decision.
     entry_count = sum(len(entries) for _, _, entries, _, _ in plans)
     Progress.plan_overall(3 * entry_count + len(plans))
-    Progress.start_phase("Checking tracks")
+    Progress.start_phase("Checking tracks", phase_rate=True)
     try:
         for kind, title, entries, unavailable, target in plans:
             manifest = []
             album = album_display_name(title, entries) if kind == "album" else title
             for row, folder, filename in progress_iter(
                     entries, "Checking tracks", lambda entry: f"{album} — {label(entry[0])}",
-                    stack_items=True, track_overall=True):
+                    stack_items=True, track_overall=True, phase_rate=True):
                 if not retry_selected(target or {}, row):
                     manifest.append(None)
                     continue
@@ -10936,7 +10955,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 manifest.append(key)
             manifests.append((kind, title, entries, manifest, unavailable, target))
         Progress.advance_overall(entry_count - len(pending))
-        Progress.start_phase("Downloading tracks")
+        Progress.start_phase("Downloading tracks", phase_rate=True)
         if pending:
             executable = ensure_ytdlp_current()
             if not executable:
@@ -10945,7 +10964,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 raise DownloadError('Install ffmpeg using APT.')
             runtime_options = downloader_js_runtime()
         status_print("info", f'{len(pending)} unique pending downloads; starting limit {DOWNLOAD_WORKERS} simultaneous downloads.', flush=True)
-        with Progress("Downloading tracks", len(pending), stack_items=True, track_overall=True) as transfer, ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
+        with Progress("Downloading tracks", len(pending), stack_items=True, track_overall=True,
+                      phase_rate=True) as transfer, ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
             remaining = iter(pending.values())
             futures = set()
             exhausted = False
@@ -10972,7 +10992,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 for future in futures:
                     future.cancel()
                 raise
-        Progress.start_phase("Processing audio")
+        Progress.start_phase("Processing audio", phase_rate=True)
         if any(job.audio is not None for job in jobs.values()):
             metadata_tagger = MusicMetadataTagger(yt)
             metadata_tagger.overwrite_tags = getattr(args, 'overwrite_tags', False)
@@ -10993,7 +11013,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             phase = ("Tags: " + album_display_name(title, entries)) if kind == "album" else "Tagging and processing audio"
             for key, (row, folder, filename) in progress_iter(
                     zip(manifest, entries), phase, lambda item: label(item[1][0]),
-                    total=len(entries), stack_items=True, track_overall=True):
+                    total=len(entries), stack_items=True, track_overall=True, phase_rate=True):
                 if key is None:
                     # Other collection entries are only inspected to preserve
                     # the complete manifest; never download, tag or convert them.
