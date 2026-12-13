@@ -96,3 +96,44 @@ def test_final_overflow_leaves_original_report_directly_above_footer(session, mo
     assert stdout.getvalue() == "\n".join(lines) + "\n"
     assert "Overall progress" in stderr.getvalue()
     assert "report line" not in stderr.getvalue()
+
+
+def test_question_appears_once_and_answer_clears_live_pane(session, monkeypatch):
+    root, overall, _, _ = session
+    progress_print("Preview first")
+    progress_print("Preview second")
+    overall.prompt_question = "Proceed?"
+    progress_print("Proceed?", file=sys.stderr)
+    overall.prompt_value = "yes"
+    overall.prompt_cursor = 3
+    rows = root.render_lines(100, 20)
+    assert rows.count("Proceed?") == 1
+    assert rows[-3] == "Proceed?"
+    assert "yes" in rows[-2]
+    Progress.finish_session_prompt()
+    rows = root.render_lines(100, 20)
+    assert not any("Preview" in row or "Proceed?" in row or "yes" in row for row in rows)
+    assert overall.diagnostics[:] == ["Preview first", "Preview second", "Proceed?"]
+    assert root.scroll_diagnostics("page_up")
+    assert "Proceed?" in root.render_lines(100, 20)
+    assert root.scroll_diagnostics("end")
+    assert "Proceed?" not in root.render_lines(100, 20)
+    progress_print("New work")
+    assert "New work" in root.render_lines(100, 20)
+    assert "Preview first" not in root.render_lines(100, 20)
+    monkeypatch.setattr(root, "terminal_width", lambda: 10)
+    root.prepare_message_history(10)
+    assert "".join(root.diagnostic_lines(10, 20, capacity=10)) == "New work"
+
+
+def test_repeated_prompt_clears_each_preview_without_losing_history(session):
+    root, overall, _, _ = session
+    for question in ("First?", "Second?"):
+        progress_print("Options for " + question)
+        overall.prompt_question = question
+        progress_print(question, file=sys.stderr)
+        assert root.render_lines(100, 20).count(question) == 1
+        Progress.finish_session_prompt()
+        assert question not in root.render_lines(100, 20)
+    assert overall.diagnostics[:] == [
+        "Options for First?", "First?", "Options for Second?", "Second?"]
