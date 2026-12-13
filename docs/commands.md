@@ -1103,6 +1103,28 @@ ytmusic-assistant --stats-output "$HOME/listening-reports" 'Export stats overvie
 
 The index scans regular HTML files in the chosen directory only, including legacy reports and taste tag clouds with custom filenames. Only the current managed taste cloud (or newest legacy export when none is managed) appears in a dedicated section with its cached profile count. New cloud exports automatically refresh the index in their output directory, unless an unrelated index prevents replacement. An explicit overview rebuild selects a link without modifying or deleting existing clouds. It does not traverse subdirectories, follow file symlinks, import unrelated HTML or request live listening history. It replaces only its own marked generated index, never individual reports or an unrelated `index.html`. Use `--dry-run` to preview without writing and `--json` for the structured overview path, calendar-report count and separate `taste_clouds` count. No authentication, local inference or external resources are needed.
 
+## Local MP3 copy and sync
+
+The installed main tool copies missing audio files as MP3 to any explicit existing local or mounted destination directory. It preserves the relative directory structure and existing files, uses no YouTube Music authentication or local AI, and does not create a persistent inventory.
+
+```bash
+ytmusic-assistant --sync-mp3 --destination /media/usb/Music --dry-run
+ytmusic-assistant --copy-mp3 --source ~/Music --destination /media/usb/Music --workers 16 --yes
+ytmusic-assistant --destination /mnt/fritz-nas/Kingston --require-smb 'Copy music as MP3'
+ytmusic-assistant --json --sync-mp3 --destination /media/usb/Music --quality 0 --dry-run
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--sync-mp3`, `--copy-mp3` | Add missing MP3 files; also accepts the text commands Copy MP3, Sync MP3, Copy music as MP3 and Sync music as MP3 |
+| `--source DIR` | Source directory (default ~/Music) |
+| `--destination DIR` | Required existing destination directory; cannot overlap source |
+| `--workers N`, `-j N` | 1–1024 concurrent jobs, default 4 |
+| `--quality N` | LAME VBR quality 0–9, default 2 |
+| `--require-smb` | Require an SMB/GVFS destination mount, recommended for NAS synchronization |
+
+Normal confirmation, `--yes`, `--dry-run`, progress options and `--json` apply. JSON includes an `mp3_sync` result with source, destination, preview/cancelled flags and missing, copied, existing and failed counts. MP3 copy options cannot be combined with unrelated commands. Existing destination files are not updated or deleted. Re-running after interruption skips completed files. A generic explicit destination may be an ordinary local directory; use `--require-smb` when it must be a NAS mount.
+
 ## Standalone FRITZ!NAS sync
 
 From the repository checkout, run `python3 sync_mp3.py --help` for all options.
