@@ -10938,7 +10938,7 @@ def resume_checked_key(row, folder, filename, fmt):
 
 
 def resume_checked_audio(work, row, folder, filename, fmt):
-    """Return a validated path, False for a saved queue decision, or None to recheck."""
+    """Restore an unchanged saved path, a pending decision, or None to recheck."""
     if work is None:
         return None
     key = resume_checked_key(row, folder, filename, fmt)
@@ -10947,7 +10947,7 @@ def resume_checked_audio(work, row, folder, filename, fmt):
 
 
 def resume_validate_checked_record(data, row, folder, filename, fmt):
-    """Validate an immutable saved decision without accessing a live journal."""
+    """Check a saved decision against the current filesystem identity."""
     if data == {"pending": True}:
         # A completed negative check is a queue decision, NOT proof of
         # absence. The transfer worker always rechecks actual destination
@@ -10966,12 +10966,11 @@ def resume_validate_checked_record(data, row, folder, filename, fmt):
                 r"(?:(?:\d{2,4})-)?\d{2,4} - " + re.escape(repair_music_text(filename)), path.stem))):
         return None
     try:
-        if list(AudioTagCache.stamp(path)) != data["stamp"]:
-            return None
-        valid, duration = audio_integrity(path)
-        if valid and duration_matches(duration, row) and list(AudioTagCache.stamp(path)) == data["stamp"]:
+        # A committed decision is reusable only for the same complete regular
+        # file. Do not decode unchanged audio again on every resumed run.
+        if list(AudioTagCache.stamp(path)) == data["stamp"]:
             return path
-    except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+    except (OSError, ValueError, DownloadError):
         pass
     return None
 
@@ -12510,32 +12509,9 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
     try:
         restored_checks = {}
         restored_transfers = 0
-        # Revalidate saved positive decisions before starting the checking
-        # phase. Missing/stale destinations still go through normal checks.
-        if work is not None and any(phase == "checked-track" for phase, _ in work.records):
-            checks = {}
-            for _, _, entries, _, target in plans:
-                for row, folder, filename in entries:
-                    if retry_selected(target or {}, row):
-                        checks.setdefault(str(folder / filename), (row, folder, filename))
-            saved_records = {}
-            for key, (row, folder, filename) in checks.items():
-                journal_key = resume_checked_key(row, folder, filename, fmt)
-                saved_records[key] = work.get("checked-track", journal_key) if journal_key is not None else None
-
-            def revalidate(key):
-                row, folder, filename = checks[key]
-                return resume_validate_checked_record(saved_records[key], row, folder, filename, fmt)
-
-            Progress.start_phase("Checking tracks", phase_rate=True)
-
-            # The journal and check inputs are read-only until this pool
-            # drains. All checkpoint updates and destination changes remain
-            # on the owning thread; provider pacing is unrelated to these probes.
-            for key, result in parallel_results(
-                    checks, "Revalidating saved track checks", revalidate,
-                    lambda key: label(checks[key][0]), workers=4, stack_items=True):
-                restored_checks[key] = result
+        # Restore saved decisions inline during queue reconstruction. No
+        # separate worker pool or per-track stream probes for unchanged files.
+        has_saved_checks = work is not None and any(phase == "checked-track" for phase, _ in work.records)
         needed = {}
         restored_count = 0
         for index, (kind, title, entries, unavailable, target) in enumerate(plans):
@@ -12555,7 +12531,9 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     continue
                 job = DownloadJob(row, folder, filename)
                 jobs[key] = job
-                existing = restored_checks.get(key)
+                existing = resume_checked_audio(work, row, folder, filename, fmt) if has_saved_checks else None
+                if existing is not None:
+                    restored_checks[key] = existing
                 if existing is False:
                     pending[key] = job
                     restored_count += 1
@@ -12568,6 +12546,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     needed[key] = (job, album)
             manifests.append((kind, title, entries, manifest, unavailable, target))
         Progress.advance_overall(restored_count, restored=True)
+        if restored_checks:
+            status_print("info", f"Resume: restored {len(restored_checks):,} saved track decisions without repeated audio probes.")
         if needed:
             resume_start_phase(work, "Checking tracks", phase_rate=True)
             def check_label(key):
@@ -12630,7 +12610,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         # Preserve the original target/track order even when restored and
         # freshly checked jobs were discovered in separate passes.
         pending = {key: jobs[key] for key in jobs if key in pending}
-        if not needed and any(value is not None for value in restored_checks.values()):
+        if not needed and restored_checks:
             resume_skip_phase("Checking tracks")
         resume_finish_phase(work, "Checking tracks", phase_scope,
                             {"checked": len(jobs), "pending": len(pending)})
