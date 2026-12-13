@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep compact interactive transfer warnings and errors in the live diagnostic pane without clearing the full terminal frame; replay permanent messages together when transfers finish or are interrupted.
+
 - Save completed phase snapshots and original phase order in the resume journal; skip prior discovery and resolution phases, restore canonical candidate indices and verified check/queue decisions, and bypass empty transfer stages.
 - Save durable per-run phase work alongside download resume recipes, including revalidated local scan tags, catalogue lookup results, release choices, resolved track plans and completed processing marks; restore resolved target counts and avoid repeating committed work.
 - Retain 4096 diagnostic lines per operation with keyboard and mouse-wheel scrollback in the existing twelve-row pane; preserve a scrolled view as new messages arrive.
