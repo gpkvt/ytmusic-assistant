@@ -81,7 +81,7 @@ class Progress:
     COLLECTION_MIN_HEIGHT = 32
     COLLECTION_MIN_WIDTH = 72
     STATS_REFRESH_SECONDS = 15.0
-    RATE_SAMPLE_SECONDS = 5
+    RATE_SAMPLE_SECONDS = 1.0
     # Retain enough real samples to fill wide terminals and survive resizing.
     RATE_HISTORY_SIZE = 4096
     RATE_GRAPH_ROWS = 4
@@ -110,8 +110,8 @@ class Progress:
                 return result
             return parse
 
-        parser.add_argument("--graph-interval", type=bounded(float, 0.25, 60), default=5,
-                            metavar="SECONDS", help="Throughput sample interval, 0.25–60 s (default 5)")
+        parser.add_argument("--graph-interval", type=bounded(float, 0.25, 60), default=1.0,
+                            metavar="SECONDS", help="Throughput sample interval, 0.25–60 s (default 1)")
         parser.add_argument("--graph-history", type=bounded(int, 10, 240), default=4096,
                             metavar="SAMPLES", help="Optional history limit, 10–240; default fills available graph width (retains up to 4096 samples)")
         parser.add_argument("--progress-refresh", type=bounded(float, 0.05, 2), default=0.125,
