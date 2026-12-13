@@ -12412,10 +12412,17 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 for row, folder, filename in entries:
                     if retry_selected(target or {}, row):
                         checks.setdefault(str(folder / filename), (row, folder, filename))
-            with Progress("Revalidating saved track checks", len(checks)) as validation:
-                for key in validation.items(checks, lambda key: label(checks[key][0])):
-                    row, folder, filename = checks[key]
-                    restored_checks[key] = resume_checked_audio(work, row, folder, filename, fmt)
+            def revalidate(key):
+                row, folder, filename = checks[key]
+                return resume_checked_audio(work, row, folder, filename, fmt)
+
+            # The journal and check inputs are read-only until this pool
+            # drains. All checkpoint updates and destination changes remain
+            # on the owning thread; provider pacing is unrelated to these probes.
+            for key, result in parallel_results(
+                    checks, "Revalidating saved track checks", revalidate,
+                    lambda key: label(checks[key][0]), workers=4):
+                restored_checks[key] = result
         checking_started = False
         for index, (kind, title, entries, unavailable, target) in enumerate(plans):
             manifest = []
