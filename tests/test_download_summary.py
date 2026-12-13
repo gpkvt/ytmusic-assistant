@@ -459,6 +459,30 @@ def test_restricted_resume_skips_deferred_manifest_context(fake_download, monkey
     assert json.loads(recipe.read_text())["targets"][0]["track_ids"] == [bad["videoId"]]
 
 
+def test_tagged_audio_replacement_retires_only_unlinked_inode(tmp_path):
+    root, config = tmp_path / "Music", tmp_path / "config"
+    root.mkdir()
+    config.mkdir()
+    with dl.AudioTagCache(root=root, config=config) as cache:
+        for keep_alias in (False, True):
+            path = root / ("shared.webm" if keep_alias else "single.webm")
+            path.write_bytes(b"old audio")
+            stamp = cache.stamp(path)
+            cache.tags(path, lambda: {"title": "Original"})
+            if keep_alias:
+                alias = root / "alias.webm"
+                alias.hardlink_to(path)
+            temporary = root / ".replacement.webm"
+            temporary.write_bytes(b"new audio")
+            cache.replace_tagged_audio(temporary, path)
+            cache.tags(path, lambda: {"title": "New"})
+            old = cache.db.execute(
+                "SELECT title FROM audio_tags WHERE root=? AND device=? AND inode=?",
+                (str(root), *stamp[:2])).fetchone()
+            assert bool(old) == keep_alias
+        assert cache.db.execute("SELECT COUNT(*) FROM audio_tags").fetchone()[0] == 3
+
+
 def test_download_populates_actual_tag_cache_before_network_tagging(fake_download, monkeypatch, tmp_path):
     import sqlite3
     music, config, target = fake_download
