@@ -326,6 +326,7 @@ class Progress:
         self.work_started = None
         self.diagnostics = []
         self.diagnostic_offset = 0  # Zero follows the live tail.
+        self.deferred_terminal_output = None
         self.collection_snapshot = None
         self.taste_snapshot = None
         self.rate_scope = None
@@ -453,6 +454,33 @@ class Progress:
                 current.stream.flush()
             except (OSError, ValueError):
                 pass
+
+    @contextmanager
+    def defer_transfer_output(self):
+        """Keep compact transfer diagnostics live, replay permanent output once."""
+        # Redirected and JSON output must retain its usual delivery behavior.
+        # Explicit verbose mode also keeps its immediate detailed output.
+        if (self.stream is None or Progress._current is not self
+                or VERBOSE_DOWNLOADS or not sys.stdout.isatty()
+                or hasattr(sys.stdout, "record_result")):
+            yield
+            return
+        with tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+t",
+                                           encoding="utf-8", newline="") as output:
+            with self._lock:
+                self.deferred_terminal_output = output
+            try:
+                yield
+            finally:
+                # The worker pool has drained before this context exits, even
+                # on cancellation. Keep the original messages and order.
+                with self._lock:
+                    self.deferred_terminal_output = None
+                    if output.tell():
+                        Progress.clear()
+                        output.seek(0)
+                        shutil.copyfileobj(output, sys.stdout)
+                        sys.stdout.flush()
 
     def inherit_frame(self, previous):
         """Transfer ownership of an already allocated terminal frame."""
@@ -1625,8 +1653,8 @@ def status_print(status, message, **kwargs):
 def progress_print(*args, **kwargs):
     # Application messages must not overwrite the transient stderr line.
     with Progress._lock:
-        Progress.clear()
-        if Progress._current is not None:
+        current = Progress._current
+        if current is not None:
             kwargs.setdefault("flush", True)
         message = " ".join(map(str, args))
         plain = re.sub(r"\x1b\[[0-9;]*m", "", message)
@@ -1645,6 +1673,13 @@ def progress_print(*args, **kwargs):
         if (severity and len(args) == 1 and isinstance(args[0], str)
                 and stream.isatty() and not hasattr(sys.stdout, "record_result")):
             args = (terminal_status_marker(severity, stream) + " " + args[0],)
+        if (current is not None and current.deferred_terminal_output is not None
+                and stream is sys.stdout):
+            # Diagnostics have already entered the live history above. Do not
+            # clear the frame just to print a provider warning to scrollback.
+            kwargs["file"] = current.deferred_terminal_output
+        else:
+            Progress.clear()
         return builtins.print(*args, **kwargs)
 
 
@@ -12332,7 +12367,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             runtime_options = downloader_js_runtime()
             status_print("info", f'{len(pending)} unique pending downloads; starting limit {DOWNLOAD_WORKERS} simultaneous downloads.', flush=True)
             with Progress("Downloading tracks", len(pending), stack_items=True, track_overall=True,
-                          phase_rate=True) as transfer, ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
+                          phase_rate=True) as transfer, transfer.defer_transfer_output(), \
+                    ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
                 remaining = iter(pending.values())
                 futures = set()
                 exhausted = False
