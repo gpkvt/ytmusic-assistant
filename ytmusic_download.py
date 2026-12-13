@@ -66,6 +66,95 @@ def progress_width(text, width):
     return "".join(result)
 
 
+def wrap_message_rows(line, width):
+    """Wrap without dropping characters or splitting a wide glyph."""
+    width = max(2, width)
+    start = used = 0
+    for index, char in enumerate(line):
+        cells = terminal_char_width(char)
+        if used + cells > width:
+            yield line[start:index]
+            start, used = index, 0
+        used += cells
+    yield line[start:]
+
+
+class SessionMessageHistory:
+    """Full session history, with compact row indices and private temporary storage."""
+
+    def __init__(self):
+        from array import array
+
+        self.file = tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+b")
+        self.offsets = array("Q")
+        self.ends = array("Q")
+        self.width = 80
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.file.close()
+
+    def __len__(self):
+        return self.ends[-1] if self.ends else 0
+
+    def read_line(self, index):
+        self.file.seek(self.offsets[index])
+        return self.file.readline().decode("utf-8").removesuffix("\n")
+
+    def append(self, line):
+        self.file.seek(0, os.SEEK_END)
+        self.offsets.append(self.file.tell())
+        self.file.write((line + "\n").encode("utf-8"))
+        count = sum(1 for _ in wrap_message_rows(line, self.width))
+        self.ends.append(len(self) + count)
+        return count
+
+    def resize(self, width, offset=0):
+        """Reflow all logical lines; retain the viewed logical line on resize."""
+        from bisect import bisect_right
+
+        width = max(2, width)
+        if width == self.width:
+            return offset
+        old_end = max(0, len(self) - offset)
+        anchor = bisect_right(self.ends, max(0, old_end - 1)) if old_end else 0
+        self.width = width
+        del self.ends[:]
+        for index in range(len(self.offsets)):
+            count = sum(1 for _ in wrap_message_rows(self.read_line(index), width))
+            self.ends.append(len(self) + count)
+        if offset and self.ends:
+            return len(self) - self.ends[min(anchor, len(self.ends) - 1)]
+        return 0
+
+    def __getitem__(self, key):
+        """Read only the logical lines intersecting a requested page."""
+        from bisect import bisect_right
+
+        if not isinstance(key, slice):
+            raise TypeError("session history requires a row slice")
+        start, stop, step = key.indices(len(self))
+        if step != 1:
+            raise ValueError("session history requires a contiguous row slice")
+        if start >= stop:
+            return []
+        index = bisect_right(self.ends, start)
+        result = []
+        while index < len(self.ends):
+            base = self.ends[index - 1] if index else 0
+            if base >= stop:
+                break
+            for row, text in enumerate(wrap_message_rows(self.read_line(index), self.width), base):
+                if row >= stop:
+                    break
+                if row >= start:
+                    result.append(text)
+            index += 1
+        return result
+
+
 class Progress:
     """One shared stderr status block; only the main thread owns progress scopes."""
 
@@ -417,13 +506,14 @@ class Progress:
         if cls._session_root is not None or not cls.session_available():
             return callback()
         with cls.operation(), tempfile.SpooledTemporaryFile(
-                max_size=1024 * 1024, mode="w+t", encoding="utf-8", newline="") as output:
+                max_size=1024 * 1024, mode="w+t", encoding="utf-8", newline="") as output, SessionMessageHistory() as history:
             with cls("Ready") as root:
                 if root.thread is None:
                     return callback()
                 with cls._lock:
                     cls._session_root = root
                     root.deferred_terminal_output = output
+                    cls._operation.diagnostics = history
                 def finish(code):
                     with cls._lock:
                         root.session_status = "done" if code == 0 else "interrupted" if code == 130 else "stopped"
@@ -504,39 +594,48 @@ class Progress:
         self.completed = self.restored_completed = count
 
     @classmethod
+    def prepare_message_history(cls, width):
+        overall = cls._operation
+        if overall is not None and isinstance(overall.diagnostics, SessionMessageHistory):
+            overall.diagnostic_offset = overall.diagnostics.resize(
+                max(2, width - 3), overall.diagnostic_offset)
+
+    @classmethod
     def remember_diagnostic(cls, message, *, preserve_spacing=False):
-        """Retain bounded sanitized messages and return the number of display rows."""
+        """Retain complete session messages, or bounded standalone diagnostics."""
         with cls._lock:
             overall = cls._operation
             if overall is None:
                 return 0
+            session = cls._session_root is not None
+            if session and cls._current is not None:
+                cls.prepare_message_history(cls._current.terminal_width())
             count = 0
             for line in str(message).splitlines():
                 line = re.sub(r"\x1b\[[0-9;]*m", "", line)
                 if preserve_spacing:
-                    line = "".join(ch if ch.isprintable() else " " for ch in line.expandtabs(4))[:4096]
+                    line = "".join(ch if ch.isprintable() else " " for ch in line.expandtabs(4))
+                    if not session:
+                        line = line[:4096]
                 else:
-                    line = progress_text(line)
-                if not line.strip() and cls._session_root is None:
+                    line = progress_text(line, width=None if session else 220)
+                if not line.strip() and not session:
                     continue
-                rows = [line]
-                if line and cls._session_root is not None and cls._current is not None:
-                    # Make long questions, URLs and messages reviewable before
-                    # answering. Preserve the full original in the transcript.
-                    width = max(4, cls._current.terminal_width() - 3)
-                    rows = []
-                    while line:
-                        part = progress_width(line, width)
-                        rows.append(part)
-                        line = line[len(part):]
-                count += len(rows)
-                overall.diagnostics.extend(rows)
-                del overall.diagnostics[:-cls.DIAGNOSTIC_HISTORY_SIZE]
+                if isinstance(overall.diagnostics, SessionMessageHistory):
+                    added = overall.diagnostics.append(line)
+                else:
+                    rows = [line]
+                    if session and cls._current is not None:
+                        rows = list(wrap_message_rows(line, cls._current.terminal_width() - 3))
+                    overall.diagnostics.extend(rows)
+                    if not session:
+                        del overall.diagnostics[:-cls.DIAGNOSTIC_HISTORY_SIZE]
+                    added = len(rows)
+                count += added
                 if overall.diagnostic_offset:
-                    # Keep the same visible messages while new ones arrive,
-                    # unless the oldest retained messages have been evicted.
+                    # Preserve the viewed page as new lines arrive.
                     overall.diagnostic_offset = min(
-                        len(overall.diagnostics) - 1, overall.diagnostic_offset + len(rows))
+                        len(overall.diagnostics) - 1, overall.diagnostic_offset + added)
             return count
 
     @classmethod
@@ -877,6 +976,7 @@ class Progress:
             if overall is None or height < 2:
                 return False
             width = self.terminal_width()
+            self.prepare_message_history(width)
             _, _, capacity, _ = self.message_layout(width, height, self.dashboard_lines(width, height))
             if not capacity:
                 return False
@@ -1239,8 +1339,11 @@ class Progress:
         prompting = overall.prompt_question is not None
         session = Progress._session_root is not None
         if session and prompting:
-            # Keep the editor at the bottom, with as much preceding output as fits.
-            phase = self.prompt_lines(width, min(2, available)) if available else []
+            # Keep a question and its editor at the bottom; long questions
+            # remain in the full message history even on very small screens.
+            question_rows = sum(1 for _ in wrap_message_rows(overall.prompt_question, width))
+            prompt_height = min(available, max(2, min(question_rows + 1, available - 1)))
+            phase = self.prompt_lines(width, prompt_height) if available else []
         else:
             phase_height = available - reserved
             phase = (self.prompt_lines(width, phase_height) if prompting
@@ -1262,6 +1365,7 @@ class Progress:
             overall = Progress._operation
             if overall is not None and height >= 2:
                 self.sample_throughput()
+                self.prepare_message_history(width)
                 collection = self.dashboard_lines(width, height)
                 phase, phase_start, reserved, message_start = self.message_layout(width, height, collection)
                 errors = self.diagnostic_lines(width, height, capacity=reserved)
@@ -1291,7 +1395,8 @@ class Progress:
         editor = progress_width(prefix + before + marker + after, width)
         if height <= 1:
             return [editor]
-        return [progress_width(question, width), editor]
+        question_rows = list(wrap_message_rows(question, width))
+        return question_rows[-(height - 1):] + [editor]
 
     def diagnostic_lines(self, width, height, *, capacity=None):
         overall = Progress._operation
@@ -1647,8 +1752,23 @@ class Progress:
                     # messages once, and leave the final dashboard visible.
                     Progress.stop_keys()
                     try:
-                        self.flush_deferred_output()
-                        self._render(force=True)
+                        width, height = self.terminal_width(), self.terminal_height()
+                        self.prepare_message_history(width)
+                        _, _, capacity, _ = self.message_layout(
+                            width, height, self.dashboard_lines(width, height))
+                        overflowing = (self.session_archived_rows > 0
+                                       or len(overall.diagnostics) > capacity)
+                        if overflowing:
+                            # Print the remaining report contiguously, without
+                            # another full-height dashboard hiding its tail.
+                            Progress.clear()
+                            self.flush_deferred_output()
+                            footer = progress_width(overall.prefix(
+                                width, status=self.session_status, active_rate=self.rate_text()), width)
+                            self.stream.write(self.styled_line(footer, overall=True, width=width))
+                        else:
+                            self.flush_deferred_output()
+                            self._render(force=True)
                         self.stream.write("\r\n")
                         self.stream.flush()
                     finally:
@@ -2070,9 +2190,11 @@ def session_input(prompt):
                     cursor = len(value)
                 elif sequence == b"\x1b[3~":
                     value = value[:cursor] + value[cursor + 1:]
-                elif sequence in (b"\x1b[A", b"\x1b[B", b"\x1b[5~", b"\x1b[6~"):
+                elif sequence in (b"\x1b[A", b"\x1b[B", b"\x1b[5~", b"\x1b[6~",
+                                  b"\x1b[1;5H", b"\x1b[1;5F"):
                     current.scroll_diagnostics({b"\x1b[A": "up", b"\x1b[B": "down",
-                                                b"\x1b[5~": "page_up", b"\x1b[6~": "page_down"}[sequence])
+                                                b"\x1b[5~": "page_up", b"\x1b[6~": "page_down",
+                                                b"\x1b[1;5H": "home", b"\x1b[1;5F": "end"}[sequence])
             else:
                 text = decoder.decode(data)
                 text = "".join(ch for ch in text if ch.isprintable())
