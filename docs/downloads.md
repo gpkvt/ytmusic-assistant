@@ -338,6 +338,8 @@ Do not circumvent service restrictions.
 
 ## Download summary and retry files
 
+If a known album, playlist or song ID cannot be resolved (including a catalogue response parser error), the tool reports its ID and a sanitized reason, defers that target and continues with independently resolvable targets. The final outcome is incomplete, and the automatic resume checkpoint retains the deferred target with its original track-only retry scope, if any. If no target can be resolved, no audio work starts. A dry run reports the same resolution problems without modifying a checkpoint. Named selections still require unambiguous resolution and ordinary confirmation.
+
 After a confirmed download run, the assistant prints a compact summary, including on handled errors or interruption. For example:
 
 ```text
