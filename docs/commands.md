@@ -38,7 +38,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--graph-height auto\|ROWS` | Align to stats by default; use 4 rows when stacked or standalone, or fix at 2–12 plot rows |
 | `--graph-style {braille,ascii,off}` | Graph rendering mode (default Braille) |
 | `--progress-keys` / `--no-progress-keys` | Enable (default) or disable live terminal input |
-| `--progress-mouse` / `--no-progress-mouse` | Enable (default with keys) or disable clickable graph controls |
+| `--progress-mouse` / `--no-progress-mouse` | Enable (default with keys) or disable clickable graph controls and diagnostic-pane mouse scrolling |
 | `--json` | Emit a single strict JSON object on stdout for a command or maintenance action |
 | `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, batching distinct uncached releases per local AI request, without downloads or other tag edits |
 | `--genre-batch-size N` | Set genre refresh batch size to 1–128 (default 4) |
