@@ -10696,7 +10696,8 @@ _RESUME_PHASE_ORDER = (
 )
 
 
-def resume_start_phase(work, name, *, phase_rate=False):
+def resume_mark_phase(work, name):
+    """Advance the durable high-water mark without switching the live phase."""
     if work is not None:
         saved = work.get("phase", "current")
         previous = saved.get("name") if isinstance(saved, dict) else None
@@ -10708,6 +10709,9 @@ def resume_start_phase(work, name, *, phase_rate=False):
         if (previous not in order or
                 (name in order and order.index(name) >= order.index(previous))):
             work.put("phase", "current", {"name": name})
+
+def resume_start_phase(work, name, *, phase_rate=False):
+    resume_mark_phase(work, name)
     # The live dashboard still describes the actual work being performed.
     Progress.start_phase(name, phase_rate=phase_rate)
 
@@ -12198,6 +12202,21 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             unsaved_plans.clear()
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
     throttle = DownloadThrottle()
+    executable = runtime_options = None
+
+    def prepare_transfer():
+        nonlocal executable, runtime_options
+        if executable is None:
+            executable = ensure_ytdlp_current()
+            if not executable:
+                raise DownloadError('Install yt-dlp using APT.')
+            if fmt != 'original' and not shutil.which('ffmpeg'):
+                raise DownloadError('Install ffmpeg using APT.')
+            runtime_options = downloader_js_runtime()
+
+    def commit_transfer(job):
+        if job.audio is not None and job.status not in ("pending", "failed"):
+            resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
 
     def download_job_label(job):
         row = job.row
@@ -12463,6 +12482,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
     restored_processed = set()
     manifest_done = set()
     transfer_in_progress = False
+    streamed = set()
+    streamed_completed = 0
     manifest_problem = False
     deferred_manifests = 0
     interrupted = False
@@ -12549,23 +12570,138 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 return find_audio(job.folder, job.filename, fmt, job.row, repair=False)
 
             reuse = []
-            for key, existing in parallel_results(
-                    needed, "Checking tracks", check_existing, check_label,
-                    workers=4, restored=restored_count, stack_items=True, phase_rate=True):
+
+            def has_reuse_candidates(job):
+                identity = completion_identity(job.row.get("album_download_title"),
+                                               job.row.get("title"), credits(job.row))
+                return bool((reuse_index or {}).get(identity))
+
+            # A directory is ready only when all its destination checks have
+            # finished. Resolve aliases so a writer cannot race a probe in the
+            # same directory, including through a different spelling of a path.
+            from collections import Counter, deque
+            folders = {}
+            groups = {}
+            eligible = set()
+            try:
+                for key, job in jobs.items():
+                    folder = job.folder.resolve()
+                    folders[key] = folder
+                    groups.setdefault(folder, []).append(key)
+                protected = {path.parent.resolve() for paths in (reuse_index or {}).values()
+                             for path in paths}
+                eligible = set(groups) - protected
+                if complete_all:
+                    eligible.difference_update(folders[key] for key, (job, _) in needed.items()
+                                               if has_reuse_candidates(job))
+            except (OSError, RuntimeError):
+                eligible.clear()
+            streaming = work is not None and len(groups) > 1 and bool(eligible)
+
+            def record_check(key, existing):
+                nonlocal restored_transfers
                 job, _ = needed[key]
                 if existing:
                     job.audio, job.status = existing, "skipped"
                     if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
                         restored_transfers += 1
-                elif complete_all:
+                elif complete_all and (not streaming or has_reuse_candidates(job)):
                     # Canonical publication may change a probe's source inode.
-                    # Defer all hardlink work until the read-only pool drains.
+                    # Defer all hardlink work until the read-only and transfer pools drain.
                     reuse.append(key)
-                    continue
+                    return
                 else:
                     pending[key] = job
                 resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
                 Progress.advance_overall()
+
+            if streaming:
+                # A bounded, completion-driven pipeline. Only the caller
+                # changes the journal or dispatches the next stage.
+                counts = Counter(folders[key] for key in needed)
+                ready = deque()
+
+                def enqueue(folder):
+                    if folder not in eligible:
+                        return
+                    for key in groups[folder]:
+                        if key in pending:
+                            job = pending[key]
+                            journal_key = resume_checked_key(job.row, job.folder, job.filename, fmt)
+                            if journal_key is not None and work.get("checked-track", journal_key) == {"pending": True}:
+                                ready.append(key)
+
+                for folder in groups:
+                    if not counts[folder]:
+                        enqueue(folder)
+                check_iter = iter(needed)
+                check_futures = {}
+                download_futures = {}
+                exhausted = False
+                checking = Progress("Checking tracks / streaming downloads", len(needed) + restored_count,
+                                    stack_items=True, phase_rate=True)
+                checking.restore_completed(restored_count)
+                with checking, checking.defer_transfer_output(), \\
+                        ThreadPoolExecutor(max_workers=4) as check_pool, \\
+                        ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as download_pool:
+                    try:
+                        while True:
+                            while not exhausted and len(check_futures) < 4:
+                                key = next(check_iter, None)
+                                if key is None:
+                                    exhausted = True
+                                    break
+                                future = checking.submit(check_pool, "Check: " + check_label(key),
+                                                         check_existing, key)
+                                check_futures[future] = key
+                            while ready and not throttle.stopped and len(download_futures) < throttle.limit:
+                                key = ready.popleft()
+                                if resume_file_identity(resume_path, config) != resume_identity:
+                                    raise ResumeWorkError("Resume recipe changed before streamed transfer.")
+                                prepare_transfer()
+                                if not streamed:
+                                    resume_mark_phase(work, "Downloading tracks")
+                                    status_print("info", "Starting ready downloads while other directories are checked.")
+                                transfer_in_progress = True
+                                job = pending[key]
+                                future = checking.submit(download_pool, "Download: " + download_job_label(job),
+                                                         run_tracked_download, job)
+                                download_futures[future] = key
+                                streamed.add(key)
+                            active = set(check_futures) | set(download_futures)
+                            if not active:
+                                break
+                            done, _ = wait(active, return_when=FIRST_COMPLETED)
+                            for future in done:
+                                if future in check_futures:
+                                    key = check_futures.pop(future)
+                                    record_check(key, future.result())
+                                    checking.advance()
+                                    folder = folders[key]
+                                    counts[folder] -= 1
+                                    if not counts[folder]:
+                                        enqueue(folder)
+                                else:
+                                    download_futures.pop(future)
+                                    job = future.result()
+                                    commit_transfer(job)
+                                    if job.status != "pending":
+                                        streamed_completed += 1
+                                        Progress.advance_overall()
+                                    progress_status(f'{job.status}: {label(job.row)}', flush=True)
+                    except BaseException:
+                        throttle.stop()
+                        for future in set(check_futures) | set(download_futures):
+                            future.cancel()
+                        raise
+                transfer_in_progress = False
+                if throttle.stopped or time.monotonic() < throttle.cooldown:
+                    raise DownloadError("Download queue deferred by service restrictions; successful and partial files retained. Retry later.")
+            else:
+                for key, existing in parallel_results(
+                        needed, "Checking tracks", check_existing, check_label,
+                        workers=4, restored=restored_count, stack_items=True, phase_rate=True):
+                    record_check(key, existing)
 
             if reuse:
                 with Progress("Checking canonical reuse", len(reuse), stack_items=True) as reuse_progress:
@@ -12610,20 +12746,19 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             resume_start_phase(work, "Downloading tracks", phase_rate=True)
             if restored_transfers:
                 status_print("info", f"Resume: restored {restored_transfers:,} completed transfer decisions.")
-            executable = ensure_ytdlp_current()
-            if not executable:
-                raise DownloadError('Install yt-dlp using APT.')
-            if fmt != 'original' and not shutil.which('ffmpeg'):
-                raise DownloadError('Install ffmpeg using APT.')
-            runtime_options = downloader_js_runtime()
-            status_print("info", f'{len(pending)} unique pending downloads; starting limit {DOWNLOAD_WORKERS} simultaneous downloads.', flush=True)
+            remaining_pending = [job for key, job in pending.items() if key not in streamed]
+            if remaining_pending:
+                prepare_transfer()
+            if streamed:
+                status_print("info", f"Pipeline: {streamed_completed:,} transfer decisions completed during track checks.")
+            status_print("info", f'{len(remaining_pending)} unique pending downloads; starting limit {throttle.limit} simultaneous downloads.', flush=True)
             transfer = Progress("Downloading tracks", restored_transfers + len(pending),
                                 stack_items=True, track_overall=True, phase_rate=True)
-            transfer.restore_completed(restored_transfers)
+            transfer.restore_completed(restored_transfers + streamed_completed)
             transfer_in_progress = True
             with transfer, transfer.defer_transfer_output(), \
                     ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
-                remaining = iter(pending.values())
+                remaining = iter(remaining_pending)
                 futures = set()
                 exhausted = False
                 try:
@@ -12639,8 +12774,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                         done, futures = wait(futures, return_when=FIRST_COMPLETED)
                         for future in done:
                             job = future.result()
-                            if job.audio is not None and job.status not in ("pending", "failed"):
-                                resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
+                            commit_transfer(job)
                             if job.status != "pending":
                                 transfer.advance()
                                 progress_status(f'{job.status}: {label(job.row)}', flush=True)
@@ -12792,6 +12926,12 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         raise
     except Exception:
         aborted = True
+        if transfer_in_progress and work is not None:
+            try:
+                for job in pending.values():
+                    commit_transfer(job)
+            except ResumeWorkError:
+                status_print("warning", "Could not checkpoint drained transfers; earlier resume data retained.")
         raise
     finally:
         # Save before cleanup/reporting so Ctrl+C and ordinary exceptions
