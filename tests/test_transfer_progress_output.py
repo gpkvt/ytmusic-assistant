@@ -1,4 +1,5 @@
 import io
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,7 +22,7 @@ def transfer(monkeypatch):
     phase.stream = Terminal()
     overall = download.Progress("Overall progress")
     clears = []
-    monkeypatch.setattr(download.sys, "stdout", stdout)
+    monkeypatch.setattr(download, "sys", SimpleNamespace(stdout=stdout, stderr=phase.stream))
     monkeypatch.setattr(download.Progress, "_current", phase)
     monkeypatch.setattr(download.Progress, "_operation", overall)
     monkeypatch.setattr(download.Progress, "clear", lambda: clears.append(True))
