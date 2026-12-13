@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Support standalone read-only YouTube Music catalogue searches (`Search for QUERY` and typed search variants) without local AI inference, with structured JSON results and verified identifier-based links.
+
 - Retain the full interactive transcript in a less-style reflowable pager without the 4,096-row cap, wrap long prompts, and leave overflowing reports directly above a compact final footer.
 
 - Advance the interactive frame and overall footer through terminal scrollback when messages exceed the available height; preserve blank report rows and replay each original output record only once.
