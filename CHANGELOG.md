@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Resume committed track transfers before resolving missing or partially unavailable catalogue plans, retain deferred discovery and prior named-target plans, checkpoint drained workers on interruption, and restore verified transfer queue counts without inflating throughput or ETA.
+
 - Keep compact interactive transfer warnings and errors in the live diagnostic pane without clearing the full terminal frame; replay permanent messages together when transfers finish or are interrupted.
 
 - Save completed phase snapshots and original phase order in the resume journal; skip prior discovery and resolution phases, restore canonical candidate indices and verified check/queue decisions, and bypass empty transfer stages.
