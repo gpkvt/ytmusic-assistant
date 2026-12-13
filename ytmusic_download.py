@@ -11917,7 +11917,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 else:
                     retire(resume_path, resume_identity)
             if discovery_failed:
-                raise DownloadError("Album discovery incomplete; unresolved work retained for retry.")
+                raise DownloadError("Album discovery incomplete." if args.dry_run else
+                                    "Album discovery incomplete; unresolved work retained for retry.")
             return
     elif retry and selected_targets is not None:
         # Selection is already committed to the recipe. No discovery, search
@@ -11954,6 +11955,18 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
 
     def outstanding_targets(jobs, processed, manifest_done):
         return failed_retry_targets(plans, jobs, processed, manifest_done) + deferred_targets
+
+    def remember_discovery_completions(remaining):
+        if work is None or not isinstance(work.get("phase", "pending-discovery"), dict):
+            return
+        unfinished_ids = {target["id"] for target in remaining}
+        completed = completed_discovery_ids | {
+            target["id"] for _, _, _, _, target in plans
+            if target and target["kind"] == "album" and target["id"] not in unfinished_ids}
+        if completed != completed_discovery_ids:
+            work.put("phase", "completed-discovery-targets", sorted(completed))
+            completed_discovery_ids.update(completed)
+
     save_selection = not retry or minimum is not None
     if known and all(known) and (save_selection or work is None):
         # Even old/manual retries acquire a managed work journal before resolution.
@@ -12598,7 +12611,9 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     resume_save_checked(work, row, folder, filename, fmt, audio)
                 processed.add((index, key))
                 if last_checkpoint is None or time.monotonic() - last_checkpoint >= 30:
-                    checkpoint(outstanding_targets(jobs, processed, manifest_done), force=False)
+                    remaining = outstanding_targets(jobs, processed, manifest_done)
+                    remember_discovery_completions(remaining)
+                    checkpoint(remaining, force=False)
             if deferred_context and kind in ("album", "playlist"):
                 deferred_manifests += 1
                 manifest_problem = True
@@ -12622,7 +12637,9 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             manifest_done.add(index)
             Progress.advance_overall()
             if last_checkpoint is None or time.monotonic() - last_checkpoint >= 30:
-                checkpoint(outstanding_targets(jobs, processed, manifest_done), force=False)
+                remaining = outstanding_targets(jobs, processed, manifest_done)
+                remember_discovery_completions(remaining)
+                checkpoint(remaining, force=False)
         if metadata_tagger:
             metadata_tagger.report()
         if not outstanding_targets(jobs, processed, manifest_done):
@@ -12651,16 +12668,13 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         discovery_minimum = discovery_retry.get("minimum") if isinstance(discovery_retry, dict) else None
         discovery_pending = (type(discovery_minimum) is int and 1 <= discovery_minimum <= 999999
                              and (not complete_all or discovery_minimum == 1))
+        if discovery_pending:
+            # Record finished selections before narrowing the recipe, even if
+            # other transfers remain. They must survive every replay boundary.
+            remember_discovery_completions(remaining)
         if remaining:
             checkpoint(remaining)
         elif discovery_pending:
-            # All selected downloads finished, but failed catalogue discovery
-            # must remain retryable. Keep completed selections only in the
-            # temporary journal so the next discovery pass does not repeat them.
-            completed_discovery_ids.update(
-                target["id"] for _, _, _, _, target in plans
-                if target and target["kind"] == "album")
-            work.put("phase", "completed-discovery-targets", sorted(completed_discovery_ids))
             if checkpoint([], discovery_minimum=discovery_minimum):
                 status_print("info", "Selected downloads completed; deferred album discovery retained for resume.")
         else:
