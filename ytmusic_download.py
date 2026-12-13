@@ -338,6 +338,7 @@ class Progress:
         self.rate_sample_count = 0
         self.total = total
         self.completed = 0
+        self.restored_completed = 0
         self.item = ""
         self.rows = ()
         self.activities = {}
@@ -414,14 +415,21 @@ class Progress:
             if cls._operation is not None:
                 cls._operation.total = total
                 cls._operation.completed = 0
+                cls._operation.restored_completed = 0
                 cls._operation.title = "Overall planned work"
                 cls._operation.work_started = time.monotonic()
 
     @classmethod
-    def advance_overall(cls, count=1):
+    def advance_overall(cls, count=1, *, restored=False):
         with cls._lock:
             if cls._operation is not None and cls._operation.total is not None:
                 cls._operation.completed += count
+                if restored:
+                    cls._operation.restored_completed += count
+
+    def restore_completed(self, count):
+        """Show committed work without counting it as newly measured throughput."""
+        self.completed = self.restored_completed = count
 
     @classmethod
     def remember_diagnostic(cls, message):
@@ -548,17 +556,19 @@ class Progress:
         """Measured average completed items per second or minute, not an ETA."""
         if elapsed is None:
             elapsed = time.monotonic() - self.started
-        if elapsed < 1 or self.completed <= 0:
+        observed = self.completed - self.restored_completed
+        if elapsed < 1 or observed <= 0:
             return ""
-        rate = self.completed / elapsed
+        rate = observed / elapsed
         return f"{rate:.1f}/s" if rate >= 1 else f"{rate * 60:.1f}/min"
 
     def eta_text(self, now):
         """Approximate remaining time from observed work, never unknown totals."""
         elapsed = now - (self.work_started if self.work_started is not None else self.started)
-        if self.total is None or not 0 < self.completed < self.total or elapsed < 5 or self.completed < 2:
+        observed = self.completed - self.restored_completed
+        if self.total is None or not 0 < self.completed < self.total or elapsed < 5 or observed < 2:
             return ""
-        remaining = int((self.total - self.completed) * elapsed / self.completed)
+        remaining = int((self.total - self.completed) * elapsed / observed)
         hours, remainder = divmod(remaining, 3600)
         minutes, seconds = divmod(remainder, 60)
         return f"ETA~{hours:02}:{minutes:02}:{seconds:02}"
@@ -1475,7 +1485,7 @@ def parallel_results(items, title, function, label=str, *, workers=4, capture_er
     iterator = iter(items)
     pending = deque()
     progress = Progress(title, total + restored if total is not None else None)
-    progress.completed = restored
+    progress.restore_completed(restored)
     with progress, ThreadPoolExecutor(max_workers=workers) as pool:
         def submit_next():
             try:
@@ -1516,7 +1526,7 @@ def catalogue_results(yt, items, title, function, label=str, *, capture_errors=F
     factory = getattr(yt, "__dict__", {}).get("_assistant_read_factory")
     if not factory or len(items) < 2 or threading.current_thread() is not threading.main_thread():
         progress = Progress(title, len(items) + restored)
-        progress.completed = restored
+        progress.restore_completed(restored)
         with progress:
             for item in progress.items(items, label):
                 try:
@@ -11957,7 +11967,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         resume_start_phase(work, "Resolving targets", phase_rate=True)
     resolving = Progress("Resolving download targets", len(targets_to_resolve), phase_rate=True)
     # Restored work is a real completed count, not newly measured throughput.
-    resolving.completed = len(plans_by_index)
+    resolving.restore_completed(len(plans_by_index))
     from contextlib import nullcontext
     unsaved_plans = []
     with (resolving if remaining_indices else nullcontext()):
@@ -12403,14 +12413,14 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                         restored_transfers += 1
                 else:
                     needed.append(job)
-            Progress.advance_overall(restored_count)
+            Progress.advance_overall(restored_count, restored=True)
             if needed:
                 if not checking_started:
                     resume_start_phase(work, "Checking tracks", phase_rate=True)
                     checking_started = True
                 checking = Progress("Checking tracks", len(entries), stack_items=True,
                                     track_overall=True, phase_rate=True)
-                checking.completed = restored_count
+                checking.restore_completed(restored_count)
                 with checking:
                     for job in checking.items(needed, lambda job: f"{album} — {label(job.row)}"):
                         existing = find_audio(job.folder, job.filename, fmt, job.row)
@@ -12438,7 +12448,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             resume_skip_phase("Checking tracks")
         resume_finish_phase(work, "Checking tracks", phase_scope,
                             {"checked": len(jobs), "pending": len(pending)})
-        Progress.advance_overall(entry_count - len(pending))
+        Progress.advance_overall(restored_transfers, restored=True)
+        Progress.advance_overall(entry_count - len(pending) - restored_transfers)
         if restored_processed:
             status_print("info", f"Restored {len(restored_processed):,} verified completed track processing entries.")
         if pending:
@@ -12454,7 +12465,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             status_print("info", f'{len(pending)} unique pending downloads; starting limit {DOWNLOAD_WORKERS} simultaneous downloads.', flush=True)
             transfer = Progress("Downloading tracks", restored_transfers + len(pending),
                                 stack_items=True, track_overall=True, phase_rate=True)
-            transfer.completed = restored_transfers
+            transfer.restore_completed(restored_transfers)
             with transfer, transfer.defer_transfer_output(), \
                     ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
                 remaining = iter(pending.values())
