@@ -631,3 +631,87 @@ def test_dry_run_does_not_open_or_change_work_journal(fake_download, monkeypatch
     before = journal.read_bytes()
     dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(dry_run=True), Mock(), config)
     assert journal.read_bytes() == before
+
+
+
+def test_resume_skips_completed_resolution_check_and_transfer_phases(fake_download, monkeypatch, tmp_path, capsys):
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    rows = [{"title": "Good", "videoId": "a" * 11}, {"title": "Bad", "videoId": "b" * 11}]
+    recipe = dl.write_resume_checkpoint(config, [target], "original", options())
+    with dl.ResumeWork(recipe) as work:
+        work.put("phase", "plan", ["Selecting targets", "Resolving targets", "Checking tracks",
+                                  "Downloading tracks", "Processing audio"])
+        dl.save_resolved_plan(work, dl.resume_plan_key(target, False, False),
+                              "album", "Album", target["id"],
+                              [(row, music, row["title"]) for row in rows], [])
+        for row in rows:
+            audio = music / (row["title"] + ".webm")
+            audio.write_bytes(b"synthetic audio")
+            dl.resume_save_checked(work, row, music, row["title"], "original", audio)
+        work.put("phase", "current", {"name": "Processing audio"})
+    dl.resolve.side_effect = AssertionError("completed catalogue phase must not run")
+    monkeypatch.setattr(dl, "find_audio", Mock(side_effect=AssertionError("completed check phase must not run")))
+    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    dl.ensure_ytdlp_current.assert_not_called()
+    dl.find_audio.assert_not_called()
+    dl.resolve.assert_not_called()
+    assert dl.MusicMetadataTagger.return_value.apply.call_count == 2
+    output = capsys.readouterr().out
+    for phase in ("Selecting targets", "Resolving targets", "Checking tracks", "Downloading tracks"):
+        assert f"skipping completed phase — {phase}" in output
+    assert not recipe.exists()
+
+
+def test_saved_queue_decision_rechecks_destination_before_transfer(fake_download, monkeypatch, tmp_path, capsys):
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    row = {"title": "Good", "videoId": "a" * 11}
+    audio = music / "Good.webm"
+    recipe = dl.write_resume_checkpoint(config, [target], "original", options())
+    with dl.ResumeWork(recipe) as work:
+        dl.save_resolved_plan(work, dl.resume_plan_key(target, False, False), "album",
+                              "Album", target["id"], [(row, music, "Good")], [])
+        dl.resume_save_checked(work, row, music, "Good", "original", None)
+        assert dl.resume_checked_audio(work, row, music, "Good", "original") is False
+    # The file appeared after the saved negative check. The transfer worker
+    # must still inspect it and avoid any network transfer.
+    audio.write_bytes(b"synthetic audio")
+    finder = Mock(return_value=audio)
+    monkeypatch.setattr(dl, "find_audio", finder)
+    downloader = Mock(side_effect=AssertionError("existing file must not be downloaded"))
+    monkeypatch.setattr(dl, "download_with_auth_fallback", downloader)
+    dl.resolve.side_effect = AssertionError("completed resolution must not run")
+    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    finder.assert_called_once()
+    downloader.assert_not_called()
+    assert "skipping completed phase — Checking tracks" in capsys.readouterr().out
+    assert not recipe.exists()
+
+
+def test_saved_check_invalidates_modified_audio(fake_download, monkeypatch, tmp_path):
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    row = {"title": "Good", "videoId": "a" * 11}
+    audio = music / "Good.webm"
+    audio.write_bytes(b"synthetic audio")
+    recipe = dl.write_resume_checkpoint(config, [target], "original", options())
+    with dl.ResumeWork(recipe) as work:
+        dl.resume_save_checked(work, row, music, "Good", "original", audio)
+        assert dl.resume_checked_audio(work, row, music, "Good", "original") == audio
+        audio.write_bytes(b"changed audio size")
+        assert dl.resume_checked_audio(work, row, music, "Good", "original") is None
+
+
+def test_unavailable_saved_target_is_resolved_again(fake_download, monkeypatch, tmp_path):
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    row = {"title": "Good", "videoId": "a" * 11}
+    recipe = dl.write_resume_checkpoint(config, [target], "original", options())
+    key = dl.resume_plan_key(target, False, False)
+    with dl.ResumeWork(recipe) as work:
+        dl.save_resolved_plan(work, key, "album", "Album", target["id"],
+                              [(row, music, "Good")], [{"title": "Unavailable", "videoId": "b" * 11}])
+        assert dl.restore_resolved_plan(work, key, target) is None
+        assert dl.restore_resolved_plan(work, key, dict(target, track_ids=["b" * 11])) is None
+        assert dl.restore_resolved_plan(work, key, dict(target, track_ids=["a" * 11])) is not None
