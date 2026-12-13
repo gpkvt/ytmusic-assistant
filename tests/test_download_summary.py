@@ -959,9 +959,7 @@ def test_partial_discovery_remains_pending_after_known_downloads_finish(fake_dow
     assert not recipe.exists()
 
 
-def test_resume_revalidates_saved_audio_concurrently(fake_download, monkeypatch, tmp_path):
-    import threading
-
+def test_resume_restores_unchanged_audio_without_repeated_probes(fake_download, monkeypatch, tmp_path):
     music, config, target = fake_download
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     rows = [{"title": "Good", "videoId": "a" * 11},
@@ -977,20 +975,11 @@ def test_resume_revalidates_saved_audio_concurrently(fake_download, monkeypatch,
             dl.resume_save_checked(work, row, music, row["title"], "original", audio)
         work.put("phase", "current", {"name": "Processing audio"})
 
-    # Both probes must start before either can finish. A serial implementation
-    # fails at the bounded barrier rather than hanging the test suite.
-    barrier = threading.Barrier(2, timeout=5)
-
-    def verify(path):
-        assert threading.current_thread() is not threading.main_thread()
-        barrier.wait()
-        return True, 123
-
-    monkeypatch.setattr(dl, "audio_integrity", Mock(side_effect=verify))
+    monkeypatch.setattr(dl, "audio_integrity", Mock(side_effect=AssertionError("unchanged audio must not be decoded again")))
     dl.resolve.side_effect = AssertionError("saved catalogue must not be resolved again")
     monkeypatch.setattr(dl, "find_audio", Mock(side_effect=AssertionError("verified audio must not be rechecked")))
     dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
-    assert dl.audio_integrity.call_count == 2
+    dl.audio_integrity.assert_not_called()
     dl.find_audio.assert_not_called()
     dl.ensure_ytdlp_current.assert_not_called()
     assert not recipe.exists()
@@ -1159,15 +1148,15 @@ def test_interrupted_earlier_replay_preserves_later_checkpoint(
     original_recipe = recipe.read_bytes()
     identity = dl.resume_file_identity(recipe, config)
     dl.resolve.side_effect = AssertionError("saved plan must not be resolved again")
-    probe = dl.audio_integrity
+    probe = dl.AudioTagCache.stamp
     finder = dl.find_audio
 
     if interrupt_at == "revalidation":
         def interrupted_probe(path):
             if path.name == "Bad.webm":
                 raise KeyboardInterrupt
-            return True, 123
-        monkeypatch.setattr(dl, "audio_integrity", Mock(side_effect=interrupted_probe))
+            return probe(path)
+        monkeypatch.setattr(dl.AudioTagCache, "stamp", staticmethod(interrupted_probe))
     else:
         (music / "Bad.webm").write_bytes(b"changed synthetic audio")
         monkeypatch.setattr(dl, "find_audio", Mock(side_effect=KeyboardInterrupt))
@@ -1187,7 +1176,7 @@ def test_interrupted_earlier_replay_preserves_later_checkpoint(
             assert dl.resume_was_queued(work, good, music, "Good", "original")
         assert "previous checkpoint and later phase work retained" in capsys.readouterr().out
 
-    monkeypatch.setattr(dl, "audio_integrity", probe)
+    monkeypatch.setattr(dl.AudioTagCache, "stamp", staticmethod(probe))
     monkeypatch.setattr(dl, "find_audio", finder)
     dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
     dl.MusicMetadataTagger.return_value.apply.assert_called_once()
@@ -1304,11 +1293,13 @@ def test_saved_pending_transfer_waits_for_positive_revalidation(fake_download, m
     revalidated = threading.Event()
     downloading = threading.Event()
 
+    original_stamp = dl.AudioTagCache.stamp
+
     def verify(path):
         if path == audio and not revalidated.is_set():
             assert not downloading.wait(0.2)
             revalidated.set()
-        return True, 123
+        return original_stamp(path)
 
     def transfer(cmd, folder, config):
         assert cmd[-1].endswith("b" * 11)
@@ -1317,7 +1308,7 @@ def test_saved_pending_transfer_waits_for_positive_revalidation(fake_download, m
         (folder / "Bad.webm").write_bytes(b"synthetic audio")
         return SimpleNamespace(returncode=0, retry_events=0)
 
-    monkeypatch.setattr(dl, "audio_integrity", Mock(side_effect=verify))
+    monkeypatch.setattr(dl.AudioTagCache, "stamp", staticmethod(verify))
     monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
     dl.resolve.side_effect = AssertionError("saved plan must not be resolved again")
     dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
