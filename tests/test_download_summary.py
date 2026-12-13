@@ -459,6 +459,31 @@ def test_restricted_resume_skips_deferred_manifest_context(fake_download, monkey
     assert json.loads(recipe.read_text())["targets"][0]["track_ids"] == [bad["videoId"]]
 
 
+def test_download_populates_actual_tag_cache_before_network_tagging(fake_download, monkeypatch, tmp_path):
+    import sqlite3
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    (music / "Good.webm").write_bytes(b"existing audio")
+    original_which = dl.shutil.which
+    monkeypatch.setattr(dl.shutil, "which", lambda name: "ffprobe" if name == "ffprobe" else original_which(name))
+    monkeypatch.setattr(dl, "genre_probe", lambda path, ffprobe: {
+        "streams": [{"codec_type": "audio"}],
+        "format": {"tags": {"title": path.stem, "artist": "Embedded artist"}}})
+
+    def transfer(cmd, folder, config):
+        (folder / "Bad.webm").write_bytes(b"downloaded audio")
+        dl._download_worker.throttle.limited()
+        return SimpleNamespace(returncode=0, retry_events=0)
+
+    monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
+    with pytest.raises(dl.DownloadError, match="Download incomplete"):
+        dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
+    dl.MusicMetadataTagger.assert_not_called()
+    with sqlite3.connect(config / "audio-tags.sqlite3") as db:
+        assert db.execute("SELECT title, artist FROM audio_tags ORDER BY title").fetchall() == [
+            ("Bad", "Embedded artist"), ("Good", "Embedded artist")]
+
+
 def test_restricted_run_finishes_local_manifest_and_retains_metadata(fake_download, monkeypatch, capsys):
     music, config, target = fake_download
     (music / "Good.webm").write_bytes(b"synthetic audio")
