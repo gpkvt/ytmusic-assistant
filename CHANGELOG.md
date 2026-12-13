@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Retain provider cooldowns across download resumes, suppress duplicate bot-verification warnings, and skip redundant deferred processing scopes and manifest context probes while preserving independent local work.
+
 - Reduce terminal flicker during download phases by buffering permanent diagnostics across nested scopes and keeping the active frame stable during per-album post-processing.
 
 - Eliminate the separate saved-track revalidation phase on resume; restore unchanged committed regular files using filesystem stamps, and probe only changed, missing or unsaved destinations.
