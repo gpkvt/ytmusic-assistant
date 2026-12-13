@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Advance the interactive frame and overall footer through terminal scrollback when messages exceed the available height; preserve blank report rows and replay each original output record only once.
+
 - Expand the interactive message pane to fill unused viewport rows; keep questions and input directly above the overall footer and use the actual pane height for scrolling and mouse interaction.
 
 - Fix startup command dispatch after the terminal-session refactor by restoring the MP3 request and sync imports in the dispatch scope.
