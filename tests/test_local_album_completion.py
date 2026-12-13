@@ -190,7 +190,7 @@ def test_resume_enters_only_interrupted_release_selection(tmp_path, monkeypatch,
         assert sum(phase == "phase-complete" for phase, _ in work.records) == 3
     scanner.side_effect = AssertionError("completed scan must not run again")
     monkeypatch.setattr(dl, "resume_search_results", Mock(side_effect=AssertionError("completed search phase must not run")))
-    rank.side_effect = lambda model, albums, count, criterion, artist: [albums[0]]
+    rank.side_effect = lambda model, albums, count, criterion, artist: [next(a for a in albums if a["id"] == "MPREa")]
     with dl.ResumeWork(recipe) as work:
         args.resume_work = work
         assert dl.local_album_targets(yt, Mock(), 2, args, input, root=tmp_path) == [{"kind": "album", "id": "MPREa"}]
