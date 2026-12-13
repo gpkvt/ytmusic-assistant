@@ -484,9 +484,9 @@ class Progress:
             output.seek(0)
             for record in output:
                 stderr, message = json.loads(record)
-                (sys.stderr if stderr else sys.stdout).write(message)
-            sys.stdout.flush()
-            sys.stderr.flush()
+                stream = sys.stderr if stderr else sys.stdout
+                stream.write(message)
+                stream.flush()
             output.seek(0)
             output.truncate()
 
