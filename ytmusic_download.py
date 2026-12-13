@@ -1456,7 +1456,8 @@ def progress_iter(iterable, title, label=None, *, total=None, stack_items=False,
         yield from progress.items(iterable, label)
 
 
-def parallel_results(items, title, function, label=str, *, workers=4, capture_errors=False, restored=0):
+def parallel_results(items, title, function, label=str, *, workers=4, capture_errors=False, restored=0,
+                     stack_items=False, phase_rate=False):
     """Bound independent jobs; yield (item, result) in input order.
 
     Only actual running jobs have live rows. Buffer at most twice the worker
@@ -1484,7 +1485,8 @@ def parallel_results(items, title, function, label=str, *, workers=4, capture_er
         return
     iterator = iter(items)
     pending = deque()
-    progress = Progress(title, total + restored if total is not None else None)
+    progress = Progress(title, total + restored if total is not None else None,
+                        stack_items=stack_items, phase_rate=phase_rate)
     progress.restore_completed(restored)
     with progress, ThreadPoolExecutor(max_workers=workers) as pool:
         def submit_next():
@@ -12423,14 +12425,13 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     checks, "Revalidating saved track checks", revalidate,
                     lambda key: label(checks[key][0]), workers=4):
                 restored_checks[key] = result
-        checking_started = False
+        needed = {}
+        restored_count = 0
         for index, (kind, title, entries, unavailable, target) in enumerate(plans):
             manifest = []
             album = album_display_name(title, entries) if kind == "album" else title
             # Reconstruct saved destinations and context first; preserve
             # original ordering and unique-destination semantics.
-            needed = []
-            restored_count = 0
             for row, folder, filename in entries:
                 if not retry_selected(target or {}, row):
                     manifest.append(None)
@@ -12453,30 +12454,61 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     if resume_was_queued(work, row, folder, filename, fmt):
                         restored_transfers += 1
                 else:
-                    needed.append(job)
-            Progress.advance_overall(restored_count, restored=True)
-            if needed:
-                if not checking_started:
-                    resume_start_phase(work, "Checking tracks", phase_rate=True)
-                    checking_started = True
-                checking = Progress("Checking tracks", len(entries), stack_items=True,
-                                    track_overall=True, phase_rate=True)
-                checking.restore_completed(restored_count)
-                with checking:
-                    for job in checking.items(needed, lambda job: f"{album} — {label(job.row)}"):
-                        existing = find_audio(job.folder, job.filename, fmt, job.row)
-                        if existing:
-                            job.audio, job.status = existing, "skipped"
-                        elif complete_all:
-                            job.audio = completion_reuse(Path.home() / "Music", job.row, job.folder,
-                                                         job.filename, fmt, reuse_index)
-                            if job.audio is not None:
-                                job.status = "linked"
-                        if job.audio is None:
-                            pending[str(job.folder / job.filename)] = job
-                        elif resume_was_queued(work, job.row, job.folder, job.filename, fmt):
-                            restored_transfers += 1
+                    needed[key] = (job, album)
+            manifests.append((kind, title, entries, manifest, unavailable, target))
+        Progress.advance_overall(restored_count, restored=True)
+        if needed:
+            resume_start_phase(work, "Checking tracks", phase_rate=True)
+            def check_label(key):
+                job, album = needed[key]
+                return f"{album} — {label(job.row)}"
+
+            # Filename repairs can change shared directory entries. Finish
+            # them on the caller before any concurrent read-only probes.
+            with Progress("Preparing track checks", len(needed), stack_items=True) as preparation:
+                for key in preparation.items(needed, check_label):
+                    job, _ = needed[key]
+                    repair_existing_filename(job.folder, repair_music_text(job.filename))
+
+            def check_existing(key):
+                job, _ = needed[key]
+                return find_audio(job.folder, job.filename, fmt, job.row, repair=False)
+
+            reuse = []
+            for key, existing in parallel_results(
+                    needed, "Checking tracks", check_existing, check_label,
+                    workers=4, restored=restored_count, stack_items=True, phase_rate=True):
+                job, _ = needed[key]
+                if existing:
+                    job.audio, job.status = existing, "skipped"
+                    if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
+                        restored_transfers += 1
+                elif complete_all:
+                    # Canonical publication may change a probe's source inode.
+                    # Defer all hardlink work until the read-only pool drains.
+                    reuse.append(key)
+                    continue
+                else:
+                    pending[key] = job
+                resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
+                Progress.advance_overall()
+
+            if reuse:
+                with Progress("Checking canonical reuse", len(reuse), stack_items=True) as reuse_progress:
+                    for key in reuse_progress.items(reuse, check_label):
+                        job, _ = needed[key]
+                        job.audio = completion_reuse(Path.home() / "Music", job.row, job.folder,
+                                                     job.filename, fmt, reuse_index)
+                        if job.audio is not None:
+                            job.status = "linked"
+                            if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
+                                restored_transfers += 1
+                        else:
+                            pending[key] = job
                         resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
+                        Progress.advance_overall()
+
+        for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
             for key, (row, folder, filename) in zip(manifest, entries):
                 if key is not None and jobs[key].status == "skipped":
                     work_key = resume_processed_key(target, row, folder, filename, complete_all,
@@ -12484,8 +12516,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     if saved_processed_audio(work, work_key, folder, jobs[key].audio):
                         processed.add((index, key))
                         restored_processed.add((index, key))
-            manifests.append((kind, title, entries, manifest, unavailable, target))
-        if not checking_started and any(value is not None for value in restored_checks.values()):
+        if not needed and any(value is not None for value in restored_checks.values()):
             resume_skip_phase("Checking tracks")
         resume_finish_phase(work, "Checking tracks", phase_scope,
                             {"checked": len(jobs), "pending": len(pending)})
