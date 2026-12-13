@@ -434,3 +434,70 @@ def test_invalid_checkpoint_update_preserves_previous_recipe(tmp_path):
                                    "original", options(), path=path)
     assert path.read_bytes() == before
     assert dl.find_resume_files(tmp_path) == [path]
+
+
+
+@pytest.mark.parametrize("targeted_retry", [False, True])
+def test_bad_catalogue_target_does_not_abort_remaining_downloads(fake_download, monkeypatch, capsys, targeted_retry):
+    music, config, good = fake_download
+    bad = {"kind": "album", "id": "MPREb_bad"}
+    if targeted_retry:
+        bad.update(track_ids=["c" * 11], unresolved=["Unavailable"], rebuild_manifest=True)
+        good = dict(good, track_ids=["a" * 11, "b" * 11])
+    targets = [bad, good]
+    monkeypatch.setattr(dl, "download_targets", Mock(return_value=targets))
+    rows = [{"title": "Good", "videoId": "a" * 11},
+            {"title": "Bad", "videoId": "b" * 11}]
+    class Catalogue:
+        def get_album(self, ident):
+            raise KeyError("private response data")
+    yt = Catalogue()
+
+    def resolve(client, target, args, confirm):
+        if target["id"] == bad["id"]:
+            dl.api(client.get_album, target["id"])
+        return "album", "Album", target["id"], rows, []
+
+    monkeypatch.setattr(dl, "resolve", resolve)
+    for row in rows:
+        (music / (row["title"] + ".webm")).touch()
+    fetch = Mock(side_effect=AssertionError("Existing audio must not be downloaded"))
+    monkeypatch.setattr(dl, "download_with_auth_fallback", fetch)
+    command = "Download albums"
+    if targeted_retry:
+        path = dl.write_resume_checkpoint(config, targets, "original", options())
+        command = f'Download retry file "{path}"'
+    with pytest.raises(dl.DownloadError, match="Download incomplete"):
+        dl.download(yt, Mock(), command, options(), Mock(), config)
+    path, = dl.find_resume_files(config)
+    expected = bad if not targeted_retry else dict(bad)
+    assert json.loads(path.read_text())["targets"] == [expected]
+    output = capsys.readouterr().out
+    assert "Deferred album MPREb_bad" in output and "KeyError" in output
+    assert "private response data" not in output
+    assert "2 skipped" in output
+    dl.write_album_m3u.assert_called_once()
+    fetch.assert_not_called()
+
+
+def test_all_target_resolutions_fail_without_audio_changes(fake_download, monkeypatch):
+    _, config, target = fake_download
+    monkeypatch.setattr(dl, "resolve", Mock(side_effect=dl.DownloadError("Catalogue request failed (KeyError)")))
+    with pytest.raises(dl.DownloadError, match="No targets could be resolved"):
+        dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
+    path, = dl.find_resume_files(config)
+    assert json.loads(path.read_text())["targets"] == [target]
+    dl.ensure_ytdlp_current.assert_not_called()
+    dl.repair_existing_filename.assert_not_called()
+
+
+def test_resolution_failure_dry_run_does_not_change_checkpoint(fake_download, monkeypatch):
+    _, config, target = fake_download
+    path = dl.write_resume_checkpoint(config, [target], "original", options())
+    before = path.read_bytes()
+    monkeypatch.setattr(dl, "resolve", Mock(side_effect=dl.DownloadError("Catalogue request failed (KeyError)")))
+    with pytest.raises(dl.DownloadError, match="No targets could be resolved"):
+        dl.download(Mock(), Mock(), f'Download retry file "{path}"',
+                    options(dry_run=True), Mock(), config)
+    assert path.read_bytes() == before
+    dl.ensure_ytdlp_current.assert_not_called()

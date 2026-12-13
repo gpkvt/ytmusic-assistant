@@ -10057,6 +10057,17 @@ def retry_target(target, kind, ident):
     return result
 
 
+
+def retry_target_scope(target, kind, ident):
+    """Preserve the exact retry selection even when catalogue resolution fails."""
+    item = retry_target(target, kind, ident)
+    if item is not None and "track_ids" in target:
+        item.update(track_ids=target["track_ids"],
+                    unresolved=target.get("unresolved", []),
+                    rebuild_manifest=target.get("rebuild_manifest", False))
+    return item
+
+
 RETRY_FLAGS = ("convert_mp3", "prefer_m4a", "playlist_directory", "overwrite_tags")
 RESUME_DISCOVERY_FLAGS = ("select_albums", "recheck")
 
@@ -10993,9 +11004,23 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     # For new requests and replayed local discovery, save the full set of
     # known target IDs before fetching track locations. Named requests may
     # only acquire their catalogue IDs during resolution.
-    known = [retry_target(target, target["kind"], target.get("id"))
+    known = [retry_target_scope(target, target["kind"], target.get("id"))
              if target.get("kind") in ("song", "album", "playlist") else None
              for target in targets_to_resolve]
+    deferred_targets = []
+    resolution_issues = []
+
+    def defer_target(item, exc):
+        # Only known, validated catalogue IDs can be retried without guessing.
+        # API failures are already sanitized; never record raw provider payloads.
+        deferred_targets.append(item)
+        issue = {"kind": item["kind"], "id": item["id"],
+                 "reason": summary_text(exc)}
+        resolution_issues.append(issue)
+        status_print("warning", f"Deferred {issue['kind']} {issue['id']}: {issue['reason']}", flush=True)
+
+    def outstanding_targets(jobs, processed, manifest_done):
+        return failed_retry_targets(plans, jobs, processed, manifest_done) + deferred_targets
     save_selection = not retry or minimum is not None
     if save_selection and known and all(known):
         require_checkpoint(known)
@@ -11003,25 +11028,35 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     Progress.start_phase("Resolving targets", phase_rate=True)
     for index, target in enumerate(progress_iter(targets_to_resolve, "Resolving download targets",
                                 lambda t: t.get('title') or t.get('id', ''), phase_rate=True)):
-        kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
+        try:
+            kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
+        except DownloadError as exc:
+            if known[index] is None:
+                # A named selection may be ambiguous or explicitly cancelled.
+                # Preserve the existing confirmation/abort behavior.
+                raise
+            defer_target(known[index], exc)
+            continue
         if save_selection:
-            known[index] = retry_target(target, kind, ident)
+            known[index] = retry_target_scope(target, kind, ident)
             if all(known):
                 require_checkpoint(known)
                 save_selection = False
+        resolved_target = retry_target_scope(target, kind, ident)
         entries = []
-        for row, location in catalogue_results(yt, tracks, "Resolving track locations", music_location, label):
-            folder, filename = location
-            if kind == 'playlist' and getattr(args, 'playlist_directory', False):
-                folder = playlist_directory(title)
-                filename = clean(row.get('title'))
-            entries.append((row, folder, filename))
-        unavailable = retry_unavailable(target, tracks, unavailable)
-        resolved_target = retry_target(target, kind, ident)
-        if resolved_target is not None and "track_ids" in target:
-            resolved_target.update(track_ids=target["track_ids"],
-                                   unresolved=target.get("unresolved", []),
-                                   rebuild_manifest=target.get("rebuild_manifest", False))
+        try:
+            for row, location in catalogue_results(yt, tracks, "Resolving track locations", music_location, label):
+                folder, filename = location
+                if kind == 'playlist' and getattr(args, 'playlist_directory', False):
+                    folder = playlist_directory(title)
+                    filename = clean(row.get('title'))
+                entries.append((row, folder, filename))
+            unavailable = retry_unavailable(target, tracks, unavailable)
+        except DownloadError as exc:
+            if resolved_target is None:
+                raise
+            defer_target(resolved_target, exc)
+            continue
         plans.append((kind, title, entries, unavailable, resolved_target))
         if kind == "album" and not getattr(args, "verbose_downloads", False):
             continue
@@ -11036,6 +11071,16 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             print('    ' + str(folder / filename))
         if len(selected) > 20:
             print(f'  ... and {len(selected) - 20} more')
+    if resolution_issues:
+        status_print("warning", f"{len(resolution_issues):,} download target(s) could not be resolved; deferred for retry.")
+        record_json_result("download_resolution", {"deferred": len(resolution_issues),
+                                                   "issues": resolution_issues})
+        if not plans:
+            require_checkpoint(deferred_targets)
+            if resume_path is not None and not args.dry_run:
+                status_print("info", f"Resume file: {resume_path}")
+                record_json_result("download_resume", {"path": str(resume_path)})
+            raise DownloadError("Download incomplete. No targets could be resolved.")
     if not getattr(args, 'verbose_downloads', False):
         print_album_plan(plans)
     if any(kind == 'playlist' for kind, _, _, _, _ in plans) and not getattr(args, 'playlist_directory', False):
@@ -11049,8 +11094,10 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
         status_print("info", "Hardlinks share audio bytes and metadata. No existing playlist paths are removed.")
     if args.dry_run:
         status_print("info", 'Dry run: no files written.')
+        if deferred_targets:
+            raise DownloadError("Download incomplete. Some targets could not be resolved.")
         return
-    initial_resume = failed_retry_targets(plans, {}, set(), set())
+    initial_resume = outstanding_targets({}, set(), set())
     if not retry:
         require_checkpoint(initial_resume)
     if not args.yes and confirm('Download selected audio? [y/N] ').strip().lower() not in ('y', 'yes'):
@@ -11471,7 +11518,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 ordered_audio.append(audio)
                 processed.add((index, key))
                 if last_checkpoint is None or time.monotonic() - last_checkpoint >= 30:
-                    checkpoint(failed_retry_targets(plans, jobs, processed, manifest_done), force=False)
+                    checkpoint(outstanding_targets(jobs, processed, manifest_done), force=False)
             if deferred_context and kind in ("album", "playlist"):
                 deferred_manifests += 1
                 manifest_problem = True
@@ -11492,7 +11539,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             manifest_done.add(index)
             Progress.advance_overall()
             if last_checkpoint is None or time.monotonic() - last_checkpoint >= 30:
-                checkpoint(failed_retry_targets(plans, jobs, processed, manifest_done), force=False)
+                checkpoint(outstanding_targets(jobs, processed, manifest_done), force=False)
         if metadata_tagger:
             metadata_tagger.report()
     except KeyboardInterrupt:
@@ -11504,7 +11551,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     finally:
         # Save before cleanup/reporting so Ctrl+C and ordinary exceptions
         # leave the most precise available recipe.
-        remaining = failed_retry_targets(plans, jobs, processed, manifest_done)
+        remaining = outstanding_targets(jobs, processed, manifest_done)
         if remaining:
             checkpoint(remaining)
         else:
@@ -11528,7 +11575,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             record_json_result("album_completion_links", completion_counts)
         if aborted:
             print("  Run stopped before all processing completed; see the error below.")
-        incomplete = incomplete or manifest_problem
+        incomplete = incomplete or manifest_problem or bool(deferred_targets)
         if remaining:
             available_resume = resume_path or (previous_resume if previous_identity is not None else None)
             if available_resume is not None:
