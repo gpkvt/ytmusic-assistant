@@ -5959,6 +5959,18 @@ class AudioTagCache:
                 self.warn()
         return dict(tags)
 
+    def observe_download_audio(self, path, ffprobe):
+        """Best-effort cache of actual tags from a verified local destination."""
+        if (path is None or ffprobe is None or self.db is None
+                or self.preview or self.unavailable or not self.eligible(path)):
+            return
+        try:
+            self.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
+        except (OSError, ValueError, DownloadError, subprocess.SubprocessError, OverflowError):
+            # A tag read is not a download-integrity decision. Leave the file
+            # and resume checkpoint untouched; later tagging can try again.
+            return
+
     def prune(self, seen, started):
         """Remove stale inode records after a complete explicit scan only."""
         import sqlite3
@@ -12661,6 +12673,10 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
     Progress.plan_overall(3 * entry_count + len(plans))
     phase_scope = album_evidence_digest([plan[4] for plan in plans])
     checks_ready = False
+    # Keep one owning-thread cache across checking, transfers and tagging.
+    # This is derived metadata, not a download inventory or resume decision.
+    download_tag_cache = stack.enter_context(AudioTagCache(config=config))
+    download_ffprobe = shutil.which("ffprobe")
     try:
         restored_checks = {}
         restored_transfers = 0
@@ -12728,6 +12744,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     job, _ = needed[key]
                     if existing:
                         job.audio, job.status = existing, "skipped"
+                        download_tag_cache.observe_download_audio(existing, download_ffprobe)
                         if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
                             restored_transfers += 1
                     elif complete_all:
@@ -12748,6 +12765,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                                          job.filename, fmt, reuse_index)
                             if job.audio is not None:
                                 job.status = "linked"
+                                download_tag_cache.observe_download_audio(job.audio, download_ffprobe)
                                 if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
                                     restored_transfers += 1
                             else:
@@ -12814,6 +12832,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                             job = future.result()
                             if job.audio is not None and job.status not in ("pending", "failed"):
                                 resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
+                                download_tag_cache.observe_download_audio(job.audio, download_ffprobe)
                             if job.status != "pending":
                                 transfer.advance()
                                 progress_status(f'{job.status}: {label(job.row)}', flush=True)
@@ -12844,7 +12863,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 metadata_tagger.overwrite_tags = getattr(args, 'overwrite_tags', False)
                 metadata_tagger.genre_resolver = MusicGenreResolver(model)
                 metadata_tagger.genre_resolver.overwrite_tags = getattr(args, 'overwrite_tags', False)
-                metadata_tagger.tag_cache = AudioTagCache(config=config).__enter__()
+                metadata_tagger.tag_cache = download_tag_cache
 
             def tag(audio, row, job):
                 before = metadata_tagger.failed
@@ -12929,6 +12948,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                             continue
                     audio_by_position[position] = audio
                     if not job.post_errors:
+                        download_tag_cache.observe_download_audio(audio, download_ffprobe)
                         work_key = resume_processed_key(target, row, folder, filename, complete_all,
                                                         getattr(args, "playlist_directory", False))
                         save_processed_audio(work, work_key, folder, audio)
@@ -13040,10 +13060,6 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 retire(resume_path, resume_identity)
                 retire(previous_resume, previous_identity)
                 resume_path = None
-        if metadata_tagger is not None:
-            cache = getattr(metadata_tagger, "tag_cache", None)
-            if cache is not None:
-                cache.__exit__()
         incomplete = print_download_summary(jobs, unavailable_entries, interrupted)
         if deferred_manifests:
             status_print("warning", f"Collection manifests deferred: {deferred_manifests:,}.")
