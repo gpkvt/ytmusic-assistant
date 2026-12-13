@@ -1418,7 +1418,7 @@ def progress_iter(iterable, title, label=None, *, total=None, stack_items=False,
         yield from progress.items(iterable, label)
 
 
-def parallel_results(items, title, function, label=str, *, workers=4, capture_errors=False):
+def parallel_results(items, title, function, label=str, *, workers=4, capture_errors=False, restored=0):
     """Bound independent jobs; yield (item, result) in input order.
 
     Only actual running jobs have live rows. Buffer at most twice the worker
@@ -1446,7 +1446,9 @@ def parallel_results(items, title, function, label=str, *, workers=4, capture_er
         return
     iterator = iter(items)
     pending = deque()
-    with Progress(title, total) as progress, ThreadPoolExecutor(max_workers=workers) as pool:
+    progress = Progress(title, total + restored if total is not None else None)
+    progress.completed = restored
+    with progress, ThreadPoolExecutor(max_workers=workers) as pool:
         def submit_next():
             try:
                 item = next(iterator)
@@ -1472,7 +1474,7 @@ def parallel_results(items, title, function, label=str, *, workers=4, capture_er
                 future.cancel()
 
 
-def catalogue_results(yt, items, title, function, label=str, *, capture_errors=False):
+def catalogue_results(yt, items, title, function, label=str, *, capture_errors=False, restored=0):
     """Run independent read-only catalogue jobs with isolated client sessions.
 
     Only the CLI's explicit browser-auth factory opts in. Other supplied clients
@@ -1485,14 +1487,17 @@ def catalogue_results(yt, items, title, function, label=str, *, capture_errors=F
     items = list(items)
     factory = getattr(yt, "__dict__", {}).get("_assistant_read_factory")
     if not factory or len(items) < 2 or threading.current_thread() is not threading.main_thread():
-        for item in progress_iter(items, title, label):
-            try:
-                result = function(yt, item)
-            except Exception as exc:
-                if not capture_errors:
-                    raise
-                result = exc
-            yield item, result
+        progress = Progress(title, len(items) + restored)
+        progress.completed = restored
+        with progress:
+            for item in progress.items(items, label):
+                try:
+                    result = function(yt, item)
+                except Exception as exc:
+                    if not capture_errors:
+                        raise
+                    result = exc
+                yield item, result
         return
     workers = min(4, len(items))
     available = SimpleQueue()
@@ -1513,7 +1518,7 @@ def catalogue_results(yt, items, title, function, label=str, *, capture_errors=F
                 available.put(client)
 
         yield from parallel_results(items, title, run, label, workers=workers,
-                                    capture_errors=capture_errors)
+                                    capture_errors=capture_errors, restored=restored)
 
 
 def progress_status(*args, **kwargs):
@@ -5750,7 +5755,7 @@ class AudioTagCache:
             return 0
 
 
-def iter_audio_tags(cache, paths, ffprobe, title, label=str):
+def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None):
     """Prefetch independent ffprobe misses, never share the cache connection.
 
     Yield (path, tags, error) in scan order. All cache lookups, freshness
@@ -5791,6 +5796,10 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str):
                             raise DownloadError("Unsafe or unavailable audio path.")
                         stamp = cache.stamp(absolute)
                         cached = cache.lookup_cached(stamp)
+                        restored = False
+                        if cached is None and resume_work is not None:
+                            cached = resume_scan_tags(resume_work, stamp)
+                            restored = cached is not None
                         key = stamp
                         if cached is not None:
                             future = None
@@ -5798,11 +5807,11 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str):
                             future = jobs[key]
                         else:
                             future = jobs[key] = progress.submit(pool, label(path), probe, path)
-                        prepared.append((path, stamp, cached, future, None))
+                        prepared.append((path, stamp, cached, future, restored, None))
                     except Exception as exc:
-                        prepared.append((path, None, None, None, exc))
+                        prepared.append((path, None, None, None, False, exc))
 
-                for path, stamp, cached, future, error in prepared:
+                for path, stamp, cached, future, restored, error in prepared:
                     progress.note(label(path))
                     tags = None
                     if error is None:
@@ -5814,15 +5823,22 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str):
                             result = future.result() if future is not None else cached
                             if stamp is not None and (not cache.eligible(path) or cache.stamp(path) != stamp):
                                 raise DownloadError("Audio changed while reading tags.")
-                            if cached is not None:
-                                # The original stamp is still checked inside tags().
-                                cache.session.setdefault(stamp, cached)
-                            tags = cache.tags(path, lambda: result, expected_stamp=stamp)
+                            if restored:
+                                # These are only the four fields needed for album
+                                # discovery, not a complete persistent tag-cache row.
+                                tags = dict(result)
+                            else:
+                                if cached is not None:
+                                    # The original stamp is still checked inside tags().
+                                    cache.session.setdefault(stamp, cached)
+                                tags = cache.tags(path, lambda: result, expected_stamp=stamp)
                             if stamp is not None and cache.stamp(path) != stamp:
                                 raise DownloadError("Audio changed while reading tags.")
                         except Exception as exc:
                             error = exc
                             tags = None
+                    if error is None and resume_work is not None and not restored:
+                        save_resume_scan_tags(resume_work, stamp, tags)
                     progress.advance()
                     yield path, tags, error
             finally:
@@ -10313,7 +10329,7 @@ class ResumeWork:
     """
 
     LIMIT = 128 * 1024 * 1024
-    PHASES = {"phase", "loose-search", "album-search", "album-detail", "release-choice",
+    PHASES = {"phase", "local-tags", "loose-search", "album-search", "album-detail", "release-choice",
               "resolved-target", "processed-track"}
 
     def __init__(self, path):
@@ -10425,6 +10441,23 @@ def resume_music_data(value, depth=0):
     return None
 
 
+_RESUME_SCAN_TAGS = ("title", "artist", "album_artist", "album")
+
+
+def resume_scan_tags(work, stamp):
+    saved = work.get("local-tags", list(stamp))
+    if (isinstance(saved, dict) and set(saved) == set(_RESUME_SCAN_TAGS)
+            and all(isinstance(value, str) and len(value) <= 4096 for value in saved.values())):
+        return saved
+    return None
+
+
+def save_resume_scan_tags(work, stamp, tags):
+    data = {field: tags.get(field, "") for field in _RESUME_SCAN_TAGS}
+    if all(isinstance(value, str) and len(value) <= 4096 for value in data.values()):
+        work.put("local-tags", list(stamp), data)
+
+
 def resume_start_phase(work, name, *, phase_rate=False):
     if work is not None:
         work.put("phase", "current", {"name": name})
@@ -10461,7 +10494,8 @@ def resume_search_results(yt, items, title, function, label, work, phase, eviden
     missing = [item for item in items if cached(item) is None]
     if len(missing) != len(items):
         status_print("info", f"{title}: restored {len(items) - len(missing):,}/{len(items):,} saved lookups.")
-    live = iter(catalogue_results(yt, missing, title, function, label, capture_errors=True))
+    live = iter(catalogue_results(yt, missing, title, function, label, capture_errors=True,
+                                  restored=len(items) - len(missing)))
     try:
         for item in items:
             rows = cached(item)
@@ -10603,6 +10637,28 @@ def save_processed_audio(work, key, folder, audio):
         return
     if resume_component(audio.name):
         work.put("processed-track", key, {"name": audio.name, "stamp": stamp})
+
+
+def resume_manifest_matches(folder, title, entries, *, playlist=False):
+    """Recognize a manifest already atomically published before an interruption."""
+    target = folder / (clean(title) + (".m3u8" if playlist else ".m3u"))
+    try:
+        resume_relative_folder(folder)
+        lines = ["#EXTM3U"]
+        for entry in entries:
+            relative = os.path.relpath(entry, folder)
+            if not playlist and not relative.startswith("../"):
+                relative = "./" + relative
+            lines.append(relative)
+        expected = ("\n".join(lines) + "\n").encode("utf-8")
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            import stat
+            info = os.fstat(stream.fileno())
+            return (stat.S_ISREG(info.st_mode) and info.st_size == len(expected)
+                    and stream.read(len(expected) + 1) == expected)
+    except (OSError, ValueError, UnicodeError, RuntimeError):
+        return False
 
 
 def remove_resume_file(path, config, identity):
@@ -10901,7 +10957,7 @@ def local_album_request(command):
 
 
 @timed_progress("Scanning local audio")
-def local_album_tracks(root, *, preview=False, reuse_index=None):
+def local_album_tracks(root, *, preview=False, reuse_index=None, work=None):
     """Collect tagged, distinct local songs from revalidated audio metadata."""
     from collections import defaultdict
 
@@ -10921,7 +10977,8 @@ def local_album_tracks(root, *, preview=False, reuse_index=None):
 
     status_print("info", "Scanning existing local audio tags...", flush=True)
     with AudioTagCache(root=root, preview=preview) as cache:
-        for path, tags, error in iter_audio_tags(cache, local_audio_paths(root), ffprobe, "Reading local audio tags", lambda p: p.relative_to(root)):
+        for path, tags, error in iter_audio_tags(cache, local_audio_paths(root), ffprobe, "Reading local audio tags",
+                                                  lambda p: p.relative_to(root), resume_work=work):
             try:
                 info = path.stat()
                 key = info.st_dev, info.st_ino
@@ -11090,9 +11147,9 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
     work = getattr(args, "resume_work", None)
     resume_start_phase(work, "Scanning local audio")
     if reuse_index is None:
-        songs, seeds, loose = local_album_tracks(root, preview=getattr(args, "dry_run", False))
+        songs, seeds, loose = local_album_tracks(root, preview=getattr(args, "dry_run", False), work=work)
     else:
-        songs, seeds, loose = local_album_tracks(root, preview=getattr(args, "dry_run", False), reuse_index=reuse_index)
+        songs, seeds, loose = local_album_tracks(root, preview=True, reuse_index=reuse_index, work=work)
     if len(songs) < minimum:
         status_print("warning", f"No albums meet the minimum of {minimum} distinct local songs.")
         return []
@@ -11440,8 +11497,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     retire(resume_path, resume_identity)
             return
     elif complete_all:
-        # Revalidate local evidence using the derived, freshness-checked tag cache.
-        local_album_tracks(Path.home() / "Music", preview=args.dry_run, reuse_index=reuse_index)
+        # Revalidate local evidence using the derived tag cache and run journal.
+        local_album_tracks(Path.home() / "Music", preview=True, reuse_index=reuse_index, work=work)
     plans = []
     targets_to_resolve = list(selected_targets if selected_targets is not None else download_targets(yt, model, command, args, confirm))
     # For new requests and replayed local discovery, save the full set of
@@ -12015,11 +12072,14 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 continue
             if kind == 'playlist' and ordered_audio:
                 if getattr(args, 'playlist_directory', False):
-                    write_album_m3u(playlist_directory(title), title, ordered_audio)
-                else:
+                    folder = playlist_directory(title)
+                    if work is None or not resume_manifest_matches(folder, title, ordered_audio):
+                        write_album_m3u(folder, title, ordered_audio)
+                elif work is None or not resume_manifest_matches(Path.home() / "Music" / "Playlists", title, ordered_audio, playlist=True):
                     write_music_playlist(title, ordered_audio)
             if kind == 'album' and ordered_audio:
-                write_album_m3u(entries[0][1], title, ordered_audio)
+                if work is None or not resume_manifest_matches(entries[0][1], title, ordered_audio):
+                    write_album_m3u(entries[0][1], title, ordered_audio)
             manifest_done.add(index)
             Progress.advance_overall()
             if last_checkpoint is None or time.monotonic() - last_checkpoint >= 30:
