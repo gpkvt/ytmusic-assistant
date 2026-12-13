@@ -333,6 +333,9 @@ class Progress:
         self.prompt_cursor = 0
         self.session_status = None
         self.deferred_terminal_output = None
+        self.session_output_rows = 0
+        self.session_archived_rows = 0
+        self.session_archive_offset = 0
         self.collection_snapshot = None
         self.taste_snapshot = None
         self.stats_refreshed_at = None
@@ -502,21 +505,22 @@ class Progress:
 
     @classmethod
     def remember_diagnostic(cls, message, *, preserve_spacing=False):
-        """Retain bounded sanitized messages; archive original output separately."""
+        """Retain bounded sanitized messages and return the number of display rows."""
         with cls._lock:
             overall = cls._operation
             if overall is None:
-                return
+                return 0
+            count = 0
             for line in str(message).splitlines():
                 line = re.sub(r"\x1b\[[0-9;]*m", "", line)
                 if preserve_spacing:
                     line = "".join(ch if ch.isprintable() else " " for ch in line.expandtabs(4))[:4096]
                 else:
                     line = progress_text(line)
-                if not line.strip():
+                if not line.strip() and cls._session_root is None:
                     continue
                 rows = [line]
-                if cls._session_root is not None and cls._current is not None:
+                if line and cls._session_root is not None and cls._current is not None:
                     # Make long questions, URLs and messages reviewable before
                     # answering. Preserve the full original in the transcript.
                     width = max(4, cls._current.terminal_width() - 3)
@@ -525,6 +529,7 @@ class Progress:
                         part = progress_width(line, width)
                         rows.append(part)
                         line = line[len(part):]
+                count += len(rows)
                 overall.diagnostics.extend(rows)
                 del overall.diagnostics[:-cls.DIAGNOSTIC_HISTORY_SIZE]
                 if overall.diagnostic_offset:
@@ -532,6 +537,7 @@ class Progress:
                     # unless the oldest retained messages have been evicted.
                     overall.diagnostic_offset = min(
                         len(overall.diagnostics) - 1, overall.diagnostic_offset + len(rows))
+            return count
 
     @classmethod
     def clear(cls):
@@ -557,22 +563,70 @@ class Progress:
             current = current.parent
         return None
 
+    def spill_session_output(self, capacity):
+        """Scroll newly overflowing complete lines into the real terminal once."""
+        import json
+        with self._lock:
+            output = self.deferred_terminal_output
+            if output is None:
+                return
+            target = max(0, self.session_output_rows - capacity)
+            if target <= self.session_archived_rows:
+                return
+            end = output.tell()
+            offset = self.session_archive_offset
+            rows = self.session_archived_rows
+            ready_offset, ready_rows = offset, rows
+            try:
+                output.seek(offset)
+                # Select only a prefix which has scrolled out of the live pane.
+                # Never leave a partial output line under the next frame.
+                while output.tell() < end:
+                    record = json.loads(output.readline())
+                    if len(record) != 3:
+                        break
+                    _, message, count = record
+                    rows += count
+                    if rows > target:
+                        break
+                    if message.endswith("\n"):
+                        ready_offset, ready_rows = output.tell(), rows
+                if ready_offset == offset:
+                    return
+                Progress.clear()
+                output.seek(offset)
+                while output.tell() < ready_offset:
+                    stderr, message, count = json.loads(output.readline())
+                    stream = sys.stderr if stderr else sys.stdout
+                    stream.write(message)
+                    stream.flush()
+                    # Commit each replayed record, even if a later write fails.
+                    self.session_archive_offset = output.tell()
+                    self.session_archived_rows += count
+                self.session_archived_rows = ready_rows
+            finally:
+                output.seek(end)
+
     def flush_deferred_output(self):
-        """Replay both terminal streams in their original message order."""
+        """Replay remaining original messages once, in their original streams."""
         import json
         with self._lock:
             output = self.deferred_terminal_output
             if output is None or not output.tell():
                 return
-            Progress.clear()
-            output.seek(0)
-            for record in output:
-                stderr, message = json.loads(record)
-                stream = sys.stderr if stderr else sys.stdout
-                stream.write(message)
-                stream.flush()
+            end = output.tell()
+            if self.session_archive_offset < end:
+                Progress.clear()
+                output.seek(self.session_archive_offset)
+                for record in output:
+                    stderr, message = json.loads(record)[:2]
+                    stream = sys.stderr if stderr else sys.stdout
+                    stream.write(message)
+                    stream.flush()
             output.seek(0)
             output.truncate()
+            self.session_archive_offset = 0
+            self.session_archived_rows = self.session_output_rows
 
     @contextmanager
     def defer_transfer_output(self):
@@ -1417,6 +1471,8 @@ class Progress:
                     self.message_layout(width, height, dashboard) if footer else ([], 0, 0, 0))
                 if Progress._operation is not None and Progress._operation.prompt_question is not None:
                     first_header = -1  # Do not style a question as a spinner.
+                if footer and Progress._session_root is not None and not Progress._operation.diagnostic_offset:
+                    Progress._session_root.spill_session_output(reserved)
                 if graph_start is not None:
                     graph_start += app_rows
                 lines = [self.styled_line(line,
@@ -1855,8 +1911,11 @@ def status_print(status, message, **kwargs):
             diagnostic = message
         else:
             diagnostic = f"{label}: {message}"
-        Progress.remember_diagnostic(diagnostic, preserve_spacing=Progress._session_root is not None)
-        kwargs["_diagnostic_recorded"] = True
+        if Progress._session_root is not None:
+            kwargs["_session_diagnostic"] = diagnostic
+        else:
+            Progress.remember_diagnostic(diagnostic)
+            kwargs["_diagnostic_recorded"] = True
     return progress_print(f"{terminal_status_marker(status, stream)} {message}", **kwargs)
 
 
@@ -1867,6 +1926,8 @@ def progress_print(*args, **kwargs):
         if current is not None:
             kwargs.setdefault("flush", True)
         recorded = kwargs.pop("_diagnostic_recorded", False)
+        session_diagnostic = kwargs.pop("_session_diagnostic", None)
+        session_counts = None
         message = " ".join(map(str, args))
         plain = re.sub(r"\x1b\[[0-9;]*m", "", message)
         severity = diagnostic_status(plain)
@@ -1875,7 +1936,9 @@ def progress_print(*args, **kwargs):
             import io
             capture = io.StringIO()
             builtins.print(*args, sep=kwargs.get("sep"), end=kwargs.get("end"), file=capture)
-            Progress.remember_diagnostic(capture.getvalue(), preserve_spacing=True)
+            text = capture.getvalue() if session_diagnostic is None else session_diagnostic
+            session_counts = [Progress.remember_diagnostic(line, preserve_spacing=True)
+                              for line in text.splitlines(keepends=True)]
         elif not recorded and (kwargs.get("file") is sys.stderr or severity):
             # Status messages above are already recorded; avoid duplicating
             # their marked form while keeping ordinary stderr diagnostics.
@@ -1899,8 +1962,18 @@ def progress_print(*args, **kwargs):
             message_buffer = io.StringIO()
             kwargs["file"] = message_buffer
             builtins.print(*args, **kwargs)
-            owner.deferred_terminal_output.write(json.dumps(
-                [stream is sys.stderr, message_buffer.getvalue()], ensure_ascii=True) + "\n")
+            raw = message_buffer.getvalue()
+            if owner is Progress._session_root and session_counts is not None:
+                raw_lines = raw.splitlines(keepends=True)
+                if len(raw_lines) != len(session_counts):
+                    raw_lines, session_counts = [raw], [sum(session_counts)]
+                for line, count in zip(raw_lines, session_counts):
+                    owner.deferred_terminal_output.write(json.dumps(
+                        [stream is sys.stderr, line, count], ensure_ascii=True) + "\n")
+                    owner.session_output_rows += count
+            else:
+                owner.deferred_terminal_output.write(json.dumps(
+                    [stream is sys.stderr, raw], ensure_ascii=True) + "\n")
             return
         if Progress._session_root is None or stream is sys.stdout or stream is sys.stderr:
             Progress.clear()
