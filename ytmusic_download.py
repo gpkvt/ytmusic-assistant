@@ -10329,8 +10329,8 @@ class ResumeWork:
     """
 
     LIMIT = 128 * 1024 * 1024
-    PHASES = {"phase", "local-tags", "loose-search", "album-search", "album-detail", "release-choice",
-              "resolved-target", "processed-track"}
+    PHASES = {"phase", "phase-complete", "local-tags", "loose-search", "album-search", "album-detail",
+              "release-choice", "resolved-target", "processed-track", "checked-track"}
 
     def __init__(self, path):
         self.path = resume_work_path(path)
@@ -10456,6 +10456,176 @@ def save_resume_scan_tags(work, stamp, tags):
     data = {field: tags.get(field, "") for field in _RESUME_SCAN_TAGS}
     if all(isinstance(value, str) and len(value) <= 4096 for value in data.values()):
         work.put("local-tags", list(stamp), data)
+
+
+
+def resume_phase_result(work, name, key):
+    return work.get("phase-complete", [name, key]) if work is not None else None
+
+
+def resume_finish_phase(work, name, key, result):
+    if work is not None:
+        work.put("phase-complete", [name, key], result)
+
+
+def resume_skip_phase(name):
+    status_print("info", f"Resume: skipping completed phase — {name}.")
+
+
+def resume_library_stamp(root):
+    """Cheap path/identity check, not a tag scan or an audio integrity test."""
+    import hashlib
+    import json
+    def fail(error):
+        raise error
+    try:
+        if not root.is_dir() or root.is_symlink():
+            return None
+        digest = hashlib.sha256()
+        info = root.stat()
+        digest.update(repr((info.st_dev, info.st_ino)).encode("ascii"))
+        for path in local_audio_paths(root, onerror=fail):
+            info = path.lstat()
+            row = [str(path.relative_to(root)), info.st_dev, info.st_ino, info.st_size,
+                   info.st_mtime_ns, info.st_ctime_ns]
+            digest.update(json.dumps(row, ensure_ascii=True).encode("ascii") + b"\n")
+        return digest.hexdigest()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def resume_pairs(value):
+    """Decode saved discovery seed/loose maps without accepting arbitrary keys."""
+    if not isinstance(value, list):
+        raise ValueError
+    result = {}
+    for key, names in value:
+        if (not isinstance(key, list) or not isinstance(names, list)
+                or len(key) != 2 or len(names) != 2
+                or not all(isinstance(s, str) and s and len(s) <= 4096 for s in key + names)
+                or tuple(map(norm, names)) != tuple(key)):
+            raise ValueError
+        result[tuple(key)] = tuple(names)
+    return result
+
+
+def resume_pair_rows(mapping):
+    return [[list(key), list(value)] for key, value in mapping.items()]
+
+
+def resume_scan_result(work, root, *, preview, reuse_index=None, frozen=False):
+    """Restore a finished scan. After selection, only reuse its candidate paths;
+    each candidate is independently validated by completion_candidates on use.
+    """
+    if work is None:
+        return local_album_tracks(root, preview=preview, reuse_index=reuse_index, work=work)
+    canonical = reuse_index is not None
+    key = [str(root.absolute()), canonical]
+    saved = resume_phase_result(work, "Scanning local audio", key)
+    signature = None if frozen else resume_library_stamp(root)
+    if isinstance(saved, dict) and (frozen or (signature and saved.get("stamp") == signature)):
+        try:
+            if set(saved) != {"stamp", "songs", "seeds", "loose", "index"}:
+                raise ValueError
+            songs = {}
+            for title, names in saved["songs"]:
+                if (not isinstance(title, str) or not title or not isinstance(names, list)
+                        or not all(isinstance(n, str) and n for n in names)):
+                    raise ValueError
+                songs[title] = set(names)
+            seeds, loose = resume_pairs(saved["seeds"]), resume_pairs(saved["loose"])
+            index = {}
+            for identity, paths in saved["index"]:
+                if (not canonical or not isinstance(identity, list) or len(identity) != 3
+                        or not all(isinstance(s, str) and s for s in identity[:2])
+                        or not isinstance(identity[2], list) or not identity[2]
+                        or not all(isinstance(s, str) and s for s in identity[2])
+                        or not isinstance(paths, list)):
+                    raise ValueError
+                restored = []
+                for parts in paths:
+                    if not isinstance(parts, list) or not parts or not all(resume_component(part) for part in parts):
+                        raise ValueError
+                    path = root.joinpath(*parts)
+                    if root.is_symlink() or path.resolve() != root.resolve().joinpath(*parts):
+                        # A candidate that now points outside the original
+                        # library is never eligible for reuse.
+                        continue
+                    restored.append(path)
+                index[(identity[0], identity[1], tuple(identity[2]))] = restored
+            if canonical:
+                reuse_index.update(index)
+            resume_skip_phase("Scanning local audio")
+            return songs, seeds, loose
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            pass
+    if frozen:
+        signature = resume_library_stamp(root)
+    resume_start_phase(work, "Scanning local audio")
+    work.scan_incomplete = False
+    songs, seeds, loose = local_album_tracks(root, preview=preview, reuse_index=reuse_index, work=work)
+    if signature and not work.scan_incomplete and resume_library_stamp(root) == signature:
+        index = []
+        if canonical:
+            for identity, paths in reuse_index.items():
+                safe = []
+                for path in paths:
+                    try:
+                        parts = list(path.relative_to(root).parts)
+                        if (parts and all(resume_component(part) for part in parts)
+                                and path.resolve() == root.resolve().joinpath(*parts)):
+                            safe.append(parts)
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+                index.append([[identity[0], identity[1], list(identity[2])], safe])
+        resume_finish_phase(work, "Scanning local audio", key, {
+            "stamp": signature, "songs": [[title, sorted(names)] for title, names in songs.items()],
+            "seeds": resume_pair_rows(seeds), "loose": resume_pair_rows(loose), "index": index})
+    return songs, seeds, loose
+
+
+def resume_catalogue_snapshot(catalogue):
+    return {ident: resume_music_data(data) for ident, data in catalogue.items()}
+
+
+def resume_loose_snapshot(value):
+    if not isinstance(value, dict) or set(value) != {"seeds", "catalogue"}:
+        raise ValueError
+    seeds = resume_pairs(value["seeds"])
+    catalogue = value["catalogue"]
+    if (not isinstance(catalogue, dict) or any(
+            not valid_id(ident, "album") or not ident.startswith("MPRE")
+            or not isinstance(data, dict) or data != resume_music_data(data)
+            or not isinstance(data.get("title"), str) for ident, data in catalogue.items())):
+        raise ValueError
+    return seeds, dict(catalogue)
+
+
+def resume_qualified_rows(qualified):
+    return [dict(option, _local_titles=sorted(option["_local_titles"]))
+            for option in qualified.values()]
+
+
+def resume_qualified_snapshot(rows):
+    if not isinstance(rows, list):
+        raise ValueError
+    qualified = {}
+    for row in rows:
+        if (not isinstance(row, dict)
+                or set(row) != {"kind", "id", "title", "year", "type", "_local_matches",
+                                "_local_titles", "_local_artist"}
+                or row["kind"] != "album" or not valid_id(row["id"], "album")
+                or not row["id"].startswith("MPRE") or row["id"] in qualified
+                or not all(isinstance(row[k], str) and row[k] for k in ("title", "_local_artist"))
+                or not isinstance(row["_local_titles"], list)
+                or not all(isinstance(s, str) and s for s in row["_local_titles"])
+                or type(row["_local_matches"]) is not int
+                or row["_local_matches"] != len(set(row["_local_titles"]))
+                or row["year"] != resume_music_data(row["year"])
+                or row["type"] != resume_music_data(row["type"])):
+            raise ValueError
+        qualified[row["id"]] = dict(row, _local_titles=frozenset(row["_local_titles"]))
+    return qualified
 
 
 def resume_start_phase(work, name, *, phase_rate=False):
@@ -11017,6 +11187,8 @@ def local_album_tracks(root, *, preview=False, reuse_index=None, work=None):
                 for artist in album_artists:
                     albums.setdefault((norm(artist), norm(album)), (artist, album))
             except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
+                if work is not None:
+                    work.scan_incomplete = True
                 skipped += 1
     status_print("info", f"Local scan: {len(seen)} audio inodes; {len(songs)} distinct normalized titles; "
           f"{len(albums)} tagged album candidates; {len(loose)} loose song lookups; "
@@ -11151,11 +11323,11 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
     """Discover exact tagged releases and verify against all local song tags."""
     root = Path(root if root is not None else Path.home() / "Music")
     work = getattr(args, "resume_work", None)
-    resume_start_phase(work, "Scanning local audio")
-    if reuse_index is None:
-        songs, seeds, loose = local_album_tracks(root, preview=getattr(args, "dry_run", False), work=work)
-    else:
-        songs, seeds, loose = local_album_tracks(root, preview=True, reuse_index=reuse_index, work=work)
+    if work is None:
+        resume_start_phase(work, "Scanning local audio")
+    songs, seeds, loose = resume_scan_result(
+        work, root, preview=reuse_index is not None or getattr(args, "dry_run", False),
+        reuse_index=reuse_index)
     if len(songs) < minimum:
         status_print("warning", f"No albums meet the minimum of {minimum} distinct local songs.")
         return []
@@ -11173,158 +11345,202 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
     qualified = {}
     # Loose tracks may have no album tag. Discover release hints only from exact
     # catalogue song matches, never from invented titles or IDs.
-    resume_start_phase(work, "Matching loose songs")
-    for ((artist_key, title_key), (artist, title)), rows in resume_search_results(
-            yt, [item for item in sorted(loose.items()) if not exclusions.skip("loose", *item[0])], "Matching loose songs",
-            lambda client, item: api(client.search, " ".join(item[1]), filter="songs", limit=20),
-            lambda item: " — ".join(item[1]), work, "loose-search", work_evidence):
-        try:
-            if isinstance(rows, Exception):
-                raise rows
-            if not isinstance(rows, list):
-                raise DownloadError("Unexpected song search response.")
-            for row in rows:
-                if not isinstance(row, dict) or row.get("isAvailable") is False or norm(row.get("title")) != title_key or artist_key not in map(norm, credits(row)):
-                    continue
-                album = row.get("album")
-                if not isinstance(album, dict) or not valid_id(album.get("id"), "album") or not album["id"].startswith("MPRE"):
-                    continue
-                ident = album["id"]
-                if ident not in catalogue:
-                    catalogue[ident] = album_detail(ident)
-                data = catalogue[ident]
-                if not isinstance(data, dict) or not isinstance(data.get("title"), str) or artist_key not in map(norm, credits(data)):
-                    continue
-                seeds.setdefault((artist_key, norm(data["title"])), (artist, data["title"]))
-            exclusions.resolved("loose", artist, title)
-        except ResumeWorkError:
-            raise
-        except DownloadError as exc:
-            exclusions.remember("loose", artist, title, "lookup_failed")
-            failures.append((artist, title, type(exc).__name__))
-    resume_start_phase(work, "Checking candidate albums")
-    for ((artist_key, title_key), (artist, title)), rows in resume_search_results(
-            yt, [item for item in sorted(seeds.items()) if not exclusions.skip("album", *item[0], evidence)], "Checking candidate albums",
-            lambda client, item: api(client.search, " ".join(item[1]), filter="albums", limit=30),
-            lambda item: " — ".join(item[1]), work, "album-search", work_evidence):
-        try:
-            if isinstance(rows, Exception):
-                raise rows
-            if not isinstance(rows, list):
-                raise DownloadError("Unexpected album search response.")
-            candidates = {}
-            insufficient = False
-            # Include already verified album hints even when album search omits them.
-            rows = rows + [dict(data, browseId=ident) for ident, data in catalogue.items()
-                           if isinstance(data, dict) and norm(data.get("title")) == title_key
-                           and artist_key in map(norm, credits(data))]
-            for row in rows:
-                if not isinstance(row, dict) or row.get("isAvailable") is False or norm(row.get("title")) != title_key:
-                    continue
-                ident = row_id(row, "album")
-                if not valid_id(ident, "album") or not ident.startswith("MPRE"):
-                    continue
-                if credits(row) and artist_key not in map(norm, credits(row)):
-                    continue
-                if ident not in catalogue:
-                    catalogue[ident] = album_detail(ident)
-                data = catalogue[ident]
-                if not isinstance(data, dict) or norm(data.get("title")) != title_key or artist_key not in map(norm, credits(data)):
-                    continue
-                release_type = data.get("type") or row.get("type")
-                if norm(release_type) in {"single", "ep"}:
-                    continue
-                overlap = local_album_overlap(data, songs)
-                if len(overlap) < minimum:
-                    insufficient = True
-                    continue
-                candidates[ident] = {"kind": "album", "id": ident,
-                                     "title": title, "year": data.get("year") or row.get("year"),
-                                     "type": release_type,
-                                     "_local_matches": len(overlap), "_local_titles": overlap,
-                                     "_local_artist": artist}
-            if not candidates:
-                exclusions.remember("album", artist, title,
-                                    "insufficient_overlap" if insufficient else "no_qualifying_release",
-                                    evidence if insufficient else "")
-                print(f"{terminal_failure_marker()} No verified qualifying release: {summary_text(artist)} — {summary_text(title)}")
-                continue
-            # Keep separately named releases with different matching songs, but
-            # collapse catalogue editions or alternate albums backed by exactly
-            # the same local songs for the same artist.
-            exclusions.resolved("album", artist, title)
-            for ident, candidate in candidates.items():
-                qualified.setdefault(ident, candidate)
-        except ResumeWorkError:
-            raise
-        except DownloadError as exc:
-            exclusions.remember("album", artist, title, "lookup_failed")
-            failures.append((artist, title, type(exc).__name__))
-
-    resume_start_phase(work, "Selecting releases", phase_rate=True)
-    groups = []
-    for option in qualified.values():
-        artist_key = norm(option["_local_artist"])
-        title_key = norm(option["title"])
-        related = [group for group in groups if any(
-            norm(other["_local_artist"]) == artist_key and
-            (norm(other["title"]) == title_key or (reuse_index is None and other["_local_titles"] == option["_local_titles"]))
-            for other in group)]
-        if related:
-            combined = [option]
-            for group in related:
-                combined.extend(group)
-                groups.remove(group)
-            groups.append(combined)
-        else:
-            groups.append([option])
-    for options in progress_iter(groups, "Selecting competing releases",
-                                 lambda group: group[0]["_local_artist"] + " — " + group[0]["title"],
-                                 phase_rate=True):
-        artist = options[0]["_local_artist"]
-        rank_title = options[0]["title"]
-        rank_evidence = album_evidence_digest(sorted(option["id"] for option in options))
-        if len(options) > 1 and not getattr(args, "select_albums", False) and exclusions.skip("ranking", artist, rank_title, rank_evidence):
-            continue
-        choice_key = [work_evidence, sorted(option["id"] for option in options),
-                      bool(getattr(args, "select_albums", False))]
-        saved_choice = work.get("release-choice", choice_key) if work is not None else None
-        try:
-            if isinstance(saved_choice, dict) and saved_choice == {"skip": True}:
-                continue
-            saved_id = saved_choice.get("id") if isinstance(saved_choice, dict) else None
-            saved_target = next((option for option in options if option["id"] == saved_id), None)
-            if saved_target is not None:
-                target = saved_target
-            elif len(options) > 1:
-                status_print("info", f"{summary_text(artist)}: {len(options)} competing qualifying releases; ranking estimated commercial success.")
-                if getattr(args, "select_albums", False):
-                    for index, option in enumerate(options, 1):
-                        print(f"  {index}. {summary_text(option['title'])} ({option.get('year') or '?'}) | {option['_local_matches']} local songs | {option['id']}")
-                    answer = confirm("Select one release (Enter skips): ").strip()
-                    if not answer.isdecimal() or not 1 <= int(answer) <= len(options):
-                        if work is not None:
-                            work.put("release-choice", choice_key, {"skip": True})
+    loose_restored = False
+    try:
+        saved_seeds, saved_catalogue = resume_loose_snapshot(
+            resume_phase_result(work, "Matching loose songs", work_evidence))
+        seeds, catalogue = saved_seeds, saved_catalogue
+        loose_restored = True
+        resume_skip_phase("Matching loose songs")
+    except (ValueError, TypeError, KeyError):
+        pass
+    if not loose_restored:
+        resume_start_phase(work, "Matching loose songs")
+        for ((artist_key, title_key), (artist, title)), rows in resume_search_results(
+                yt, [item for item in sorted(loose.items()) if not exclusions.skip("loose", *item[0])], "Matching loose songs",
+                lambda client, item: api(client.search, " ".join(item[1]), filter="songs", limit=20),
+                lambda item: " — ".join(item[1]), work, "loose-search", work_evidence):
+            try:
+                if isinstance(rows, Exception):
+                    raise rows
+                if not isinstance(rows, list):
+                    raise DownloadError("Unexpected song search response.")
+                for row in rows:
+                    if not isinstance(row, dict) or row.get("isAvailable") is False or norm(row.get("title")) != title_key or artist_key not in map(norm, credits(row)):
                         continue
-                    target = options[int(answer) - 1]
-                else:
-                    target = rank_artist_albums(model, options, 1, "most commercially successful", artist)[0]
-            else:
-                target = options[0]
-            if work is not None:
-                work.put("release-choice", choice_key, {"id": target["id"]})
-            exclusions.resolved("ranking", artist, rank_title)
-            chosen[target["id"]] = {"kind": "album", "id": target["id"]}
+                    album = row.get("album")
+                    if not isinstance(album, dict) or not valid_id(album.get("id"), "album") or not album["id"].startswith("MPRE"):
+                        continue
+                    ident = album["id"]
+                    if ident not in catalogue:
+                        catalogue[ident] = album_detail(ident)
+                    data = catalogue[ident]
+                    if not isinstance(data, dict) or not isinstance(data.get("title"), str) or artist_key not in map(norm, credits(data)):
+                        continue
+                    seeds.setdefault((artist_key, norm(data["title"])), (artist, data["title"]))
+                exclusions.resolved("loose", artist, title)
+            except ResumeWorkError:
+                raise
+            except DownloadError as exc:
+                exclusions.remember("loose", artist, title, "lookup_failed")
+                failures.append((artist, title, type(exc).__name__))
+        if not failures:
+            resume_finish_phase(work, "Matching loose songs", work_evidence, {
+                "seeds": resume_pair_rows(seeds), "catalogue": resume_catalogue_snapshot(catalogue)})
+    candidate_key = album_evidence_digest([work_evidence, resume_pair_rows(seeds),
+                                          resume_catalogue_snapshot(catalogue)])
+    candidate_restored = False
+    try:
+        qualified = resume_qualified_snapshot(
+            resume_phase_result(work, "Checking candidate albums", candidate_key))
+        candidate_restored = True
+        resume_skip_phase("Checking candidate albums")
+    except (ValueError, TypeError, KeyError):
+        pass
+    if not candidate_restored:
+        previous_failures = len(failures)
+        resume_start_phase(work, "Checking candidate albums")
+        for ((artist_key, title_key), (artist, title)), rows in resume_search_results(
+                yt, [item for item in sorted(seeds.items()) if not exclusions.skip("album", *item[0], evidence)], "Checking candidate albums",
+                lambda client, item: api(client.search, " ".join(item[1]), filter="albums", limit=30),
+                lambda item: " — ".join(item[1]), work, "album-search", work_evidence):
+            try:
+                if isinstance(rows, Exception):
+                    raise rows
+                if not isinstance(rows, list):
+                    raise DownloadError("Unexpected album search response.")
+                candidates = {}
+                insufficient = False
+                # Include already verified album hints even when album search omits them.
+                rows = rows + [dict(data, browseId=ident) for ident, data in catalogue.items()
+                               if isinstance(data, dict) and norm(data.get("title")) == title_key
+                               and artist_key in map(norm, credits(data))]
+                for row in rows:
+                    if not isinstance(row, dict) or row.get("isAvailable") is False or norm(row.get("title")) != title_key:
+                        continue
+                    ident = row_id(row, "album")
+                    if not valid_id(ident, "album") or not ident.startswith("MPRE"):
+                        continue
+                    if credits(row) and artist_key not in map(norm, credits(row)):
+                        continue
+                    if ident not in catalogue:
+                        catalogue[ident] = album_detail(ident)
+                    data = catalogue[ident]
+                    if not isinstance(data, dict) or norm(data.get("title")) != title_key or artist_key not in map(norm, credits(data)):
+                        continue
+                    release_type = data.get("type") or row.get("type")
+                    if norm(release_type) in {"single", "ep"}:
+                        continue
+                    overlap = local_album_overlap(data, songs)
+                    if len(overlap) < minimum:
+                        insufficient = True
+                        continue
+                    candidates[ident] = {"kind": "album", "id": ident,
+                                         "title": title, "year": data.get("year") or row.get("year"),
+                                         "type": release_type,
+                                         "_local_matches": len(overlap), "_local_titles": overlap,
+                                         "_local_artist": artist}
+                if not candidates:
+                    exclusions.remember("album", artist, title,
+                                        "insufficient_overlap" if insufficient else "no_qualifying_release",
+                                        evidence if insufficient else "")
+                    print(f"{terminal_failure_marker()} No verified qualifying release: {summary_text(artist)} — {summary_text(title)}")
+                    continue
+                # Keep separately named releases with different matching songs, but
+                # collapse catalogue editions or alternate albums backed by exactly
+                # the same local songs for the same artist.
+                exclusions.resolved("album", artist, title)
+                for ident, candidate in candidates.items():
+                    qualified.setdefault(ident, candidate)
+            except ResumeWorkError:
+                raise
+            except DownloadError as exc:
+                exclusions.remember("album", artist, title, "lookup_failed")
+                failures.append((artist, title, type(exc).__name__))
+    
+        if len(failures) == previous_failures:
+            resume_finish_phase(work, "Checking candidate albums", candidate_key,
+                                resume_qualified_rows(qualified))
+
+    selection_key = album_evidence_digest([candidate_key, resume_qualified_rows(qualified),
+                                          bool(getattr(args, "select_albums", False))])
+    saved_selection = resume_phase_result(work, "Selecting releases", selection_key)
+    selection_restored = (isinstance(saved_selection, list)
+                          and all(isinstance(ident, str) and ident in qualified for ident in saved_selection)
+                          and len(set(saved_selection)) == len(saved_selection))
+    if selection_restored:
+        for ident in saved_selection:
+            chosen[ident] = {"kind": "album", "id": ident}
             if reuse_index is not None:
-                chosen[target["id"]]["canonical_completion"] = True
-            if getattr(args, "verbose_downloads", False):
-                status_print("success", f"Qualifying album: {summary_text(artist)} — {summary_text(target['title'])} "
-                      f"({target['_local_matches']} distinct local songs; {target['id']})", flush=True)
-        except ResumeWorkError:
-            raise
-        except DownloadError as exc:
-            exclusions.remember("ranking", artist, rank_title, "ranking_failed", rank_evidence)
-            failures.append((artist, options[0]["title"], type(exc).__name__))
+                chosen[ident]["canonical_completion"] = True
+        resume_skip_phase("Selecting releases")
+    else:
+        resume_start_phase(work, "Selecting releases", phase_rate=True)
+        groups = []
+        for option in qualified.values():
+            artist_key = norm(option["_local_artist"])
+            title_key = norm(option["title"])
+            related = [group for group in groups if any(
+                norm(other["_local_artist"]) == artist_key and
+                (norm(other["title"]) == title_key or (reuse_index is None and other["_local_titles"] == option["_local_titles"]))
+                for other in group)]
+            if related:
+                combined = [option]
+                for group in related:
+                    combined.extend(group)
+                    groups.remove(group)
+                groups.append(combined)
+            else:
+                groups.append([option])
+        for options in progress_iter(groups, "Selecting competing releases",
+                                     lambda group: group[0]["_local_artist"] + " — " + group[0]["title"],
+                                     phase_rate=True):
+            artist = options[0]["_local_artist"]
+            rank_title = options[0]["title"]
+            rank_evidence = album_evidence_digest(sorted(option["id"] for option in options))
+            if len(options) > 1 and not getattr(args, "select_albums", False) and exclusions.skip("ranking", artist, rank_title, rank_evidence):
+                continue
+            choice_key = [work_evidence, sorted(option["id"] for option in options),
+                          bool(getattr(args, "select_albums", False))]
+            saved_choice = work.get("release-choice", choice_key) if work is not None else None
+            try:
+                if isinstance(saved_choice, dict) and saved_choice == {"skip": True}:
+                    continue
+                saved_id = saved_choice.get("id") if isinstance(saved_choice, dict) else None
+                saved_target = next((option for option in options if option["id"] == saved_id), None)
+                if saved_target is not None:
+                    target = saved_target
+                elif len(options) > 1:
+                    status_print("info", f"{summary_text(artist)}: {len(options)} competing qualifying releases; ranking estimated commercial success.")
+                    if getattr(args, "select_albums", False):
+                        for index, option in enumerate(options, 1):
+                            print(f"  {index}. {summary_text(option['title'])} ({option.get('year') or '?'}) | {option['_local_matches']} local songs | {option['id']}")
+                        answer = confirm("Select one release (Enter skips): ").strip()
+                        if not answer.isdecimal() or not 1 <= int(answer) <= len(options):
+                            if work is not None:
+                                work.put("release-choice", choice_key, {"skip": True})
+                            continue
+                        target = options[int(answer) - 1]
+                    else:
+                        target = rank_artist_albums(model, options, 1, "most commercially successful", artist)[0]
+                else:
+                    target = options[0]
+                if work is not None:
+                    work.put("release-choice", choice_key, {"id": target["id"]})
+                exclusions.resolved("ranking", artist, rank_title)
+                chosen[target["id"]] = {"kind": "album", "id": target["id"]}
+                if reuse_index is not None:
+                    chosen[target["id"]]["canonical_completion"] = True
+                if getattr(args, "verbose_downloads", False):
+                    status_print("success", f"Qualifying album: {summary_text(artist)} — {summary_text(target['title'])} "
+                          f"({target['_local_matches']} distinct local songs; {target['id']})", flush=True)
+            except ResumeWorkError:
+                raise
+            except DownloadError as exc:
+                exclusions.remember("ranking", artist, rank_title, "ranking_failed", rank_evidence)
+                failures.append((artist, options[0]["title"], type(exc).__name__))
+        if not failures:
+            resume_finish_phase(work, "Selecting releases", selection_key, list(chosen))
     for artist, title, reason in failures:
         print(f"{terminal_failure_marker()} Skipped unresolved album: {summary_text(artist)} — {summary_text(title)} ({reason})")
     if failures:
@@ -11503,8 +11719,11 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     retire(resume_path, resume_identity)
             return
     elif complete_all:
-        # Revalidate local evidence using the derived tag cache and run journal.
-        local_album_tracks(Path.home() / "Music", preview=True, reuse_index=reuse_index, work=work)
+        # Target selection is fixed in the managed recipe. Restore its saved
+        # candidate paths without rescanning the entire library; each actual
+        # reuse or relink still verifies fresh tags, duration and bytes.
+        resume_scan_result(work, Path.home() / "Music", preview=True,
+                           reuse_index=reuse_index, frozen=True)
     plans = []
     targets_to_resolve = list(selected_targets if selected_targets is not None else download_targets(yt, model, command, args, confirm))
     # For new requests and replayed local discovery, save the full set of
