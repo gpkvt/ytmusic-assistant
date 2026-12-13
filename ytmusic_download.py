@@ -80,6 +80,7 @@ class Progress:
     DIAGNOSTIC_HISTORY_SIZE = 4096
     COLLECTION_MIN_HEIGHT = 32
     COLLECTION_MIN_WIDTH = 72
+    STATS_REFRESH_SECONDS = 15.0
     RATE_SAMPLE_SECONDS = 5
     # Retain enough real samples to fill wide terminals and survive resizing.
     RATE_HISTORY_SIZE = 4096
@@ -329,6 +330,7 @@ class Progress:
         self.deferred_terminal_output = None
         self.collection_snapshot = None
         self.taste_snapshot = None
+        self.stats_refreshed_at = None
         self.rate_scope = None
         self.rate_phase_scope = None
         self.phase_rate = phase_rate
@@ -748,23 +750,32 @@ class Progress:
             return overall.diagnostic_offset != old
 
     def collection_lines(self, width, height, *, display_width=None, max_rows=None):
-        """Load read-only collection and taste snapshots once, only when there is room."""
+        """Refresh read-only dashboard snapshots periodically, only when visible."""
         overall = Progress._operation
         if (overall is None or height < self.COLLECTION_MIN_HEIGHT
                 or width < self.COLLECTION_MIN_WIDTH):
             return []
-        if overall.collection_snapshot is None:
-            overall.collection_snapshot = collection_progress_snapshot()
-        if overall.taste_snapshot is None:
-            overall.taste_snapshot = taste_progress_snapshot()
-        stats = overall.collection_snapshot
+        now = time.monotonic()
+        if (overall.stats_refreshed_at is None
+                or now - overall.stats_refreshed_at >= self.STATS_REFRESH_SECONDS):
+            # One refresh per interval, shared by nested phases and both
+            # layout passes. A temporarily busy cache must not erase the last
+            # successful snapshot; a genuinely empty cache is still reflected.
+            collection = collection_progress_snapshot()
+            taste = taste_progress_snapshot()
+            if collection is not None:
+                overall.collection_snapshot = collection
+            if taste is not None:
+                overall.taste_snapshot = taste
+            overall.stats_refreshed_at = time.monotonic()
+        stats = overall.collection_snapshot or {}
         lines = [
             "Music collection (cached local metadata)",
             f"Audio records: {stats['cached_audio_records']:,}  |  Songs (title/credits): {stats['song_title_credit_pairs']:,}",
             f"Albums: {stats['album_credit_title_year_groups']:,}  |  Artists: {stats['artist_names']:,}  |  Genres: {stats['distinct_genres']:,}",
         ] if stats else []
         width = display_width if display_width is not None else width
-        taste = overall.taste_snapshot
+        taste = overall.taste_snapshot or {}
         prose = []
         if taste.get("prose"):
             remaining = "Musical taste (cached): " + taste["prose"]
@@ -6255,11 +6266,11 @@ def collection_progress_snapshot():
             stats = audio_catalogue_stats(db, False, library_root=Path.home() / "Music")
             return stats if stats["cached_audio_records"] else {}
     except (OSError, sqlite3.Error, DownloadError, ValueError):
-        return {}
+        return None
 
 
 def taste_progress_snapshot():
-    """Read the saved taste dashboard once, without history reads or AI."""
+    """Read saved taste aggregates, without history reads or AI."""
     import sqlite3
 
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant"
@@ -6279,7 +6290,7 @@ def taste_progress_snapshot():
                 "consumption": cached_consumption_rows(profiles),
                 "daily": cached_daily_rows(profiles)}
     except (OSError, sqlite3.Error, DownloadError, ImportError, ValueError, TypeError, KeyError, OverflowError, AttributeError):
-        return {}
+        return None
 
 
 def genre_catalogue_stats(db):
