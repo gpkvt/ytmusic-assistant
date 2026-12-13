@@ -1079,3 +1079,88 @@ def test_interrupted_parallel_track_checks_keep_completed_decisions(fake_downloa
         assert dl.resume_checked_audio(work, {"title": "Bad", "videoId": "b" * 11},
                                        music, "Bad", "original") is None
     dl.ensure_ytdlp_current.assert_not_called()
+
+
+@pytest.mark.parametrize("interrupt_at", ["revalidation", "stale-check"])
+def test_interrupted_earlier_replay_preserves_later_checkpoint(
+        fake_download, monkeypatch, tmp_path, capsys, interrupt_at):
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    good = {"title": "Good", "videoId": "a" * 11}
+    bad = {"title": "Bad", "videoId": "b" * 11}
+    rows = [good, bad]
+    narrow = dict(target, track_ids=[row["videoId"] for row in rows],
+                  unresolved=[], rebuild_manifest=False)
+    recipe = dl.write_resume_checkpoint(config, [narrow], "original", options())
+    for row in rows:
+        (music / (row["title"] + ".webm")).write_bytes(b"synthetic audio")
+    with dl.ResumeWork(recipe) as work:
+        work.put("phase", "plan", ["Selecting targets", "Resolving targets",
+                                  "Checking tracks", "Downloading tracks", "Processing audio"])
+        dl.save_resolved_plan(work, dl.resume_plan_key(target, False, False),
+                              "album", "Album", target["id"],
+                              [(row, music, row["title"]) for row in rows], [])
+        for row in rows:
+            dl.resume_save_checked(work, row, music, row["title"], "original", None)
+            dl.resume_save_checked(work, row, music, row["title"], "original",
+                                   music / (row["title"] + ".webm"))
+        dl.save_processed_audio(work, dl.resume_processed_key(target, good, music, "Good", False, False),
+                                music, music / "Good.webm")
+        dl.resume_finish_phase(work, "Downloading tracks", "original-scope", {"ready": 2})
+        work.put("phase", "current", {"name": "Processing audio"})
+    original_recipe = recipe.read_bytes()
+    identity = dl.resume_file_identity(recipe, config)
+    dl.resolve.side_effect = AssertionError("saved plan must not be resolved again")
+    probe = dl.audio_integrity
+    finder = dl.find_audio
+
+    if interrupt_at == "revalidation":
+        def interrupted_probe(path):
+            if path.name == "Bad.webm":
+                raise KeyboardInterrupt
+            return True, 123
+        monkeypatch.setattr(dl, "audio_integrity", Mock(side_effect=interrupted_probe))
+    else:
+        (music / "Bad.webm").write_bytes(b"changed synthetic audio")
+        monkeypatch.setattr(dl, "find_audio", Mock(side_effect=KeyboardInterrupt))
+
+    # Repeated interruptions must not progressively roll back saved work.
+    for _ in range(2):
+        with pytest.raises(KeyboardInterrupt):
+            dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+        assert recipe.read_bytes() == original_recipe
+        assert dl.resume_file_identity(recipe, config) == identity
+        with dl.ResumeWork(recipe) as work:
+            assert work.get("phase", "current") == {"name": "Processing audio"}
+            assert dl.resume_phase_result(work, "Downloading tracks", "original-scope") == {"ready": 2}
+            assert dl.saved_processed_audio(
+                work, dl.resume_processed_key(target, good, music, "Good", False, False),
+                music, music / "Good.webm")
+            assert dl.resume_was_queued(work, good, music, "Good", "original")
+        assert "previous checkpoint and later phase work retained" in capsys.readouterr().out
+
+    monkeypatch.setattr(dl, "audio_integrity", probe)
+    monkeypatch.setattr(dl, "find_audio", finder)
+    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    dl.MusicMetadataTagger.return_value.apply.assert_called_once()
+    assert dl.MusicMetadataTagger.return_value.apply.call_args.args[1]["videoId"] == bad["videoId"]
+    dl.ensure_ytdlp_current.assert_not_called()
+    assert not recipe.exists()
+
+
+def test_saved_phase_high_water_only_advances_while_live_phase_can_go_back(tmp_path, monkeypatch):
+    recipe = dl.write_resume_checkpoint(tmp_path, [{"kind": "album", "id": "MPREb_test"}],
+                                        "original", options())
+    live = Mock()
+    monkeypatch.setattr(dl.Progress, "start_phase", live)
+    with dl.ResumeWork(recipe) as work:
+        # Legacy journals without a phase plan use the same forward ordering.
+        dl.resume_start_phase(work, "Downloading tracks", phase_rate=True)
+        dl.resume_start_phase(work, "Resolving targets", phase_rate=True)
+        assert work.get("phase", "current") == {"name": "Downloading tracks"}
+        live.assert_called_with("Resolving targets", phase_rate=True)
+        dl.resume_start_phase(work, "Processing audio", phase_rate=True)
+        assert work.get("phase", "current") == {"name": "Processing audio"}
+    with dl.ResumeWork(recipe) as work:
+        dl.resume_start_phase(work, "Checking tracks", phase_rate=True)
+        assert work.get("phase", "current") == {"name": "Processing audio"}
