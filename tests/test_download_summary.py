@@ -1353,7 +1353,8 @@ def test_session_records_ordinary_messages_and_preserves_spacing(monkeypatch):
         assert len(output.getvalue().splitlines()) == 3
 
 
-def test_session_input_restores_terminal_and_does_not_log_answer(monkeypatch):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_session_input_restores_terminal_and_does_not_log_answer(monkeypatch, interrupt):
     import io
     import select
     import termios
@@ -1379,19 +1380,56 @@ def test_session_input_restores_terminal_and_does_not_log_answer(monkeypatch):
     monkeypatch.setattr(termios, "tcgetattr", lambda fd: [*original[:6], list(original[6])])
     changed = Mock()
     monkeypatch.setattr(termios, "tcsetattr", changed)
-    incoming = deque(bytes([byte]) for byte in b"qy\x7fes\r")
+    incoming = deque(bytes([byte]) for byte in (b"secret\x03" if interrupt else b"qy\x7fes\r"))
     monkeypatch.setattr(dl.os, "read", lambda fd, size: incoming.popleft())
     monkeypatch.setattr(select, "select", lambda *args: ([7], [], []))
     with dl.Progress.operation(reset=True), io.StringIO() as output:
         monkeypatch.setattr(dl.Progress, "_session_root", root)
         monkeypatch.setattr(dl.Progress, "_current", root)
         root.deferred_terminal_output = output
-        assert dl.progress_input("Continue?") == "qes"
+        if interrupt:
+            with pytest.raises(KeyboardInterrupt):
+                dl.progress_input("Continue?")
+        else:
+            assert dl.progress_input("Continue?") == "qes"
         assert dl.Progress._operation.prompt_question is None
         assert dl.Progress._paused == 0
         assert dl.Progress._operation.diagnostics == ["Continue?"]
-        assert "qes" not in output.getvalue()
+        assert "qes" not in output.getvalue() and "secret" not in output.getvalue()
         assert changed.call_args.args[2] == original
+
+
+def test_session_exit_replays_full_transcript_and_sets_final_status(monkeypatch):
+    import io
+
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    stdout, stderr = Terminal(), Terminal()
+    monkeypatch.setattr(dl.sys, "stdout", stdout)
+    monkeypatch.setattr(dl.sys, "stderr", stderr)
+    monkeypatch.setattr(dl.Progress, "session_available", classmethod(lambda cls: True))
+    monkeypatch.setattr(dl.Progress, "start_keys", Mock())
+    monkeypatch.setattr(dl.Progress, "stop_keys", Mock())
+    monkeypatch.setattr(dl.Progress, "_tick", lambda self: None)
+    final = []
+
+    def render(self, *, force=False):
+        if force:
+            final.append((self.title, self.session_status, tuple(dl.Progress._operation.diagnostics)))
+
+    monkeypatch.setattr(dl.Progress, "_render", render)
+    def operation():
+        dl.progress_print("Preview row")
+        dl.status_print("failure", "Test failure", file=stderr)
+        return 1
+    assert dl.Progress.run_terminal(operation) == 1
+    assert stdout.getvalue() == "Preview row\n"
+    assert "Test failure" in stderr.getvalue()
+    assert final[0][:2] == ("Exited (exit 1)", "stopped")
+    assert any("Exited (exit 1)" in row for row in final[0][2])
+    assert dl.Progress._session_root is None and dl.Progress._current is None
 
 
 def test_session_prompt_rows_keep_question_and_edit_cursor():
