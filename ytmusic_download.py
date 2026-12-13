@@ -463,14 +463,44 @@ class Progress:
             except (OSError, ValueError):
                 pass
 
+    @classmethod
+    def deferred_output_owner(cls):
+        """Find the phase buffer even inside a nested album or worker scope."""
+        current = cls._current
+        while current is not None:
+            if current.deferred_terminal_output is not None:
+                return current
+            current = current.parent
+        return None
+
+    def flush_deferred_output(self):
+        """Replay both terminal streams in their original message order."""
+        import json
+        with self._lock:
+            output = self.deferred_terminal_output
+            if output is None or not output.tell():
+                return
+            Progress.clear()
+            output.seek(0)
+            for record in output:
+                stderr, message = json.loads(record)
+                stream = sys.stderr if stderr else sys.stdout
+                stream.write(message)
+                stream.flush()
+            output.seek(0)
+            output.truncate()
+
     @contextmanager
     def defer_transfer_output(self):
-        """Keep compact transfer diagnostics live, replay permanent output once."""
+        """Keep compact phase diagnostics live, replay permanent output once."""
         # Redirected and JSON output must retain its usual delivery behavior.
         # Explicit verbose mode also keeps its immediate detailed output.
         if (self.stream is None or Progress._current is not self
                 or VERBOSE_DOWNLOADS or not sys.stdout.isatty()
-                or hasattr(sys.stdout, "record_result")):
+                or not sys.stderr.isatty() or hasattr(sys.stdout, "record_result")):
+            yield
+            return
+        if Progress.deferred_output_owner() is not None:
             yield
             return
         with tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+t",
@@ -480,15 +510,13 @@ class Progress:
             try:
                 yield
             finally:
-                # The worker pool has drained before this context exits, even
-                # on cancellation. Keep the original messages and order.
+                # Nested scopes and worker pools drain before replay, including
+                # on interruption. Preserve the streams and message order.
                 with self._lock:
-                    self.deferred_terminal_output = None
-                    if output.tell():
-                        Progress.clear()
-                        output.seek(0)
-                        shutil.copyfileobj(output, sys.stdout)
-                        sys.stdout.flush()
+                    try:
+                        self.flush_deferred_output()
+                    finally:
+                        self.deferred_terminal_output = None
 
     def inherit_frame(self, previous):
         """Transfer ownership of an already allocated terminal frame."""
@@ -1688,13 +1716,19 @@ def progress_print(*args, **kwargs):
         if (severity and len(args) == 1 and isinstance(args[0], str)
                 and stream.isatty() and not hasattr(sys.stdout, "record_result")):
             args = (terminal_status_marker(severity, stream) + " " + args[0],)
-        if (current is not None and current.deferred_terminal_output is not None
-                and stream is sys.stdout):
-            # Diagnostics have already entered the live history above. Do not
-            # clear the frame just to print a provider warning to scrollback.
-            kwargs["file"] = current.deferred_terminal_output
-        else:
-            Progress.clear()
+        owner = Progress.deferred_output_owner()
+        if owner is not None and (stream is sys.stdout or stream is sys.stderr):
+            # Diagnostics have already entered the live history above. Keep
+            # the frame intact even when a nested scope logs provider output.
+            import io
+            import json
+            message_buffer = io.StringIO()
+            kwargs["file"] = message_buffer
+            builtins.print(*args, **kwargs)
+            owner.deferred_terminal_output.write(json.dumps(
+                [stream is sys.stderr, message_buffer.getvalue()], ensure_ascii=True) + "\n")
+            return
+        Progress.clear()
         return builtins.print(*args, **kwargs)
 
 
@@ -1710,6 +1744,9 @@ def record_json_result(kind, data):
 
 def progress_input(prompt=""):
     with Progress._lock:
+        owner = Progress.deferred_output_owner()
+        if owner is not None:
+            owner.flush_deferred_output()
         Progress.clear()
         Progress._paused += 1
         Progress.stop_keys()
@@ -12100,7 +12137,10 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                  target_label, capture_errors=True, restored=len(plans_by_index),
                                  stack_items=True, phase_rate=True)
                if parallel_known else serial_results())
-    with (resolving if remaining_indices and not parallel_known else nullcontext()), closing(results):
+    known_only = bool(remaining_indices) and all(known[index] is not None for index in remaining_indices)
+    with (Progress("Resolving targets") if known_only else nullcontext()) as phase_output, \
+            (phase_output.defer_transfer_output() if phase_output is not None else nullcontext()), \
+            (resolving if remaining_indices and not parallel_known else nullcontext()), closing(results):
         for index, result in results:
             target = targets_to_resolve[index]
             key = resume_plan_key(target, complete_all, getattr(args, "playlist_directory", False))
@@ -12550,54 +12590,55 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             status_print("info", f"Resume: restored {len(restored_checks):,} saved track decisions without repeated audio probes.")
         if needed:
             resume_start_phase(work, "Checking tracks", phase_rate=True)
-            def check_label(key):
-                job, album = needed[key]
-                return f"{album} — {label(job.row)}"
+            with Progress("Checking tracks") as checking, checking.defer_transfer_output():
+                def check_label(key):
+                    job, album = needed[key]
+                    return f"{album} — {label(job.row)}"
 
-            # Filename repairs can change shared directory entries. Finish
-            # them on the caller before any concurrent read-only probes.
-            with Progress("Preparing track checks", len(needed), stack_items=True) as preparation:
-                for key in preparation.items(needed, check_label):
-                    job, _ = needed[key]
-                    repair_existing_filename(job.folder, repair_music_text(job.filename))
-
-            def check_existing(key):
-                job, _ = needed[key]
-                return find_audio(job.folder, job.filename, fmt, job.row, repair=False)
-
-            reuse = []
-            for key, existing in parallel_results(
-                    needed, "Checking tracks", check_existing, check_label,
-                    workers=4, restored=restored_count, stack_items=True, phase_rate=True):
-                job, _ = needed[key]
-                if existing:
-                    job.audio, job.status = existing, "skipped"
-                    if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
-                        restored_transfers += 1
-                elif complete_all:
-                    # Canonical publication may change a probe's source inode.
-                    # Defer all hardlink work until the read-only pool drains.
-                    reuse.append(key)
-                    continue
-                else:
-                    pending[key] = job
-                resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
-                Progress.advance_overall()
-
-            if reuse:
-                with Progress("Checking canonical reuse", len(reuse), stack_items=True) as reuse_progress:
-                    for key in reuse_progress.items(reuse, check_label):
+                # Filename repairs can change shared directory entries. Finish
+                # them on the caller before any concurrent read-only probes.
+                with Progress("Preparing track checks", len(needed), stack_items=True) as preparation:
+                    for key in preparation.items(needed, check_label):
                         job, _ = needed[key]
-                        job.audio = completion_reuse(Path.home() / "Music", job.row, job.folder,
-                                                     job.filename, fmt, reuse_index)
-                        if job.audio is not None:
-                            job.status = "linked"
-                            if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
-                                restored_transfers += 1
-                        else:
-                            pending[key] = job
-                        resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
-                        Progress.advance_overall()
+                        repair_existing_filename(job.folder, repair_music_text(job.filename))
+
+                def check_existing(key):
+                    job, _ = needed[key]
+                    return find_audio(job.folder, job.filename, fmt, job.row, repair=False)
+
+                reuse = []
+                for key, existing in parallel_results(
+                        needed, "Checking tracks", check_existing, check_label,
+                        workers=4, restored=restored_count, stack_items=True, phase_rate=True):
+                    job, _ = needed[key]
+                    if existing:
+                        job.audio, job.status = existing, "skipped"
+                        if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
+                            restored_transfers += 1
+                    elif complete_all:
+                        # Canonical publication may change a probe's source inode.
+                        # Defer all hardlink work until the read-only pool drains.
+                        reuse.append(key)
+                        continue
+                    else:
+                        pending[key] = job
+                    resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
+                    Progress.advance_overall()
+
+                if reuse:
+                    with Progress("Checking canonical reuse", len(reuse), stack_items=True) as reuse_progress:
+                        for key in reuse_progress.items(reuse, check_label):
+                            job, _ = needed[key]
+                            job.audio = completion_reuse(Path.home() / "Music", job.row, job.folder,
+                                                         job.filename, fmt, reuse_index)
+                            if job.audio is not None:
+                                job.status = "linked"
+                                if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
+                                    restored_transfers += 1
+                            else:
+                                pending[key] = job
+                            resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
+                            Progress.advance_overall()
 
         for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
             for key, (row, folder, filename) in zip(manifest, entries):
@@ -12682,137 +12723,138 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         if all(job.status not in ("pending", "failed") for job in jobs.values()):
             resume_finish_phase(work, "Downloading tracks", phase_scope, {"ready": len(jobs)})
         resume_start_phase(work, "Processing audio", phase_rate=True)
-        if restriction_outcome is None and any(job.audio is not None for job in jobs.values()):
-            metadata_tagger = MusicMetadataTagger(yt)
-            metadata_tagger.overwrite_tags = getattr(args, 'overwrite_tags', False)
-            metadata_tagger.genre_resolver = MusicGenreResolver(model)
-            metadata_tagger.genre_resolver.overwrite_tags = getattr(args, 'overwrite_tags', False)
-            metadata_tagger.tag_cache = AudioTagCache(config=config).__enter__()
+        with Progress("Processing audio") as processing, processing.defer_transfer_output():
+            if restriction_outcome is None and any(job.audio is not None for job in jobs.values()):
+                metadata_tagger = MusicMetadataTagger(yt)
+                metadata_tagger.overwrite_tags = getattr(args, 'overwrite_tags', False)
+                metadata_tagger.genre_resolver = MusicGenreResolver(model)
+                metadata_tagger.genre_resolver.overwrite_tags = getattr(args, 'overwrite_tags', False)
+                metadata_tagger.tag_cache = AudioTagCache(config=config).__enter__()
 
-        def tag(audio, row, job):
-            before = metadata_tagger.failed
-            metadata_tagger.apply(audio, row)
-            if metadata_tagger.failed > before:
-                job.post_errors.add("metadata update failed")
+            def tag(audio, row, job):
+                before = metadata_tagger.failed
+                metadata_tagger.apply(audio, row)
+                if metadata_tagger.failed > before:
+                    job.post_errors.add("metadata update failed")
 
-        for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
-            audio_by_position = {}
-            missing_context = False
-            deferred_context = False
-            phase = ("Tags: " + album_display_name(title, entries)) if kind == "album" else "Tagging and processing audio"
-            selected = [(position, key, entry) for position, (key, entry) in enumerate(zip(manifest, entries))
-                        if key is not None]
-            context = {position: entry for position, (key, entry) in enumerate(zip(manifest, entries))
-                       if key is None}
-            for position, key, (row, folder, filename) in progress_iter(
-                    selected, phase, lambda item: label(item[2][0]),
-                    total=len(selected), stack_items=True, track_overall=True, phase_rate=True):
-                job = jobs[key]
-                audio = job.audio
-                if audio is None:
-                    if job.status == "pending" or restriction_outcome is not None:
-                        deferred_context = True
-                    continue
-                if (index, key) in restored_processed:
-                    audio_by_position[position] = audio
-                    continue
-                needs_tags = not complete_all or (job.status != "linked" and audio.stat().st_nlink == 1)
-                if restriction_outcome is not None and (needs_tags or getattr(args, "convert_mp3", False)):
-                    # Do not mark deferred metadata/conversion as processed. A
-                    # verified original can still populate an ordinary manifest.
-                    deferred_processing.add((index, key))
-                    if getattr(args, "convert_mp3", False) or (kind == "playlist" and getattr(args, "playlist_directory", False)):
-                        deferred_context = True
-                    else:
+            for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
+                audio_by_position = {}
+                missing_context = False
+                deferred_context = False
+                phase = ("Tags: " + album_display_name(title, entries)) if kind == "album" else "Tagging and processing audio"
+                selected = [(position, key, entry) for position, (key, entry) in enumerate(zip(manifest, entries))
+                            if key is not None]
+                context = {position: entry for position, (key, entry) in enumerate(zip(manifest, entries))
+                           if key is None}
+                for position, key, (row, folder, filename) in progress_iter(
+                        selected, phase, lambda item: label(item[2][0]),
+                        total=len(selected), stack_items=True, track_overall=True, phase_rate=True):
+                    job = jobs[key]
+                    audio = job.audio
+                    if audio is None:
+                        if job.status == "pending" or restriction_outcome is not None:
+                            deferred_context = True
+                        continue
+                    if (index, key) in restored_processed:
                         audio_by_position[position] = audio
-                    continue
-                if needs_tags:
-                    tag(audio, row, job)
-                if complete_all:
-                    try:
-                        counts = completion_relink(Path.home() / "Music", audio, row, reuse_index)
-                        completion_counts["linked"] += counts[0]
-                        completion_counts["already"] += counts[1]
-                        completion_counts["different"] += counts[2]
-                    except (OSError, DownloadError) as exc:
-                        job.post_errors.add(f"canonical hardlink verification failed ({type(exc).__name__})")
-                if kind == 'playlist' and getattr(args, 'playlist_directory', False):
-                    try:
-                        audio = materialize_playlist_track(audio, playlist_directory(title), clean(row.get('title')))
-                    except Exception as exc:
-                        job.post_errors.add(f"playlist file creation failed ({type(exc).__name__})")
                         continue
-                if getattr(args, 'convert_mp3', False):
-                    try:
-                        audio = convert_audio_to_mp3(audio, row)
+                    needs_tags = not complete_all or (job.status != "linked" and audio.stat().st_nlink == 1)
+                    if restriction_outcome is not None and (needs_tags or getattr(args, "convert_mp3", False)):
+                        # Do not mark deferred metadata/conversion as processed. A
+                        # verified original can still populate an ordinary manifest.
+                        deferred_processing.add((index, key))
+                        if getattr(args, "convert_mp3", False) or (kind == "playlist" and getattr(args, "playlist_directory", False)):
+                            deferred_context = True
+                        else:
+                            audio_by_position[position] = audio
+                        continue
+                    if needs_tags:
                         tag(audio, row, job)
-                    except Exception as exc:
-                        job.post_errors.add(f"MP3 conversion failed ({type(exc).__name__})")
-                        continue
-                audio_by_position[position] = audio
-                if not job.post_errors:
-                    work_key = resume_processed_key(target, row, folder, filename, complete_all,
-                                                    getattr(args, "playlist_directory", False))
-                    save_processed_audio(work, work_key, folder, audio)
-                    resume_save_checked(work, row, folder, filename, fmt, audio)
-                processed.add((index, key))
+                    if complete_all:
+                        try:
+                            counts = completion_relink(Path.home() / "Music", audio, row, reuse_index)
+                            completion_counts["linked"] += counts[0]
+                            completion_counts["already"] += counts[1]
+                            completion_counts["different"] += counts[2]
+                        except (OSError, DownloadError) as exc:
+                            job.post_errors.add(f"canonical hardlink verification failed ({type(exc).__name__})")
+                    if kind == 'playlist' and getattr(args, 'playlist_directory', False):
+                        try:
+                            audio = materialize_playlist_track(audio, playlist_directory(title), clean(row.get('title')))
+                        except Exception as exc:
+                            job.post_errors.add(f"playlist file creation failed ({type(exc).__name__})")
+                            continue
+                    if getattr(args, 'convert_mp3', False):
+                        try:
+                            audio = convert_audio_to_mp3(audio, row)
+                            tag(audio, row, job)
+                        except Exception as exc:
+                            job.post_errors.add(f"MP3 conversion failed ({type(exc).__name__})")
+                            continue
+                    audio_by_position[position] = audio
+                    if not job.post_errors:
+                        work_key = resume_processed_key(target, row, folder, filename, complete_all,
+                                                        getattr(args, "playlist_directory", False))
+                        save_processed_audio(work, work_key, folder, audio)
+                        resume_save_checked(work, row, folder, filename, fmt, audio)
+                    processed.add((index, key))
+                    if last_checkpoint is None or time.monotonic() - last_checkpoint >= 30:
+                        remaining = outstanding_targets(jobs, processed, manifest_done)
+                        remember_discovery_completions(remaining)
+                        checkpoint(remaining, force=False)
+                if context:
+                    context_format = "mp3" if getattr(args, "convert_mp3", False) else fmt
+
+                    def check_context(position):
+                        row, folder, filename = context[position]
+                        audio = find_audio(folder, filename, context_format, row, repair=False)
+                        # Preserve intact alternate-duration recordings.
+                        return audio if audio is not None else find_intact_audio(
+                            folder, filename, context_format, repair=False)
+
+                    # Inspect non-retry entries only after selected writes finish,
+                    # so no worker races with tagging or hardlink publication.
+                    for position, audio in parallel_results(
+                            context, "Checking manifest context", check_context,
+                            lambda position: label(context[position][0]),
+                            workers=4, stack_items=True, phase_rate=True):
+                        if audio is None:
+                            missing_context = True
+                        else:
+                            audio_by_position[position] = audio
+                        Progress.advance_overall()
+                ordered_audio = [audio_by_position[position] for position in sorted(audio_by_position)]
+                if deferred_context and kind in ("album", "playlist"):
+                    deferred_manifests += 1
+                    manifest_problem = True
+                    Progress.advance_overall()
+                    continue
+                if missing_context and kind in ("album", "playlist"):
+                    status_print("warning", f"Manifest retained for {summary_text(title)}: non-retry audio is missing; rerun the original collection download to repair it.", flush=True)
+                    manifest_problem = True
+                    Progress.advance_overall()
+                    continue
+                if kind == 'playlist' and ordered_audio:
+                    if getattr(args, 'playlist_directory', False):
+                        folder = playlist_directory(title)
+                        if work is None or not resume_manifest_matches(folder, title, ordered_audio):
+                            write_album_m3u(folder, title, ordered_audio)
+                    elif work is None or not resume_manifest_matches(Path.home() / "Music" / "Playlists", title, ordered_audio, playlist=True):
+                        write_music_playlist(title, ordered_audio)
+                if kind == 'album' and ordered_audio:
+                    if work is None or not resume_manifest_matches(entries[0][1], title, ordered_audio):
+                        write_album_m3u(entries[0][1], title, ordered_audio)
+                manifest_done.add(index)
+                Progress.advance_overall()
                 if last_checkpoint is None or time.monotonic() - last_checkpoint >= 30:
                     remaining = outstanding_targets(jobs, processed, manifest_done)
                     remember_discovery_completions(remaining)
                     checkpoint(remaining, force=False)
-            if context:
-                context_format = "mp3" if getattr(args, "convert_mp3", False) else fmt
-
-                def check_context(position):
-                    row, folder, filename = context[position]
-                    audio = find_audio(folder, filename, context_format, row, repair=False)
-                    # Preserve intact alternate-duration recordings.
-                    return audio if audio is not None else find_intact_audio(
-                        folder, filename, context_format, repair=False)
-
-                # Inspect non-retry entries only after selected writes finish,
-                # so no worker races with tagging or hardlink publication.
-                for position, audio in parallel_results(
-                        context, "Checking manifest context", check_context,
-                        lambda position: label(context[position][0]),
-                        workers=4, stack_items=True, phase_rate=True):
-                    if audio is None:
-                        missing_context = True
-                    else:
-                        audio_by_position[position] = audio
-                    Progress.advance_overall()
-            ordered_audio = [audio_by_position[position] for position in sorted(audio_by_position)]
-            if deferred_context and kind in ("album", "playlist"):
-                deferred_manifests += 1
-                manifest_problem = True
-                Progress.advance_overall()
-                continue
-            if missing_context and kind in ("album", "playlist"):
-                status_print("warning", f"Manifest retained for {summary_text(title)}: non-retry audio is missing; rerun the original collection download to repair it.", flush=True)
-                manifest_problem = True
-                Progress.advance_overall()
-                continue
-            if kind == 'playlist' and ordered_audio:
-                if getattr(args, 'playlist_directory', False):
-                    folder = playlist_directory(title)
-                    if work is None or not resume_manifest_matches(folder, title, ordered_audio):
-                        write_album_m3u(folder, title, ordered_audio)
-                elif work is None or not resume_manifest_matches(Path.home() / "Music" / "Playlists", title, ordered_audio, playlist=True):
-                    write_music_playlist(title, ordered_audio)
-            if kind == 'album' and ordered_audio:
-                if work is None or not resume_manifest_matches(entries[0][1], title, ordered_audio):
-                    write_album_m3u(entries[0][1], title, ordered_audio)
-            manifest_done.add(index)
-            Progress.advance_overall()
-            if last_checkpoint is None or time.monotonic() - last_checkpoint >= 30:
-                remaining = outstanding_targets(jobs, processed, manifest_done)
-                remember_discovery_completions(remaining)
-                checkpoint(remaining, force=False)
-        if metadata_tagger:
-            metadata_tagger.report()
-        if not outstanding_targets(jobs, processed, manifest_done):
-            resume_finish_phase(work, "Processing audio", phase_scope,
-                                {"processed": len(processed), "manifests": len(manifest_done)})
+            if metadata_tagger:
+                metadata_tagger.report()
+            if not outstanding_targets(jobs, processed, manifest_done):
+                resume_finish_phase(work, "Processing audio", phase_scope,
+                                    {"processed": len(processed), "manifests": len(manifest_done)})
     except KeyboardInterrupt:
         interrupted = True
         # The executor has drained before reaching here. Persist successful
