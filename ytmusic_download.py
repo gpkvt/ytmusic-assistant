@@ -10774,6 +10774,10 @@ def restore_resolved_plan(work, key, target):
                 raise ValueError
         # Apply the *current* retry selection, not the original full plan's scope.
         unavailable = retry_unavailable(target, [row for row, _, _ in entries], data["unavailable"])
+        # A failed catalogue entry must remain retryable, even if the rest
+        # of its collection has a saved plan. Do not freeze unavailable IDs.
+        if unavailable:
+            return None
         resolved = retry_target_scope(target, data["kind"], data["id"])
         return data["kind"], data["title"], entries, unavailable, resolved
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
@@ -10801,11 +10805,16 @@ def resume_checked_key(row, folder, filename, fmt):
 
 
 def resume_checked_audio(work, row, folder, filename, fmt):
-    """Reuse a completed destination decision, after validating actual audio."""
+    """Return a validated path, False for a saved queue decision, or None to recheck."""
     if work is None:
         return None
     key = resume_checked_key(row, folder, filename, fmt)
     data = work.get("checked-track", key) if key is not None else None
+    if data == {"pending": True}:
+        # A completed negative check is a queue decision, NOT proof of
+        # absence. The transfer worker always rechecks actual destination
+        # audio before fetching, including on an interrupted download.
+        return False
     if (not isinstance(data, dict) or set(data) != {"name", "stamp"}
             or not resume_component(data["name"]) or not isinstance(data["stamp"], list)):
         return None
@@ -10829,9 +10838,16 @@ def resume_checked_audio(work, row, folder, filename, fmt):
 
 
 def resume_save_checked(work, row, folder, filename, fmt, audio):
-    if work is None or audio is None or audio.parent != folder or not resume_component(audio.name):
+    if work is None:
         return
     key = resume_checked_key(row, folder, filename, fmt)
+    if key is None:
+        return
+    if audio is None:
+        work.put("checked-track", key, {"pending": True})
+        return
+    if audio.parent != folder or not resume_component(audio.name):
+        return
     try:
         stamp = list(AudioTagCache.stamp(audio))
     except (OSError, ValueError, DownloadError):
@@ -11781,7 +11797,14 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 else:
                     retire(resume_path, resume_identity)
             return
-    elif complete_all:
+    elif retry and selected_targets is not None:
+        # Selection is already committed to the recipe. No discovery, search
+        # or ranking is needed even if the original minimum was cleared.
+        if saved_plan is not None and phase_plan == tuple(saved_plan):
+            for name in phase_plan[:-len(stages)]:
+                if not (complete_all and name == "Scanning local audio"):
+                    resume_skip_phase(name)
+    if minimum is None and complete_all:
         # Target selection is fixed in the managed recipe. Restore its saved
         # candidate paths without rescanning the entire library; each actual
         # reuse or relink still verifies fresh tags, duration and bytes.
@@ -11880,8 +11903,11 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             unavailable = retry_unavailable(target, tracks, unavailable)
             plans_by_index[index] = (kind, title, entries, unavailable, resolved_target)
     plans = [plan for _, plan in sorted(plans_by_index.items())]
-    if not deferred_targets and plans and len(plans) == len(targets_to_resolve):
-        resume_finish_phase(work, "Resolving targets", "selected",
+    if work is not None:
+        work.put("phase", "plan", list(phase_plan))
+    if not deferred_targets and plans and len(plans) == len(targets_to_resolve) and not any(plan[3] for plan in plans):
+        resolved_scope = album_evidence_digest([plan[4] for plan in plans])
+        resume_finish_phase(work, "Resolving targets", resolved_scope,
                             {"targets": [plan[4] for plan in plans], "count": len(plans)})
     for kind, title, entries, unavailable, resolved_target in plans:
         if kind == "album" and not getattr(args, "verbose_downloads", False):
@@ -12211,11 +12237,12 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
     # slots without a download. Each collection also reserves a manifest decision.
     entry_count = sum(len(entries) for _, _, entries, _, _ in plans)
     Progress.plan_overall(3 * entry_count + len(plans))
+    phase_scope = album_evidence_digest([plan[4] for plan in plans])
     try:
         restored_checks = {}
         # Revalidate saved positive decisions before starting the checking
         # phase. Missing/stale destinations still go through normal checks.
-        if work is not None and work.records:
+        if work is not None and any(phase == "checked-track" for phase, _ in work.records):
             with Progress("Revalidating saved track checks") as validation:
                 for kind, title, entries, unavailable, target in plans:
                     for row, folder, filename in entries:
@@ -12246,7 +12273,10 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 job = DownloadJob(row, folder, filename)
                 jobs[key] = job
                 existing = restored_checks.get(key)
-                if existing is not None:
+                if existing is False:
+                    pending[key] = job
+                    restored_count += 1
+                elif existing is not None:
                     job.audio, job.status = existing, "skipped"
                     restored_count += 1
                 else:
@@ -12271,8 +12301,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                 job.status = "linked"
                         if job.audio is None:
                             pending[str(job.folder / job.filename)] = job
-                        else:
-                            resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
+                        resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
             for key, (row, folder, filename) in zip(manifest, entries):
                 if key is not None and jobs[key].status == "skipped":
                     work_key = resume_processed_key(target, row, folder, filename, complete_all,
@@ -12281,9 +12310,9 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                         processed.add((index, key))
                         restored_processed.add((index, key))
             manifests.append((kind, title, entries, manifest, unavailable, target))
-        if not checking_started and work is not None:
+        if not checking_started and restored_checks:
             resume_skip_phase("Checking tracks")
-        resume_finish_phase(work, "Checking tracks", "selected",
+        resume_finish_phase(work, "Checking tracks", phase_scope,
                             {"checked": len(jobs), "pending": len(pending)})
         Progress.advance_overall(entry_count - len(pending))
         if restored_processed:
@@ -12330,7 +12359,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         elif work is not None and restored_checks:
             resume_skip_phase("Downloading tracks")
         if all(job.status not in ("pending", "failed") for job in jobs.values()):
-            resume_finish_phase(work, "Downloading tracks", "selected", {"ready": len(jobs)})
+            resume_finish_phase(work, "Downloading tracks", phase_scope, {"ready": len(jobs)})
         resume_start_phase(work, "Processing audio", phase_rate=True)
         if any(job.audio is not None for job in jobs.values()):
             metadata_tagger = MusicMetadataTagger(yt)
@@ -12434,7 +12463,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         if metadata_tagger:
             metadata_tagger.report()
         if not outstanding_targets(jobs, processed, manifest_done):
-            resume_finish_phase(work, "Processing audio", "selected",
+            resume_finish_phase(work, "Processing audio", phase_scope,
                                 {"processed": len(processed), "manifests": len(manifest_done)})
     except KeyboardInterrupt:
         interrupted = True
