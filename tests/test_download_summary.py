@@ -818,11 +818,7 @@ def test_transfer_queue_membership_and_position_survive_reopen(fake_download, mo
 
     monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
     dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
-    # The pending transfer may complete during positive revalidation.
-    # Its completion carries forward to the transfer-only progress scope;
-    # only one historical transfer is reported as restored from disk.
-    assert restored[-1] == (2, 2)
-    assert all(total == 2 and count in (1, 2) for count, total in restored)
+    assert restored == [(1, 2)]
     assert "restored 1 completed transfer decisions" in capsys.readouterr().out
     assert dl.download_with_auth_fallback.call_count == 1
     assert not recipe.exists()
@@ -830,22 +826,16 @@ def test_transfer_queue_membership_and_position_survive_reopen(fake_download, mo
 
 def test_interrupt_checkpoints_completed_workers_before_main_wait_returns(fake_download, monkeypatch, tmp_path):
     import concurrent.futures
-    import threading
 
     music, config, target = fake_download
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    release = threading.Event()
 
     def transfer(cmd, folder, config):
-        # Keep both transfers active until the transfer-only wait, even if
-        # the pipeline starts one while the other destination is being checked.
-        assert release.wait(5)
         name = "Good" if cmd[-1].endswith("a" * 11) else "Bad"
         (folder / (name + ".webm")).write_bytes(b"synthetic audio")
         return SimpleNamespace(returncode=0, retry_events=0)
 
     def interrupted_wait(futures, **kwargs):
-        release.set()
         for future in futures:
             future.result()
         raise KeyboardInterrupt
@@ -1175,87 +1165,6 @@ def test_saved_phase_high_water_only_advances_while_live_phase_can_go_back(tmp_p
         dl.resume_start_phase(work, "Checking tracks", phase_rate=True)
         assert work.get("phase", "current") == {"name": "Processing audio"}
 
-def test_ready_track_downloads_before_earlier_check_finishes(fake_download, monkeypatch, tmp_path):
-    import threading
-
-    music, config, target = fake_download
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    first_check_started = threading.Event()
-    ready_transfer_started = threading.Event()
-    original_find = dl.find_audio
-
-    def find(folder, filename, fmt, row, *, repair=True):
-        if not repair:
-            if filename == "Good":
-                first_check_started.set()
-                assert ready_transfer_started.wait(5), "ready transfer waited for an unrelated check"
-            else:
-                assert first_check_started.wait(5)
-        return original_find(folder, filename, fmt, row, repair=repair)
-
-    def transfer(cmd, folder, config):
-        ready = cmd[-1].endswith("b" * 11)
-        filename = "Bad" if ready else "Good"
-        if ready:
-            assert first_check_started.is_set()
-            recipe, = dl.find_resume_files(config)
-            targets = json.loads(recipe.read_text())["targets"]
-            assert targets[0]["track_ids"] == ["a" * 11, "b" * 11]
-            key = dl.resume_checked_key({"title": "Bad", "videoId": "b" * 11},
-                                        music, "Bad", "original")
-            records = [json.loads(line) for line in dl.resume_work_path(recipe).read_text().splitlines()]
-            assert [1, "checked-track", dl.album_evidence_digest(key), {"pending": True}] in records
-            ready_transfer_started.set()
-        (folder / (filename + ".webm")).write_bytes(b"synthetic audio")
-        return SimpleNamespace(returncode=0, retry_events=0)
-
-    monkeypatch.setattr(dl, "find_audio", find)
-    monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
-    dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
-    assert ready_transfer_started.is_set()
-    calls = dl.download_with_auth_fallback.call_args_list
-    assert len(calls) == 2 and calls[0].args[0][-1].endswith("b" * 11)
-    assert dl.write_album_m3u.call_args.args[2] == [music / "Good.webm", music / "Bad.webm"]
-    dl.ensure_ytdlp_current.assert_called_once()
-    assert not dl.find_resume_files(config)
-
-
-def test_interrupted_streaming_preserves_completed_transfer_and_unchecked_track(
-        fake_download, monkeypatch, tmp_path):
-    import threading
-
-    music, config, target = fake_download
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    transferred = threading.Event()
-    original_find = dl.find_audio
-
-    def find(folder, filename, fmt, row, *, repair=True):
-        if not repair and filename == "Good":
-            assert transferred.wait(5)
-            raise KeyboardInterrupt
-        return original_find(folder, filename, fmt, row, repair=repair)
-
-    def transfer(cmd, folder, config):
-        assert cmd[-1].endswith("b" * 11)
-        (folder / "Bad.webm").write_bytes(b"synthetic audio")
-        transferred.set()
-        return SimpleNamespace(returncode=0, retry_events=0)
-
-    monkeypatch.setattr(dl, "find_audio", find)
-    monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
-    with pytest.raises(KeyboardInterrupt):
-        dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
-    recipe, = dl.find_resume_files(config)
-    assert json.loads(recipe.read_text())["targets"][0]["track_ids"] == ["a" * 11, "b" * 11]
-    with dl.ResumeWork(recipe) as work:
-        assert work.get("phase", "current") == {"name": "Downloading tracks"}
-        bad = {"title": "Bad", "videoId": "b" * 11}
-        assert dl.resume_checked_audio(work, bad, music, "Bad", "original") == music / "Bad.webm"
-        assert dl.resume_was_queued(work, bad, music, "Bad", "original")
-        assert dl.resume_checked_audio(work, {"title": "Good", "videoId": "a" * 11},
-                                       music, "Good", "original") is None
-    dl.MusicMetadataTagger.assert_not_called()
-
 
 def test_phase_tiles_separate_simultaneous_workers_and_preserve_positions(monkeypatch):
     phases = ("Resolving targets", "Checking tracks", "Downloading tracks", "Processing audio")
@@ -1337,135 +1246,50 @@ def test_phase_tiles_fit_viewport_and_keep_header_footer_and_diagnostics(
             else:
                 assert "Processing audio" not in "\n".join(lines)
 
-def test_canonical_missing_track_streams_from_existing_album(fake_download, monkeypatch, tmp_path):
+
+def test_transfers_wait_for_all_parallel_checks(fake_download, monkeypatch, tmp_path):
     import threading
 
     music, config, target = fake_download
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    good = {"title": "Good", "videoId": "a" * 11, "album_download_title": "Album",
-            "artists": [{"name": "Artist"}]}
-    bad = {"title": "Bad", "videoId": "b" * 11, "album_download_title": "Album",
-           "artists": [{"name": "Artist"}]}
-    existing = music / "Good.webm"
-    existing.write_bytes(b"synthetic audio")
-    recipe = dl.write_resume_checkpoint(config, [target], "original", options(), canonical=True)
-    with dl.ResumeWork(recipe) as work:
-        dl.save_resolved_plan(work, dl.resume_plan_key(target, True, False), "album",
-                              "Album", target["id"], [(good, music, "Good"), (bad, music, "Bad")], [])
-
-    def restore_index(work, root, *, preview, reuse_index, frozen):
-        assert frozen
-        reuse_index[dl.completion_identity("Album", "Good", ["Artist"])] = [existing]
-        return {}, {}, {}
-
-    monkeypatch.setattr(dl, "resume_scan_result", restore_index)
-    monkeypatch.setattr(dl, "completion_reuse", Mock(side_effect=AssertionError("no candidate for Bad")))
-    monkeypatch.setattr(dl, "completion_relink", Mock(return_value=(0, 0, 0)))
-    dl.resolve.side_effect = AssertionError("saved plan must not be resolved again")
-    started = threading.Event()
-    downloading = threading.Event()
+    first_started = threading.Event()
+    second_checked = threading.Event()
+    first_checked = threading.Event()
+    transfer_started = threading.Event()
     original_find = dl.find_audio
 
     def find(folder, filename, fmt, row, *, repair=True):
         if not repair:
             if filename == "Good":
-                started.set()
-                assert downloading.wait(5), "unrelated reuse source directory blocked the missing track"
-            else:
-                assert started.wait(5)
+                first_started.set()
+                assert second_checked.wait(5)
+                assert not transfer_started.wait(0.2)
+                result = original_find(folder, filename, fmt, row, repair=repair)
+                first_checked.set()
+                return result
+            assert first_started.wait(5)
+            result = original_find(folder, filename, fmt, row, repair=repair)
+            second_checked.set()
+            return result
         return original_find(folder, filename, fmt, row, repair=repair)
 
     def transfer(cmd, folder, config):
-        assert cmd[-1].endswith("b" * 11)
-        assert started.is_set()
-        downloading.set()
-        (folder / "Bad.webm").write_bytes(b"synthetic audio")
+        assert first_checked.is_set() and second_checked.is_set()
+        transfer_started.set()
+        filename = "Good" if cmd[-1].endswith("a" * 11) else "Bad"
+        (folder / (filename + ".webm")).write_bytes(b"synthetic audio")
         return SimpleNamespace(returncode=0, retry_events=0)
 
     monkeypatch.setattr(dl, "find_audio", find)
     monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
-    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
-    assert downloading.is_set()
-    dl.download_with_auth_fallback.assert_called_once()
-    dl.completion_reuse.assert_not_called()
-    assert not recipe.exists()
+    dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
+    assert transfer_started.is_set()
+    assert dl.download_with_auth_fallback.call_count == 2
+    assert dl.write_album_m3u.call_args.args[2] == [music / "Good.webm", music / "Bad.webm"]
+    assert not dl.find_resume_files(config)
 
 
-def test_canonical_reuse_waits_only_for_conflicting_source_checks(fake_download, monkeypatch, tmp_path):
-    import threading
-
-    music, config, target = fake_download
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    rows = [{"title": name, "videoId": vid * 11, "album_download_title": "Album",
-             "artists": [{"name": "Artist"}]}
-            for name, vid in (("Good", "a"), ("Bad", "b"), ("Slow", "c"))]
-    source = music / "Good.webm"
-    source.write_bytes(b"synthetic audio")
-    recipe = dl.write_resume_checkpoint(config, [target], "original", options(), canonical=True)
-    with dl.ResumeWork(recipe) as work:
-        dl.save_resolved_plan(work, dl.resume_plan_key(target, True, False), "album",
-                              "Album", target["id"], [(row, music, row["title"]) for row in rows], [])
-
-    # A cached candidate can be stale or have changed identity. Its
-    # actual source path still must not be modified before verification.
-    def restore_index(work, root, *, preview, reuse_index, frozen):
-        reuse_index[dl.completion_identity("Album", "Bad", ["Artist"])] = [source]
-        return {}, {}, {}
-
-    monkeypatch.setattr(dl, "resume_scan_result", restore_index)
-    monkeypatch.setattr(dl, "completion_relink", Mock(return_value=(0, 0, 0)))
-    dl.resolve.side_effect = AssertionError("saved plan must not be resolved again")
-    source_checked = threading.Event()
-    missing_checked = threading.Event()
-    downloading = threading.Event()
-    reused = threading.Event()
-    original_find = dl.find_audio
-
-    def find(folder, filename, fmt, row, *, repair=True):
-        if not repair:
-            if filename == "Good":
-                assert missing_checked.wait(5)
-                source_checked.set()
-                # Simulate a destination that needs replacement, despite
-                # its path being present in a different track's old index.
-                return None
-            if filename == "Bad":
-                missing_checked.set()
-                return None
-            assert downloading.wait(5), "candidate reuse waited for an unrelated track"
-        elif filename == "Good":
-            assert reused.is_set(), "conflicting source entered the transfer worker before reuse verification"
-        return original_find(folder, filename, fmt, row, repair=repair)
-
-    def verify_reuse(root, row, folder, filename, fmt, index):
-        assert threading.current_thread() is threading.main_thread()
-        assert filename == "Bad" and source_checked.is_set()
-        assert source.read_bytes() == b"synthetic audio"
-        assert not downloading.is_set()
-        reused.set()
-        return None
-
-    def transfer(cmd, folder, config):
-        vid = cmd[-1][-11:]
-        if vid == "b" * 11:
-            assert reused.is_set()
-            downloading.set()
-        if vid == "a" * 11:
-            assert reused.is_set(), "conflicting source transferred before its candidate check"
-        name = {"a": "Good", "b": "Bad", "c": "Slow"}[vid[0]]
-        (folder / (name + ".webm")).write_bytes(b"synthetic audio")
-        return SimpleNamespace(returncode=0, retry_events=0)
-
-    monkeypatch.setattr(dl, "find_audio", find)
-    monkeypatch.setattr(dl, "completion_reuse", Mock(side_effect=verify_reuse))
-    monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
-    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
-    assert downloading.is_set() and reused.is_set()
-    dl.completion_reuse.assert_called_once()
-    assert not recipe.exists()
-
-
-def test_saved_pending_track_streams_during_positive_revalidation(fake_download, monkeypatch, tmp_path):
+def test_saved_pending_transfer_waits_for_positive_revalidation(fake_download, monkeypatch, tmp_path):
     import threading
 
     music, config, target = fake_download
@@ -1481,20 +1305,18 @@ def test_saved_pending_track_streams_during_positive_revalidation(fake_download,
         dl.resume_save_checked(work, good, music, "Good", "original", audio)
         dl.resume_save_checked(work, bad, music, "Bad", "original", None)
         work.put("phase", "current", {"name": "Downloading tracks"})
-    original_recipe = recipe.read_bytes()
-    revalidating = threading.Event()
+    revalidated = threading.Event()
     downloading = threading.Event()
 
     def verify(path):
-        if path == audio:
-            revalidating.set()
-            assert downloading.wait(5), "saved pending download waited for positive revalidation"
+        if path == audio and not revalidated.is_set():
+            assert not downloading.wait(0.2)
+            revalidated.set()
         return True, 123
 
     def transfer(cmd, folder, config):
         assert cmd[-1].endswith("b" * 11)
-        assert revalidating.wait(5)
-        assert recipe.read_bytes() == original_recipe
+        assert revalidated.is_set()
         downloading.set()
         (folder / "Bad.webm").write_bytes(b"synthetic audio")
         return SimpleNamespace(returncode=0, retry_events=0)
