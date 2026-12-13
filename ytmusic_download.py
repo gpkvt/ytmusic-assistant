@@ -433,12 +433,19 @@ class Progress:
                                      root.title, file=sys.stderr)
                 try:
                     code = callback()
-                except BaseException as exc:
-                    code = (130 if isinstance(exc, KeyboardInterrupt) else
-                            exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int)
-                            else 0 if isinstance(exc, SystemExit) and exc.code is None else 1)
+                except KeyboardInterrupt:
+                    finish(130)
+                    return 130
+                except SystemExit as exc:
+                    code = exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
+                    if exc.code is not None and not isinstance(exc.code, int):
+                        status_print("failure", progress_text(exc.code), file=sys.stderr)
                     finish(code)
-                    raise
+                    return code
+                except Exception as exc:
+                    status_print("failure", f"Operation failed ({type(exc).__name__}).", file=sys.stderr)
+                    finish(1)
+                    return 1
                 else:
                     finish(code if isinstance(code, int) else 0)
                     return code
@@ -780,7 +787,8 @@ class Progress:
         total = len(Progress._operation.diagnostics)
         if (keys or prompt) and capacity and total > capacity:
             start, end = self.diagnostic_window(capacity)
-            position = f"Diag {start + 1}-{end}/{total}"
+            label = "Msg" if Progress._session_root is not None else "Diag"
+            position = f"{label} {start + 1}-{end}/{total}"
             if end == total:
                 position += " live"
             # Prefer the full key legend, then a compact legend, then the
