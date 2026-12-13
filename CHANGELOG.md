@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Restore the single full-width active-phase terminal layout for downloads, retaining the fixed header/footer, statistics, graph, diagnostic reserve and sequential phase execution.
+
 - Restore sequential logical download phases: complete checks and canonical reuse before transfers, and transfers before post-processing. Keep bounded within-phase workers, phase panels, and durable resume checkpoints.
 
 - Fix streamed track handoffs for canonical albums and resumed runs: narrow reuse protection to conflicting destinations, complete independent reuse decisions promptly, and admit saved pending transfers during revalidation.
