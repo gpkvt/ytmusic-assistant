@@ -1514,7 +1514,8 @@ def parallel_results(items, title, function, label=str, *, workers=4, capture_er
                 future.cancel()
 
 
-def catalogue_results(yt, items, title, function, label=str, *, capture_errors=False, restored=0):
+def catalogue_results(yt, items, title, function, label=str, *, capture_errors=False, restored=0,
+                      stack_items=False, phase_rate=False):
     """Run independent read-only catalogue jobs with isolated client sessions.
 
     Only the CLI's explicit browser-auth factory opts in. Other supplied clients
@@ -1527,7 +1528,8 @@ def catalogue_results(yt, items, title, function, label=str, *, capture_errors=F
     items = list(items)
     factory = getattr(yt, "__dict__", {}).get("_assistant_read_factory")
     if not factory or len(items) < 2 or threading.current_thread() is not threading.main_thread():
-        progress = Progress(title, len(items) + restored)
+        progress = Progress(title, len(items) + restored, stack_items=stack_items,
+                            phase_rate=phase_rate)
         progress.restore_completed(restored)
         with progress:
             for item in progress.items(items, label):
@@ -1558,7 +1560,8 @@ def catalogue_results(yt, items, title, function, label=str, *, capture_errors=F
                 available.put(client)
 
         yield from parallel_results(items, title, run, label, workers=workers,
-                                    capture_errors=capture_errors, restored=restored)
+                                    capture_errors=capture_errors, restored=restored,
+                                    stack_items=stack_items, phase_rate=phase_rate)
 
 
 def progress_status(*args, **kwargs):
@@ -12003,15 +12006,58 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
     resolving = Progress("Resolving download targets", len(targets_to_resolve), phase_rate=True)
     # Restored work is a real completed count, not newly measured throughput.
     resolving.restore_completed(len(plans_by_index))
-    from contextlib import nullcontext
+    from contextlib import closing, nullcontext
     unsaved_plans = []
-    with (resolving if remaining_indices else nullcontext()):
-        for index in resolving.items(remaining_indices,
-                lambda i: targets_to_resolve[i].get("title") or targets_to_resolve[i].get("id", "")):
+
+    def target_label(index):
+        target = targets_to_resolve[index]
+        return target.get("title") or target.get("id", "")
+
+    def plan_locations(client, kind, title, tracks, *, parallel):
+        locations = (catalogue_results(client, tracks, "Resolving track locations", music_location, label)
+                     if parallel else ((row, music_location(client, row)) for row in tracks))
+        entries = []
+        for row, (folder, filename) in locations:
+            if kind == "playlist" and getattr(args, "playlist_directory", False):
+                folder = playlist_directory(title)
+                filename = clean(row.get("title"))
+            entries.append((row, folder, filename))
+        return entries
+
+    def known_plan(client, index):
+        # Known IDs cannot prompt. Each worker owns a separate catalogue
+        # client; location reads stay inside that worker, without nested pools.
+        result = resolve(client, targets_to_resolve[index], args, confirm)
+        kind, title, _, tracks, _ = result
+        try:
+            entries = plan_locations(client, kind, title, tracks, parallel=False)
+        except DownloadError as exc:
+            entries = exc
+        return (*result, entries)
+
+    def serial_results():
+        for index in resolving.items(remaining_indices, target_label):
+            try:
+                result = resolve(yt, targets_to_resolve[index], args, confirm)
+            except DownloadError as exc:
+                result = exc
+            yield index, result
+
+    parallel_known = (len(remaining_indices) > 1 and
+                      all(known[index] is not None for index in remaining_indices) and
+                      bool(getattr(yt, "__dict__", {}).get("_assistant_read_factory")))
+    results = (catalogue_results(yt, remaining_indices, "Resolving download targets", known_plan,
+                                 target_label, capture_errors=True, restored=len(plans_by_index),
+                                 stack_items=True, phase_rate=True)
+               if parallel_known else serial_results())
+    with (resolving if remaining_indices and not parallel_known else nullcontext()), closing(results):
+        for index, result in results:
             target = targets_to_resolve[index]
             key = resume_plan_key(target, complete_all, getattr(args, "playlist_directory", False))
             try:
-                kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
+                if isinstance(result, Exception):
+                    raise result
+                kind, title, ident, tracks, unavailable = result[:5]
             except DownloadError as exc:
                 if known[index] is None:
                     # Named selection may be ambiguous or explicitly cancelled.
@@ -12030,14 +12076,13 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                         resume_finish_phase(work, "Selecting targets", "selected", known)
                     save_selection = False
             resolved_target = retry_target_scope(target, kind, ident)
-            entries = []
             try:
-                for row, location in catalogue_results(yt, tracks, "Resolving track locations", music_location, label):
-                    folder, filename = location
-                    if kind == 'playlist' and getattr(args, 'playlist_directory', False):
-                        folder = playlist_directory(title)
-                        filename = clean(row.get('title'))
-                    entries.append((row, folder, filename))
+                if parallel_known:
+                    entries = result[5]
+                    if isinstance(entries, Exception):
+                        raise entries
+                else:
+                    entries = plan_locations(yt, kind, title, tracks, parallel=True)
             except DownloadError as exc:
                 if resolved_target is None:
                     raise
@@ -12516,6 +12561,9 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     if saved_processed_audio(work, work_key, folder, jobs[key].audio):
                         processed.add((index, key))
                         restored_processed.add((index, key))
+        # Preserve the original target/track order even when restored and
+        # freshly checked jobs were discovered in separate passes.
+        pending = {key: jobs[key] for key in jobs if key in pending}
         if not needed and any(value is not None for value in restored_checks.values()):
             resume_skip_phase("Checking tracks")
         resume_finish_phase(work, "Checking tracks", phase_scope,
