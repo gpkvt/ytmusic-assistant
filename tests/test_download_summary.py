@@ -1433,6 +1433,8 @@ def test_canonical_reuse_waits_only_for_conflicting_source_checks(fake_download,
                 missing_checked.set()
                 return None
             assert downloading.wait(5), "candidate reuse waited for an unrelated track"
+        elif filename == "Good":
+            assert reused.is_set(), "conflicting source entered the transfer worker before reuse verification"
         return original_find(folder, filename, fmt, row, repair=repair)
 
     def verify_reuse(root, row, folder, filename, fmt, index):
