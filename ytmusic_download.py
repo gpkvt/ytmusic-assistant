@@ -409,7 +409,7 @@ class Progress:
                         previous = overall.phase_names[overall.phase_index - 1]
                         view = overall.phase_views.setdefault(previous, {})
                         if view.get("state") == "active":
-                            view["state"] = "paused"
+                            cls.update_phase_panel(previous, state="paused")
                     view = overall.phase_views.setdefault(name, {})
                     if view.get("state") not in ("active",):
                         view.update(state="active", started=time.monotonic())
@@ -445,7 +445,11 @@ class Progress:
         if view.get("state") == "active":
             view.update(completed=self.completed, total=self.total,
                         rate=self.rate_text() if self.started else "",
-                        elapsed=max(0, time.monotonic() - self.started) if self.started else 0)
+                        eta=self.eta_text(time.monotonic()) if self.started else "",
+                        batch=self.title != self.panel_phase and self.title not in (
+                            "Checking tracks / streaming downloads", "Resolving download targets"),
+                        elapsed=max(0, time.monotonic() - view.get("started", self.started))
+                        if self.started else 0)
 
     @classmethod
     def plan_overall(cls, total):
@@ -1037,7 +1041,7 @@ class Progress:
                      - max(2, phase_rows) - self.application_header_rows(height))
         if budget < 1:
             return [], None, 0, 0
-        graph_enabled = self.GRAPH_STYLE != "off"
+        graph_enabled = self.GRAPH_STYLE != "off" and budget >= 3
         header_rows = 2 if graph_enabled else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
         graph_budget = header_rows + plot_rows
@@ -1133,7 +1137,15 @@ class Progress:
         return rows
 
     def phase_tile_columns(self, width):
-        return 2 if width >= 72 else 1
+        # Prefer two bands on wide screens; extra phases can use up to
+        # four columns rather than consuming all diagnostic/worker height.
+        names = Progress._operation.phase_names
+        return max(1, min(4, (len(names) + 1) // 2, (width + 3) // 36))
+
+    def phase_tile_widths(self, width):
+        columns = self.phase_tile_columns(width)
+        base, extra = divmod(width - 3 * (columns - 1), columns)
+        return [base + int(index < extra) for index in range(columns)]
 
     def phase_tile_minimum(self, width, height):
         overall = Progress._operation
@@ -1144,7 +1156,10 @@ class Progress:
         available = height - 1 - self.diagnostic_capacity(height) - self.application_header_rows(height)
         # One heading and one metric row per band, plus light horizontal rules.
         minimum = bands * 3 - 1
-        return minimum if available >= minimum and width >= 24 else 0
+        preferred = bands * 4 - 1  # At least one item row per band.
+        if available < minimum or width < 24:
+            return 0
+        return preferred if available >= preferred else minimum
 
     def phase_tile_lines(self, width, height):
         """Stable open-table cells in declared phase order, with independent worker rows."""
@@ -1157,11 +1172,11 @@ class Progress:
         if height < bands * 3 - 1:
             return None
         try:
-            "─╎┼".encode(getattr(self.stream, "encoding", None) or "utf-8")
+            "─╎┼•".encode(getattr(self.stream, "encoding", None) or "utf-8")
             horizontal, vertical, junction, bullet = "─", "╎", "┼", "• "
         except (UnicodeError, LookupError):
             horizontal, vertical, junction, bullet = "-", "|", "+", "> "
-        widths = [width] if columns == 1 else [(width - 3) // 2, width - 3 - (width - 3) // 2]
+        widths = self.phase_tile_widths(width)
         rows = {name: [] for name in names}
         current = names[overall.phase_index - 1] if overall.phase_index else None
         scope = self
@@ -1179,6 +1194,9 @@ class Progress:
             rows[current].extend(self.rows)
 
         def cell(line, size):
+            encoding = getattr(self.stream, "encoding", None)
+            if encoding:
+                line = line.encode(encoding, errors="replace").decode(encoding)
             text = progress_width(line, size)
             return text + " " * max(0, size - terminal_cells(text))
 
@@ -1191,9 +1209,15 @@ class Progress:
             heading = f"{index + 1} {name}"
             suffix = " " + {"active": "RUN", "complete": "DONE", "skipped": "SKIP",
                             "paused": "PAUSE"}.get(state, "WAIT")
-            heading = cell(heading, max(0, size - len(suffix))) + suffix
             done, total = view.get("completed"), view.get("total")
+            compact = capacity == 2 and bool(items)
+            if compact and done is not None:
+                count = f"{done:,}" if total is None else f"{done:,}/{total:,}"
+                if len(count + suffix) + 8 < size:
+                    suffix = " " + count + suffix
+            heading = cell(heading, max(0, size - len(suffix))) + suffix
             rate = view.get("rate", "") if state == "active" else ""
+            eta = view.get("eta", "") if state == "active" else ""
             elapsed = view.get("elapsed")
             if state == "active" and "started" in view:
                 elapsed = max(0, time.monotonic() - view["started"])
@@ -1209,18 +1233,23 @@ class Progress:
             elif total is None:
                 metric = f"{done:,} processed"
             else:
-                metric = f"{done:,}/{total:,}"
+                ratio = min(1, max(0, done / total)) if total else 1
+                metric = f"{done:,}/{total:,} {ratio:.0%}"
+                if view.get("batch"):
+                    metric = "batch " + metric
                 bar_width = min(16, max(0, size - terminal_cells(metric + timer) - 3))
                 if bar_width >= 3:
-                    filled = int(bar_width * min(1, done / total)) if total else bar_width
+                    filled = int(bar_width * ratio)
                     full, empty = ("━", "─") if self.unicode_symbols() else ("#", "-")
                     metric = "[" + full * filled + empty * (bar_width - filled) + "] " + metric
             if rate and terminal_cells(metric + " " + rate + timer) <= size:
                 metric += " " + rate
             if terminal_cells(metric + timer) <= size:
                 metric += timer
-            result = [cell(heading, size), cell(metric, size)]
-            room = capacity - 2
+            if eta and terminal_cells(metric + " " + eta) <= size:
+                metric += " " + eta
+            result = [cell(heading, size)] if compact else [cell(heading, size), cell(metric, size)]
+            room = capacity - len(result)
             for item in items[:room]:
                 result.append(cell(bullet + item, size))
             if room and len(items) > room:
@@ -1240,8 +1269,7 @@ class Progress:
                 panels.append(panel(names[index], index, size, capacity) if index < len(names)
                               else [" " * size] * capacity)
             if band:
-                result.append(horizontal * width if columns == 1 else
-                              horizontal * (widths[0] + 1) + junction + horizontal * (widths[1] + 1))
+                result.append((horizontal + junction + horizontal).join(horizontal * size for size in widths))
             result.extend((" " + vertical + " ").join(line) for line in zip(*panels))
         return result
 
@@ -1283,7 +1311,8 @@ class Progress:
             progress_width(" " * indent + row, width) for row in rows]
 
     def styled_line(self, line, *, header=False, status=None, overall=False, width=None, graph=None,
-                    control_offset=None, app_header=False, diagnostic=False, tag_width=None):
+                    control_offset=None, app_header=False, diagnostic=False, tag_width=None,
+                    phase_widths=None):
         """Apply ANSI only after display-cell clipping; never style captured stdout."""
         encoding = getattr(self.stream, "encoding", None)
         if encoding:
@@ -1316,6 +1345,28 @@ class Progress:
             colored = "  ".join(style_tag(part) for part in body.rstrip().split("  "))
             return cell[:match.end()] + colored + body[len(body.rstrip()):] + text[len(cell):]
 
+        if phase_widths is not None:
+            # Each clipped cell has its own styling; never color the divider.
+            pieces = []
+            remaining = line
+            for index, size in enumerate(phase_widths):
+                if index:
+                    pieces.append(remaining[:3])
+                    remaining = remaining[3:]
+                cell = progress_width(remaining, size)
+                remaining = remaining[len(cell):]
+                if re.match(r"^\d+ ", cell):
+                    cell = re.sub(r"\b(RUN|DONE|SKIP|PAUSE|WAIT)$",
+                                  lambda m: paint(m[0], {"RUN": "1;36", "DONE": "32",
+                                     "SKIP": "32", "PAUSE": "33", "WAIT": "2"}[m[0]]), cell)
+                elif cell.startswith("["):
+                    cell = re.sub(r"^\[([━─#-]+)\]", lambda m:
+                                  "[" + re.sub(r"[━#]+|[─-]+", lambda part:
+                                      paint(part[0], "32" if part[0][0] in "━#" else "2"), m[1]) + "]", cell)
+                elif cell.startswith(("• ", "> ")):
+                    cell = paint(cell[0], "36") + cell[1:]
+                pieces.append(cell)
+            return "".join(pieces) + remaining
         if overall or app_header:
             # One continuous inverted header/footer, including blank cells.
             # Keep reverse video enabled across the differently colored bar
@@ -1408,8 +1459,14 @@ class Progress:
                 diagnostic_start = height - 1 - reserved if dashboard else app_rows
                 if graph_start is not None:
                     graph_start += app_rows
+                phase_height = height - 1 - reserved - len(dashboard) - bool(dashboard) - app_rows
+                phase_widths = (self.phase_tile_widths(width)
+                                if footer and self.phase_tile_minimum(width, height)
+                                and phase_height >= self.phase_tile_minimum(width, height)
+                                else None)
                 lines = [self.styled_line(line,
                                           header=(index == first_header or (footer and index == len(lines) - 1)),
+                                          phase_widths=phase_widths if first_header <= index < first_header + phase_height else None,
                                           overall=(footer and index == len(lines) - 1), width=width,
                                           app_header=(index < app_rows),
                                           diagnostic=(diagnostic_start <= index < diagnostic_start + reserved),
@@ -12680,6 +12737,9 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 row, folder, filename = checks[key]
                 return resume_checked_audio(work, row, folder, filename, fmt)
 
+            # Show revalidation in the checking panel, not the furthest
+            # durable phase that happens to be restored from the journal.
+            Progress.start_phase("Checking tracks", phase_rate=True)
             # The journal and check inputs are read-only until this pool
             # drains. All checkpoint updates and destination changes remain
             # on the owning thread; provider pacing is unrelated to these probes.
@@ -12870,7 +12930,9 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                 transfer_in_progress = True
                                 job = pending[key]
                                 Progress.update_phase_panel("Downloading tracks", state="active",
-                                                            completed=streamed_completed + restored_transfers, total=None)
+                                                            completed=streamed_completed + restored_transfers,
+                                                            total=(len(pending) + restored_transfers if transfer_only else None),
+                                                            batch=False)
                                 future = checking.submit(download_pool, "Download: " + download_job_label(job),
                                                          run_tracked_download, job, phase="Downloading tracks")
                                 download_futures[future] = key
