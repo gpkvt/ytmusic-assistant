@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix startup command dispatch after the terminal-session refactor by restoring the MP3 request and sync imports in the dispatch scope.
+
 - Keep startup, ordinary messages, interactive questions, previews, warnings and final exit status in one shared terminal session frame, with scrollable message history and in-frame input.
 
 - Default the processing-rate graph to 1,000 ms sampling intervals instead of 5,000 ms.
