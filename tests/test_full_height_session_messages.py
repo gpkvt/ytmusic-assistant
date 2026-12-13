@@ -54,6 +54,7 @@ def test_session_uses_all_spare_rows(frame, monkeypatch, dashboard, workers):
 def test_prompt_keeps_editor_above_footer(frame, monkeypatch, height):
     phase, overall = frame
     overall.prompt_question = "Proceed?"
+    overall.diagnostics.append("Proceed?")
     overall.prompt_value = "yes"
     overall.prompt_cursor = 3
     monkeypatch.setattr(phase, "dashboard_lines", lambda *args: [])
@@ -65,8 +66,9 @@ def test_prompt_keeps_editor_above_footer(frame, monkeypatch, height):
         assert lines[-3] == "Proceed?"
     if height >= 10:
         first = int(height >= 4)
-        capacity = height - first - 3
-        assert lines[first:-3] == overall.diagnostics[-capacity:]
+        capacity = height - first - 2
+        assert lines[first:-2] == overall.diagnostics[-capacity:]
+        assert lines.count("Proceed?") == 1
 
 
 def test_non_session_retains_twelve_row_limit(frame, monkeypatch):
