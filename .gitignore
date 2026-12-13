@@ -85,6 +85,8 @@ models/
 # Runtime state
 sqlite-write.lock
 download-retry-*.json
+download-resume-*.json
+download-resume-*.work.jsonl
 yt-dlp-venv-last-update
 *.log
 

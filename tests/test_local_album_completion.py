@@ -115,3 +115,52 @@ def test_cli_rejects_zero_before_auth(assistant, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         assistant.main()
     assert exc.value.code == 2
+
+
+
+def test_album_discovery_resume_reuses_lookup_results_and_release_choices(monkeypatch, tmp_path):
+    songs = {"one": {"artist"}, "two": {"artist"}}
+    monkeypatch.setattr(dl, "local_album_tracks", lambda _, **kw: (
+        songs, {("artist", "album"): ("Artist", "Album")}, {}))
+    yt = Mock()
+    yt.search.return_value = [searchrow("Album", "MPREa"), searchrow("Album", "MPREb")]
+    yt.get_album.side_effect = lambda ident: release("Album", ["One", "Two"])
+    rank = Mock(side_effect=lambda model, albums, count, criterion, artist: [albums[0]])
+    monkeypatch.setattr(dl, "rank_artist_albums", rank)
+    args = SimpleNamespace(select_albums=False)
+    recipe = dl.write_resume_checkpoint(tmp_path, [], "original", args, minimum=2)
+    with dl.ResumeWork(recipe) as work:
+        args.resume_work = work
+        selected = dl.local_album_targets(yt, Mock(), 2, args, input, root=tmp_path)
+    assert yt.search.call_count == 1 and yt.get_album.call_count == 2 and rank.call_count == 1
+    yt.search.side_effect = AssertionError("saved search must not be repeated")
+    yt.get_album.side_effect = AssertionError("saved release must not be fetched again")
+    rank.side_effect = AssertionError("saved choice must not be ranked again")
+    with dl.ResumeWork(recipe) as work:
+        args.resume_work = work
+        assert dl.local_album_targets(yt, Mock(), 2, args, input, root=tmp_path) == selected
+
+
+def test_local_scan_resume_reuses_only_unchanged_file_stamps(tmp_path, monkeypatch):
+    root = tmp_path / "Music"
+    root.mkdir()
+    audio = root / "One.webm"
+    audio.write_bytes(b"synthetic audio")
+    monkeypatch.setattr(dl.shutil, "which", lambda n: n)
+    probe = Mock(return_value={"format": {"tags": {
+        "title": "One", "artist": "Artist", "album": "Album", "comment": "private text"}},
+        "streams": [{"codec_type": "audio"}]})
+    monkeypatch.setattr(dl, "genre_probe", probe)
+    recipe = dl.write_resume_checkpoint(tmp_path / "config", [], "original",
+                                        SimpleNamespace(), minimum=1)
+    with dl.ResumeWork(recipe) as work:
+        assert dl.local_album_tracks(root, preview=True, work=work)[0] == {"one": {"artist"}}
+    assert probe.call_count == 1
+    assert b"private text" not in dl.resume_work_path(recipe).read_bytes()
+    with dl.ResumeWork(recipe) as work:
+        assert dl.local_album_tracks(root, preview=True, work=work)[0] == {"one": {"artist"}}
+    assert probe.call_count == 1
+    audio.write_bytes(b"changed audio size")
+    with dl.ResumeWork(recipe) as work:
+        dl.local_album_tracks(root, preview=True, work=work)
+    assert probe.call_count == 2

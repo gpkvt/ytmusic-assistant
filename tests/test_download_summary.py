@@ -501,3 +501,133 @@ def test_resolution_failure_dry_run_does_not_change_checkpoint(fake_download, mo
                     options(dry_run=True), Mock(), config)
     assert path.read_bytes() == before
     dl.ensure_ytdlp_current.assert_not_called()
+
+
+
+def test_resume_work_journal_survives_torn_tail_and_excludes_concurrent_writer(tmp_path):
+    recipe = dl.write_resume_checkpoint(tmp_path, [{"kind": "song", "id": "a" * 11}],
+                                        "original", options())
+    with dl.ResumeWork(recipe) as work:
+        work.put("phase", "current", {"name": "Resolving targets"})
+        journal = work.path
+        assert journal.stat().st_mode & 0o777 == 0o600
+        with pytest.raises(dl.ResumeWorkError, match="invalid, busy or inaccessible"):
+            with dl.ResumeWork(recipe):
+                pytest.fail("A concurrent resume must not acquire the journal")
+    before = journal.read_bytes()
+    with journal.open("ab") as stream:
+        stream.write(b'[1,"phase"')
+    with dl.ResumeWork(recipe) as work:
+        assert work.get("phase", "current") == {"name": "Resolving targets"}
+        assert journal.read_bytes() == before
+    dl.remove_resume_file(recipe, tmp_path, dl.resume_file_identity(recipe, tmp_path))
+    assert not recipe.exists() and not journal.exists()
+
+
+def test_resume_journal_rejects_symlink_and_corrupt_complete_record(tmp_path):
+    recipe = dl.write_resume_checkpoint(tmp_path, [{"kind": "song", "id": "a" * 11}],
+                                        "original", options())
+    journal = dl.resume_work_path(recipe)
+    original = tmp_path / "unrelated"
+    original.write_bytes(b"untouched")
+    journal.symlink_to(original)
+    with pytest.raises(dl.ResumeWorkError):
+        with dl.ResumeWork(recipe):
+            pass
+    assert original.read_bytes() == b"untouched"
+    journal.unlink()
+    journal.write_bytes(b'not JSON\n')
+    journal.chmod(0o600)
+    with pytest.raises(dl.ResumeWorkError):
+        with dl.ResumeWork(recipe):
+            pass
+    assert journal.read_bytes() == b'not JSON\n'
+    assert recipe.exists()
+
+
+def test_resume_reuses_completed_target_plan_without_catalogue_request(fake_download, monkeypatch, tmp_path, capsys):
+    music, config, first = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    second = {"kind": "album", "id": "MPREb_second"}
+    monkeypatch.setattr(dl, "download_targets", Mock(return_value=[first, second]))
+    good = {"title": "Good", "videoId": "a" * 11, "artists": [{"name": "Artist"}],
+            "secret": "must not be serialized"}
+    other = {"title": "Bad", "videoId": "b" * 11}
+    dl.resolve.side_effect = [
+        ("album", "Album", first["id"], [good], []),
+        KeyboardInterrupt(),
+    ]
+    with pytest.raises(KeyboardInterrupt):
+        dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
+    recipe, = dl.find_resume_files(config)
+    journal = dl.resume_work_path(recipe)
+    assert b"must not be serialized" not in journal.read_bytes()
+    assert json.loads(recipe.read_text())["targets"] == [first, second]
+    for row in (good, other):
+        (music / (row["title"] + ".webm")).write_bytes(b"synthetic audio")
+    def resolve_only_second(yt, target, args, confirm):
+        assert target["id"] == second["id"]
+        return "album", "Second", second["id"], [other], []
+    dl.resolve.reset_mock()
+    dl.resolve.side_effect = resolve_only_second
+    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    assert dl.resolve.call_count == 1
+    assert "restored 1/2 saved plans" in capsys.readouterr().out
+    assert not recipe.exists() and not journal.exists()
+
+
+def test_resume_journal_plan_preserves_track_only_scope_and_rejects_traversal(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    folder = tmp_path / "Music" / "Artist" / "Album"
+    folder.mkdir(parents=True)
+    target = {"kind": "album", "id": "MPREb_album"}
+    rows = [{"title": "A", "videoId": "a" * 11}, {"title": "B", "videoId": "b" * 11}]
+    recipe = dl.write_resume_checkpoint(tmp_path, [target], "original", options())
+    key = dl.resume_plan_key(target, False, False)
+    with dl.ResumeWork(recipe) as work:
+        dl.save_resolved_plan(work, key, "album", "Album", target["id"],
+                              [(row, folder, row["title"]) for row in rows], [])
+        narrow = dict(target, track_ids=["b" * 11], rebuild_manifest=True)
+        plan = dl.restore_resolved_plan(work, key, narrow)
+        assert [row["videoId"] for row, _, _ in plan[2]] == ["a" * 11, "b" * 11]
+        assert plan[4]["track_ids"] == ["b" * 11]
+        data = work.get("resolved-target", key)
+        data = dict(data, entries=[[rows[0], ["..", "outside"], "A"]])
+        work.put("resolved-target", key, data)
+        assert dl.restore_resolved_plan(work, key, target) is None
+
+
+def test_processed_journal_skips_only_fresh_validated_destination(fake_download, monkeypatch, tmp_path):
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    rows = [{"title": "Good", "videoId": "a" * 11}, {"title": "Bad", "videoId": "b" * 11}]
+    for row in rows:
+        (music / (row["title"] + ".webm")).write_bytes(b"synthetic audio")
+    recipe = dl.write_resume_checkpoint(config, [target], "original", options())
+    with dl.ResumeWork(recipe) as work:
+        key = dl.resume_processed_key(target, rows[0], music, "Good", False, False)
+        audio = music / "Good.webm"
+        dl.save_processed_audio(work, key, music, audio)
+        assert dl.saved_processed_audio(work, key, music, audio)
+        assert not dl.saved_processed_audio(work, key, music, music / "Bad.webm")
+        plan_key = dl.resume_plan_key(target, False, False)
+        dl.save_resolved_plan(work, plan_key, "album", "Album", target["id"],
+                              [(row, music, row["title"]) for row in rows], [])
+    # Simulate a hard stop after the first track's journal record but before
+    # the ordinary pending-ID recipe was narrowed.
+    dl.resolve.side_effect = AssertionError("saved plan must not be fetched again")
+    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    applied = dl.MusicMetadataTagger.return_value.apply.call_args_list
+    assert len(applied) == 1 and applied[0].args[1]["videoId"] == "b" * 11
+    assert not recipe.exists()
+
+
+def test_dry_run_does_not_open_or_change_work_journal(fake_download, monkeypatch):
+    _, config, target = fake_download
+    recipe = dl.write_resume_checkpoint(config, [target], "original", options())
+    with dl.ResumeWork(recipe) as work:
+        work.put("phase", "current", {"name": "Checking tracks"})
+    journal = dl.resume_work_path(recipe)
+    before = journal.read_bytes()
+    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(dry_run=True), Mock(), config)
+    assert journal.read_bytes() == before
