@@ -12576,23 +12576,32 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                                job.row.get("title"), credits(job.row))
                 return bool((reuse_index or {}).get(identity))
 
-            # A directory is ready only when all its destination checks have
-            # finished. Resolve aliases so a writer cannot race a probe in the
-            # same directory, including through a different spelling of a path.
+            # Group potentially overlapping destinations, including numbered
+            # filename aliases, case variants and symlinked directory aliases.
+            # Unrelated names can proceed independently even in the same album.
+            # For canonical completion, also fence every possible reuse-source
+            # directory and every destination with candidates until reuse is done.
             from collections import Counter, deque
-            folders = {}
             groups = {}
+            group_for = {}
             eligible = set()
             try:
-                for key, job in jobs.items():
-                    folder = job.folder.resolve()
-                    folders[key] = folder
-                    groups.setdefault(folder, []).append(key)
                 protected = {path.parent.resolve() for paths in (reuse_index or {}).values()
                              for path in paths}
-                eligible = set(groups) - protected
+                for key, job in jobs.items():
+                    folder = job.folder.resolve()
+                    title = repair_music_text(job.filename).casefold()
+                    while True:
+                        stripped = re.sub(r"^(?:(?:\d{2,4})-)?\d{2,4} - ", "", title)
+                        if stripped == title:
+                            break
+                        title = stripped
+                    group = (folder, title)
+                    group_for[key] = group
+                    groups.setdefault(group, []).append(key)
+                eligible = {group for group in groups if group[0] not in protected}
                 if complete_all:
-                    eligible.difference_update(folders[key] for key, (job, _) in needed.items()
+                    eligible.difference_update(group_for[key] for key, (job, _) in needed.items()
                                                if has_reuse_candidates(job))
             except (OSError, RuntimeError):
                 eligible.clear()
@@ -12618,22 +12627,22 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             if streaming:
                 # A bounded, completion-driven pipeline. Only the caller
                 # changes the journal or dispatches the next stage.
-                counts = Counter(folders[key] for key in needed)
+                counts = Counter(group_for[key] for key in needed)
                 ready = deque()
 
-                def enqueue(folder):
-                    if folder not in eligible:
+                def enqueue(group):
+                    if group not in eligible:
                         return
-                    for key in groups[folder]:
+                    for key in groups[group]:
                         if key in pending:
                             job = pending[key]
                             journal_key = resume_checked_key(job.row, job.folder, job.filename, fmt)
                             if journal_key is not None and work.get("checked-track", journal_key) == {"pending": True}:
                                 ready.append(key)
 
-                for folder in groups:
-                    if not counts[folder]:
-                        enqueue(folder)
+                for group in groups:
+                    if not counts[group]:
+                        enqueue(group)
                 check_iter = iter(needed)
                 check_futures = {}
                 download_futures = {}
@@ -12641,9 +12650,9 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 checking = Progress("Checking tracks / streaming downloads", len(needed) + restored_count,
                                     stack_items=True, phase_rate=True)
                 checking.restore_completed(restored_count)
-                with checking, checking.defer_transfer_output(), \\
-                        ThreadPoolExecutor(max_workers=4) as check_pool, \\
-                        ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as download_pool:
+                with (checking, checking.defer_transfer_output(),
+                      ThreadPoolExecutor(max_workers=4) as check_pool,
+                      ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as download_pool):
                     try:
                         while True:
                             while not exhausted and len(check_futures) < 4:
@@ -12661,7 +12670,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                 prepare_transfer()
                                 if not streamed:
                                     resume_mark_phase(work, "Downloading tracks")
-                                    status_print("info", "Starting ready downloads while other directories are checked.")
+                                    status_print("info", "Starting ready downloads while other tracks are checked.")
                                 transfer_in_progress = True
                                 job = pending[key]
                                 future = checking.submit(download_pool, "Download: " + download_job_label(job),
@@ -12671,16 +12680,32 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                             active = set(check_futures) | set(download_futures)
                             if not active:
                                 break
-                            done, _ = wait(active, return_when=FIRST_COMPLETED)
+                            if check_futures:
+                                from concurrent.futures import as_completed
+                                from contextlib import closing
+                                with closing(as_completed(active)) as completed:
+                                    first = next(completed)
+                                done = {first} | {future for future in active if future.done()}
+                            else:
+                                done, _ = wait(active, return_when=FIRST_COMPLETED)
+                            # Commit successes before propagating a failed check.
+                            # Cancelled or failed work is never marked complete.
+                            failure = None
                             for future in done:
                                 if future in check_futures:
                                     key = check_futures.pop(future)
-                                    record_check(key, future.result())
+                                    try:
+                                        existing = future.result()
+                                    except BaseException as exc:
+                                        if failure is None:
+                                            failure = exc
+                                        continue
+                                    record_check(key, existing)
                                     checking.advance()
-                                    folder = folders[key]
-                                    counts[folder] -= 1
-                                    if not counts[folder]:
-                                        enqueue(folder)
+                                    group = group_for[key]
+                                    counts[group] -= 1
+                                    if not counts[group]:
+                                        enqueue(group)
                                 else:
                                     download_futures.pop(future)
                                     job = future.result()
@@ -12689,6 +12714,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                         streamed_completed += 1
                                         Progress.advance_overall()
                                     progress_status(f'{job.status}: {label(job.row)}', flush=True)
+                            if failure is not None:
+                                raise failure
                     except BaseException:
                         throttle.stop()
                         for future in set(check_futures) | set(download_futures):
