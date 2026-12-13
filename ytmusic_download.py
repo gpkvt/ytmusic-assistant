@@ -10766,19 +10766,22 @@ def save_resolved_plan(work, key, kind, title, ident, entries, unavailable):
         for row, folder, filename in entries:
             parts = resume_relative_folder(folder)
             if not all(resume_component(part) for part in parts) or not resume_component(filename):
-                return
+                raise ValueError
             projected = resume_music_data(row)
-            if not valid_id(projected.get("videoId"), "song"):
-                return
+            if (not isinstance(projected, dict) or not valid_id(projected.get("videoId"), "song")
+                    or not isinstance(projected.get("title"), str)
+                    or filename != clean(projected["title"])):
+                raise ValueError
             encoded.append([projected, parts, filename])
         data = {"kind": kind, "title": title, "id": ident, "entries": encoded,
                 "unavailable": [{"title": summary_text(unavailable_title(item)),
                                  "videoId": unavailable_id(item)} for item in unavailable]}
         if not isinstance(title, str) or not title or len(title) > 4096:
-            return
+            raise ValueError
     except (OSError, ValueError, TypeError, RuntimeError):
         # Nonstandard/unsafe locations are never restored from disk. Resolve
-        # them through the ordinary live path instead.
+        # them through the ordinary live path instead, but disclose the gap.
+        status_print("warning", f"Cannot save a restorable target plan for {kind} {summary_text(ident)}; it may require fresh resolution.")
         return
     work.put("resolved-target", key, data)
 
@@ -10887,7 +10890,8 @@ def resume_checked_audio(work, row, folder, filename, fmt):
         # absence. The transfer worker always rechecks actual destination
         # audio before fetching, including on an interrupted download.
         return False
-    if (not isinstance(data, dict) or set(data) != {"name", "stamp"}
+    if (not isinstance(data, dict) or set(data) not in ({"name", "stamp"}, {"name", "stamp", "queued"})
+            or ("queued" in data and data["queued"] is not True)
             or not resume_component(data["name"]) or not isinstance(data["stamp"], list)):
         return None
     path = folder / data["name"]
@@ -10924,8 +10928,22 @@ def resume_save_checked(work, row, folder, filename, fmt, audio):
         stamp = list(AudioTagCache.stamp(audio))
     except (OSError, ValueError, DownloadError):
         return
-    if key is not None:
-        work.put("checked-track", key, {"name": audio.name, "stamp": stamp})
+    data = {"name": audio.name, "stamp": stamp}
+    previous = work.get("checked-track", key)
+    if isinstance(previous, dict) and (previous.get("pending") is True or previous.get("queued") is True):
+        # Retain queue membership when a positive check replaces its pending
+        # record, including later tag updates. Old journals remain readable.
+        data["queued"] = True
+    work.put("checked-track", key, data)
+
+
+def resume_was_queued(work, row, folder, filename, fmt):
+    """Report historical queue membership, never filesystem completeness."""
+    if work is None:
+        return False
+    key = resume_checked_key(row, folder, filename, fmt)
+    data = work.get("checked-track", key) if key is not None else None
+    return isinstance(data, dict) and (data.get("pending") is True or data.get("queued") is True)
 
 
 def saved_processed_audio(work, key, folder, audio):
@@ -11928,9 +11946,14 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         else:
             resume_skip_phase("Resolving targets")
         saved_phase = work.get("phase", "current") if work is not None else None
-        if isinstance(saved_phase, dict) and saved_phase.get("name") in stages:
-            Progress.start_phase(saved_phase["name"], phase_rate=True)
+        name = saved_phase.get("name") if isinstance(saved_phase, dict) else None
+        if name in ("Checking tracks", "Downloading tracks", "Processing audio"):
+            Progress.start_phase(name, phase_rate=True)
+        else:
+            Progress.start_phase("Checking tracks", phase_rate=True)
     else:
+        if retry and remaining_indices:
+            status_print("info", f"Resume: {len(remaining_indices):,} target plan(s) need fresh catalogue resolution.")
         resume_start_phase(work, "Resolving targets", phase_rate=True)
     resolving = Progress("Resolving download targets", len(targets_to_resolve), phase_rate=True)
     # Restored work is a real completed count, not newly measured throughput.
@@ -12336,18 +12359,19 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
     phase_scope = album_evidence_digest([plan[4] for plan in plans])
     try:
         restored_checks = {}
+        restored_transfers = 0
         # Revalidate saved positive decisions before starting the checking
         # phase. Missing/stale destinations still go through normal checks.
         if work is not None and any(phase == "checked-track" for phase, _ in work.records):
-            with Progress("Revalidating saved track checks") as validation:
-                for kind, title, entries, unavailable, target in plans:
-                    for row, folder, filename in entries:
-                        if not retry_selected(target or {}, row):
-                            continue
-                        key = str(folder / filename)
-                        if key not in restored_checks:
-                            validation.note(label(row))
-                            restored_checks[key] = resume_checked_audio(work, row, folder, filename, fmt)
+            checks = {}
+            for _, _, entries, _, target in plans:
+                for row, folder, filename in entries:
+                    if retry_selected(target or {}, row):
+                        checks.setdefault(str(folder / filename), (row, folder, filename))
+            with Progress("Revalidating saved track checks", len(checks)) as validation:
+                for key in validation.items(checks, lambda key: label(checks[key][0])):
+                    row, folder, filename = checks[key]
+                    restored_checks[key] = resume_checked_audio(work, row, folder, filename, fmt)
         checking_started = False
         for index, (kind, title, entries, unavailable, target) in enumerate(plans):
             manifest = []
@@ -12375,6 +12399,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 elif existing is not None:
                     job.audio, job.status = existing, "skipped"
                     restored_count += 1
+                    if resume_was_queued(work, row, folder, filename, fmt):
+                        restored_transfers += 1
                 else:
                     needed.append(job)
             Progress.advance_overall(restored_count)
@@ -12397,6 +12423,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                 job.status = "linked"
                         if job.audio is None:
                             pending[str(job.folder / job.filename)] = job
+                        elif resume_was_queued(work, job.row, job.folder, job.filename, fmt):
+                            restored_transfers += 1
                         resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
             for key, (row, folder, filename) in zip(manifest, entries):
                 if key is not None and jobs[key].status == "skipped":
@@ -12415,6 +12443,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             status_print("info", f"Restored {len(restored_processed):,} verified completed track processing entries.")
         if pending:
             resume_start_phase(work, "Downloading tracks", phase_rate=True)
+            if restored_transfers:
+                status_print("info", f"Resume: restored {restored_transfers:,} completed transfer decisions.")
             executable = ensure_ytdlp_current()
             if not executable:
                 raise DownloadError('Install yt-dlp using APT.')
@@ -12422,8 +12452,10 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 raise DownloadError('Install ffmpeg using APT.')
             runtime_options = downloader_js_runtime()
             status_print("info", f'{len(pending)} unique pending downloads; starting limit {DOWNLOAD_WORKERS} simultaneous downloads.', flush=True)
-            with Progress("Downloading tracks", len(pending), stack_items=True, track_overall=True,
-                          phase_rate=True) as transfer, transfer.defer_transfer_output(), \
+            transfer = Progress("Downloading tracks", restored_transfers + len(pending),
+                                stack_items=True, track_overall=True, phase_rate=True)
+            transfer.completed = restored_transfers
+            with transfer, transfer.defer_transfer_output(), \
                     ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
                 remaining = iter(pending.values())
                 futures = set()
