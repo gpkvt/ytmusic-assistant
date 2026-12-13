@@ -388,3 +388,33 @@ def test_publish_error_does_not_leave_staging_or_target(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="native move unavailable"):
         sync_mp3.transfer(source, target, root, (1, 2), 2)
     assert list(root.iterdir()) == []
+
+
+def test_generic_destination_mount_identity(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync_mp3, "mount_record", lambda fd: (123, "ext4"))
+    identity = sync_mp3.directory_identity(tmp_path)
+    assert identity[0] == 123 and identity[3] == "ext4"
+    sync_mp3.require_mount(tmp_path, identity)
+    monkeypatch.setattr(sync_mp3, "mount_record", lambda fd: (124, "ext4"))
+    with pytest.raises(sync_mp3.MountChanged):
+        sync_mp3.require_mount(tmp_path, identity)
+
+
+def test_generic_copy_local_directory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    source, target = tmp_path / "source", tmp_path / "destination"
+    source.mkdir()
+    target.mkdir()
+    (source / "song.mp3").write_bytes(b"synthetic audio")
+    monkeypatch.setattr(sync_mp3, "validate_mp3", lambda path: None)
+    monkeypatch.setattr(sync_mp3.shutil, "which", lambda tool: tool)
+    args = SimpleNamespace(source=source, destination=target, require_smb=False,
+                           workers=1, quality=None, dry_run=True, yes=True)
+    assert sync_mp3.run_sync(args) == 0
+    assert not list(target.iterdir())
+    args.dry_run = False
+    assert sync_mp3.run_sync(args) == 0
+    assert (target / "song.mp3").read_bytes() == b"synthetic audio"
+    (source / "song.mp3").write_bytes(b"changed")
+    assert sync_mp3.run_sync(args) == 0
+    assert (target / "song.mp3").read_bytes() == b"synthetic audio"

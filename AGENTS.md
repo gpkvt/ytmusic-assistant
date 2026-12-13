@@ -17,6 +17,7 @@
 - `ytmusic-assistant`: main application and command-line interface.
 - `ytmusic_download.py`: downloads and music library management.
 - `ytmusic_reports.py`: private offline calendar listening reports; include in installation, release packaging and syntax checks.
+- `sync_mp3.py`: shared additive MP3 synchronization engine and legacy FRITZ!NAS CLI; include in installation, release packaging and syntax checks.
 - `README.md`: concise project overview, quick start and links to the documentation.
 - `docs/`, `mkdocs.yml`, `requirements-docs.txt`: structured MkDocs documentation, optional development dependency and local preview; do not publish private documentation without explicit authorization.
 - `VERSION`: stable MAJOR.MINOR.PATCH base version (initially 0.1.0), retained in release headings, Git tags, package metadata and filenames. Store the assigned PR number as a positive decimal integer in `PR_NUMBER`; update it for every project PR on its branch after opening and before final review and merge, including documentation-only changes. Never predict numbers or stamp main directly. Display `VERSION+pr.NUMBER` in application version/help, installer version announcements, helper version/help and shared application HTTP user agents. Include both files in installed copies and release artifacts. Version detection must be offline and fall back to the base version for older installations.
@@ -69,7 +70,7 @@
 - Preserve native audio formats when requested; avoid unnecessary transcoding.
 - Duplicate-size group hashing and read-only full-byte comparison may run with two bounded workers; keep deterministic planning, revalidation, confirmation and atomic link application on the caller thread.
 - Ensure parallel downloads remain thread-safe and support graceful cancellation and recovery. Overlap independent I/O through bounded concurrency where provider restrictions allow; preserve dependencies, shared rate limits/cooldowns and serialized SQLite/file publication. Do not parallelize operations that require sequential provider access or shared mutable sessions without safe coordination.
-- Standalone FRITZ!NAS MP3 synchronization may convert, transfer and publish distinct case-insensitive destination paths concurrently with the configured bounded worker pool; use private same-directory staging files, safe concurrent directory creation, mount/cancellation checks and no-clobber publication. Keep the helper filesystem-driven without SQLite or a persistent sync inventory. Aggregate outcomes on the caller thread. This exception to serialized file publication applies only to the standalone sync helper, not SQLite or other download and metadata workflows.
+- Explicit local MP3 synchronization via `--sync-mp3` / `--copy-mp3` / `Copy music as MP3` and the standalone FRITZ!NAS helper must use one filesystem-driven implementation, without authentication, inference, SQLite writes or a persistent sync inventory. Default source is ~/Music, main CLI requires an explicit existing destination directory and accepts local or mounted filesystems; optional `--require-smb` rejects local fallback directories, while the standalone helper always requires SMB/GVFS and retains its NAS discovery options. Reject overlapping source/destination trees and symlinked destination components, preserve dry-run and confirmation, originals and existing destination files, and use the shared progress and JSON results. Revalidate actual destination mount ID and directory identity during copying and stop on mount loss; unsupported safe publication fails closed. Convert, transfer and publish distinct case-insensitive destination paths concurrently with the configured bounded worker pool; use private same-directory staging files, safe concurrent directory creation, mount/cancellation checks and no-clobber publication. Aggregate outcomes on the caller thread. This exception to serialized file publication applies only to MP3 synchronization, not SQLite or other download and metadata workflows.
 - Preserve existing directory organization and playlist generation behavior. Explicit local playlist migration may relocate audio referenced by a selected M3U/M3U8 manifest into its dedicated playlist directory. Validate all source paths before writing, preserve repeated entries and shared originals referenced by other local manifests, never overwrite different files, publish and verify the rewritten manifest before removing source references, and remove only empty source directories. Preserve dry-run and confirmation; retain originals when reference checks are uncertain.
 
 ## Metadata
@@ -172,6 +173,7 @@ bash -n scripts/build-release.sh
 python3 -m py_compile ytmusic-assistant
 python3 -m py_compile ytmusic_download.py
 python3 -m py_compile ytmusic_reports.py
+python3 -m py_compile sync_mp3.py
 python3 -m pytest -q
 ```
 

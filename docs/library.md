@@ -555,9 +555,15 @@ The index scans regular HTML files in the chosen directory only, including legac
 
 ## FRITZ!NAS MP3 sync
 
-From a repository checkout, use the independent `sync_mp3.py` helper to copy
-missing audio from `~/Music` to a mounted FRITZ!NAS USB drive as MP3. It does not
-use YouTube Music authentication, inference, or a persistent inventory.
+The main tool supports generic additive MP3 copying to an existing local directory, USB drive or mounted network share. Set an explicit destination; the source defaults to `~/Music`. For NAS destinations, use `--require-smb` to prevent copying to an unmounted local fallback directory.
+
+```bash
+ytmusic-assistant --sync-mp3 --source ~/Music --destination /media/usb/Music --dry-run
+ytmusic-assistant --sync-mp3 --destination /media/usb/Music --workers 16 --yes
+ytmusic-assistant --sync-mp3 --destination /mnt/fritz-nas/Kingston --require-smb --yes
+```
+
+The original standalone `sync_mp3.py` helper remains available from a repository checkout, retains automatic FRITZ!NAS drive discovery, and always requires an SMB/GVFS mount. Both interfaces share the same conversion, no-clobber publication, mount identity checks and progress implementation. Neither requires YouTube Music authentication, inference, or a persistent inventory.
 
 Mount the SMB share with your FRITZ!Box NAS user (Linux GIO/GVFS with SMB support
 and FUSE mounting enabled). Substitute your router's hostname or IP if needed.
@@ -618,7 +624,7 @@ moves fail rather than falling back to an ordinary overwrite-capable rename.
 Shared directory creation tolerates concurrent workers.
 The shared progress display shows active filenames and conversion, transfer and
 publication phases. Outcome counts are collected on the caller thread; this
-standalone helper neither reads nor writes SQLite or a persistent sync inventory.
+copy engine does not read or write a persistent sync inventory; the shared progress dashboard may read existing cached collection statistics.
 On interruption or a detected mount loss, new jobs stop and active copies are
 cancelled cooperatively; running FFmpeg conversions may need to finish before
 cleanup. Higher concurrency may saturate the router, network, CPU, memory or temporary disk, or exhaust operating-system thread, process or file-descriptor limits. The maximum is a configurable ceiling, not a guarantee of available resources or higher throughput. Reduce `--workers` if the system cannot sustain the selected count.

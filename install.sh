@@ -188,7 +188,7 @@ if ((find_only)); then
 fi
 [[ "$EUID" != 0 ]] || die 'Run as your normal user, not with sudo; APT alone uses sudo.'
 [[ "$(uname -s)" == Linux ]] || die 'Linux is required.'
-for f in ytmusic-assistant ytmusic_download.py ytmusic_reports.py requirements.txt VERSION PR_NUMBER; do
+for f in ytmusic-assistant ytmusic_download.py ytmusic_reports.py sync_mp3.py requirements.txt VERSION PR_NUMBER; do
     [[ -f "$root/$f" ]] || die "Missing repository file: $f (run from a complete checkout)."
 done
 if (( ! skip_system )); then
@@ -283,6 +283,7 @@ if (( ! runtime_only )); then
     install -m 755 "$root/ytmusic-assistant" "$app/ytmusic-assistant"
     install -m 644 "$root/ytmusic_download.py" "$app/ytmusic_download.py"
     install -m 644 "$root/ytmusic_reports.py" "$app/ytmusic_reports.py"
+    install -m 644 "$root/sync_mp3.py" "$app/sync_mp3.py"
     install -m 644 "$root/VERSION" "$app/VERSION"
     install -m 644 "$root/PR_NUMBER" "$app/PR_NUMBER"
     cat > "$work/launcher" <<'LAUNCHER'
@@ -292,7 +293,7 @@ export PATH="$app/bin:$HOME/.local/bin:$PATH"
 exec "$app/venv/bin/python" "$app/ytmusic-assistant" "$@"
 LAUNCHER
     install -m 755 "$work/launcher" "$userbin/ytmusic-assistant"
-    "$venv" -m py_compile "$app/ytmusic-assistant" "$app/ytmusic_download.py" "$app/ytmusic_reports.py"
+    "$venv" -m py_compile "$app/ytmusic-assistant" "$app/ytmusic_download.py" "$app/ytmusic_reports.py" "$app/sync_mp3.py"
     "$userbin/ytmusic-assistant" --help >/dev/null
     printf '\nInstallation complete. Model: %s\n' "$model"
     "$userbin/ytmusic-assistant" --version

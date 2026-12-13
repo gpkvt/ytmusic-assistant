@@ -43,7 +43,7 @@ For scripting, use `--json` to keep stdout machine-readable while progress and p
 
 Update an existing installation with `git pull --ff-only` followed by `make update`. Use `make check` for development validation.
 
-For additive MP3 synchronization to a FRITZ!NAS USB drive, see [FRITZ!NAS MP3 sync](docs/library.md#fritznas-mp3-sync).
+For additive MP3 copying to a local directory, USB drive or mounted NAS, use `ytmusic-assistant --sync-mp3 --destination DIR --dry-run`. See [MP3 sync](docs/library.md#fritznas-mp3-sync) for options and the legacy FRITZ!NAS helper.
 
 ## Releases
 

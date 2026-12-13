@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add missing MP3 files to a mounted FRITZ!NAS USB drive."""
+"""Add missing MP3 files to another directory; standalone CLI defaults to FRITZ!NAS."""
 import argparse
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
@@ -16,10 +16,12 @@ import sys
 import tempfile
 import threading
 
-from ytmusic_download import Progress, progress_text, status_print, application_version
+from ytmusic_download import (Progress, progress_text, status_print, application_version,
+                              progress_print as print, progress_input as input, record_json_result)
 
 DEFAULT_WORKERS = 4
 MAX_WORKERS = 1024
+SMB_FILESYSTEMS = {"cifs", "smb3", "fuse.gvfsd-fuse"}
 AT_FDCWD = -100
 RENAME_NOREPLACE = 1
 G_FILE_COPY_NO_FALLBACK_FOR_MOVE = 1 << 4
@@ -164,18 +166,32 @@ def mount_record(fd):
     raise RuntimeError("Destination mount no longer present")
 
 
-def mounted_identity(root):
+def directory_identity(root):
+    """Identify an existing destination directory and its actual Linux mount."""
     if not root.is_dir() or root.is_symlink():
-        raise RuntimeError("Destination must be an existing mounted drive directory")
+        raise RuntimeError("Destination must be an existing non-symlink directory")
     fd = os.open(root, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         mount_id, fstype = mount_record(fd)
-        if fstype not in {"cifs", "smb3", "fuse.gvfsd-fuse"}:
-            raise RuntimeError(f"Destination is not on an SMB/GVFS mount ({fstype})")
         info = os.fstat(fd)
         return mount_id, info.st_dev, info.st_ino, fstype
     finally:
         os.close(fd)
+
+
+def mounted_identity(root):
+    identity = directory_identity(root)
+    if identity[3] not in SMB_FILESYSTEMS:
+        raise RuntimeError(f"Destination is not on an SMB/GVFS mount ({identity[3]})")
+    return identity
+
+
+def current_identity(root, identity):
+    # The legacy helper still requires SMB; a generic explicit destination
+    # may use a local filesystem, but must retain its mount and inode.
+    if len(identity) == 4 and identity[3] not in SMB_FILESYSTEMS:
+        return directory_identity(root)
+    return mounted_identity(root)
 
 
 def check_directory(root, parent, create=False):
@@ -299,7 +315,7 @@ class MountChanged(RuntimeError):
 
 def require_mount(root, identity):
     try:
-        if mounted_identity(root) == identity:
+        if current_identity(root, identity) == identity:
             return
     except (OSError, RuntimeError) as error:
         raise MountChanged("Destination mount lost; aborting sync") from error
@@ -369,7 +385,7 @@ def transfer(source, target, root, identity, quality, stop=None, progress=None):
         finally:
             # Do not touch the fallback local directory after a lost mount.
             try:
-                if mounted_identity(root) == identity:
+                if current_identity(root, identity) == identity:
                     staged.unlink(missing_ok=True)
             except (OSError, RuntimeError):
                 pass
@@ -470,21 +486,38 @@ def worker_count(value):
     return count
 
 
+def add_copy_options(parser, *, standalone=False):
+    """Share conversion options; distinguish explicit main-tool flags."""
+    parser.add_argument("--source", type=Path, default=Path.home() / "Music" if standalone else None,
+                        help="Source directory (default ~/Music)")
+    parser.add_argument("--destination", type=Path,
+                        help="Exact existing mounted SMB drive directory" if standalone else
+                        "Existing destination directory for MP3 sync (required)")
+    parser.add_argument("--quality", type=int, choices=range(10), default=2 if standalone else None,
+                        help="LAME VBR quality (0 best, 9 smallest; default 2)")
+    parser.add_argument("--workers", "-j", type=worker_count,
+                        default=DEFAULT_WORKERS if standalone else None, metavar=f"1-{MAX_WORKERS}",
+                        help=f"Parallel conversion/transfer/publication jobs (default {DEFAULT_WORKERS}, "
+                             f"maximum {MAX_WORKERS}; subject to system resources)")
+    if not standalone:
+        parser.add_argument("--require-smb", action="store_true",
+                            help="Reject destinations not on an SMB/GVFS mount (MP3 sync)")
+
+
+def copy_request(command):
+    """Recognize the explicit local copy command without inference."""
+    import re
+    return bool(re.fullmatch(r"(?:copy|sync)\s+(?:music\s+as\s+)?mp3", command.strip(), re.I))
+
+
 @Progress.operation()
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog=f"sync_mp3.py {application_version()}")
     parser.add_argument("--version", action="version", version=f"sync_mp3.py {application_version()}")
-    parser.add_argument("--source", type=Path, default=Path.home() / "Music")
+    add_copy_options(parser, standalone=True)
     parser.add_argument("--host", default="fritz.box", help="FRITZ!Box SMB hostname or IP")
     parser.add_argument("--share", default="FRITZ.NAS", help="SMB share name")
     parser.add_argument("--drive", default="Kingston", help="Unique USB drive name prefix")
-    parser.add_argument("--destination", type=Path, help="Exact existing mounted SMB drive directory")
-    parser.add_argument("--quality", type=int, choices=range(10), default=2,
-                        help="LAME VBR quality (0 best, 9 smallest; default 2)")
-    parser.add_argument("--workers", "-j", type=worker_count,
-                        default=DEFAULT_WORKERS, metavar=f"1-{MAX_WORKERS}",
-                        help=f"Parallel conversion/transfer/publication jobs (default {DEFAULT_WORKERS}, "
-                             f"maximum {MAX_WORKERS}; subject to system resources)")
     parser.add_argument("--dry-run", action="store_true", help="List missing files without writing")
     parser.add_argument("--yes", action="store_true", help="Skip interactive confirmation")
     parser.add_argument("--no-progress", action="store_true")
@@ -492,13 +525,25 @@ def main(argv=None):
     args = parser.parse_args(argv)
     Progress.enabled = not args.no_progress
     Progress.configure_options(args)
+    return run_sync(args, standalone=True)
+
+
+def run_sync(args, *, standalone=False):
+    """Shared offline additive MP3 copy; return the CLI exit code."""
     try:
-        source = args.source.expanduser().resolve(strict=True)
-        root = (args.destination.expanduser().absolute() if args.destination is not None
-                else destination_for(args.host, args.share, args.drive))
+        source = (args.source or Path.home() / "Music").expanduser().resolve(strict=True)
+        if args.destination is not None:
+            root = args.destination.expanduser().absolute()
+        elif standalone:
+            root = destination_for(args.host, args.share, args.drive)
+        else:
+            raise RuntimeError("MP3 sync requires --destination")
         if not source.is_dir():
             raise RuntimeError("Source must be a directory")
-        identity = mounted_identity(root)
+        identity = (mounted_identity(root) if standalone or args.require_smb
+                    else directory_identity(root))
+        workers = DEFAULT_WORKERS if args.workers is None else args.workers
+        quality = 2 if args.quality is None else args.quality
         root = root.resolve(strict=True)
         if root == source or root.is_relative_to(source) or source.is_relative_to(root):
             raise RuntimeError("Source and destination must be separate directory trees")
@@ -509,13 +554,18 @@ def main(argv=None):
         print(f"Missing: {len(pending)} | Existing: {skipped} | Conflicts: {len(failures)}")
         for failure in failures:
             status_print("failure", f"Conflict: {progress_text(failure)}", file=sys.stderr)
+        def result(copied=0, cancelled=False):
+            record_json_result("mp3_sync", {"source": str(source), "destination": str(root),
+                "preview": args.dry_run, "cancelled": cancelled, "missing": len(pending),
+                "copied": copied, "existing": skipped, "failed": len(failures)})
+            return int(bool(failures))
         if args.dry_run:
             for path, target in pending:
                 print(f"{progress_text(path.relative_to(source))} -> "
                       f"{progress_text(target.relative_to(root))}")
-            return int(bool(failures))
+            return result()
         if not pending:
-            return int(bool(failures))
+            return result()
         for tool in ("ffmpeg", "ffprobe"):
             if not shutil.which(tool):
                 raise RuntimeError(f"Required executable not found: {tool}")
@@ -523,19 +573,19 @@ def main(argv=None):
             if not sys.stdin.isatty():
                 raise RuntimeError("Noninteractive sync requires --yes")
             if input("Copy missing MP3 files? [y/N] ").strip().lower() not in {"y", "yes"}:
-                return int(bool(failures))
-        status_print("info", f"Parallel workers: {args.workers}")
+                return result(cancelled=True)
+        status_print("info", f"Parallel workers: {workers}")
         Progress.plan_overall(len(pending))
         Progress.start_phase("Syncing files")
         with Progress("Syncing MP3 files", len(pending), track_overall=True) as progress:
             copied, newly_skipped, transfer_failures = sync_pending(
-                pending, source, root, identity, args.quality, args.workers, progress)
+                pending, source, root, identity, quality, workers, progress)
         skipped += newly_skipped
         failures.extend(transfer_failures)
         for failure in transfer_failures:
             status_print("failure", f"Failed: {progress_text(failure)}", file=sys.stderr)
         print(f"Copied: {copied} | Existing: {skipped} | Failed: {len(failures)}")
-        return int(bool(failures))
+        return result(copied)
     except KeyboardInterrupt:
         status_print("warning", "Sync interrupted; completed files retained.", file=sys.stderr)
         return 130
