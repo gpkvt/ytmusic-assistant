@@ -1,5 +1,14 @@
 # Playlists and imports
 
+## Catalogue search
+
+```bash
+ytmusic-assistant 'Search for die drei fragezeichen'
+ytmusic-assistant 'Search albums for die drei fragezeichen'
+```
+
+Standalone search queries YouTube Music directly, returning a mixed list of catalogue candidates or a filtered list of songs, videos, albums, artists or playlists. It requests up to 50 candidates and displays real returned titles, credits and links where a valid identifier is available. It uses existing authentication but no local model and performs no playlist writes or downloads. Results are not exhaustive. Use `--json` for a structured result.
+
 ## Playlist management
 
 ### Create a playlist
