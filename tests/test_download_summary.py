@@ -339,6 +339,7 @@ def test_bot_challenge_stops_queue(tmp_path, monkeypatch):
     monkeypatch.setattr(dl, "downloader_authentication", auth)
     result = dl.download_with_auth_fallback(["yt-dlp"], tmp_path, tmp_path)
     assert result.reason == "bot verification required" and gate.stopped
+    assert gate.restriction_details()["stop_reason"] == "bot verification required"
     assert not gate.acquire()
     auth.assert_not_called()
 
@@ -364,6 +365,18 @@ def test_throttle_cooldown_and_single_worker(monkeypatch):
             gate.stop()
 
 
+def test_throttle_restriction_details(monkeypatch):
+    monkeypatch.setattr(dl.time, "monotonic", lambda: 10.0)
+    gate = dl.DownloadThrottle()
+    gate.limited()
+    assert gate.restriction_details()["stop_reason"] == "HTTP 429 cooldown still active"
+    assert gate.restriction_details()["cooldown_remaining_seconds"] == dl.DOWNLOAD_COOLDOWN
+    gate.limited()
+    gate.stop()
+    assert gate.restriction_details()["stop_reason"] == "repeated HTTP 429 rate limiting"
+    assert gate.restriction_details()["rate_limits"] == 2
+
+
 def test_restriction_parser():
     assert dl.download_restriction("[download] Got error: HTTP Error 429: Too Many Requests") == "rate limited (HTTP 429)"
     assert dl.download_restriction("WARNING: [youtube] HTTP 429") == "rate limited (HTTP 429)"
@@ -376,19 +389,54 @@ def test_stopped_queue_keeps_unfinished_tracks_in_retry(fake_download, monkeypat
     rows = [{"title": f"Track {i}", "videoId": str(i).zfill(11)} for i in range(12)]
     dl.resolve.return_value = ("album", "Album", target["id"], rows, [])
     def restricted(cmd, folder, config):
-        dl._download_worker.throttle.stop()
+        dl._download_worker.throttle.stop("bot verification required")
         return SimpleNamespace(returncode=1, retry_events=0, reason="bot verification required")
     fetch = Mock(side_effect=restricted)
     monkeypatch.setattr(dl, "download_with_auth_fallback", fetch)
-    with pytest.raises(dl.DownloadError, match="Download queue deferred"):
+    record = Mock()
+    monkeypatch.setattr(dl, "record_json_result", record)
+    with pytest.raises(dl.DownloadError, match="Download incomplete"):
         dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
+    report = next(call.args[1] for call in record.call_args_list if call.args[0] == "download_throttle")
+    assert report["stop_reason"] == "bot verification required"
+    assert report["cooldown_remaining_seconds"] == 0 and report["deferred_tracks"] == 12
+    assert report["deferred_manifests"] == 1
     assert 1 <= fetch.call_count <= dl.DOWNLOAD_WORKERS
     output = capsys.readouterr().out
     assert "12 not completed" in output and "Track 11 [Album]" not in output
+    assert "Download queue deferred: bot verification required" in output
+    assert "Continuing local collection processing" in output
+    assert "Run stopped before all processing completed" not in output
     assert json.loads(next(config.glob("download-resume-*.json")).read_text())["targets"] == [
         dict(target, track_ids=[row["videoId"] for row in rows], unresolved=[], rebuild_manifest=True)]
     dl.write_album_m3u.assert_not_called()
     dl.MusicMetadataTagger.assert_not_called()
+
+
+def test_restricted_run_finishes_local_manifest_and_retains_metadata(fake_download, monkeypatch, capsys):
+    music, config, target = fake_download
+    (music / "Good.webm").write_bytes(b"synthetic audio")
+
+    def transfer(cmd, folder, config):
+        (folder / "Bad.webm").write_bytes(b"synthetic audio")
+        dl._download_worker.throttle.limited()
+        return SimpleNamespace(returncode=0, retry_events=0)
+
+    monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
+    record = Mock()
+    monkeypatch.setattr(dl, "record_json_result", record)
+    with pytest.raises(dl.DownloadError, match="Download incomplete"):
+        dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
+    dl.MusicMetadataTagger.assert_not_called()
+    dl.write_album_m3u.assert_called_once()
+    assert dl.write_album_m3u.call_args.args[2] == [music / "Good.webm", music / "Bad.webm"]
+    report = next(call.args[1] for call in record.call_args_list if call.args[0] == "download_throttle")
+    assert report["stop_reason"] == "HTTP 429 cooldown still active"
+    assert report["deferred_tracks"] == 0 and report["deferred_processing_entries"] == 2
+    recipe = json.loads(next(config.glob("download-resume-*.json")).read_text())
+    assert recipe["targets"][0]["track_ids"] == ["a" * 11, "b" * 11]
+    assert recipe["targets"][0]["rebuild_manifest"] is False
+    assert "Track processing deferred: 2 entries" in capsys.readouterr().out
 
 
 def test_resume_checkpoint_write_failure_stops_before_audio_changes(fake_download, monkeypatch):
