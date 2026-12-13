@@ -3391,6 +3391,19 @@ def _main(*, json_output=False):
         help="Show complete yt-dlp download output"
     )
     args=parser.parse_args()
+    Progress.enabled = not args.no_progress
+    Progress.configure_options(args)
+    # Native inspector output stays machine-readable even on a TTY.
+    try:
+        inspection = _database_request(' '.join(args.command))
+    except DownloadError:
+        inspection = None
+    if json_output or (inspection and inspection[0] != "status_view"):
+        return _run_main(args, parser)
+    return Progress.run_terminal(lambda: _run_main(args, parser))
+
+
+def _run_main(args, parser):
     copy_command = copy_request(' '.join(args.command))
     if args.sync_mp3 or copy_command:
         if ((args.sync_mp3 and args.command and not copy_command) or args.recheck or
