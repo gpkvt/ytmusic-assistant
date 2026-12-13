@@ -184,3 +184,34 @@ def test_interactive_startup_uses_newest_resume(assistant, monkeypatch, tmp_path
     else:
         execute.assert_not_called()
     assert set(dl.find_resume_files(tmp_path)) == {older, newer}
+
+
+@pytest.mark.parametrize("command", [("--sync-mp3",), ("--copy-mp3",), ("Copy music as MP3",)])
+def test_main_mp3_copy_preview_without_auth(assistant, monkeypatch, tmp_path, capsys, command):
+    import sync_mp3
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    source.mkdir()
+    destination.mkdir()
+    (source / "song.webm").write_bytes(b"synthetic audio")
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path / "missing-config")
+    monkeypatch.setattr(assistant, "Model", Mock(side_effect=AssertionError("Must not start inference")))
+    monkeypatch.setattr(sync_mp3, "convert", Mock(side_effect=AssertionError("Preview cannot convert")))
+    code, payload, _ = invoke(assistant, monkeypatch, capsys, "--json", "--no-progress",
+                              *command, "--source", str(source), "--destination", str(destination),
+                              "--dry-run", "--workers", "16")
+    assert code == 0
+    assert payload["results"] == [{"type": "mp3_sync", "data": {
+        "source": str(source), "destination": str(destination), "preview": True,
+        "cancelled": False, "missing": 1, "copied": 0, "existing": 0, "failed": 0}}]
+    assert not list(destination.iterdir())
+    assert not (tmp_path / "missing-config").exists()
+
+
+@pytest.mark.parametrize("args", [
+    ("--sync-mp3",),
+    ("--destination", "/tmp", "Taste status"),
+    ("--copy-mp3", "--destination", "/tmp", "--refresh-tag-cache"),
+])
+def test_main_mp3_copy_rejects_missing_destination_and_unrelated_commands(assistant, monkeypatch, capsys, args):
+    code, payload, _ = invoke(assistant, monkeypatch, capsys, "--json", *args)
+    assert code == 2 and not payload["ok"]
