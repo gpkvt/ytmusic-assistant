@@ -909,3 +909,40 @@ def test_partial_discovery_remains_pending_after_known_downloads_finish(fake_dow
     dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
     dl.resolve.assert_called_once()
     assert not recipe.exists()
+
+
+def test_resume_revalidates_saved_audio_concurrently(fake_download, monkeypatch, tmp_path):
+    import threading
+
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    rows = [{"title": "Good", "videoId": "a" * 11},
+            {"title": "Bad", "videoId": "b" * 11}]
+    recipe = dl.write_resume_checkpoint(config, [target], "original", options())
+    with dl.ResumeWork(recipe) as work:
+        dl.save_resolved_plan(work, dl.resume_plan_key(target, False, False),
+                              "album", "Album", target["id"],
+                              [(row, music, row["title"]) for row in rows], [])
+        for row in rows:
+            audio = music / (row["title"] + ".webm")
+            audio.write_bytes(b"synthetic audio")
+            dl.resume_save_checked(work, row, music, row["title"], "original", audio)
+        work.put("phase", "current", {"name": "Processing audio"})
+
+    # Both probes must start before either can finish. A serial implementation
+    # fails at the bounded barrier rather than hanging the test suite.
+    barrier = threading.Barrier(2, timeout=5)
+
+    def verify(path):
+        assert threading.current_thread() is not threading.main_thread()
+        barrier.wait()
+        return True, 123
+
+    monkeypatch.setattr(dl, "audio_integrity", Mock(side_effect=verify))
+    dl.resolve.side_effect = AssertionError("saved catalogue must not be resolved again")
+    monkeypatch.setattr(dl, "find_audio", Mock(side_effect=AssertionError("verified audio must not be rechecked")))
+    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    assert dl.audio_integrity.call_count == 2
+    dl.find_audio.assert_not_called()
+    dl.ensure_ytdlp_current.assert_not_called()
+    assert not recipe.exists()
