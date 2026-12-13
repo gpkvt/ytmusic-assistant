@@ -1232,6 +1232,44 @@ def test_download_phase_layout_shows_only_current_phase(monkeypatch, width, heig
                 assert "Overall" in lines[-1] or "P" in lines[-1]
 
 
+def test_nested_phase_diagnostics_do_not_clear_live_frame(monkeypatch):
+    import io
+
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    stdout, stderr = Terminal(), Terminal()
+    monkeypatch.setattr(dl.sys, "stdout", stdout)
+    monkeypatch.setattr(dl.sys, "stderr", stderr)
+    monkeypatch.setattr(dl, "VERBOSE_DOWNLOADS", False)
+    monkeypatch.setattr(dl.Progress, "clear", Mock())
+    phase = dl.Progress("Processing audio")
+    phase.stream = stderr
+    child = dl.Progress("Tags: Album")
+    child.stream = stderr
+    child.parent = phase
+    monkeypatch.setattr(dl.Progress, "_current", phase)
+
+    with dl.Progress.operation(reset=True):
+        dl.Progress.plan_phases(("Downloading tracks", "Processing audio"))
+        with phase.defer_transfer_output():
+            monkeypatch.setattr(dl.Progress, "_current", child)
+            dl.progress_print("WARNING: provider warning")
+            dl.progress_print("MusicBrainz: unavailable", file=stderr)
+            dl.progress_print("Manifest saved")
+            assert "WARNING: provider warning" in dl.Progress._operation.diagnostics
+            assert "MusicBrainz: unavailable" in dl.Progress._operation.diagnostics
+            assert stdout.getvalue() == stderr.getvalue() == ""
+            dl.Progress.clear.assert_not_called()
+            monkeypatch.setattr(dl.Progress, "_current", phase)
+        assert stdout.getvalue().count("provider warning") == 1
+        assert "Manifest saved" in stdout.getvalue()
+        assert stderr.getvalue() == "MusicBrainz: unavailable\n"
+        dl.Progress.clear.assert_called_once()
+        assert phase.deferred_terminal_output is None
+
+
 def test_transfers_wait_for_all_parallel_checks(fake_download, monkeypatch, tmp_path):
     import threading
 
