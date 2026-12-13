@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Default the processing-rate graph to 1,000 ms sampling intervals instead of 5,000 ms.
+
 - Populate the local audio-tag cache as verified download destinations become available, including during restricted runs, rather than waiting for network metadata tagging.
 
 - Refresh live collection and taste dashboard snapshots every 15 seconds, retaining the last successful values during transient cache-read failures.
