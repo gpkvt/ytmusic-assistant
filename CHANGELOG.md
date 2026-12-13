@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Restore sequential logical download phases: complete checks and canonical reuse before transfers, and transfers before post-processing. Keep bounded within-phase workers, phase panels, and durable resume checkpoints.
+
 - Fix streamed track handoffs for canonical albums and resumed runs: narrow reuse protection to conflicting destinations, complete independent reuse decisions promptly, and admit saved pending transfers during revalidation.
 
 - Give declared download phases stable, adaptive open-table panels with independent status, progress and concurrent worker rows; preserve the fixed terminal header, footer, diagnostic reserve and shared graph.
