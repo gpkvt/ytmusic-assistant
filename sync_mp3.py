@@ -525,7 +525,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     Progress.enabled = not args.no_progress
     Progress.configure_options(args)
-    return run_sync(args, standalone=True)
+    return Progress.run_terminal(lambda: run_sync(args, standalone=True))
 
 
 def run_sync(args, *, standalone=False):
