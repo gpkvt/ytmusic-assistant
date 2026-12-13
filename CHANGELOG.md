@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Preserve the furthest saved download phase and original pending recipe when a resumed operation is interrupted during earlier revalidation or track-check reconstruction.
+
 - Parallelize known-ID catalogue target resolution with isolated clients, fresh destination checks across albums, and manifest-only context probes; preserve deterministic queue ordering, checkpoint writes, and safe audio publication.
 
 - Revalidate saved track checks with four bounded parallel local workers and shared progress; preserve checkpoint and download admission safety.
