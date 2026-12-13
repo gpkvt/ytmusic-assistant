@@ -715,3 +715,197 @@ def test_unavailable_saved_target_is_resolved_again(fake_download, monkeypatch, 
         assert dl.restore_resolved_plan(work, key, target) is None
         assert dl.restore_resolved_plan(work, key, dict(target, track_ids=["b" * 11])) is None
         assert dl.restore_resolved_plan(work, key, dict(target, track_ids=["a" * 11])) is not None
+
+
+def test_resume_transfer_prioritizes_saved_work_and_retains_unresolved_targets(fake_download, monkeypatch, tmp_path):
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    missing = {"kind": "album", "id": "MPREb_missing", "track_ids": ["c" * 11],
+               "unresolved": [], "rebuild_manifest": True}
+    good = {"title": "Good", "videoId": "a" * 11}
+    bad = {"title": "Bad", "videoId": "b" * 11}
+    other = {"title": "Other", "videoId": "c" * 11}
+    recipe = dl.write_resume_checkpoint(config, [target, missing], "original", options())
+    with dl.ResumeWork(recipe) as work:
+        dl.save_resolved_plan(work, dl.resume_plan_key(target, False, False), "album",
+                              "Album", target["id"], [(good, music, "Good")],
+                              [{"title": "Bad", "videoId": "b" * 11}])
+        dl.resume_save_checked(work, good, music, "Good", "original", None)
+        work.put("phase", "current", {"name": "Downloading tracks"})
+
+    def transfer(cmd, folder, config):
+        row = next(row for row in (good, bad, other) if cmd[-1].endswith(row["videoId"]))
+        (folder / (row["title"] + ".webm")).write_bytes(b"synthetic audio")
+        return SimpleNamespace(returncode=0, retry_events=0)
+
+    monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
+    dl.resolve.side_effect = AssertionError("saved transfer work must run first")
+    with pytest.raises(dl.DownloadError, match="Download incomplete"):
+        dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    dl.resolve.assert_not_called()
+    assert (music / "Good.webm").is_file()
+    targets = json.loads(recipe.read_text())["targets"]
+    assert targets[0]["track_ids"] == ["b" * 11]
+    assert targets[1] == missing
+
+    # Once the available saved work is done, unavailable-only and missing
+    # targets must get another live resolution instead of being deferred forever.
+    dl.resolve.side_effect = [
+        ("album", "Album", target["id"], [good, bad], []),
+        ("album", "Other", missing["id"], [other], []),
+    ]
+    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    assert [call.args[1]["id"] for call in dl.resolve.call_args_list] == [target["id"], missing["id"]]
+    assert (music / "Bad.webm").is_file() and (music / "Other.webm").is_file()
+    assert not recipe.exists()
+
+
+def test_earlier_named_target_plans_are_saved_when_last_id_becomes_known(fake_download, monkeypatch, tmp_path):
+    music, config, first = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    second = {"kind": "album", "id": "MPREb_second"}
+    good = {"title": "Good", "videoId": "a" * 11}
+    bad = {"title": "Bad", "videoId": "b" * 11}
+    dl.download_targets.return_value = [{"kind": "album", "title": "First"},
+                                        {"kind": "album", "title": "Second"}]
+    dl.resolve.side_effect = [("album", "First", first["id"], [good], []),
+                              ("album", "Second", second["id"], [bad], [])]
+    dl.ensure_ytdlp_current.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
+    recipe, = dl.find_resume_files(config)
+    targets, _ = dl.read_retry_file(recipe, options())
+    with dl.ResumeWork(recipe) as work:
+        assert work.get("phase", "current") == {"name": "Downloading tracks"}
+        for target in targets:
+            assert dl.restore_resolved_plan(work, dl.resume_plan_key(target, False, False), target) is not None
+        assert len(targets) == 2
+
+
+def test_transfer_queue_membership_and_position_survive_reopen(fake_download, monkeypatch, tmp_path, capsys):
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    good = {"title": "Good", "videoId": "a" * 11}
+    bad = {"title": "Bad", "videoId": "b" * 11}
+    recipe = dl.write_resume_checkpoint(config, [target], "original", options())
+    with dl.ResumeWork(recipe) as work:
+        dl.save_resolved_plan(work, dl.resume_plan_key(target, False, False), "album",
+                              "Album", target["id"], [(good, music, "Good"), (bad, music, "Bad")], [])
+        dl.resume_save_checked(work, good, music, "Good", "original", None)
+        audio = music / "Good.webm"
+        audio.write_bytes(b"synthetic audio")
+        dl.resume_save_checked(work, good, music, "Good", "original", audio)
+        dl.resume_save_checked(work, bad, music, "Bad", "original", None)
+        work.put("phase", "current", {"name": "Downloading tracks"})
+    with dl.ResumeWork(recipe) as work:
+        assert dl.resume_was_queued(work, good, music, "Good", "original")
+        assert dl.resume_checked_audio(work, good, music, "Good", "original") == audio
+    restored = []
+    original = dl.Progress.restore_completed
+
+    def observe(progress, count):
+        if progress.title == "Downloading tracks":
+            restored.append((count, progress.total))
+        original(progress, count)
+
+    monkeypatch.setattr(dl.Progress, "restore_completed", observe)
+    dl.resolve.side_effect = AssertionError("saved target must not be resolved again")
+
+    def transfer(cmd, folder, config):
+        assert cmd[-1].endswith("b" * 11)
+        (folder / "Bad.webm").write_bytes(b"synthetic audio")
+        return SimpleNamespace(returncode=0, retry_events=0)
+
+    monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
+    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    assert restored == [(1, 2)]
+    assert "restored 1 completed transfer decisions" in capsys.readouterr().out
+    assert dl.download_with_auth_fallback.call_count == 1
+    assert not recipe.exists()
+
+
+def test_interrupt_checkpoints_completed_workers_before_main_wait_returns(fake_download, monkeypatch, tmp_path):
+    import concurrent.futures
+
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    def transfer(cmd, folder, config):
+        name = "Good" if cmd[-1].endswith("a" * 11) else "Bad"
+        (folder / (name + ".webm")).write_bytes(b"synthetic audio")
+        return SimpleNamespace(returncode=0, retry_events=0)
+
+    def interrupted_wait(futures, **kwargs):
+        for future in futures:
+            future.result()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
+    monkeypatch.setattr(concurrent.futures, "wait", interrupted_wait)
+    with pytest.raises(KeyboardInterrupt):
+        dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
+    recipe, = dl.find_resume_files(config)
+    with dl.ResumeWork(recipe) as work:
+        for name, vid in (("Good", "a" * 11), ("Bad", "b" * 11)):
+            row = {"title": name, "videoId": vid}
+            assert dl.resume_checked_audio(work, row, music, name, "original") == music / (name + ".webm")
+            assert dl.resume_was_queued(work, row, music, name, "original")
+
+
+def test_missing_frozen_index_does_not_restart_discovery(tmp_path, monkeypatch):
+    recipe = dl.write_resume_checkpoint(tmp_path, [{"kind": "album", "id": "MPREb_album"}],
+                                        "original", options(), canonical=True)
+    monkeypatch.setattr(dl, "local_album_tracks", Mock(side_effect=AssertionError("must not scan")))
+    monkeypatch.setattr(dl, "resume_library_stamp", Mock(side_effect=AssertionError("must not scan")))
+    with dl.ResumeWork(recipe) as work:
+        index = {}
+        assert dl.resume_scan_result(work, tmp_path / "Music", preview=True,
+                                     reuse_index=index, frozen=True) == ({}, {}, {})
+        assert index == {}
+    dl.local_album_tracks.assert_not_called()
+    dl.resume_library_stamp.assert_not_called()
+
+
+def test_restored_progress_counts_are_not_observed_throughput():
+    progress = dl.Progress("Downloading tracks", 20)
+    progress.restore_completed(8)
+    progress.started = 0
+    assert progress.rate_text(10) == ""
+    assert progress.eta_text(10) == ""
+    progress.completed += 2
+    assert progress.rate_text(10) == "12.0/min"
+    assert progress.eta_text(10) == "ETA~00:00:50"
+
+
+def test_partial_discovery_remains_pending_after_known_downloads_finish(fake_download, monkeypatch, tmp_path):
+    music, config, first = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    second = {"kind": "album", "id": "MPREb_second"}
+    for name in ("Good", "Bad", "Other"):
+        (music / (name + ".webm")).write_bytes(b"synthetic audio")
+    recipe = dl.write_resume_checkpoint(config, [], "original", options(), minimum=2)
+
+    def partial(yt, model, minimum, args, confirm, **kwargs):
+        args.resume_discovery_failed = True
+        return [first]
+
+    monkeypatch.setattr(dl, "local_album_targets", partial)
+    with pytest.raises(dl.DownloadError, match="Download incomplete"):
+        dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    args = options()
+    targets, _ = dl.read_retry_file(recipe, args)
+    assert targets == [] and args.resume_minimum == 2
+    with dl.ResumeWork(recipe) as work:
+        assert work.get("phase", "completed-discovery-targets") == [first["id"]]
+
+    monkeypatch.setattr(dl, "local_album_targets", Mock(return_value=[first, second]))
+    dl.resolve.reset_mock()
+
+    def resolve_second(yt, target, args, confirm):
+        assert target == second
+        return "album", "Other", second["id"], [{"title": "Other", "videoId": "c" * 11}], []
+
+    dl.resolve.side_effect = resolve_second
+    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    dl.resolve.assert_called_once()
+    assert not recipe.exists()
