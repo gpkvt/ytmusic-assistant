@@ -943,7 +943,8 @@ class Progress:
         if (keys or prompt) and capacity and total > capacity:
             start, end = self.diagnostic_window(capacity)
             label = "Msg" if Progress._session_root is not None else "Diag"
-            position = f"{label} {start + 1}-{end}/{total}"
+            position = (f"{label} {start + 1}-{end}/{total}" if start < end
+                        else f"{label} 0 new / {total}")
             if end == total and not (Progress._session_root and Progress._session_root.session_reviewing_history):
                 position += " live"
             # Prefer the full key legend, then a compact legend, then the
