@@ -31,7 +31,7 @@ from ytmusic_download import listenbrainz_plan, refresh_listenbrainz_taste, limu
 from ytmusic_download import collect_taste_profiles, check_taste_cancelled, save_taste_profiles
 from ytmusic_download import progress_print as print, progress_input as input, status_print
 from ytmusic_download import record_json_result, cache_json_value
-from ytmusic_download import api, DownloadError
+from ytmusic_download import api, DownloadError, credits as catalogue_credits, valid_id, row_id
 
 class AssistantError(Exception):
     pass
@@ -2047,6 +2047,92 @@ def write_import_tracks(yt, title, selected, args, confirm, *, pid, old_ids, pri
         verify_write(yt, new_id, ids, created=True)
 
 
+CATALOGUE_SEARCH_FILTERS = {
+    "songs": "song", "videos": "video", "albums": "album",
+    "artists": "artist", "playlists": "playlist",
+}
+
+
+def catalogue_search_request(command):
+    """Recognize explicit read-only searches; leave database searches separate."""
+    match = re.fullmatch(
+        r"\s*(?:please\s+)?search\s+(?:(youtube\s+music|catalog(?:ue)?|"
+        r"songs|videos|albums|artists|playlists)\s+)?for(?:\s+(.*?))?\s*",
+        command, re.I | re.S)
+    if not match:
+        return None
+    scope = (match[1] or "").lower()
+    query = (match[2] or "").strip()
+    if not query or len(query) > 1024 or not query.isprintable():
+        raise AssistantError("Search requires 1–1024 printable characters: Search for QUERY.")
+    return query, scope if scope in CATALOGUE_SEARCH_FILTERS else None
+
+
+@timed_progress("Searching YouTube Music")
+def search_catalogue(yt, query, result_filter=None):
+    """Display actual catalogue candidates, without inference or writes."""
+    options = {"limit": 50}
+    if result_filter:
+        options["filter"] = result_filter
+    response = api(yt.search, query, **options)
+    if not isinstance(response, list):
+        raise AssistantError("Unexpected catalogue search response.")
+    results = []
+    skipped = 0
+    for row in response:
+        if not isinstance(row, dict):
+            skipped += 1
+            continue
+        kind = row.get("resultType") or CATALOGUE_SEARCH_FILTERS.get(result_filter)
+        if not isinstance(kind, str) or not kind.isprintable():
+            skipped += 1
+            continue
+        title = row.get("title") or row.get("artist") or row.get("name")
+        if not isinstance(title, str) or not title.strip():
+            skipped += 1
+            continue
+        title = progress_text(title, width=None)
+        names = [progress_text(name, width=None) for name in catalogue_credits(row)]
+        names = [name for name in names if name]
+        item = {"type": kind, "title": title, "artists": names}
+        if kind in ("song", "video", "episode"):
+            ident = row.get("videoId")
+            if valid_id(ident, "song"):
+                item.update(id=ident, url="https://music.youtube.com/watch?v=" + ident)
+        elif kind == "playlist":
+            ident = row_id(row, "playlist")
+            if valid_id(ident, "playlist"):
+                item.update(id=ident, url="https://music.youtube.com/playlist?list=" + ident)
+        elif kind in ("album", "artist", "podcast"):
+            ident = row.get("browseId")
+            if valid_id(ident, "album"):
+                item.update(id=ident, url="https://music.youtube.com/browse/" + ident)
+        for field in ("year", "duration"):
+            value = row.get(field)
+            if isinstance(value, str) and value.isprintable():
+                item[field] = progress_text(value, width=None)
+            elif type(value) is int and value >= 0:
+                item[field] = value
+        results.append(item)
+    print(f"Catalogue search: {query}")
+    for index, item in enumerate(results, 1):
+        title = item["title"]
+        detail = ", ".join(item["artists"])
+        if detail and detail != title:
+            title += " — " + detail
+        details = [str(item[field]) for field in ("year", "duration") if field in item]
+        suffix = " (" + ", ".join(details) + ")" if details else ""
+        print(f'{index:>3}. [{item["type"]}] {title}{suffix}')
+        if "url" in item:
+            print("     " + item["url"])
+    print(f"Results: {len(results)} (catalogue candidates, not an exhaustive listing)")
+    if skipped:
+        status_print("warning", f"Skipped {skipped} malformed or unlabelled search result(s).", file=sys.stderr)
+    record_json_result("catalogue_search", {"query": query, "filter": result_filter,
+                                            "count": len(results), "skipped": skipped,
+                                            "results": results})
+
+
 def is_playlist_listing(command):
     """Recognize unambiguous library listing commands without AI."""
     return bool(re.fullmatch(
@@ -2105,7 +2191,7 @@ def execute(yt, model, command, args, confirm=input):
         return create_playlist(yt,model,command,(title.strip(),theme.strip(),count),args,confirm,liked=source=='likes',append=raw['action']!='create')
     plan = validate_plan(raw)
     if plan['action']=='unsupported':
-        raise AssistantError('Supported: adding, recommending, listing, creating, and importing playlists.')
+        raise AssistantError('Supported: catalogue searches (Search for QUERY), adding, recommending, listing, creating, and importing playlists.')
     if plan['action']=='list':
         return list_library_playlists(yt)
     playlists = yt.get_library_playlists(limit=None)
@@ -3324,7 +3410,7 @@ def _main(*, json_output=False):
     parser = (JsonArgumentParser if json_output else TerminalArgumentParser)(
         description=__doc__, epilog=f"ytmusic-assistant {application_version()}")
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
-    parser.add_argument('command', nargs='*', help='Music request, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
+    parser.add_argument('command', nargs='*', help='Music request (including Search for QUERY), offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
@@ -3692,6 +3778,13 @@ def execute(yt, model, command, args, confirm=input):
         inspection = _database_request(command)
         if inspection:
             return _inspect_database(inspection, CONFIG)
+        search = catalogue_search_request(command)
+        if search:
+            if any(getattr(args, name, False) for name in (
+                    "overwrite_tags", "playlist_directory", "convert_mp3",
+                    "prefer_m4a", "select_albums", "recheck")):
+                raise AssistantError("Catalogue search is a standalone read-only operation.")
+            return search_catalogue(yt, *search)
         if _track_filename_request(command):
             return _rename_album_tracks(args, confirm, config=CONFIG)
         if _tag_cache_request(command):
