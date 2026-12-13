@@ -4032,6 +4032,7 @@ class DownloadThrottle:
         self.cooldown = 0.0
         self.rate_limits = 0
         self.stopped = False
+        self.stop_reason = None
 
     def acquire(self):
         with self.condition:
@@ -4057,15 +4058,33 @@ class DownloadThrottle:
             self.cooldown = max(self.cooldown, time.monotonic() + DOWNLOAD_COOLDOWN)
             if self.rate_limits > 1:
                 self.stopped = True
+                if self.stop_reason is None:
+                    self.stop_reason = "repeated HTTP 429 rate limiting"
             stopped = self.stopped
             self.condition.notify_all()
         status_print("warning", "HTTP 429: stopping new downloads; retry remaining tracks later." if stopped
                      else "HTTP 429: pausing new requests for 120 seconds; concurrency reduced to one.", flush=True)
 
-    def stop(self):
+    def stop(self, reason=None):
         with self.condition:
             self.stopped = True
+            if reason is not None and self.stop_reason is None:
+                self.stop_reason = reason
             self.condition.notify_all()
+
+    def restriction_details(self):
+        """Snapshot the gate state, not a prediction of provider availability."""
+        from math import ceil
+        with self.condition:
+            seconds = max(0, ceil(self.cooldown - time.monotonic()))
+            reason = self.stop_reason
+            if reason is None:
+                if self.stopped:
+                    reason = "queue stopped (reason not recorded)"
+                elif seconds:
+                    reason = "HTTP 429 cooldown still active"
+            return {"stop_reason": reason, "cooldown_remaining_seconds": seconds,
+                    "rate_limits": self.rate_limits, "final_limit": self.limit}
 
 
 def download_restriction(line):
@@ -4187,7 +4206,7 @@ def download_with_auth_fallback(cmd, folder, config):
                             if restriction.startswith("rate limited"):
                                 throttle.limited()
                             else:
-                                throttle.stop()
+                                throttle.stop("bot verification required")
                                 status_print("warning", "Bot verification required; stopping new downloads.", flush=True)
                         # Do not let the affected extractor retry or switch authentication.
                         if VERBOSE_DOWNLOADS:
@@ -12472,6 +12491,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
     restored_processed = set()
     manifest_done = set()
     transfer_in_progress = False
+    restriction_outcome = None
+    deferred_processing = set()
     manifest_problem = False
     deferred_manifests = 0
     interrupted = False
@@ -12660,8 +12681,16 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                             if job.status != "pending":
                                 transfer.advance()
                                 progress_status(f'{job.status}: {label(job.row)}', flush=True)
-                    if throttle.stopped or time.monotonic() < throttle.cooldown:
-                        raise DownloadError("Download queue deferred by service restrictions; successful and partial files retained. Retry later.")
+                    details = throttle.restriction_details()
+                    if details["stop_reason"] is not None:
+                        restriction_outcome = dict(details, deferred_tracks=sum(
+                            job.status == "pending" for job in pending.values()))
+                        status_print("failure",
+                            "Download queue deferred: "
+                            f"{details['stop_reason']}; HTTP 429 events: {details['rate_limits']:,}; "
+                            f"remaining local cooldown: {details['cooldown_remaining_seconds']:,}s; "
+                            f"deferred tracks: {restriction_outcome['deferred_tracks']:,}. "
+                            "Continuing local collection processing; network metadata deferred.", flush=True)
                 except BaseException:
                     throttle.stop()
                     for future in futures:
@@ -12673,7 +12702,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         if all(job.status not in ("pending", "failed") for job in jobs.values()):
             resume_finish_phase(work, "Downloading tracks", phase_scope, {"ready": len(jobs)})
         resume_start_phase(work, "Processing audio", phase_rate=True)
-        if any(job.audio is not None for job in jobs.values()):
+        if restriction_outcome is None and any(job.audio is not None for job in jobs.values()):
             metadata_tagger = MusicMetadataTagger(yt)
             metadata_tagger.overwrite_tags = getattr(args, 'overwrite_tags', False)
             metadata_tagger.genre_resolver = MusicGenreResolver(model)
@@ -12701,13 +12730,23 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 job = jobs[key]
                 audio = job.audio
                 if audio is None:
-                    if job.status == "pending":
+                    if job.status == "pending" or restriction_outcome is not None:
                         deferred_context = True
                     continue
                 if (index, key) in restored_processed:
                     audio_by_position[position] = audio
                     continue
-                if not complete_all or (job.status != "linked" and audio.stat().st_nlink == 1):
+                needs_tags = not complete_all or (job.status != "linked" and audio.stat().st_nlink == 1)
+                if restriction_outcome is not None and (needs_tags or getattr(args, "convert_mp3", False)):
+                    # Do not mark deferred metadata/conversion as processed. A
+                    # verified original can still populate an ordinary manifest.
+                    deferred_processing.add((index, key))
+                    if getattr(args, "convert_mp3", False) or (kind == "playlist" and getattr(args, "playlist_directory", False)):
+                        deferred_context = True
+                    else:
+                        audio_by_position[position] = audio
+                    continue
+                if needs_tags:
                     tag(audio, row, job)
                 if complete_all:
                     try:
@@ -12850,15 +12889,22 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             status_print("warning", f"Collection manifests deferred: {deferred_manifests:,}.")
         if throttle.rate_limits:
             status_print("info", f"Rate-limit events: {throttle.rate_limits:,}; final concurrency limit: {throttle.limit}.")
-        record_json_result("download_throttle", {"rate_limits": throttle.rate_limits, "final_limit": throttle.limit,
-                                                 "deferred_manifests": deferred_manifests, "stopped": throttle.stopped})
+        if deferred_processing:
+            status_print("warning", f"Track processing deferred: {len(deferred_processing):,} entries; retained for resume.")
+        details = restriction_outcome or throttle.restriction_details()
+        record_json_result("download_throttle", {"rate_limits": details["rate_limits"], "final_limit": details["final_limit"],
+                                                 "deferred_manifests": deferred_manifests, "stopped": throttle.stopped,
+                                                 "stop_reason": details["stop_reason"],
+                                                 "cooldown_remaining_seconds": details["cooldown_remaining_seconds"],
+                                                 "deferred_tracks": restriction_outcome["deferred_tracks"] if restriction_outcome else 0,
+                                                 "deferred_processing_entries": len(deferred_processing)})
         if complete_all:
             completion_counts["reused_into_album"] = sum(job.status == "linked" for job in jobs.values())
             status_print("info", "Canonical album hardlinks: " + ", ".join(f"{key}: {value}" for key, value in completion_counts.items()))
             record_json_result("album_completion_links", completion_counts)
         if aborted:
             print("  Run stopped before all processing completed; see the error below.")
-        incomplete = incomplete or manifest_problem or bool(deferred_targets) or discovery_pending
+        incomplete = incomplete or manifest_problem or bool(deferred_targets) or discovery_pending or restriction_outcome is not None or bool(deferred_processing)
         if remaining or discovery_pending or retain_replay_recipe:
             available_resume = resume_path or (previous_resume if previous_identity is not None else None)
             if available_resume is not None:
