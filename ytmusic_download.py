@@ -10553,6 +10553,9 @@ def resume_scan_result(work, root, *, preview, reuse_index=None, frozen=False):
     each candidate is independently validated by completion_candidates on use.
     """
     if work is None:
+        if frozen:
+            status_print("warning", "Saved canonical reuse index is unavailable; continuing without it.")
+            return {}, {}, {}
         return local_album_tracks(root, preview=preview, reuse_index=reuse_index, work=work)
     canonical = reuse_index is not None
     key = [str(root.absolute()), canonical]
@@ -10594,7 +10597,10 @@ def resume_scan_result(work, root, *, preview, reuse_index=None, frozen=False):
         except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             pass
     if frozen:
-        signature = resume_library_stamp(root)
+        # A committed target selection must never restart library discovery
+        # just because an older checkpoint lacks an optional reuse index.
+        status_print("warning", "Saved canonical reuse index is unavailable; continuing without it.")
+        return {}, {}, {}
     resume_start_phase(work, "Scanning local audio")
     work.scan_incomplete = False
     songs, seeds, loose = local_album_tracks(root, preview=preview, reuse_index=reuse_index, work=work)
@@ -10777,7 +10783,7 @@ def save_resolved_plan(work, key, kind, title, ident, entries, unavailable):
     work.put("resolved-target", key, data)
 
 
-def restore_resolved_plan(work, key, target):
+def restore_resolved_plan(work, key, target, *, allow_unavailable=False):
     if work is None or not key[0]:
         return None
     data = work.get("resolved-target", key)
@@ -10812,12 +10818,42 @@ def restore_resolved_plan(work, key, target):
         unavailable = retry_unavailable(target, [row for row, _, _ in entries], data["unavailable"])
         # A failed catalogue entry must remain retryable, even if the rest
         # of its collection has a saved plan. Do not freeze unavailable IDs.
-        if unavailable:
+        if unavailable and not allow_unavailable:
             return None
         resolved = retry_target_scope(target, data["kind"], data["id"])
         return data["kind"], data["title"], entries, unavailable, resolved
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return None
+
+
+def resume_target_plans(work, targets, canonical, dedicated):
+    """Prioritize committed track work over unresolved catalogue entries on replay."""
+    phase = work.get("phase", "current") if work is not None else None
+    late = isinstance(phase, dict) and phase.get("name") in (
+        "Checking tracks", "Downloading tracks", "Processing audio")
+    # Earlier versions could overwrite the current marker while retrying a
+    # missing target, despite having already committed track checks.
+    late = late or (work is not None and any(
+        name == "checked-track" for name, _ in work.records))
+    plans, missing = {}, []
+    actionable = False
+    for index, target in enumerate(targets):
+        key = resume_plan_key(target, canonical, dedicated)
+        plan = restore_resolved_plan(work, key, target, allow_unavailable=late)
+        selected = plan is not None and any(
+            retry_selected(target, row) for row, _, _ in plan[2])
+        # Do not freeze unavailable-only retries forever. Once available
+        # work is exhausted, let the ordinary catalogue lookup retry them.
+        if plan is None or (plan[3] and not selected):
+            missing.append(index)
+        else:
+            plans[index] = plan
+            actionable = actionable or selected
+    if late and actionable:
+        return plans, [], missing
+    # No committed available work remains: retry unavailable catalogue
+    # entries normally rather than deferring them on every invocation.
+    return plans, missing, []
 
 
 def resume_processed_key(target, row, folder, filename, canonical, dedicated):
@@ -11879,25 +11915,28 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         work.put("phase", "plan", list(phase_plan))
         if all(known) and known and resume_phase_result(work, "Selecting targets", "selected") is None:
             resume_finish_phase(work, "Selecting targets", "selected", known)
-    plans_by_index = {}
-    remaining_indices = []
-    for index, target in enumerate(targets_to_resolve):
-        key = resume_plan_key(target, complete_all, getattr(args, "playlist_directory", False))
-        restored = restore_resolved_plan(work, key, target)
-        if restored is None:
-            remaining_indices.append(index)
-        else:
-            plans_by_index[index] = restored
+    dedicated = getattr(args, "playlist_directory", False)
+    plans_by_index, remaining_indices, postponed_indices = resume_target_plans(
+        work, targets_to_resolve, complete_all, dedicated)
+    for index in postponed_indices:
+        defer_target(known[index], "Saved target plan missing or unavailable; continuing committed track work first.")
     if plans_by_index:
         status_print("info", f"Resolving targets: restored {len(plans_by_index):,}/{len(targets_to_resolve):,} saved plans.")
     if not remaining_indices and plans_by_index:
-        resume_skip_phase("Resolving targets")
+        if postponed_indices:
+            status_print("info", "Resume: continuing saved track work before retrying unresolved targets.")
+        else:
+            resume_skip_phase("Resolving targets")
+        saved_phase = work.get("phase", "current") if work is not None else None
+        if isinstance(saved_phase, dict) and saved_phase.get("name") in stages:
+            Progress.start_phase(saved_phase["name"], phase_rate=True)
     else:
         resume_start_phase(work, "Resolving targets", phase_rate=True)
     resolving = Progress("Resolving download targets", len(targets_to_resolve), phase_rate=True)
     # Restored work is a real completed count, not newly measured throughput.
     resolving.completed = len(plans_by_index)
     from contextlib import nullcontext
+    unsaved_plans = []
     with (resolving if remaining_indices else nullcontext()):
         for index in resolving.items(remaining_indices,
                 lambda i: targets_to_resolve[i].get("title") or targets_to_resolve[i].get("id", "")):
@@ -11917,6 +11956,9 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     require_checkpoint(known)
                     if work is not None:
                         work.put("phase", "plan", list(phase_plan))
+                        for saved in unsaved_plans:
+                            save_resolved_plan(work, *saved)
+                        unsaved_plans.clear()
                         resume_finish_phase(work, "Selecting targets", "selected", known)
                     save_selection = False
             resolved_target = retry_target_scope(target, kind, ident)
@@ -11935,11 +11977,17 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 continue
             # Persist the complete collection context, before narrowing its retry
             # scope, so a later track-only replay can still rebuild its manifest.
-            save_resolved_plan(work, key, kind, title, ident, entries, unavailable)
+            keys = [key] if key[0] else []
             if resolved_target is not None:
-                resolved_key = resume_plan_key(resolved_target, complete_all, getattr(args, "playlist_directory", False))
-                if resolved_key != key:
-                    save_resolved_plan(work, resolved_key, kind, title, ident, entries, unavailable)
+                resolved_key = resume_plan_key(resolved_target, complete_all, dedicated)
+                if resolved_key not in keys:
+                    keys.append(resolved_key)
+            for saved_key in keys:
+                saved = (saved_key, kind, title, ident, entries, unavailable)
+                if work is None and not args.dry_run:
+                    unsaved_plans.append(saved)
+                else:
+                    save_resolved_plan(work, *saved)
             unavailable = retry_unavailable(target, tracks, unavailable)
             plans_by_index[index] = (kind, title, entries, unavailable, resolved_target)
     plans = [plan for _, plan in sorted(plans_by_index.items())]
@@ -11992,6 +12040,10 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
     initial_resume = outstanding_targets({}, set(), set())
     if not retry:
         require_checkpoint(initial_resume)
+    if work is not None:
+        for saved in unsaved_plans:
+            save_resolved_plan(work, *saved)
+        unsaved_plans.clear()
     if not args.yes and confirm('Download selected audio? [y/N] ').strip().lower() not in ('y', 'yes'):
         if not retry:
             retire(resume_path, resume_identity)
@@ -11999,6 +12051,10 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         return
     if retry:
         require_checkpoint(initial_resume)
+        if work is not None:
+            for saved in unsaved_plans:
+                save_resolved_plan(work, *saved)
+            unsaved_plans.clear()
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
     throttle = DownloadThrottle()
 
@@ -12508,6 +12564,15 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                 {"processed": len(processed), "manifests": len(manifest_done)})
     except KeyboardInterrupt:
         interrupted = True
+        # The executor has drained before reaching here. Persist successful
+        # in-flight results even if Ctrl+C interrupted the main wait loop.
+        if work is not None:
+            try:
+                for job in pending.values():
+                    if job.audio is not None and job.status not in ("pending", "failed"):
+                        resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
+            except ResumeWorkError:
+                status_print("warning", "Could not checkpoint drained transfers; earlier resume data retained.")
         raise
     except Exception:
         aborted = True
