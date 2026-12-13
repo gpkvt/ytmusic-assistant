@@ -1353,6 +1353,47 @@ def test_session_records_ordinary_messages_and_preserves_spacing(monkeypatch):
         assert len(output.getvalue().splitlines()) == 3
 
 
+def test_session_input_restores_terminal_and_does_not_log_answer(monkeypatch):
+    import io
+    import select
+    import termios
+    from collections import deque
+
+    class Terminal(io.StringIO):
+        encoding = "utf-8"
+        def fileno(self):
+            return 7
+        def isatty(self):
+            return True
+
+    terminal = Terminal()
+    root = dl.Progress("Ready")
+    root.stream = terminal
+    monkeypatch.setattr(root, "_render", Mock())
+    monkeypatch.setattr(dl.sys, "stdin", terminal)
+    monkeypatch.setattr(dl.sys, "stdout", terminal)
+    monkeypatch.setattr(dl.sys, "stderr", terminal)
+    monkeypatch.setattr(dl.Progress, "start_keys", Mock())
+    monkeypatch.setattr(dl.Progress, "stop_keys", Mock())
+    original = [0, 0, 0, termios.ICANON | termios.ECHO | termios.ISIG, 0, 0, [0] * 32]
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: [*original[:6], list(original[6])])
+    changed = Mock()
+    monkeypatch.setattr(termios, "tcsetattr", changed)
+    incoming = deque(bytes([byte]) for byte in b"qy\x7fes\r")
+    monkeypatch.setattr(dl.os, "read", lambda fd, size: incoming.popleft())
+    monkeypatch.setattr(select, "select", lambda *args: ([7], [], []))
+    with dl.Progress.operation(reset=True), io.StringIO() as output:
+        monkeypatch.setattr(dl.Progress, "_session_root", root)
+        monkeypatch.setattr(dl.Progress, "_current", root)
+        root.deferred_terminal_output = output
+        assert dl.progress_input("Continue?") == "qes"
+        assert dl.Progress._operation.prompt_question is None
+        assert dl.Progress._paused == 0
+        assert dl.Progress._operation.diagnostics == ["Continue?"]
+        assert "qes" not in output.getvalue()
+        assert changed.call_args.args[2] == original
+
+
 def test_session_prompt_rows_keep_question_and_edit_cursor():
     with dl.Progress.operation(reset=True):
         overall = dl.Progress._operation
