@@ -1327,6 +1327,46 @@ def test_download_phase_layout_shows_only_current_phase(monkeypatch, width, heig
                 assert "Overall" in lines[-1] or "P" in lines[-1]
 
 
+def test_session_records_ordinary_messages_and_preserves_spacing(monkeypatch):
+    import io
+
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    stdout, stderr = Terminal(), Terminal()
+    monkeypatch.setattr(dl.sys, "stdout", stdout)
+    monkeypatch.setattr(dl.sys, "stderr", stderr)
+    root = dl.Progress("Ready")
+    with dl.Progress.operation(reset=True), io.StringIO() as output:
+        monkeypatch.setattr(dl.Progress, "_session_root", root)
+        monkeypatch.setattr(dl.Progress, "_current", root)
+        root.deferred_terminal_output = output
+        dl.progress_print("  Album     12")
+        dl.status_print("warning", "Test warning")
+        dl.status_print("success", "Finished")
+        history = dl.Progress._operation.diagnostics
+        assert history[0] == "  Album     12"
+        assert sum("Test warning" in row for row in history) == 1
+        assert "Finished" in history[-1]
+        assert stdout.getvalue() == "" and stderr.getvalue() == ""
+        assert len(output.getvalue().splitlines()) == 3
+
+
+def test_session_prompt_rows_keep_question_and_edit_cursor():
+    with dl.Progress.operation(reset=True):
+        overall = dl.Progress._operation
+        overall.prompt_question = "Proceed? [y/N]"
+        overall.prompt_value = "yes"
+        overall.prompt_cursor = 1
+        current = dl.Progress("Ready")
+        rows = current.prompt_lines(40, 4)
+        assert rows[0] == "Proceed? [y/N]"
+        assert rows[1].startswith("> y") and rows[1].endswith("es")
+        assert len(rows) == 2
+        assert len(current.prompt_lines(20, 1)) == 1
+
+
 def test_default_graph_sample_interval_is_one_second():
     import argparse
     parser = argparse.ArgumentParser()
