@@ -4056,12 +4056,77 @@ VERBOSE_DOWNLOADS = False
 DOWNLOAD_WORKERS = 2
 DOWNLOAD_START_SPACING = 3.0
 DOWNLOAD_COOLDOWN = 120.0
+DOWNLOAD_BOT_COOLDOWN = 1800.0
 _download_worker = threading.local()
+
+
+def download_cooldown_state(config, reason=None, seconds=0):
+    """Read or extend the private, configuration-wide transfer cooldown.
+
+    Use a wall-clock deadline so a restart or reboot cannot reset the gate.
+    Serialize short state updates, not network requests.
+    """
+    import fcntl
+    import json
+    import math
+    import stat
+
+    directory = Path(config)
+    path = directory / "download-cooldown.json"
+    fd = os.open(directory / "download-cooldown.lock",
+                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077):
+            raise ValueError("Unsafe cooldown lock.")
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ValueError("Cooldown state busy.")
+                time.sleep(0.05)
+        try:
+            state_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            state = {"reason": None, "until": 0.0}
+        else:
+            with os.fdopen(state_fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_nlink != 1 or info.st_mode & 0o077):
+                    raise ValueError("Unsafe cooldown state.")
+                state = json.loads(stream.read(1025))
+            if (not isinstance(state, dict) or set(state) != {"reason", "until"}
+                    or state["reason"] not in ("HTTP 429", "bot verification required")
+                    or type(state["until"]) not in (int, float)
+                    or not math.isfinite(state["until"]) or state["until"] < 0):
+                raise ValueError("Invalid cooldown state.")
+        now = time.time()
+        if reason is not None and now + seconds > state["until"]:
+            state = {"reason": reason, "until": now + seconds}
+            with tempfile.NamedTemporaryFile(mode="w", dir=directory,
+                                             prefix=".download-cooldown-", delete=False) as stream:
+                temporary = Path(stream.name)
+                try:
+                    json.dump(state, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    stream.close()
+                    os.replace(temporary, path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        return state["reason"], max(0.0, state["until"] - now)
+    finally:
+        os.close(fd)
 
 
 class DownloadThrottle:
     """One invocation-wide admission gate for transfers and recording lookups."""
-    def __init__(self):
+    def __init__(self, config=None):
         self.condition = threading.Condition()
         self.active = 0
         self.limit = DOWNLOAD_WORKERS
@@ -4070,6 +4135,28 @@ class DownloadThrottle:
         self.rate_limits = 0
         self.stopped = False
         self.stop_reason = None
+        self.config = config
+        self.bot_seen = False
+        if config is not None:
+            try:
+                reason, seconds = download_cooldown_state(config)
+            except (OSError, ValueError, OverflowError):
+                self.stopped = True
+                self.stop_reason = "saved download cooldown unavailable"
+            else:
+                if seconds:
+                    self.stopped = True
+                    self.stop_reason = f"saved {reason} cooldown active"
+                    self.cooldown = time.monotonic() + seconds
+
+    def persist_cooldown(self, reason, seconds):
+        if self.config is None:
+            return True
+        try:
+            download_cooldown_state(self.config, reason, seconds)
+            return True
+        except (OSError, ValueError, OverflowError):
+            return False
 
     def acquire(self):
         with self.condition:
@@ -4097,17 +4184,35 @@ class DownloadThrottle:
                 self.stopped = True
                 if self.stop_reason is None:
                     self.stop_reason = "repeated HTTP 429 rate limiting"
+            persisted = self.persist_cooldown("HTTP 429", DOWNLOAD_COOLDOWN)
+            if not persisted:
+                self.stopped = True
+                if self.stop_reason is None:
+                    self.stop_reason = "HTTP 429; cooldown could not be saved"
             stopped = self.stopped
             self.condition.notify_all()
+        if not persisted:
+            status_print("warning", "Download cooldown could not be saved; avoid immediate retries.", flush=True)
         status_print("warning", "HTTP 429: stopping new downloads; retry remaining tracks later." if stopped
                      else "HTTP 429: pausing new requests for 120 seconds; concurrency reduced to one.", flush=True)
 
     def stop(self, reason=None):
+        persisted = True
         with self.condition:
+            first = not self.stopped
             self.stopped = True
             if reason is not None and self.stop_reason is None:
                 self.stop_reason = reason
+            if reason == "bot verification required":
+                first = not self.bot_seen
+                self.bot_seen = True
+                if first:
+                    self.cooldown = max(self.cooldown, time.monotonic() + DOWNLOAD_BOT_COOLDOWN)
+                    persisted = self.persist_cooldown(reason, DOWNLOAD_BOT_COOLDOWN)
             self.condition.notify_all()
+        if not persisted:
+            status_print("warning", "Download cooldown could not be saved; avoid immediate retries.", flush=True)
+        return first
 
     def restriction_details(self):
         """Snapshot the gate state, not a prediction of provider availability."""
@@ -4242,8 +4347,7 @@ def download_with_auth_fallback(cmd, folder, config):
                         if throttle is not None:
                             if restriction.startswith("rate limited"):
                                 throttle.limited()
-                            else:
-                                throttle.stop("bot verification required")
+                            elif throttle.stop("bot verification required"):
                                 status_print("warning", "Bot verification required; stopping new downloads.", flush=True)
                         # Do not let the affected extractor retry or switch authentication.
                         if VERBOSE_DOWNLOADS:
@@ -12264,7 +12368,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 save_resolved_plan(work, *saved)
             unsaved_plans.clear()
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-    throttle = DownloadThrottle()
+    throttle = DownloadThrottle(config)
 
     def download_job_label(job):
         row = job.row
@@ -12664,7 +12768,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         Progress.advance_overall(entry_count - len(pending) - restored_transfers)
         if restored_processed:
             status_print("info", f"Restored {len(restored_processed):,} verified completed track processing entries.")
-        if pending:
+        if pending and not throttle.stopped:
             resume_start_phase(work, "Downloading tracks", phase_rate=True)
             if restored_transfers:
                 status_print("info", f"Resume: restored {restored_transfers:,} completed transfer decisions.")
@@ -12702,24 +12806,24 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                             if job.status != "pending":
                                 transfer.advance()
                                 progress_status(f'{job.status}: {label(job.row)}', flush=True)
-                    details = throttle.restriction_details()
-                    if details["stop_reason"] is not None:
-                        restriction_outcome = dict(details, deferred_tracks=sum(
-                            job.status == "pending" for job in pending.values()))
-                        status_print("failure",
-                            "Download queue deferred: "
-                            f"{details['stop_reason']}; HTTP 429 events: {details['rate_limits']:,}; "
-                            f"remaining local cooldown: {details['cooldown_remaining_seconds']:,}s; "
-                            f"deferred tracks: {restriction_outcome['deferred_tracks']:,}. "
-                            "Continuing local collection processing; network metadata deferred.", flush=True)
                 except BaseException:
                     throttle.stop()
                     for future in futures:
                         future.cancel()
                     raise
             transfer_in_progress = False
-        elif work is not None and restored_checks:
+        elif not pending and work is not None and restored_checks:
             resume_skip_phase("Downloading tracks")
+        details = throttle.restriction_details()
+        if details["stop_reason"] is not None:
+            restriction_outcome = dict(details, deferred_tracks=sum(
+                job.status == "pending" for job in pending.values()))
+            status_print("failure",
+                "Download queue deferred: "
+                f"{details['stop_reason']}; HTTP 429 events: {details['rate_limits']:,}; "
+                f"remaining local cooldown: {details['cooldown_remaining_seconds']:,}s; "
+                f"deferred tracks: {restriction_outcome['deferred_tracks']:,}. "
+                "Continuing local collection processing; network metadata deferred.", flush=True)
         if all(job.status not in ("pending", "failed") for job in jobs.values()):
             resume_finish_phase(work, "Downloading tracks", phase_scope, {"ready": len(jobs)})
         resume_start_phase(work, "Processing audio", phase_rate=True)
@@ -12746,9 +12850,33 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                             if key is not None]
                 context = {position: entry for position, (key, entry) in enumerate(zip(manifest, entries))
                            if key is None}
-                for position, key, (row, folder, filename) in progress_iter(
-                        selected, phase, lambda item: label(item[2][0]),
-                        total=len(selected), stack_items=True, track_overall=True, phase_rate=True):
+                if restriction_outcome is not None:
+                    # Classify deferred work without opening a progress scope or
+                    # probing every item again. Only independent local work
+                    # enters the processing loop; never mark deferred tags done.
+                    local_selected = []
+                    for position, key, entry in selected:
+                        job = jobs[key]
+                        audio = job.audio
+                        if audio is None:
+                            deferred_context = True
+                        elif (index, key) in restored_processed:
+                            audio_by_position[position] = audio
+                        elif (not complete_all or (job.status != "linked" and audio.stat().st_nlink == 1)
+                              or getattr(args, "convert_mp3", False)):
+                            deferred_processing.add((index, key))
+                            if getattr(args, "convert_mp3", False) or (kind == "playlist" and getattr(args, "playlist_directory", False)):
+                                deferred_context = True
+                            else:
+                                audio_by_position[position] = audio
+                        else:
+                            local_selected.append((position, key, entry))
+                    Progress.advance_overall(len(selected) - len(local_selected), restored=True)
+                    selected = local_selected
+                items = (progress_iter(selected, phase, lambda item: label(item[2][0]),
+                        total=len(selected), stack_items=True, track_overall=True, phase_rate=True)
+                         if selected else ())
+                for position, key, (row, folder, filename) in items:
                     job = jobs[key]
                     audio = job.audio
                     if audio is None:
@@ -12759,15 +12887,6 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                         audio_by_position[position] = audio
                         continue
                     needs_tags = not complete_all or (job.status != "linked" and audio.stat().st_nlink == 1)
-                    if restriction_outcome is not None and (needs_tags or getattr(args, "convert_mp3", False)):
-                        # Do not mark deferred metadata/conversion as processed. A
-                        # verified original can still populate an ordinary manifest.
-                        deferred_processing.add((index, key))
-                        if getattr(args, "convert_mp3", False) or (kind == "playlist" and getattr(args, "playlist_directory", False)):
-                            deferred_context = True
-                        else:
-                            audio_by_position[position] = audio
-                        continue
                     if needs_tags:
                         tag(audio, row, job)
                     if complete_all:
@@ -12802,6 +12921,13 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                         remaining = outstanding_targets(jobs, processed, manifest_done)
                         remember_discovery_completions(remaining)
                         checkpoint(remaining, force=False)
+                # If selected audio or dependent processing is already
+                # missing, unrelated context probes cannot complete the manifest.
+                if deferred_context and kind in ("album", "playlist"):
+                    deferred_manifests += 1
+                    manifest_problem = True
+                    Progress.advance_overall(len(context) + 1, restored=True)
+                    continue
                 if context:
                     context_format = "mp3" if getattr(args, "convert_mp3", False) else fmt
 
@@ -12824,11 +12950,6 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                             audio_by_position[position] = audio
                         Progress.advance_overall()
                 ordered_audio = [audio_by_position[position] for position in sorted(audio_by_position)]
-                if deferred_context and kind in ("album", "playlist"):
-                    deferred_manifests += 1
-                    manifest_problem = True
-                    Progress.advance_overall()
-                    continue
                 if missing_context and kind in ("album", "playlist"):
                     status_print("warning", f"Manifest retained for {summary_text(title)}: non-retry audio is missing; rerun the original collection download to repair it.", flush=True)
                     manifest_problem = True
@@ -12926,7 +13047,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             record_json_result("album_completion_links", completion_counts)
         if aborted:
             print("  Run stopped before all processing completed; see the error below.")
-        incomplete = incomplete or manifest_problem or bool(deferred_targets) or discovery_pending or restriction_outcome is not None or bool(deferred_processing)
+        incomplete = incomplete or manifest_problem or bool(deferred_targets) or discovery_pending or bool(deferred_processing)
         if remaining or discovery_pending or retain_replay_recipe:
             available_resume = resume_path or (previous_resume if previous_identity is not None else None)
             if available_resume is not None:
