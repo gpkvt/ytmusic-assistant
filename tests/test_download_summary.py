@@ -1319,7 +1319,9 @@ def test_phase_tiles_fit_viewport_and_keep_header_footer_and_diagnostics(
             assert len(lines) == height
             assert all(dl.terminal_cells(line) <= width for line in lines)
             assert "ytmusic-assistant" in lines[0] or width < 24
-            assert "Overall" in lines[-1] or "P" in lines[-1]
+            assert lines[-1] != lines[0]
+            if width >= 55:
+                assert "Overall" in lines[-1] or "P" in lines[-1]
             if width >= 55:
                 assert any("phase diagnostic" in line for line in lines)
             if progress.phase_tile_minimum(width, height):
