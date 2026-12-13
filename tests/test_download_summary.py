@@ -377,6 +377,20 @@ def test_throttle_restriction_details(monkeypatch):
     assert gate.restriction_details()["rate_limits"] == 2
 
 
+def test_saved_download_cooldown_survives_restart(tmp_path, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(dl.time, "time", lambda: now[0])
+    gate = dl.DownloadThrottle(tmp_path)
+    assert gate.stop("bot verification required")
+    assert not gate.stop("bot verification required")
+    resumed = dl.DownloadThrottle(tmp_path)
+    assert resumed.stopped and not resumed.acquire()
+    assert resumed.restriction_details()["stop_reason"] == "saved bot verification required cooldown active"
+    assert 0 < resumed.restriction_details()["cooldown_remaining_seconds"] <= dl.DOWNLOAD_BOT_COOLDOWN
+    now[0] += dl.DOWNLOAD_BOT_COOLDOWN + 1
+    assert not dl.DownloadThrottle(tmp_path).stopped
+
+
 def test_restriction_parser():
     assert dl.download_restriction("[download] Got error: HTTP Error 429: Too Many Requests") == "rate limited (HTTP 429)"
     assert dl.download_restriction("WARNING: [youtube] HTTP 429") == "rate limited (HTTP 429)"
@@ -399,7 +413,8 @@ def test_stopped_queue_keeps_unfinished_tracks_in_retry(fake_download, monkeypat
         dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
     report = next(call.args[1] for call in record.call_args_list if call.args[0] == "download_throttle")
     assert report["stop_reason"] == "bot verification required"
-    assert report["cooldown_remaining_seconds"] == 0 and report["deferred_tracks"] == 12
+    assert 0 < report["cooldown_remaining_seconds"] <= dl.DOWNLOAD_BOT_COOLDOWN
+    assert report["deferred_tracks"] == 12
     assert report["deferred_manifests"] == 1
     assert 1 <= fetch.call_count <= dl.DOWNLOAD_WORKERS
     output = capsys.readouterr().out
@@ -411,6 +426,37 @@ def test_stopped_queue_keeps_unfinished_tracks_in_retry(fake_download, monkeypat
         dict(target, track_ids=[row["videoId"] for row in rows], unresolved=[], rebuild_manifest=True)]
     dl.write_album_m3u.assert_not_called()
     dl.MusicMetadataTagger.assert_not_called()
+
+
+def test_restricted_resume_skips_deferred_manifest_context(fake_download, monkeypatch, tmp_path):
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    good = {"title": "Good", "videoId": "a" * 11}
+    bad = {"title": "Bad", "videoId": "b" * 11}
+    target = dict(target, track_ids=[bad["videoId"]], unresolved=[], rebuild_manifest=True)
+    (music / "Good.webm").write_bytes(b"synthetic audio")
+    recipe = dl.write_resume_checkpoint(config, [target], "original", options())
+    with dl.ResumeWork(recipe) as work:
+        dl.save_resolved_plan(work, dl.resume_plan_key(target, False, False),
+                              "album", "Album", target["id"],
+                              [(good, music, "Good"), (bad, music, "Bad")], [])
+        dl.resume_save_checked(work, bad, music, "Bad", "original", None)
+        work.put("phase", "current", {"name": "Downloading tracks"})
+    dl.DownloadThrottle(config).stop("bot verification required")
+    dl.resolve.side_effect = AssertionError("saved plan must not be resolved again")
+    probe = Mock(side_effect=AssertionError("deferred manifest does not need context probes"))
+    monkeypatch.setattr(dl, "find_audio", probe)
+    monkeypatch.setattr(dl, "find_intact_audio", probe)
+    fetch = Mock(side_effect=AssertionError("saved cooldown blocks transfers"))
+    monkeypatch.setattr(dl, "download_with_auth_fallback", fetch)
+    with pytest.raises(dl.DownloadError, match="Download incomplete"):
+        dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    probe.assert_not_called()
+    fetch.assert_not_called()
+    dl.ensure_ytdlp_current.assert_not_called()
+    dl.write_album_m3u.assert_not_called()
+    dl.MusicMetadataTagger.assert_not_called()
+    assert json.loads(recipe.read_text())["targets"][0]["track_ids"] == [bad["videoId"]]
 
 
 def test_restricted_run_finishes_local_manifest_and_retains_metadata(fake_download, monkeypatch, capsys):
