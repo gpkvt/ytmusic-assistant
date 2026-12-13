@@ -11916,6 +11916,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     status_print("warning", "No releases selected; resume checkpoint retained.")
                 else:
                     retire(resume_path, resume_identity)
+            if discovery_failed:
+                raise DownloadError("Album discovery incomplete; unresolved work retained for retry.")
             return
     elif retry and selected_targets is not None:
         # Selection is already committed to the recipe. No discovery, search
