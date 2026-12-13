@@ -875,3 +875,37 @@ def test_restored_progress_counts_are_not_observed_throughput():
     progress.completed += 2
     assert progress.rate_text(10) == "12.0/min"
     assert progress.eta_text(10) == "ETA~00:00:50"
+
+
+def test_partial_discovery_remains_pending_after_known_downloads_finish(fake_download, monkeypatch, tmp_path):
+    music, config, first = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    second = {"kind": "album", "id": "MPREb_second"}
+    for name in ("Good", "Bad", "Other"):
+        (music / (name + ".webm")).write_bytes(b"synthetic audio")
+    recipe = dl.write_resume_checkpoint(config, [], "original", options(), minimum=2)
+
+    def partial(yt, model, minimum, args, confirm, **kwargs):
+        args.resume_discovery_failed = True
+        return [first]
+
+    monkeypatch.setattr(dl, "local_album_targets", partial)
+    with pytest.raises(dl.DownloadError, match="Download incomplete"):
+        dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    args = options()
+    targets, _ = dl.read_retry_file(recipe, args)
+    assert targets == [] and args.resume_minimum == 2
+    with dl.ResumeWork(recipe) as work:
+        assert work.get("phase", "completed-discovery-targets") == [first["id"]]
+
+    monkeypatch.setattr(dl, "local_album_targets", Mock(return_value=[first, second]))
+    dl.resolve.reset_mock()
+
+    def resolve_second(yt, target, args, confirm):
+        assert target == second
+        return "album", "Other", second["id"], [{"title": "Other", "videoId": "c" * 11}], []
+
+    dl.resolve.side_effect = resolve_second
+    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    dl.resolve.assert_called_once()
+    assert not recipe.exists()
