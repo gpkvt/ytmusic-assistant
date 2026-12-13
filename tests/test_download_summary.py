@@ -1251,3 +1251,84 @@ def test_interrupted_streaming_preserves_completed_transfer_and_unchecked_track(
         assert dl.resume_checked_audio(work, {"title": "Good", "videoId": "a" * 11},
                                        music, "Good", "original") is None
     dl.MusicMetadataTagger.assert_not_called()
+
+
+def test_phase_tiles_separate_simultaneous_workers_and_preserve_positions(monkeypatch):
+    phases = ("Resolving targets", "Checking tracks", "Downloading tracks", "Processing audio")
+    progress = dl.Progress("Checking tracks", 20, phase_rate=True)
+    progress.stream = SimpleNamespace(encoding="utf-8", isatty=lambda: False)
+    progress.started = dl.time.monotonic() - 3
+    progress.panel_phase = "Checking tracks"
+    progress.completed = 7
+    with dl.Progress.operation(reset=True):
+        dl.Progress.plan_phases(phases, tiled=True)
+        dl.Progress.start_phase("Resolving targets")
+        dl.Progress.update_phase_panel("Resolving targets", state="complete", completed=2, total=2)
+        dl.Progress.start_phase("Checking tracks", phase_rate=True)
+        dl.Progress.update_phase_panel("Downloading tracks", state="active", completed=3, total=None)
+        before = progress.phase_tile_lines(120, 11)
+        assert before is not None
+        headings = [(i, line) for i, line in enumerate(before)
+                    if "Resolving targets" in line or "Downloading tracks" in line]
+        assert len(headings) == 2
+        with progress.activity("check-only 漢", phase="Checking tracks"):
+            with progress.activity("download-only", phase="Downloading tracks"):
+                progress.note("worker detail")
+                lines = progress.phase_tile_lines(120, 11)
+                assert len(lines) == 11
+                assert all(dl.terminal_cells(line) == 120 for line in lines)
+                left_width, right_width = progress.phase_tile_widths(120)
+                assert left_width + right_width + 3 == 120
+                checking_row = next(line for line in lines if "check-only" in line)
+                downloading_row = next(line for line in lines if "download-only" in line)
+                assert "check-only" not in dl.progress_width(checking_row, left_width)
+                assert "download-only" in dl.progress_width(downloading_row, left_width)
+                assert "worker detail" in downloading_row
+                assert "7/20" in "\n".join(lines)
+                assert "3 processed" in "\n".join(lines)
+                assert "DONE" in lines[0] and "RUN" in lines[0]
+                assert "RUN" in lines[6] and "WAIT" in lines[6]
+        after = progress.phase_tile_lines(120, 11)
+        assert [(i, line) for i, line in enumerate(after)
+                if "Resolving targets" in line or "Downloading tracks" in line] == headings
+        assert "check-only" not in "\n".join(after)
+        assert "download-only" not in "\n".join(after)
+        assert not progress.activities and not progress.activity_phases
+
+
+@pytest.mark.parametrize("width,height,encoding", [(160, 40, "utf-8"), (79, 24, "utf-8"),
+                                                  (55, 40, "ascii"), (20, 6, "ascii")])
+def test_phase_tiles_fit_viewport_and_keep_header_footer_and_diagnostics(
+        monkeypatch, width, height, encoding):
+    phases = ("Scanning local audio", "Matching loose songs", "Checking candidate albums",
+              "Selecting releases", "Resolving targets", "Checking tracks",
+              "Downloading tracks", "Processing audio")
+    progress = dl.Progress("Checking tracks", 10)
+    progress.stream = SimpleNamespace(encoding=encoding, isatty=lambda: False)
+    progress.started = dl.time.monotonic()
+    progress.panel_phase = "Checking tracks"
+    progress.completed = 4
+    monkeypatch.setattr(progress, "collection_lines",
+                        lambda *args, **kwargs: ["cached statistics"] if kwargs.get("max_rows", 0) else [])
+    with dl.Progress.operation(reset=True):
+        dl.Progress.plan_phases(phases, tiled=True)
+        dl.Progress.start_phase("Checking tracks")
+        dl.Progress.remember_diagnostic("Warning: phase diagnostic")
+        with progress.activity("worker 漢", phase="Checking tracks"):
+            lines = progress.render_lines(width, height)
+            assert len(lines) == height
+            assert all(dl.terminal_cells(line) <= width for line in lines)
+            assert "ytmusic-assistant" in lines[0] or width < 24
+            assert lines[-1] != lines[0]
+            if width >= 55:
+                assert "Overall" in lines[-1] or "P" in lines[-1]
+            if width >= 55:
+                assert any("phase diagnostic" in line for line in lines)
+            if progress.phase_tile_minimum(width, height):
+                assert "Checking tracks" in "\n".join(lines)
+                assert "Processing audio" in "\n".join(lines)
+                assert "worker" in "\n".join(lines)
+                if encoding == "ascii":
+                    assert all(line.isascii() for line in progress.phase_tile_lines(width, 26))
+            else:
+                assert "Processing audio" not in "\n".join(lines)

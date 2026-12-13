@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Give declared download phases stable, adaptive open-table panels with independent status, progress and concurrent worker rows; preserve the fixed terminal header, footer, diagnostic reserve and shared graph.
+
 - Pipeline checked, durably queued independent tracks into the throttled download pool while other checks run; retain alias and canonical-source safety, resume high-water progress and deterministic manifests.
 
 - Preserve the furthest saved download phase and original pending recipe when a resumed operation is interrupted during earlier revalidation or track-check reconstruction.
