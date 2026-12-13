@@ -12637,26 +12637,17 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 job.post_errors.add("metadata update failed")
 
         for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
-            ordered_audio = []
+            audio_by_position = {}
             missing_context = False
             deferred_context = False
             phase = ("Tags: " + album_display_name(title, entries)) if kind == "album" else "Tagging and processing audio"
-            for key, (row, folder, filename) in progress_iter(
-                    zip(manifest, entries), phase, lambda item: label(item[1][0]),
-                    total=len(entries), stack_items=True, track_overall=True, phase_rate=True):
-                if key is None:
-                    # Other collection entries are only inspected to preserve
-                    # the complete manifest; never download, tag or convert them.
-                    context_format = "mp3" if getattr(args, "convert_mp3", False) else fmt
-                    audio = find_audio(folder, filename, context_format, row, repair=False)
-                    if audio is None:
-                        # Keep intact alternate-duration recordings as before.
-                        audio = find_intact_audio(folder, filename, context_format, repair=False)
-                    if audio is None:
-                        missing_context = True
-                    else:
-                        ordered_audio.append(audio)
-                    continue
+            selected = [(position, key, entry) for position, (key, entry) in enumerate(zip(manifest, entries))
+                        if key is not None]
+            context = {position: entry for position, (key, entry) in enumerate(zip(manifest, entries))
+                       if key is None}
+            for position, key, (row, folder, filename) in progress_iter(
+                    selected, phase, lambda item: label(item[2][0]),
+                    total=len(selected), stack_items=True, track_overall=True, phase_rate=True):
                 job = jobs[key]
                 audio = job.audio
                 if audio is None:
@@ -12664,7 +12655,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                         deferred_context = True
                     continue
                 if (index, key) in restored_processed:
-                    ordered_audio.append(audio)
+                    audio_by_position[position] = audio
                     continue
                 if not complete_all or (job.status != "linked" and audio.stat().st_nlink == 1):
                     tag(audio, row, job)
@@ -12689,7 +12680,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     except Exception as exc:
                         job.post_errors.add(f"MP3 conversion failed ({type(exc).__name__})")
                         continue
-                ordered_audio.append(audio)
+                audio_by_position[position] = audio
                 if not job.post_errors:
                     work_key = resume_processed_key(target, row, folder, filename, complete_all,
                                                     getattr(args, "playlist_directory", False))
@@ -12700,6 +12691,28 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     remaining = outstanding_targets(jobs, processed, manifest_done)
                     remember_discovery_completions(remaining)
                     checkpoint(remaining, force=False)
+            if context:
+                context_format = "mp3" if getattr(args, "convert_mp3", False) else fmt
+
+                def check_context(position):
+                    row, folder, filename = context[position]
+                    audio = find_audio(folder, filename, context_format, row, repair=False)
+                    # Preserve intact alternate-duration recordings.
+                    return audio if audio is not None else find_intact_audio(
+                        folder, filename, context_format, repair=False)
+
+                # Inspect non-retry entries only after selected writes finish,
+                # so no worker races with tagging or hardlink publication.
+                for position, audio in parallel_results(
+                        context, "Checking manifest context", check_context,
+                        lambda position: label(context[position][0]),
+                        workers=4, stack_items=True, phase_rate=True):
+                    if audio is None:
+                        missing_context = True
+                    else:
+                        audio_by_position[position] = audio
+                    Progress.advance_overall()
+            ordered_audio = [audio_by_position[position] for position in sorted(audio_by_position)]
             if deferred_context and kind in ("album", "playlist"):
                 deferred_manifests += 1
                 manifest_problem = True
