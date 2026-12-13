@@ -422,11 +422,15 @@ class Progress:
                     cls._session_root = root
                     root.deferred_terminal_output = output
                 def finish(code):
-                    root.session_status = "done" if code == 0 else "interrupted" if code == 130 else "stopped"
-                    title = "Completed" if code == 0 else "Interrupted" if code == 130 else "Exited"
-                    root.title = f"{title} (exit {code})"
-                    status_print("success" if code == 0 else "warning" if code == 130 else "failure",
-                                 root.title, file=sys.stderr)
+                    with cls._lock:
+                        root.session_status = "done" if code == 0 else "interrupted" if code == 130 else "stopped"
+                        title = "Completed" if code == 0 else "Interrupted" if code == 130 else "Exited"
+                        root.title = f"{title} (exit {code})"
+                        root.item = ""
+                        root.rows = ()
+                        root.activities.clear()
+                        status_print("success" if code == 0 else "warning" if code == 130 else "failure",
+                                     root.title, file=sys.stderr)
                 try:
                     code = callback()
                 except BaseException as exc:
@@ -1336,7 +1340,8 @@ class Progress:
                 if line.startswith(marker + " ") or line == marker:
                     # The Unicode info and warning glyphs are identical; the
                     # normalized severity label distinguishes them.
-                    if severity == "warning" and diagnostic_status(line[len(marker):]) != "warning":
+                    if (severity == "warning" and Progress._session_root is not None
+                            and diagnostic_status(line[len(marker):]) != "warning"):
                         continue
                     return terminal_status_marker(severity, self.stream) + line[len(marker):]
             return line
@@ -1822,7 +1827,7 @@ def status_print(status, message, **kwargs):
             diagnostic = message
         else:
             diagnostic = f"{label}: {message}"
-        Progress.remember_diagnostic(diagnostic)
+        Progress.remember_diagnostic(diagnostic, preserve_spacing=Progress._session_root is not None)
         kwargs["_diagnostic_recorded"] = True
     return progress_print(f"{terminal_status_marker(status, stream)} {message}", **kwargs)
 
@@ -1894,15 +1899,17 @@ def session_input(prompt):
     overall = Progress._operation
     fd = sys.stdin.fileno()
     original = None
-    with Progress._lock:
-        Progress._paused += 1
-        Progress.stop_keys()
-        overall.prompt_question = progress_text(prompt, width=None)
-        overall.prompt_value = ""
-        overall.prompt_cursor = 0
-        overall.diagnostic_offset = 0
-        progress_print(overall.prompt_question, file=sys.stderr)
+    paused = False
     try:
+        with Progress._lock:
+            Progress._paused += 1
+            paused = True
+            Progress.stop_keys()
+            overall.prompt_question = progress_text(prompt, width=None)
+            overall.prompt_value = ""
+            overall.prompt_cursor = 0
+            overall.diagnostic_offset = 0
+            progress_print(overall.prompt_question, file=sys.stderr)
         original = termios.tcgetattr(fd)
         settings = termios.tcgetattr(fd)
         settings[3] &= ~(termios.ICANON | termios.ECHO)
@@ -1981,9 +1988,10 @@ def session_input(prompt):
                 overall.prompt_value = ""
                 overall.prompt_cursor = 0
                 overall.diagnostic_offset = 0
-                Progress._paused -= 1
-                Progress.start_keys()
-                current._render(force=True)
+                if paused:
+                    Progress._paused -= 1
+                    Progress.start_keys()
+                    current._render(force=True)
 
 
 def progress_input(prompt=""):
@@ -7788,8 +7796,11 @@ def inspect_database(request, config, *, limit=25, offset=0):
         # Native inspector commands must emit one JSON document, even in
         # the interactive shell. Archive prior human output before writing it.
         if Progress._session_root is not None:
-            Progress._session_root.flush_deferred_output()
-        builtins.print(json.dumps(payload, ensure_ascii=True, default=str, allow_nan=False))
+            with Progress._lock:
+                Progress._session_root.flush_deferred_output()
+                builtins.print(json.dumps(payload, ensure_ascii=True, default=str, allow_nan=False))
+        else:
+            print(json.dumps(payload, ensure_ascii=True, default=str, allow_nan=False))
 
 
 
