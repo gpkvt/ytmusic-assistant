@@ -1327,6 +1327,14 @@ def test_download_phase_layout_shows_only_current_phase(monkeypatch, width, heig
                 assert "Overall" in lines[-1] or "P" in lines[-1]
 
 
+def test_default_graph_sample_interval_is_one_second():
+    import argparse
+    parser = argparse.ArgumentParser()
+    dl.Progress.add_options(parser)
+    assert parser.parse_args([]).graph_interval == 1.0
+    assert parser.parse_args(["--graph-interval", "5"]).graph_interval == 5.0
+
+
 def test_dashboard_stats_refresh_interval_is_shared_and_retains_busy_cache(monkeypatch):
     now = [100.0]
     monkeypatch.setattr(dl.time, "monotonic", lambda: now[0])
