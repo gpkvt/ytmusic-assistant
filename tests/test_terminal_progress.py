@@ -544,7 +544,7 @@ def test_diagnostics_reserve_twelve_lines_and_keep_footer_last(terminal):
             assert len(lines) <= 24
             assert "Checking tracks" in lines[13]
             assert "Overall progress" in lines[-1]
-            assert len(dl.Progress._operation.diagnostics) == 12
+            assert len(dl.Progress._operation.diagnostics) == 20
             small = phase.render_lines(120, 5)
             assert len(small) <= 5 and "Overall progress" in small[-1]
             assert small[1] == "Error 19"
@@ -1883,3 +1883,68 @@ def test_tag_color_depends_only_on_displayed_weight(terminal, monkeypatch, categ
         assert phase.styled_line(line, tag_width=120) == expected
         monkeypatch.setenv("TERM", "dumb")
         assert phase.styled_line(line, tag_width=120) == line
+
+
+def test_diagnostic_scrollback_holds_position_and_returns_live(terminal, monkeypatch):
+    monkeypatch.setattr(dl.Progress, "GRAPH_STYLE", "off")
+    with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
+        for i in range(30):
+            dl.Progress.remember_diagnostic(f"Warning {i}")
+        assert phase.diagnostic_lines(120, 24) == [f"Warning {i}" for i in range(18, 30)]
+        assert not phase.handle_progress_input(b"\x1b[5")
+        assert phase.handle_progress_input(b"~")
+        assert phase.diagnostic_lines(120, 24) == [f"Warning {i}" for i in range(6, 18)]
+        for i in range(30, 35):
+            dl.Progress.remember_diagnostic(f"Warning {i}")
+        assert phase.diagnostic_lines(120, 24) == [f"Warning {i}" for i in range(6, 18)]
+        assert phase.handle_progress_input(b"\x1b[A")
+        assert phase.diagnostic_lines(120, 24)[0] == "Warning 5"
+        assert phase.handle_progress_input(b"\x1b[B")
+        assert phase.diagnostic_lines(120, 24)[0] == "Warning 6"
+        with monkeypatch.context() as m:
+            m.setattr(dl.Progress, "_key_state", (0, None))
+            header = phase.application_header(120, 24)
+            assert "Diag 7-18/35" in header and "PgUp/PgDn End" in header
+        assert phase.handle_progress_input(b"\x1b[F")
+        assert phase.diagnostic_lines(120, 24) == [f"Warning {i}" for i in range(23, 35)]
+        dl.Progress.remember_diagnostic("Warning 35")
+        assert phase.diagnostic_lines(120, 24)[-1] == "Warning 35"
+
+
+def test_diagnostic_history_cap_and_resize(terminal, monkeypatch):
+    monkeypatch.setattr(dl.Progress, "DIAGNOSTIC_HISTORY_SIZE", 20)
+    with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
+        for i in range(30):
+            dl.Progress.remember_diagnostic(f"Error {i}")
+        overall = dl.Progress._operation
+        assert len(overall.diagnostics) == 20
+        assert phase.handle_progress_input(b"\x1b[H")
+        assert phase.diagnostic_lines(120, 24)[0] == "Error 10"
+        dl.Progress.remember_diagnostic("Error 30")
+        assert phase.diagnostic_lines(120, 24)[0] == "Error 11"
+        assert len(phase.diagnostic_lines(120, 5)) == 1
+        assert len(phase.diagnostic_lines(120, 24)) == 12
+        assert phase.handle_progress_input(b"\x1b[6~")
+        assert phase.diagnostic_lines(120, 24)[-1] == "Error 30"
+    with dl.Progress.operation():
+        assert not dl.Progress._operation.diagnostics
+        assert dl.Progress._operation.diagnostic_offset == 0
+
+
+@pytest.mark.parametrize("height", [24, 50])
+def test_mouse_wheel_scrolls_only_diagnostic_rows(terminal, monkeypatch, height):
+    monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: height)
+    monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
+    with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
+        for i in range(30):
+            dl.Progress.remember_diagnostic(f"Warning {i}")
+        phase._render()
+        start, end = phase._diagnostic_region
+        with monkeypatch.context() as m:
+            m.setattr(dl.Progress, "_mouse_active", True)
+            assert not phase.handle_progress_input(b"\x1b[<64;1;1M")
+            assert phase.handle_progress_input(f"\x1b[<64;1;{start}M".encode())
+            assert phase.diagnostic_lines(120, height)[-1] == "Warning 28"
+            assert not phase.handle_progress_input(f"\x1b[<65;1;{end}m".encode())
+            assert phase.handle_progress_input(f"\x1b[<65;1;{end}M".encode())
+            assert phase.diagnostic_lines(120, height)[-1] == "Warning 29"
