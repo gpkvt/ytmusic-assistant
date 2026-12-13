@@ -10504,6 +10504,9 @@ def resume_search_results(yt, items, title, function, label, work, phase, eviden
                 if isinstance(rows, list):
                     work.put(phase, key(item), resume_music_data(rows))
             yield item, rows
+        # Let the final live result advance its progress scope normally.
+        if missing:
+            next(live, None)
     finally:
         close = getattr(live, "close", None)
         if close is not None:
@@ -10523,9 +10526,12 @@ def resume_relative_folder(folder):
 
 
 def resume_component(value):
-    return (isinstance(value, str) and value not in ("", ".", "..")
-            and not value.startswith(".") and len(value.encode("utf-8")) <= 255
-            and all(ch.isprintable() and ch not in "/\\" for ch in value))
+    try:
+        return (isinstance(value, str) and value not in ("", ".", "..")
+                and not value.startswith(".") and len(value.encode("utf-8")) <= 255
+                and all(ch.isprintable() and ch not in "/\\" for ch in value))
+    except UnicodeError:
+        return False
 
 
 def resume_folder(parts):
