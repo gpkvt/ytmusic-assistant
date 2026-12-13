@@ -12887,6 +12887,12 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                         audio_by_position[position] = audio
                         continue
                     needs_tags = not complete_all or (job.status != "linked" and audio.stat().st_nlink == 1)
+                    if restriction_outcome is not None and needs_tags:
+                        # A link count may have changed since classification.
+                        # Never start network tagging with a closed gate.
+                        deferred_processing.add((index, key))
+                        audio_by_position[position] = audio
+                        continue
                     if needs_tags:
                         tag(audio, row, job)
                     if complete_all:
