@@ -10687,9 +10687,28 @@ def resume_qualified_snapshot(rows):
     return qualified
 
 
+# A fallback order also covers older journals without a saved phase plan.
+_RESUME_PHASE_ORDER = (
+    "Scanning local audio", "Matching loose songs", "Checking candidate albums",
+    "Selecting releases", "Finding artist", "Reading discography",
+    "Selecting targets", "Resolving targets", "Checking tracks",
+    "Downloading tracks", "Processing audio",
+)
+
+
 def resume_start_phase(work, name, *, phase_rate=False):
     if work is not None:
-        work.put("phase", "current", {"name": name})
+        saved = work.get("phase", "current")
+        previous = saved.get("name") if isinstance(saved, dict) else None
+        plan = work.get("phase", "plan")
+        order = (plan if isinstance(plan, list) and name in plan and previous in plan
+                 else _RESUME_PHASE_ORDER)
+        # Keep the durable high-water mark, not the transient active phase.
+        # It is a historical hint, never proof that earlier data is still valid.
+        if (previous not in order or
+                (name in order and order.index(name) >= order.index(previous))):
+            work.put("phase", "current", {"name": name})
+    # The live dashboard still describes the actual work being performed.
     Progress.start_phase(name, phase_rate=phase_rate)
 
 
@@ -11823,8 +11842,12 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             saved_phase = work.get("phase", "current")
             name = saved_phase.get("name") if isinstance(saved_phase, dict) else None
             status_print("info", f"Restored {len(work.records):,} saved phase work records"
-                         + (f"; last phase: {summary_text(name)}." if isinstance(name, str) else "."))
+                         + (f"; furthest saved phase: {summary_text(name)}." if isinstance(name, str) else "."))
     args.resume_work = work
+    # Keep a verified selected-target recipe intact until its queue and
+    # completed processing decisions have been reconstructed. A partial
+    # replay is not a newer authoritative pending-work snapshot.
+    preserve_replay_recipe = work is not None and retry and minimum is None
 
     def checkpoint(targets, *, discovery_minimum=None, force=True):
         nonlocal resume_path, resume_identity, last_checkpoint, work
@@ -12129,7 +12152,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         record_json_result("download_resolution", {"deferred": len(resolution_issues),
                                                    "issues": resolution_issues})
         if not plans:
-            require_checkpoint(deferred_targets)
+            if not preserve_replay_recipe:
+                require_checkpoint(deferred_targets)
             if resume_path is not None and not args.dry_run:
                 status_print("info", f"Resume file: {resume_path}")
                 record_json_result("download_resume", {"path": str(resume_path)})
@@ -12163,7 +12187,11 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         status_print("info", 'Cancelled.')
         return
     if retry:
-        require_checkpoint(initial_resume)
+        if preserve_replay_recipe:
+            if resume_file_identity(resume_path, config) != resume_identity:
+                raise ResumeWorkError("Resume recipe changed during reconstruction; cannot continue safely.")
+        else:
+            require_checkpoint(initial_resume)
         if work is not None:
             for saved in unsaved_plans:
                 save_resolved_plan(work, *saved)
@@ -12448,6 +12476,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
     entry_count = sum(len(entries) for _, _, entries, _, _ in plans)
     Progress.plan_overall(3 * entry_count + len(plans))
     phase_scope = album_evidence_digest([plan[4] for plan in plans])
+    checks_ready = False
     try:
         restored_checks = {}
         restored_transfers = 0
@@ -12568,6 +12597,11 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             resume_skip_phase("Checking tracks")
         resume_finish_phase(work, "Checking tracks", phase_scope,
                             {"checked": len(jobs), "pending": len(pending)})
+        if preserve_replay_recipe:
+            # Only now can the recipe be replaced: all selected jobs,
+            # deferred targets and valid completed processing marks are known.
+            require_checkpoint(outstanding_targets(jobs, processed, manifest_done))
+        checks_ready = True
         Progress.advance_overall(restored_transfers, restored=True)
         Progress.advance_overall(entry_count - len(pending) - restored_transfers)
         if restored_processed:
@@ -12767,19 +12801,23 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         discovery_minimum = discovery_retry.get("minimum") if isinstance(discovery_retry, dict) else None
         discovery_pending = (type(discovery_minimum) is int and 1 <= discovery_minimum <= 999999
                              and (not complete_all or discovery_minimum == 1))
-        if discovery_pending:
-            # Record finished selections before narrowing the recipe, even if
-            # other transfers remain. They must survive every replay boundary.
-            remember_discovery_completions(remaining)
-        if remaining:
-            checkpoint(remaining)
-        elif discovery_pending:
-            if checkpoint([], discovery_minimum=discovery_minimum):
-                status_print("info", "Selected downloads completed; deferred album discovery retained for resume.")
+        retain_replay_recipe = preserve_replay_recipe and not checks_ready
+        if retain_replay_recipe:
+            status_print("info", "Resume reconstruction stopped; previous checkpoint and later phase work retained.")
         else:
-            retire(resume_path, resume_identity)
-            retire(previous_resume, previous_identity)
-            resume_path = None
+            if discovery_pending:
+                # Record finished selections before narrowing the recipe, even if
+                # other transfers remain. They must survive every replay boundary.
+                remember_discovery_completions(remaining)
+            if remaining:
+                checkpoint(remaining)
+            elif discovery_pending:
+                if checkpoint([], discovery_minimum=discovery_minimum):
+                    status_print("info", "Selected downloads completed; deferred album discovery retained for resume.")
+            else:
+                retire(resume_path, resume_identity)
+                retire(previous_resume, previous_identity)
+                resume_path = None
         if metadata_tagger is not None:
             cache = getattr(metadata_tagger, "tag_cache", None)
             if cache is not None:
@@ -12798,7 +12836,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         if aborted:
             print("  Run stopped before all processing completed; see the error below.")
         incomplete = incomplete or manifest_problem or bool(deferred_targets) or discovery_pending
-        if remaining or discovery_pending:
+        if remaining or discovery_pending or retain_replay_recipe:
             available_resume = resume_path or (previous_resume if previous_identity is not None else None)
             if available_resume is not None:
                 status_print("info", f"Resume file: {available_resume}")
