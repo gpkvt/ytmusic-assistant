@@ -12822,7 +12822,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             if remaining_pending:
                 prepare_transfer()
             if streamed:
-                status_print("info", f"Pipeline: {streamed_completed:,} transfer decisions completed during track checks.")
+                status_print("info", f"Pipeline: {streamed_completed:,} transfer decisions completed in the streaming scheduler.")
             status_print("info", f'{len(remaining_pending)} unique pending downloads; starting limit {throttle.limit} simultaneous downloads.', flush=True)
             transfer = Progress("Downloading tracks", restored_transfers + len(pending),
                                 stack_items=True, track_overall=True, phase_rate=True)
