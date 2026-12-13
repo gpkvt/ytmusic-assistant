@@ -12586,10 +12586,13 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             group_for = {}
             eligible = set()
             try:
-                protected = {path.parent.resolve() for paths in (reuse_index or {}).values()
-                             for path in paths}
+                source_folders = {path.parent for paths in (reuse_index or {}).values() for path in paths}
+                protected = {folder.resolve() for folder in source_folders}
+                resolved_folders = {}
                 for key, job in jobs.items():
-                    folder = job.folder.resolve()
+                    if job.folder not in resolved_folders:
+                        resolved_folders[job.folder] = job.folder.resolve()
+                    folder = resolved_folders[job.folder]
                     title = repair_music_text(job.filename).casefold()
                     while True:
                         stripped = re.sub(r"^(?:(?:\d{2,4})-)?\d{2,4} - ", "", title)
@@ -12599,7 +12602,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     group = (folder, title)
                     group_for[key] = group
                     groups.setdefault(group, []).append(key)
-                eligible = {group for group in groups if group[0] not in protected}
+                eligible = {group for group, keys in groups.items()
+                            if len(keys) == 1 and group[0] not in protected}
                 if complete_all:
                     eligible.difference_update(group_for[key] for key, (job, _) in needed.items()
                                                if has_reuse_candidates(job))
@@ -12650,7 +12654,32 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 checking = Progress("Checking tracks / streaming downloads", len(needed) + restored_count,
                                     stack_items=True, phase_rate=True)
                 checking.restore_completed(restored_count)
-                with (checking, checking.defer_transfer_output(),
+                transfer_only = False
+
+                @contextmanager
+                def retain_drained_checks():
+                    try:
+                        yield
+                    except BaseException as exc:
+                        # Both pools have drained here. Retain completed
+                        # read-only decisions without starting further writes
+                        # after a journal failure.
+                        if not isinstance(exc, ResumeWorkError):
+                            for future, key in check_futures.items():
+                                if future.cancelled():
+                                    continue
+                                try:
+                                    existing = future.result()
+                                except BaseException:
+                                    continue
+                                try:
+                                    record_check(key, existing)
+                                except ResumeWorkError:
+                                    status_print("warning", "Could not checkpoint drained checks; earlier resume data retained.")
+                                    break
+                        raise
+
+                with (checking, checking.defer_transfer_output(), retain_drained_checks(),
                       ThreadPoolExecutor(max_workers=4) as check_pool,
                       ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as download_pool):
                     try:
@@ -12680,6 +12709,20 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                             active = set(check_futures) | set(download_futures)
                             if not active:
                                 break
+                            if exhausted and not check_futures and not reuse and not transfer_only:
+                                # Keep the live worker rows, but switch the
+                                # primary graph from checks to transfers once
+                                # checking is actually finished. Never mix rates.
+                                Progress.start_phase("Downloading tracks", phase_rate=True)
+                                with Progress._lock:
+                                    checking.title = "Downloading tracks"
+                                    checking.total = len(pending) + restored_transfers
+                                    checking.restore_completed(restored_transfers + streamed_completed)
+                                    checking.started = time.monotonic()
+                                    if Progress._operation is not None:
+                                        checking.rate_phase_scope = Progress._operation.rate_phase_scope
+                                        Progress._operation.reset_rate_scope(checking)
+                                transfer_only = True
                             if check_futures:
                                 from concurrent.futures import as_completed
                                 from contextlib import closing
@@ -12713,6 +12756,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                     if job.status != "pending":
                                         streamed_completed += 1
                                         Progress.advance_overall()
+                                        if transfer_only:
+                                            checking.advance()
                                     progress_status(f'{job.status}: {label(job.row)}', flush=True)
                             if failure is not None:
                                 raise failure
