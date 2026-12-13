@@ -12640,14 +12640,14 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                             resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
                             Progress.advance_overall()
 
-            for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
-                for key, (row, folder, filename) in zip(manifest, entries):
-                    if key is not None and jobs[key].status == "skipped":
-                        work_key = resume_processed_key(target, row, folder, filename, complete_all,
-                                                        getattr(args, "playlist_directory", False))
-                        if saved_processed_audio(work, work_key, folder, jobs[key].audio):
-                            processed.add((index, key))
-                            restored_processed.add((index, key))
+        for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
+            for key, (row, folder, filename) in zip(manifest, entries):
+                if key is not None and jobs[key].status == "skipped":
+                    work_key = resume_processed_key(target, row, folder, filename, complete_all,
+                                                    getattr(args, "playlist_directory", False))
+                    if saved_processed_audio(work, work_key, folder, jobs[key].audio):
+                        processed.add((index, key))
+                        restored_processed.add((index, key))
         # Preserve the original target/track order even when restored and
         # freshly checked jobs were discovered in separate passes.
         pending = {key: jobs[key] for key in jobs if key in pending}
