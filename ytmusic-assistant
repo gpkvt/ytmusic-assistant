@@ -3353,7 +3353,7 @@ def _main(*, json_output=False):
     parser.add_argument('--steam-collection', help='Exact Steam collection tag (default: favorite); requires --steam-collections-file')
     parser.add_argument('--db-limit', type=int, default=None, metavar='N', help='Rows per local database browse/search page (1–200; default 25)')
     parser.add_argument('--db-offset', type=int, default=None, metavar='N', help='Skip N matching database rows (default 0)')
-    from sync_mp3 import add_copy_options, copy_request, run_sync
+    from sync_mp3 import add_copy_options
     add_copy_options(parser)
     maintenance = parser.add_mutually_exclusive_group()
     maintenance.add_argument('--sync-mp3', '--copy-mp3', action='store_true', help='Copy missing local audio as MP3 to --destination; no authentication or inference')
@@ -3412,6 +3412,8 @@ def _main(*, json_output=False):
 
 
 def _run_main(args, parser):
+    from sync_mp3 import copy_request, run_sync
+
     copy_command = copy_request(' '.join(args.command))
     if args.sync_mp3 or copy_command:
         if ((args.sync_mp3 and args.command and not copy_command) or args.recheck or
