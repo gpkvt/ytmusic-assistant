@@ -10603,7 +10603,9 @@ def resume_loose_snapshot(value):
 
 
 def resume_qualified_rows(qualified):
-    return [dict(option, _local_titles=sorted(option["_local_titles"]))
+    return [dict(option, year=resume_music_data(option["year"]),
+                 type=resume_music_data(option["type"]),
+                 _local_titles=sorted(option["_local_titles"]))
             for option in qualified.values()]
 
 
@@ -11840,9 +11842,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         save_selection = False
     if work is not None:
         work.put("phase", "plan", list(phase_plan))
-        if all(known) and known:
-            resume_finish_phase(work, "Selecting targets", "selected",
-                                [retry_target_scope(target, target["kind"], target.get("id")) for target in known])
+        if all(known) and known and resume_phase_result(work, "Selecting targets", "selected") is None:
+            resume_finish_phase(work, "Selecting targets", "selected", known)
     plans_by_index = {}
     remaining_indices = []
     for index, target in enumerate(targets_to_resolve):
@@ -11879,6 +11880,9 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 known[index] = retry_target_scope(target, kind, ident)
                 if all(known):
                     require_checkpoint(known)
+                    if work is not None:
+                        work.put("phase", "plan", list(phase_plan))
+                        resume_finish_phase(work, "Selecting targets", "selected", known)
                     save_selection = False
             resolved_target = retry_target_scope(target, kind, ident)
             entries = []
