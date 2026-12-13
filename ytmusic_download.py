@@ -12730,7 +12730,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 job = jobs[key]
                 audio = job.audio
                 if audio is None:
-                    if job.status == "pending":
+                    if job.status == "pending" or restriction_outcome is not None:
                         deferred_context = True
                     continue
                 if (index, key) in restored_processed:
