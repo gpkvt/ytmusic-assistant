@@ -3279,6 +3279,14 @@ def capture_json_stdout(output):
                 os.close(saved_fd)
 
 
+class TerminalArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        if Progress._session_root is not None:
+            status_print("failure", f"Error: {message}", file=sys.stderr)
+            raise SystemExit(2)
+        return super().error(message)
+
+
 class JsonArgumentParser(argparse.ArgumentParser):
     def error(self, message):
         status_print("failure", f"Error: {message}", file=sys.stderr)
@@ -3313,7 +3321,7 @@ def main():
 
 @Progress.operation()
 def _main(*, json_output=False):
-    parser = (JsonArgumentParser if json_output else argparse.ArgumentParser)(
+    parser = (JsonArgumentParser if json_output else TerminalArgumentParser)(
         description=__doc__, epilog=f"ytmusic-assistant {application_version()}")
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
     parser.add_argument('command', nargs='*', help='Music request, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
