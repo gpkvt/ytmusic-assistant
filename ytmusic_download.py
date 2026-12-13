@@ -12796,44 +12796,46 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 job, _ = needed[key]
                 return find_audio(job.folder, job.filename, fmt, job.row, repair=False)
 
-            reuse = []
+            reuse = {}
 
-            def has_reuse_candidates(job):
+            def reuse_paths(job):
                 identity = completion_identity(job.row.get("album_download_title"),
                                                job.row.get("title"), credits(job.row))
-                return bool((reuse_index or {}).get(identity))
+                return (reuse_index or {}).get(identity, ())
 
-            # Group potentially overlapping destinations, including numbered
-            # filename aliases, case variants and symlinked directory aliases.
-            # Unrelated names can proceed independently even in the same album.
-            # For canonical completion, also fence every possible reuse-source
-            # directory and every destination with candidates until reuse is done.
+            # Fence exact potentially overlapping audio destinations, not
+            # entire album directories. A missing song in an existing album
+            # must not wait for unrelated local reuse sources in that album.
             from collections import Counter, deque
             groups = {}
             group_for = {}
+            reuse_sources = {}
+            source_users = Counter()
             eligible = set()
+            resolved_folders = {}
+
+            def destination_group(folder, filename):
+                if folder not in resolved_folders:
+                    resolved_folders[folder] = folder.resolve()
+                title = repair_music_text(filename).casefold()
+                while True:
+                    stripped = re.sub(r"^(?:(?:\d{2,4})-)?\d{2,4} - ", "", title)
+                    if stripped == title:
+                        return resolved_folders[folder], title
+                    title = stripped
+
             try:
-                source_folders = {path.parent for paths in (reuse_index or {}).values() for path in paths}
-                protected = {folder.resolve() for folder in source_folders}
-                resolved_folders = {}
                 for key, job in jobs.items():
-                    if job.folder not in resolved_folders:
-                        resolved_folders[job.folder] = job.folder.resolve()
-                    folder = resolved_folders[job.folder]
-                    title = repair_music_text(job.filename).casefold()
-                    while True:
-                        stripped = re.sub(r"^(?:(?:\d{2,4})-)?\d{2,4} - ", "", title)
-                        if stripped == title:
-                            break
-                        title = stripped
-                    group = (folder, title)
+                    group = destination_group(job.folder, job.filename)
                     group_for[key] = group
                     groups.setdefault(group, []).append(key)
-                eligible = {group for group, keys in groups.items()
-                            if len(keys) == 1 and group[0] not in protected}
+                eligible = {group for group, keys in groups.items() if len(keys) == 1}
                 if complete_all:
-                    eligible.difference_update(group_for[key] for key, (job, _) in needed.items()
-                                               if has_reuse_candidates(job))
+                    for key, (job, _) in needed.items():
+                        sources = {destination_group(path.parent, path.stem) for path in reuse_paths(job)}
+                        if sources:
+                            reuse_sources[key] = sources
+                            source_users.update(sources)
             except (OSError, RuntimeError):
                 eligible.clear()
             streaming = work is not None and len(groups) > 1 and bool(eligible)
@@ -12845,11 +12847,25 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     job.audio, job.status = existing, "skipped"
                     if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
                         restored_transfers += 1
-                elif complete_all and (not streaming or has_reuse_candidates(job)):
-                    # Canonical publication may change a probe's source inode.
-                    # Defer all hardlink work until the read-only and transfer pools drain.
-                    reuse.append(key)
+                elif complete_all and (not streaming or key in reuse_sources):
+                    # Candidate-dependent jobs complete checking only after
+                    # their own reuse decision has been verified and published.
+                    reuse[key] = None
                     return
+                else:
+                    pending[key] = job
+                resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
+                Progress.advance_overall()
+
+            def finish_reuse(key):
+                nonlocal restored_transfers
+                job, _ = needed[key]
+                job.audio = completion_reuse(Path.home() / "Music", job.row, job.folder,
+                                             job.filename, fmt, reuse_index)
+                if job.audio is not None:
+                    job.status = "linked"
+                    if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
+                        restored_transfers += 1
                 else:
                     pending[key] = job
                 resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
@@ -12860,16 +12876,47 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 # changes the journal or dispatches the next stage.
                 counts = Counter(group_for[key] for key in needed)
                 ready = deque()
+                queued = set()
+                ready_reuse = deque()
+                reuse_waiters = {}
+                reuse_blockers = {}
 
                 def enqueue(group):
-                    if group not in eligible:
+                    if group not in eligible or counts[group] or source_users[group]:
                         return
                     for key in groups[group]:
-                        if key in pending:
+                        if key in pending and key not in queued:
                             job = pending[key]
                             journal_key = resume_checked_key(job.row, job.folder, job.filename, fmt)
                             if journal_key is not None and work.get("checked-track", journal_key) == {"pending": True}:
                                 ready.append(key)
+                                queued.add(key)
+
+                def release_sources(key):
+                    for source in reuse_sources.get(key, ()):
+                        source_users[source] -= 1
+                        if not source_users[source]:
+                            enqueue(source)
+
+                def queue_reuse(key):
+                    if group_for[key] not in eligible:
+                        return  # Potential destination aliases retain the safe fallback.
+                    blockers = {source for source in reuse_sources[key] if counts[source]}
+                    reuse_blockers[key] = len(blockers)
+                    if not blockers:
+                        ready_reuse.append(key)
+                    else:
+                        for source in blockers:
+                            reuse_waiters.setdefault(source, []).append(key)
+
+                def complete_group(group):
+                    if counts[group]:
+                        return
+                    enqueue(group)
+                    for key in reuse_waiters.pop(group, ()):
+                        reuse_blockers[key] -= 1
+                        if not reuse_blockers[key]:
+                            ready_reuse.append(key)
 
                 for group in groups:
                     if not counts[group]:
@@ -12937,6 +12984,18 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                                          run_tracked_download, job, phase="Downloading tracks")
                                 download_futures[future] = key
                                 streamed.add(key)
+                            # Reuse publication stays on the owning thread.
+                            # Only the actual candidate source and destination
+                            # probes must have drained, and source_users keeps
+                            # conflicting transfers out until publication.
+                            if ready_reuse:
+                                key = ready_reuse.popleft()
+                                finish_reuse(key)
+                                reuse.pop(key)
+                                checking.advance()
+                                release_sources(key)
+                                enqueue(group_for[key])
+                                continue
                             active = set(check_futures) | set(download_futures)
                             if not active:
                                 break
@@ -12978,11 +13037,14 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                             failure = exc
                                         continue
                                     record_check(key, existing)
-                                    checking.advance()
+                                    if key in reuse:
+                                        queue_reuse(key)
+                                    else:
+                                        checking.advance()
+                                        release_sources(key)
                                     group = group_for[key]
                                     counts[group] -= 1
-                                    if not counts[group]:
-                                        enqueue(group)
+                                    complete_group(group)
                                 else:
                                     download_futures.pop(future)
                                     job = future.result()
@@ -13015,17 +13077,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             if reuse:
                 with Progress("Checking canonical reuse", len(reuse), stack_items=True) as reuse_progress:
                     for key in reuse_progress.items(reuse, check_label):
-                        job, _ = needed[key]
-                        job.audio = completion_reuse(Path.home() / "Music", job.row, job.folder,
-                                                     job.filename, fmt, reuse_index)
-                        if job.audio is not None:
-                            job.status = "linked"
-                            if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
-                                restored_transfers += 1
-                        else:
-                            pending[key] = job
-                        resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
-                        Progress.advance_overall()
+                        finish_reuse(key)
 
         for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
             for key, (row, folder, filename) in zip(manifest, entries):
