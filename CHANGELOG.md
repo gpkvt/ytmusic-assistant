@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix streamed track handoffs for canonical albums and resumed runs: narrow reuse protection to conflicting destinations, complete independent reuse decisions promptly, and admit saved pending transfers during revalidation.
+
 - Give declared download phases stable, adaptive open-table panels with independent status, progress and concurrent worker rows; preserve the fixed terminal header, footer, diagnostic reserve and shared graph.
 
 - Pipeline checked, durably queued independent tracks into the throttled download pool while other checks run; retain alias and canonical-source safety, resume high-water progress and deterministic manifests.

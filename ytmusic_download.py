@@ -1242,6 +1242,12 @@ class Progress:
                     filled = int(bar_width * ratio)
                     full, empty = ("━", "─") if self.unicode_symbols() else ("#", "-")
                     metric = "[" + full * filled + empty * (bar_width - filled) + "] " + metric
+            if view.get("ready") is not None:
+                queue = f" Ready {view['ready']:,} / held {view.get('held', 0):,}"
+                if terminal_cells(metric + queue + timer) <= size:
+                    metric += queue
+                elif terminal_cells(queue.strip() + timer) <= size and done is None:
+                    metric = queue.strip()
             if rate and terminal_cells(metric + " " + rate + timer) <= size:
                 metric += " " + rate
             if terminal_cells(metric + timer) <= size:
@@ -11148,6 +11154,11 @@ def resume_checked_audio(work, row, folder, filename, fmt):
         return None
     key = resume_checked_key(row, folder, filename, fmt)
     data = work.get("checked-track", key) if key is not None else None
+    return resume_validate_checked_record(data, row, folder, filename, fmt)
+
+
+def resume_validate_checked_record(data, row, folder, filename, fmt):
+    """Validate an immutable saved decision without accessing a live journal."""
     if data == {"pending": True}:
         # A completed negative check is a queue decision, NOT proof of
         # absence. The transfer worker always rechecks actual destination
@@ -12725,28 +12736,11 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
     try:
         restored_checks = {}
         restored_transfers = 0
-        # Revalidate saved positive decisions before starting the checking
-        # phase. Missing/stale destinations still go through normal checks.
-        if work is not None and any(phase == "checked-track" for phase, _ in work.records):
-            checks = {}
-            for _, _, entries, _, target in plans:
-                for row, folder, filename in entries:
-                    if retry_selected(target or {}, row):
-                        checks.setdefault(str(folder / filename), (row, folder, filename))
-            def revalidate(key):
-                row, folder, filename = checks[key]
-                return resume_checked_audio(work, row, folder, filename, fmt)
-
-            # Show revalidation in the checking panel, not the furthest
-            # durable phase that happens to be restored from the journal.
-            Progress.start_phase("Checking tracks", phase_rate=True)
-            # The journal and check inputs are read-only until this pool
-            # drains. All checkpoint updates and destination changes remain
-            # on the owning thread; provider pacing is unrelated to these probes.
-            for key, result in parallel_results(
-                    checks, "Revalidating saved track checks", revalidate,
-                    lambda key: label(checks[key][0]), workers=4):
-                restored_checks[key] = result
+        # Snapshot saved decisions on the owning thread. Pending decisions
+        # can enter the transfer pipeline while independent positive records
+        # are revalidated. Workers never read or write the live journal.
+        saved_records = {}
+        fresh_checked = False
         needed = {}
         restored_count = 0
         for index, (kind, title, entries, unavailable, target) in enumerate(plans):
@@ -12766,17 +12760,16 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     continue
                 job = DownloadJob(row, folder, filename)
                 jobs[key] = job
-                existing = restored_checks.get(key)
-                if existing is False:
+                journal_key = resume_checked_key(row, folder, filename, fmt) if work is not None else None
+                data = work.get("checked-track", journal_key) if journal_key is not None else None
+                if data == {"pending": True}:
+                    restored_checks[key] = False
                     pending[key] = job
                     restored_count += 1
-                elif existing is not None:
-                    job.audio, job.status = existing, "skipped"
-                    restored_count += 1
-                    if resume_was_queued(work, row, folder, filename, fmt):
-                        restored_transfers += 1
                 else:
                     needed[key] = (job, album)
+                    if data is not None:
+                        saved_records[key] = data
             manifests.append((kind, title, entries, manifest, unavailable, target))
         Progress.advance_overall(restored_count, restored=True)
         if needed:
@@ -12785,71 +12778,92 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 job, album = needed[key]
                 return f"{album} — {label(job.row)}"
 
-            # Filename repairs can change shared directory entries. Finish
-            # them on the caller before any concurrent read-only probes.
-            with Progress("Preparing track checks", len(needed), stack_items=True) as preparation:
-                for key in preparation.items(needed, check_label):
-                    job, _ = needed[key]
-                    repair_existing_filename(job.folder, repair_music_text(job.filename))
-
-            def check_existing(key):
+            def repair_check(key):
                 job, _ = needed[key]
-                return find_audio(job.folder, job.filename, fmt, job.row, repair=False)
+                repair_existing_filename(job.folder, repair_music_text(job.filename))
 
-            reuse = []
+            def check_existing(key, validate_saved=True):
+                job, _ = needed[key]
+                if validate_saved and key in saved_records:
+                    return resume_validate_checked_record(saved_records[key], job.row,
+                                                           job.folder, job.filename, fmt), True
+                return find_audio(job.folder, job.filename, fmt, job.row, repair=False), False
 
-            def has_reuse_candidates(job):
+            reuse = {}
+
+            def reuse_paths(job):
                 identity = completion_identity(job.row.get("album_download_title"),
                                                job.row.get("title"), credits(job.row))
-                return bool((reuse_index or {}).get(identity))
+                return (reuse_index or {}).get(identity, ())
 
-            # Group potentially overlapping destinations, including numbered
-            # filename aliases, case variants and symlinked directory aliases.
-            # Unrelated names can proceed independently even in the same album.
-            # For canonical completion, also fence every possible reuse-source
-            # directory and every destination with candidates until reuse is done.
+            # Fence exact potentially overlapping audio destinations, not
+            # entire album directories. A missing song in an existing album
+            # must not wait for unrelated local reuse sources in that album.
             from collections import Counter, deque
             groups = {}
             group_for = {}
+            reuse_sources = {}
+            source_users = Counter()
             eligible = set()
+            resolved_folders = {}
+
+            def destination_group(folder, filename):
+                if folder not in resolved_folders:
+                    resolved_folders[folder] = folder.resolve()
+                title = repair_music_text(filename).casefold()
+                while True:
+                    stripped = re.sub(r"^(?:(?:\d{2,4})-)?\d{2,4} - ", "", title)
+                    if stripped == title:
+                        return resolved_folders[folder], title
+                    title = stripped
+
             try:
-                source_folders = {path.parent for paths in (reuse_index or {}).values() for path in paths}
-                protected = {folder.resolve() for folder in source_folders}
-                resolved_folders = {}
                 for key, job in jobs.items():
-                    if job.folder not in resolved_folders:
-                        resolved_folders[job.folder] = job.folder.resolve()
-                    folder = resolved_folders[job.folder]
-                    title = repair_music_text(job.filename).casefold()
-                    while True:
-                        stripped = re.sub(r"^(?:(?:\d{2,4})-)?\d{2,4} - ", "", title)
-                        if stripped == title:
-                            break
-                        title = stripped
-                    group = (folder, title)
+                    group = destination_group(job.folder, job.filename)
                     group_for[key] = group
                     groups.setdefault(group, []).append(key)
-                eligible = {group for group, keys in groups.items()
-                            if len(keys) == 1 and group[0] not in protected}
+                eligible = {group for group, keys in groups.items() if len(keys) == 1}
                 if complete_all:
-                    eligible.difference_update(group_for[key] for key, (job, _) in needed.items()
-                                               if has_reuse_candidates(job))
+                    for key, (job, _) in needed.items():
+                        sources = {destination_group(path.parent, path.stem) for path in reuse_paths(job)}
+                        if sources:
+                            reuse_sources[key] = sources
+                            source_users.update(sources)
             except (OSError, RuntimeError):
                 eligible.clear()
             streaming = work is not None and len(groups) > 1 and bool(eligible)
 
-            def record_check(key, existing):
-                nonlocal restored_transfers
+            def record_check(key, existing, restored=False):
+                nonlocal restored_transfers, fresh_checked
                 job, _ = needed[key]
+                if restored:
+                    restored_checks[key] = existing
+                else:
+                    fresh_checked = True
                 if existing:
                     job.audio, job.status = existing, "skipped"
                     if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
                         restored_transfers += 1
-                elif complete_all and (not streaming or has_reuse_candidates(job)):
-                    # Canonical publication may change a probe's source inode.
-                    # Defer all hardlink work until the read-only and transfer pools drain.
-                    reuse.append(key)
+                elif complete_all and (not streaming or key in reuse_sources):
+                    # Candidate-dependent jobs complete checking only after
+                    # their own reuse decision has been verified and published.
+                    reuse[key] = None
                     return
+                else:
+                    pending[key] = job
+                if not restored:
+                    resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
+                Progress.advance_overall(restored=restored)
+
+            def finish_reuse(key):
+                nonlocal restored_transfers
+                job, _ = needed[key]
+                job.audio = completion_reuse(Path.home() / "Music", job.row, job.folder,
+                                             job.filename, fmt, reuse_index)
+                if job.audio is not None:
+                    job.status = "linked"
+                    if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
+                        restored_transfers += 1
                 else:
                     pending[key] = job
                 resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
@@ -12860,23 +12874,67 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 # changes the journal or dispatches the next stage.
                 counts = Counter(group_for[key] for key in needed)
                 ready = deque()
+                queued = set()
+                ready_reuse = deque()
+                reuse_waiters = {}
+                reuse_blockers = {}
 
                 def enqueue(group):
-                    if group not in eligible:
+                    if group not in eligible or counts[group] or source_users[group]:
                         return
                     for key in groups[group]:
-                        if key in pending:
+                        if key in pending and key not in queued:
                             job = pending[key]
                             journal_key = resume_checked_key(job.row, job.folder, job.filename, fmt)
                             if journal_key is not None and work.get("checked-track", journal_key) == {"pending": True}:
                                 ready.append(key)
+                                queued.add(key)
+
+                def release_sources(key):
+                    for source in reuse_sources.get(key, ()):
+                        source_users[source] -= 1
+                        if not source_users[source]:
+                            enqueue(source)
+
+                def queue_reuse(key):
+                    if group_for[key] not in eligible:
+                        return  # Potential destination aliases retain the safe fallback.
+                    blockers = {source for source in reuse_sources[key] if counts[source]}
+                    reuse_blockers[key] = len(blockers)
+                    if not blockers:
+                        ready_reuse.append(key)
+                    else:
+                        for source in blockers:
+                            reuse_waiters.setdefault(source, []).append(key)
+
+                def complete_group(group):
+                    if counts[group]:
+                        return
+                    enqueue(group)
+                    for key in reuse_waiters.pop(group, ()):
+                        reuse_blockers[key] -= 1
+                        if not reuse_blockers[key]:
+                            ready_reuse.append(key)
 
                 for group in groups:
                     if not counts[group]:
                         enqueue(group)
                 check_iter = iter(needed)
+                retry_checks = deque()
+                prepared_groups = set()
                 check_futures = {}
                 download_futures = {}
+
+                def prepare_group(key):
+                    group = group_for[key]
+                    if group not in prepared_groups:
+                        # Repair all possibly aliased names on the owner
+                        # before any fresh probe in this group. A singleton
+                        # valid saved record needs no repair at all.
+                        for other in groups[group]:
+                            if other in needed:
+                                repair_check(other)
+                        prepared_groups.add(group)
                 exhausted = False
                 checking = Progress("Checking tracks / streaming downloads", len(needed) + restored_count,
                                     stack_items=True, phase_rate=True)
@@ -12896,11 +12954,13 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                 if future.cancelled():
                                     continue
                                 try:
-                                    existing = future.result()
+                                    existing, from_saved = future.result()
                                 except BaseException:
                                     continue
+                                if from_saved and existing is None:
+                                    continue  # Still requires a fresh check.
                                 try:
-                                    record_check(key, existing)
+                                    record_check(key, existing, restored=from_saved)
                                 except ResumeWorkError:
                                     status_print("warning", "Could not checkpoint drained checks; earlier resume data retained.")
                                     break
@@ -12911,13 +12971,22 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                       ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as download_pool):
                     try:
                         while True:
-                            while not exhausted and len(check_futures) < 4:
-                                key = next(check_iter, None)
-                                if key is None:
-                                    exhausted = True
-                                    break
-                                future = checking.submit(check_pool, "Check: " + check_label(key),
-                                                         check_existing, key, phase="Checking tracks")
+                            while (retry_checks or not exhausted) and len(check_futures) < 4:
+                                if retry_checks:
+                                    key = retry_checks.popleft()
+                                    validate_saved = False
+                                else:
+                                    key = next(check_iter, None)
+                                    if key is None:
+                                        exhausted = True
+                                        break
+                                    validate_saved = key in saved_records
+                                if not validate_saved or group_for[key] not in eligible:
+                                    prepare_group(key)
+                                prefix = "Revalidate: " if validate_saved else "Check: "
+                                future = checking.submit(check_pool, prefix + check_label(key),
+                                                         check_existing, key, validate_saved,
+                                                         phase="Checking tracks")
                                 check_futures[future] = key
                             while ready and not throttle.stopped and len(download_futures) < throttle.limit:
                                 key = ready.popleft()
@@ -12937,6 +13006,25 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                                          run_tracked_download, job, phase="Downloading tracks")
                                 download_futures[future] = key
                                 streamed.add(key)
+                            Progress.update_phase_panel(
+                                "Downloading tracks", ready=len(ready),
+                                held=len(reuse) + len(pending) - len(streamed) - len(ready))
+                            # Reuse publication stays on the owning thread.
+                            # Only the actual candidate source and destination
+                            # probes must have drained, and source_users keeps
+                            # conflicting transfers out until publication.
+                            if ready_reuse:
+                                key = ready_reuse.popleft()
+                                checking.note("Canonical reuse: " + check_label(key))
+                                try:
+                                    finish_reuse(key)
+                                finally:
+                                    checking.note("")
+                                reuse.pop(key)
+                                checking.advance()
+                                release_sources(key)
+                                enqueue(group_for[key])
+                                continue
                             active = set(check_futures) | set(download_futures)
                             if not active:
                                 break
@@ -12972,17 +13060,28 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                 if future in check_futures:
                                     key = check_futures.pop(future)
                                     try:
-                                        existing = future.result()
+                                        existing, from_saved = future.result()
                                     except BaseException as exc:
                                         if failure is None:
                                             failure = exc
                                         continue
-                                    record_check(key, existing)
-                                    checking.advance()
+                                    if from_saved and existing is None:
+                                        retry_checks.append(key)
+                                        continue
+                                    record_check(key, existing, restored=from_saved)
+                                    if key in reuse:
+                                        queue_reuse(key)
+                                    else:
+                                        if from_saved:
+                                            with Progress._lock:
+                                                checking.completed += 1
+                                                checking.restored_completed += 1
+                                        else:
+                                            checking.advance()
+                                        release_sources(key)
                                     group = group_for[key]
                                     counts[group] -= 1
-                                    if not counts[group]:
-                                        enqueue(group)
+                                    complete_group(group)
                                 else:
                                     download_futures.pop(future)
                                     job = future.result()
@@ -13007,25 +13106,29 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 if throttle.stopped or time.monotonic() < throttle.cooldown:
                     raise DownloadError("Download queue deferred by service restrictions; successful and partial files retained. Retry later.")
             else:
-                for key, existing in parallel_results(
-                        needed, "Checking tracks", check_existing, check_label,
-                        workers=4, restored=restored_count, stack_items=True, phase_rate=True):
+                # A non-streamable batch retains the safe repair barrier.
+                # Keep restored validations separate from fresh-check rates.
+                validated = set()
+                for key, (existing, _) in parallel_results(
+                        saved_records, "Revalidating saved track checks", check_existing,
+                        check_label, workers=4, stack_items=True):
+                    if existing is not None:
+                        record_check(key, existing, restored=True)
+                        validated.add(key)
+                fresh = [key for key in needed if key not in validated]
+                with Progress("Preparing track checks", len(fresh), stack_items=True) as preparation:
+                    for key in preparation.items(fresh, check_label):
+                        repair_check(key)
+                for key, (existing, _) in parallel_results(
+                        fresh, "Checking tracks", lambda key: check_existing(key, False), check_label,
+                        workers=4, restored=restored_count + len(validated),
+                        stack_items=True, phase_rate=True):
                     record_check(key, existing)
 
             if reuse:
                 with Progress("Checking canonical reuse", len(reuse), stack_items=True) as reuse_progress:
                     for key in reuse_progress.items(reuse, check_label):
-                        job, _ = needed[key]
-                        job.audio = completion_reuse(Path.home() / "Music", job.row, job.folder,
-                                                     job.filename, fmt, reuse_index)
-                        if job.audio is not None:
-                            job.status = "linked"
-                            if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
-                                restored_transfers += 1
-                        else:
-                            pending[key] = job
-                        resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
-                        Progress.advance_overall()
+                        finish_reuse(key)
 
         for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
             for key, (row, folder, filename) in zip(manifest, entries):
@@ -13038,7 +13141,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         # Preserve the original target/track order even when restored and
         # freshly checked jobs were discovered in separate passes.
         pending = {key: jobs[key] for key in jobs if key in pending}
-        if not needed and any(value is not None for value in restored_checks.values()):
+        if not fresh_checked and restored_checks:
             resume_skip_phase("Checking tracks")
         resume_finish_phase(work, "Checking tracks", phase_scope,
                             {"checked": len(jobs), "pending": len(pending)})
@@ -13051,6 +13154,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         Progress.advance_overall(entry_count - len(pending) - restored_transfers)
         if restored_processed:
             status_print("info", f"Restored {len(restored_processed):,} verified completed track processing entries.")
+        Progress.update_phase_panel("Downloading tracks", ready=None, held=None)
         if pending:
             resume_start_phase(work, "Downloading tracks", phase_rate=True)
             if restored_transfers:
