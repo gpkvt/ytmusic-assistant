@@ -1418,7 +1418,7 @@ def progress_iter(iterable, title, label=None, *, total=None, stack_items=False,
         yield from progress.items(iterable, label)
 
 
-def parallel_results(items, title, function, label=str, *, workers=4, capture_errors=False):
+def parallel_results(items, title, function, label=str, *, workers=4, capture_errors=False, restored=0):
     """Bound independent jobs; yield (item, result) in input order.
 
     Only actual running jobs have live rows. Buffer at most twice the worker
@@ -1446,7 +1446,9 @@ def parallel_results(items, title, function, label=str, *, workers=4, capture_er
         return
     iterator = iter(items)
     pending = deque()
-    with Progress(title, total) as progress, ThreadPoolExecutor(max_workers=workers) as pool:
+    progress = Progress(title, total + restored if total is not None else None)
+    progress.completed = restored
+    with progress, ThreadPoolExecutor(max_workers=workers) as pool:
         def submit_next():
             try:
                 item = next(iterator)
@@ -1472,7 +1474,7 @@ def parallel_results(items, title, function, label=str, *, workers=4, capture_er
                 future.cancel()
 
 
-def catalogue_results(yt, items, title, function, label=str, *, capture_errors=False):
+def catalogue_results(yt, items, title, function, label=str, *, capture_errors=False, restored=0):
     """Run independent read-only catalogue jobs with isolated client sessions.
 
     Only the CLI's explicit browser-auth factory opts in. Other supplied clients
@@ -1485,14 +1487,17 @@ def catalogue_results(yt, items, title, function, label=str, *, capture_errors=F
     items = list(items)
     factory = getattr(yt, "__dict__", {}).get("_assistant_read_factory")
     if not factory or len(items) < 2 or threading.current_thread() is not threading.main_thread():
-        for item in progress_iter(items, title, label):
-            try:
-                result = function(yt, item)
-            except Exception as exc:
-                if not capture_errors:
-                    raise
-                result = exc
-            yield item, result
+        progress = Progress(title, len(items) + restored)
+        progress.completed = restored
+        with progress:
+            for item in progress.items(items, label):
+                try:
+                    result = function(yt, item)
+                except Exception as exc:
+                    if not capture_errors:
+                        raise
+                    result = exc
+                yield item, result
         return
     workers = min(4, len(items))
     available = SimpleQueue()
@@ -1513,7 +1518,7 @@ def catalogue_results(yt, items, title, function, label=str, *, capture_errors=F
                 available.put(client)
 
         yield from parallel_results(items, title, run, label, workers=workers,
-                                    capture_errors=capture_errors)
+                                    capture_errors=capture_errors, restored=restored)
 
 
 def progress_status(*args, **kwargs):
@@ -5750,7 +5755,7 @@ class AudioTagCache:
             return 0
 
 
-def iter_audio_tags(cache, paths, ffprobe, title, label=str):
+def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None):
     """Prefetch independent ffprobe misses, never share the cache connection.
 
     Yield (path, tags, error) in scan order. All cache lookups, freshness
@@ -5791,6 +5796,10 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str):
                             raise DownloadError("Unsafe or unavailable audio path.")
                         stamp = cache.stamp(absolute)
                         cached = cache.lookup_cached(stamp)
+                        restored = False
+                        if cached is None and resume_work is not None:
+                            cached = resume_scan_tags(resume_work, stamp)
+                            restored = cached is not None
                         key = stamp
                         if cached is not None:
                             future = None
@@ -5798,11 +5807,11 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str):
                             future = jobs[key]
                         else:
                             future = jobs[key] = progress.submit(pool, label(path), probe, path)
-                        prepared.append((path, stamp, cached, future, None))
+                        prepared.append((path, stamp, cached, future, restored, None))
                     except Exception as exc:
-                        prepared.append((path, None, None, None, exc))
+                        prepared.append((path, None, None, None, False, exc))
 
-                for path, stamp, cached, future, error in prepared:
+                for path, stamp, cached, future, restored, error in prepared:
                     progress.note(label(path))
                     tags = None
                     if error is None:
@@ -5814,15 +5823,22 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str):
                             result = future.result() if future is not None else cached
                             if stamp is not None and (not cache.eligible(path) or cache.stamp(path) != stamp):
                                 raise DownloadError("Audio changed while reading tags.")
-                            if cached is not None:
-                                # The original stamp is still checked inside tags().
-                                cache.session.setdefault(stamp, cached)
-                            tags = cache.tags(path, lambda: result, expected_stamp=stamp)
+                            if restored:
+                                # These are only the four fields needed for album
+                                # discovery, not a complete persistent tag-cache row.
+                                tags = dict(result)
+                            else:
+                                if cached is not None:
+                                    # The original stamp is still checked inside tags().
+                                    cache.session.setdefault(stamp, cached)
+                                tags = cache.tags(path, lambda: result, expected_stamp=stamp)
                             if stamp is not None and cache.stamp(path) != stamp:
                                 raise DownloadError("Audio changed while reading tags.")
                         except Exception as exc:
                             error = exc
                             tags = None
+                    if error is None and resume_work is not None and not restored:
+                        save_resume_scan_tags(resume_work, stamp, tags)
                     progress.advance()
                     yield path, tags, error
             finally:
@@ -10295,10 +10311,375 @@ def find_resume_files(config):
     return [path for _, path in sorted(found, reverse=True)]
 
 
+
+class ResumeWorkError(DownloadError):
+    """The operation cannot safely continue without its work journal."""
+
+
+def resume_work_path(path):
+    return Path(path).with_suffix(".work.jsonl")
+
+
+class ResumeWork:
+    """Private, per-run, append-only checkpoints of completed logical work.
+
+    The resume recipe is still authoritative for pending audio IDs. Each journal
+    record is committed before the next logical unit; a torn final record is
+    discarded, while an invalid complete record fails closed.
+    """
+
+    LIMIT = 128 * 1024 * 1024
+    PHASES = {"phase", "local-tags", "loose-search", "album-search", "album-detail", "release-choice",
+              "resolved-target", "processed-track"}
+
+    def __init__(self, path):
+        self.path = resume_work_path(path)
+        self.fd = None
+        self.records = {}
+        self.size = 0
+
+    def __enter__(self):
+        import fcntl
+        import json
+        import stat
+        try:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+                              | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+            info = os.fstat(self.fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077
+                    or info.st_size > self.LIMIT):
+                raise ValueError
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with os.fdopen(os.dup(self.fd), "rb") as stream:
+                raw = stream.read(self.LIMIT + 1)
+            if len(raw) > self.LIMIT:
+                raise ValueError
+            end = raw.rfind(b"\n") + 1
+            for line in raw[:end].splitlines():
+                record = json.loads(line)
+                if (not isinstance(record, list) or len(record) != 4
+                        or record[0] != 1 or record[1] not in self.PHASES
+                        or not isinstance(record[2], str)
+                        or not re.fullmatch(r"[a-f0-9]{64}", record[2])):
+                    raise ValueError
+                self.records[(record[1], record[2])] = record[3]
+            if end != len(raw):
+                os.ftruncate(self.fd, end)
+                os.fsync(self.fd)
+            self.size = end
+            os.lseek(self.fd, end, os.SEEK_SET)
+            # Make creation of the private journal durable as well as its data.
+            directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            return self
+        except (OSError, ValueError, TypeError, RecursionError):
+            self.__exit__()
+            raise ResumeWorkError("Cannot open the private resume work journal (invalid, busy or inaccessible). The resume recipe was retained.") from None
+
+    def __exit__(self, *_):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def get(self, phase, key):
+        return self.records.get((phase, album_evidence_digest(key)))
+
+    def put(self, phase, key, value):
+        import json
+        digest = album_evidence_digest(key)
+        if (phase, digest) in self.records and self.records[(phase, digest)] == value:
+            return
+        try:
+            data = (json.dumps([1, phase, digest, value], ensure_ascii=True,
+                               allow_nan=False, separators=(",", ":")) + "\n").encode("ascii")
+            if self.fd is None or self.size + len(data) > self.LIMIT:
+                raise OSError("Resume journal limit exceeded")
+            view = memoryview(data)
+            while view:
+                written = os.write(self.fd, view)
+                if written <= 0:
+                    raise OSError("Incomplete journal write")
+                view = view[written:]
+            os.fsync(self.fd)
+            self.size += len(data)
+            self.records[(phase, digest)] = value
+        except (OSError, TypeError, ValueError, OverflowError):
+            raise ResumeWorkError("Cannot save completed phase work; resume recipe and earlier journal records retained.") from None
+
+
+# Only the musical fields consumed by discovery/resolution are retained. Never
+# serialize arbitrary provider payloads, descriptions, URLs, credentials or paths.
+_RESUME_ROW_FIELDS = frozenset((
+    "title", "name", "id", "videoId", "browseId", "playlistId", "type", "year",
+    "isAvailable", "duration", "duration_seconds", "durationSeconds", "lengthSeconds",
+    "discNumber", "genre", "composer", "author", "artists", "album", "tracks",
+    "album_download_title", "completion_track_position", "completion_disc",
+    "completion_multidisc", "completion_album_artists",
+))
+
+
+def resume_music_data(value, depth=0):
+    """Project JSON catalogue metadata onto the fixed resume vocabulary."""
+    import math
+    if depth > 7:
+        return None
+    if value is None or type(value) in (bool, int):
+        return value
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return value if len(value) <= 4096 else None
+    if isinstance(value, list):
+        return [resume_music_data(item, depth + 1) for item in value]
+    if isinstance(value, dict):
+        return {key: resume_music_data(item, depth + 1) for key, item in value.items()
+                if key in _RESUME_ROW_FIELDS}
+    return None
+
+
+_RESUME_SCAN_TAGS = ("title", "artist", "album_artist", "album")
+
+
+def resume_scan_tags(work, stamp):
+    saved = work.get("local-tags", list(stamp))
+    if (isinstance(saved, dict) and set(saved) == set(_RESUME_SCAN_TAGS)
+            and all(isinstance(value, str) and len(value) <= 4096 for value in saved.values())):
+        return saved
+    return None
+
+
+def save_resume_scan_tags(work, stamp, tags):
+    data = {field: tags.get(field, "") for field in _RESUME_SCAN_TAGS}
+    if all(isinstance(value, str) and len(value) <= 4096 for value in data.values()):
+        work.put("local-tags", list(stamp), data)
+
+
+def resume_start_phase(work, name, *, phase_rate=False):
+    if work is not None:
+        work.put("phase", "current", {"name": name})
+    Progress.start_phase(name, phase_rate=phase_rate)
+
+
+def resume_catalogue_data(work, phase, key, fetch):
+    def usable(value):
+        return (isinstance(value, dict) and isinstance(value.get("title"), str)
+                and bool(value["title"]) and isinstance(value.get("tracks"), list))
+    if work is not None:
+        saved = work.get(phase, key)
+        if usable(saved) and saved == resume_music_data(saved):
+            return saved
+    value = fetch()
+    if work is not None and usable(value):
+        projected = resume_music_data(value)
+        if usable(projected):
+            work.put(phase, key, projected)
+    return value
+
+
+def resume_search_results(yt, items, title, function, label, work, phase, evidence):
+    """Keep ordered catalogue reads and submit only work without saved results."""
+    if work is None:
+        yield from catalogue_results(yt, items, title, function, label, capture_errors=True)
+        return
+    items = list(items)
+    def key(item):
+        return [evidence, list(item[0])]
+    def cached(item):
+        saved = work.get(phase, key(item))
+        return saved if isinstance(saved, list) and saved == resume_music_data(saved) else None
+    missing = [item for item in items if cached(item) is None]
+    if len(missing) != len(items):
+        status_print("info", f"{title}: restored {len(items) - len(missing):,}/{len(items):,} saved lookups.")
+    live = iter(catalogue_results(yt, missing, title, function, label, capture_errors=True,
+                                  restored=len(items) - len(missing)))
+    try:
+        for item in items:
+            rows = cached(item)
+            if rows is None:
+                _, rows = next(live)
+                if isinstance(rows, list):
+                    work.put(phase, key(item), resume_music_data(rows))
+            yield item, rows
+        # Let the final live result advance its progress scope normally.
+        if missing:
+            next(live, None)
+    finally:
+        close = getattr(live, "close", None)
+        if close is not None:
+            close()
+
+
+def resume_plan_key(target, canonical, dedicated):
+    return [retry_target(target, target["kind"], target.get("id")), bool(canonical), bool(dedicated)]
+
+
+def resume_relative_folder(folder):
+    root = Path.home() / "Music"
+    relative = Path(folder).relative_to(root)
+    if root.is_symlink() or Path(folder).resolve() != root.resolve() / relative:
+        raise ValueError
+    return list(relative.parts)
+
+
+def resume_component(value):
+    try:
+        return (isinstance(value, str) and value not in ("", ".", "..")
+                and not value.startswith(".") and len(value.encode("utf-8")) <= 255
+                and all(ch.isprintable() and ch not in "/\\" for ch in value))
+    except UnicodeError:
+        return False
+
+
+def resume_folder(parts):
+    if not isinstance(parts, list) or not all(resume_component(part) for part in parts):
+        raise ValueError
+    root = Path.home() / "Music"
+    folder = root.joinpath(*parts)
+    if resume_relative_folder(folder) != parts:
+        raise ValueError
+    return folder
+
+
+def save_resolved_plan(work, key, kind, title, ident, entries, unavailable):
+    if work is None or not key[0]:
+        return
+    try:
+        encoded = []
+        for row, folder, filename in entries:
+            parts = resume_relative_folder(folder)
+            if not all(resume_component(part) for part in parts) or not resume_component(filename):
+                return
+            projected = resume_music_data(row)
+            if not valid_id(projected.get("videoId"), "song"):
+                return
+            encoded.append([projected, parts, filename])
+        data = {"kind": kind, "title": title, "id": ident, "entries": encoded,
+                "unavailable": [{"title": summary_text(unavailable_title(item)),
+                                 "videoId": unavailable_id(item)} for item in unavailable]}
+        if not isinstance(title, str) or not title or len(title) > 4096:
+            return
+    except (OSError, ValueError, TypeError, RuntimeError):
+        # Nonstandard/unsafe locations are never restored from disk. Resolve
+        # them through the ordinary live path instead.
+        return
+    work.put("resolved-target", key, data)
+
+
+def restore_resolved_plan(work, key, target):
+    if work is None or not key[0]:
+        return None
+    data = work.get("resolved-target", key)
+    if data is None:
+        return None
+    try:
+        if (not isinstance(data, dict) or set(data) != {"kind", "title", "id", "entries", "unavailable"}
+                or data["kind"] != target["kind"] or not valid_id(data["id"], data["kind"])
+                or (data["id"] != target.get("id") and not
+                    (data["kind"] == "album" and target["id"].startswith("OLAK5uy_")
+                     and data["id"].startswith("MPRE")))
+                or not isinstance(data["title"], str) or not data["title"] or len(data["title"]) > 4096
+                or not isinstance(data["entries"], list) or not isinstance(data["unavailable"], list)):
+            raise ValueError
+        entries = []
+        for row, parts, filename in data["entries"]:
+            if (not isinstance(row, dict) or row != resume_music_data(row)
+                    or not valid_id(row.get("videoId"), "song") or not isinstance(row.get("title"), str)
+                    or (data["kind"] == "song" and row["videoId"] != data["id"])
+                    or not resume_component(filename) or filename != clean(row["title"])):
+                raise ValueError
+            folder = resume_folder(parts)
+            if data["kind"] == "album":
+                row = dict(row, album_download_folder=str(folder))
+            entries.append((row, folder, filename))
+        for item in data["unavailable"]:
+            if (not isinstance(item, dict) or set(item) != {"title", "videoId"}
+                    or not isinstance(item["title"], str) or len(item["title"]) > 220
+                    or (item["videoId"] is not None and not valid_id(item["videoId"], "song"))):
+                raise ValueError
+        # Apply the *current* retry selection, not the original full plan's scope.
+        unavailable = retry_unavailable(target, [row for row, _, _ in entries], data["unavailable"])
+        resolved = retry_target_scope(target, data["kind"], data["id"])
+        return data["kind"], data["title"], entries, unavailable, resolved
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return None
+
+
+def resume_processed_key(target, row, folder, filename, canonical, dedicated):
+    if not target:
+        return None
+    try:
+        return [resume_plan_key(target, canonical, dedicated), row["videoId"],
+                resume_relative_folder(folder), filename]
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return None
+
+
+def saved_processed_audio(work, key, folder, audio):
+    # The caller must first resolve and validate this destination through
+    # find_audio. A journal name alone can never select an audio file.
+    if work is None or key is None or audio is None or audio.parent != folder:
+        return False
+    data = work.get("processed-track", key)
+    if (not isinstance(data, dict) or set(data) != {"name", "stamp"}
+            or data["name"] != audio.name or not resume_component(audio.name)):
+        return False
+    try:
+        return (not audio.is_symlink() and isinstance(data["stamp"], list)
+                and list(AudioTagCache.stamp(audio)) == data["stamp"])
+    except (OSError, ValueError, DownloadError):
+        return False
+
+
+def save_processed_audio(work, key, folder, audio):
+    if work is None or key is None or audio.parent != folder:
+        return
+    try:
+        stamp = list(AudioTagCache.stamp(audio))
+    except (OSError, ValueError, DownloadError):
+        return
+    if resume_component(audio.name):
+        work.put("processed-track", key, {"name": audio.name, "stamp": stamp})
+
+
+def resume_manifest_matches(folder, title, entries, *, playlist=False):
+    """Recognize a manifest already atomically published before an interruption."""
+    target = folder / (clean(title) + (".m3u8" if playlist else ".m3u"))
+    try:
+        resume_relative_folder(folder)
+        lines = ["#EXTM3U"]
+        for entry in entries:
+            relative = os.path.relpath(entry, folder)
+            if not playlist and not relative.startswith("../"):
+                relative = "./" + relative
+            lines.append(relative)
+        expected = ("\n".join(lines) + "\n").encode("utf-8")
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            import stat
+            info = os.fstat(stream.fileno())
+            return (stat.S_ISREG(info.st_mode) and info.st_size == len(expected)
+                    and stream.read(len(expected) + 1) == expected)
+    except (OSError, ValueError, UnicodeError, RuntimeError):
+        return False
+
+
 def remove_resume_file(path, config, identity):
     """Do not retire an unrelated or concurrently changed checkpoint."""
     if path is not None and identity is not None and resume_file_identity(path, config) == identity:
         Path(path).unlink(missing_ok=True)
+        journal = resume_work_path(path)
+        try:
+            info = journal.lstat()
+            import stat
+            if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_nlink == 1 and not info.st_mode & 0o077):
+                journal.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def write_resume_checkpoint(config, targets, fmt, args, *, path=None, minimum=None, canonical=False):
@@ -10339,6 +10720,11 @@ def write_resume_checkpoint(config, targets, fmt, args, *, path=None, minimum=No
             if resume_file_identity(path, config) is None:
                 raise OSError("Unsafe or missing resume checkpoint")
             os.replace(temporary, path)
+        directory = os.open(config, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
         return path
     finally:
         temporary.unlink(missing_ok=True)
@@ -10577,7 +10963,7 @@ def local_album_request(command):
 
 
 @timed_progress("Scanning local audio")
-def local_album_tracks(root, *, preview=False, reuse_index=None):
+def local_album_tracks(root, *, preview=False, reuse_index=None, work=None):
     """Collect tagged, distinct local songs from revalidated audio metadata."""
     from collections import defaultdict
 
@@ -10597,7 +10983,8 @@ def local_album_tracks(root, *, preview=False, reuse_index=None):
 
     status_print("info", "Scanning existing local audio tags...", flush=True)
     with AudioTagCache(root=root, preview=preview) as cache:
-        for path, tags, error in iter_audio_tags(cache, local_audio_paths(root), ffprobe, "Reading local audio tags", lambda p: p.relative_to(root)):
+        for path, tags, error in iter_audio_tags(cache, local_audio_paths(root), ffprobe, "Reading local audio tags",
+                                                  lambda p: p.relative_to(root), resume_work=work):
             try:
                 info = path.stat()
                 key = info.st_dev, info.st_ino
@@ -10763,28 +11150,34 @@ class AlbumExclusions:
 def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_index=None, config=None):
     """Discover exact tagged releases and verify against all local song tags."""
     root = Path(root if root is not None else Path.home() / "Music")
-    Progress.start_phase("Scanning local audio")
+    work = getattr(args, "resume_work", None)
+    resume_start_phase(work, "Scanning local audio")
     if reuse_index is None:
-        songs, seeds, loose = local_album_tracks(root, preview=getattr(args, "dry_run", False))
+        songs, seeds, loose = local_album_tracks(root, preview=getattr(args, "dry_run", False), work=work)
     else:
-        songs, seeds, loose = local_album_tracks(root, preview=True, reuse_index=reuse_index)
+        songs, seeds, loose = local_album_tracks(root, preview=True, reuse_index=reuse_index, work=work)
     if len(songs) < minimum:
         status_print("warning", f"No albums meet the minimum of {minimum} distinct local songs.")
         return []
     exclusions = AlbumExclusions(config, minimum, "all" if reuse_index is not None else "threshold",
                                  preview=getattr(args, "dry_run", False), recheck=getattr(args, "recheck", False))
     evidence = album_evidence_digest([(title, sorted(artists)) for title, artists in sorted(songs.items())])
+    work_evidence = album_evidence_digest([minimum, reuse_index is not None, evidence,
+                                            sorted(seeds.items()), sorted(loose.items())])
+    def album_detail(ident):
+        return resume_catalogue_data(work, "album-detail", [work_evidence, ident],
+                                     lambda: api(yt.get_album, ident))
     chosen = {}
     failures = []
     catalogue = {}
     qualified = {}
     # Loose tracks may have no album tag. Discover release hints only from exact
     # catalogue song matches, never from invented titles or IDs.
-    Progress.start_phase("Matching loose songs")
-    for ((artist_key, title_key), (artist, title)), rows in catalogue_results(
+    resume_start_phase(work, "Matching loose songs")
+    for ((artist_key, title_key), (artist, title)), rows in resume_search_results(
             yt, [item for item in sorted(loose.items()) if not exclusions.skip("loose", *item[0])], "Matching loose songs",
             lambda client, item: api(client.search, " ".join(item[1]), filter="songs", limit=20),
-            lambda item: " — ".join(item[1]), capture_errors=True):
+            lambda item: " — ".join(item[1]), work, "loose-search", work_evidence):
         try:
             if isinstance(rows, Exception):
                 raise rows
@@ -10798,20 +11191,22 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
                     continue
                 ident = album["id"]
                 if ident not in catalogue:
-                    catalogue[ident] = api(yt.get_album, ident)
+                    catalogue[ident] = album_detail(ident)
                 data = catalogue[ident]
                 if not isinstance(data, dict) or not isinstance(data.get("title"), str) or artist_key not in map(norm, credits(data)):
                     continue
                 seeds.setdefault((artist_key, norm(data["title"])), (artist, data["title"]))
             exclusions.resolved("loose", artist, title)
+        except ResumeWorkError:
+            raise
         except DownloadError as exc:
             exclusions.remember("loose", artist, title, "lookup_failed")
             failures.append((artist, title, type(exc).__name__))
-    Progress.start_phase("Checking candidate albums")
-    for ((artist_key, title_key), (artist, title)), rows in catalogue_results(
+    resume_start_phase(work, "Checking candidate albums")
+    for ((artist_key, title_key), (artist, title)), rows in resume_search_results(
             yt, [item for item in sorted(seeds.items()) if not exclusions.skip("album", *item[0], evidence)], "Checking candidate albums",
             lambda client, item: api(client.search, " ".join(item[1]), filter="albums", limit=30),
-            lambda item: " — ".join(item[1]), capture_errors=True):
+            lambda item: " — ".join(item[1]), work, "album-search", work_evidence):
         try:
             if isinstance(rows, Exception):
                 raise rows
@@ -10832,7 +11227,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
                 if credits(row) and artist_key not in map(norm, credits(row)):
                     continue
                 if ident not in catalogue:
-                    catalogue[ident] = api(yt.get_album, ident)
+                    catalogue[ident] = album_detail(ident)
                 data = catalogue[ident]
                 if not isinstance(data, dict) or norm(data.get("title")) != title_key or artist_key not in map(norm, credits(data)):
                     continue
@@ -10860,11 +11255,13 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
             exclusions.resolved("album", artist, title)
             for ident, candidate in candidates.items():
                 qualified.setdefault(ident, candidate)
+        except ResumeWorkError:
+            raise
         except DownloadError as exc:
             exclusions.remember("album", artist, title, "lookup_failed")
             failures.append((artist, title, type(exc).__name__))
 
-    Progress.start_phase("Selecting releases", phase_rate=True)
+    resume_start_phase(work, "Selecting releases", phase_rate=True)
     groups = []
     for option in qualified.values():
         artist_key = norm(option["_local_artist"])
@@ -10889,20 +11286,33 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
         rank_evidence = album_evidence_digest(sorted(option["id"] for option in options))
         if len(options) > 1 and not getattr(args, "select_albums", False) and exclusions.skip("ranking", artist, rank_title, rank_evidence):
             continue
+        choice_key = [work_evidence, sorted(option["id"] for option in options),
+                      bool(getattr(args, "select_albums", False))]
+        saved_choice = work.get("release-choice", choice_key) if work is not None else None
         try:
-            if len(options) > 1:
+            if isinstance(saved_choice, dict) and saved_choice == {"skip": True}:
+                continue
+            saved_id = saved_choice.get("id") if isinstance(saved_choice, dict) else None
+            saved_target = next((option for option in options if option["id"] == saved_id), None)
+            if saved_target is not None:
+                target = saved_target
+            elif len(options) > 1:
                 status_print("info", f"{summary_text(artist)}: {len(options)} competing qualifying releases; ranking estimated commercial success.")
                 if getattr(args, "select_albums", False):
                     for index, option in enumerate(options, 1):
                         print(f"  {index}. {summary_text(option['title'])} ({option.get('year') or '?'}) | {option['_local_matches']} local songs | {option['id']}")
                     answer = confirm("Select one release (Enter skips): ").strip()
                     if not answer.isdecimal() or not 1 <= int(answer) <= len(options):
+                        if work is not None:
+                            work.put("release-choice", choice_key, {"skip": True})
                         continue
                     target = options[int(answer) - 1]
                 else:
                     target = rank_artist_albums(model, options, 1, "most commercially successful", artist)[0]
             else:
                 target = options[0]
+            if work is not None:
+                work.put("release-choice", choice_key, {"id": target["id"]})
             exclusions.resolved("ranking", artist, rank_title)
             chosen[target["id"]] = {"kind": "album", "id": target["id"]}
             if reuse_index is not None:
@@ -10910,6 +11320,8 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
             if getattr(args, "verbose_downloads", False):
                 status_print("success", f"Qualifying album: {summary_text(artist)} — {summary_text(target['title'])} "
                       f"({target['_local_matches']} distinct local songs; {target['id']})", flush=True)
+        except ResumeWorkError:
+            raise
         except DownloadError as exc:
             exclusions.remember("ranking", artist, rank_title, "ranking_failed", rank_evidence)
             failures.append((artist, options[0]["title"], type(exc).__name__))
@@ -10954,6 +11366,13 @@ def print_album_plan(plans):
 
 @timed_progress("Preparing downloads")
 def download(yt, model, command, args, confirm, config, *, targets_override=None):
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        return _download_with_resume(yt, model, command, args, confirm, config, stack,
+                                     targets_override=targets_override)
+
+
+def _download_with_resume(yt, model, command, args, confirm, config, stack, *, targets_override=None):
     global VERBOSE_DOWNLOADS
     VERBOSE_DOWNLOADS = getattr(args, "verbose_downloads", False)
 
@@ -11003,9 +11422,20 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     if previous_identity is not None:
         resume_path, resume_identity = previous_resume, previous_identity
     last_checkpoint = None
+    work = None
+    if resume_path is not None and not args.dry_run:
+        work = stack.enter_context(ResumeWork(resume_path))
+        if resume_file_identity(resume_path, config) != resume_identity:
+            raise ResumeWorkError("Resume recipe changed before its journal could be locked.")
+        if work.records:
+            saved_phase = work.get("phase", "current")
+            name = saved_phase.get("name") if isinstance(saved_phase, dict) else None
+            status_print("info", f"Restored {len(work.records):,} saved phase work records"
+                         + (f"; last phase: {summary_text(name)}." if isinstance(name, str) else "."))
+    args.resume_work = work
 
     def checkpoint(targets, *, discovery_minimum=None, force=True):
-        nonlocal resume_path, resume_identity, last_checkpoint
+        nonlocal resume_path, resume_identity, last_checkpoint, work
         if args.dry_run or (not targets and discovery_minimum is None):
             return False
         now = time.monotonic()
@@ -11013,6 +11443,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             return False
         try:
             if resume_path is not None and resume_file_identity(resume_path, config) != resume_identity:
+                if work is not None:
+                    raise OSError("Resume recipe changed during operation")
                 resume_path = None
                 resume_identity = None
             first = resume_path is None
@@ -11022,6 +11454,9 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
             if resume_identity is None:
                 raise OSError("Resume checkpoint could not be verified")
             last_checkpoint = now
+            if work is None:
+                work = stack.enter_context(ResumeWork(resume_path))
+                args.resume_work = work
             if first:
                 status_print("info", f"Resume checkpoint: {resume_path}")
             return True
@@ -11054,7 +11489,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     stages = ("Resolving targets",) if args.dry_run else (
         "Resolving targets", "Checking tracks", "Downloading tracks", "Processing audio")
     Progress.plan_phases(discovery + stages)
-    Progress.start_phase(discovery[0])
+    resume_start_phase(work, discovery[0])
     if minimum is not None:
         if complete_all:
             selected_targets = local_album_targets(yt, model, minimum, args, confirm, reuse_index=reuse_index, config=config)
@@ -11068,8 +11503,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                     retire(resume_path, resume_identity)
             return
     elif complete_all:
-        # Rebuild fresh local evidence for the saved canonical album mode.
-        local_album_tracks(Path.home() / "Music", preview=True, reuse_index=reuse_index)
+        # Revalidate local evidence using the derived tag cache and run journal.
+        local_album_tracks(Path.home() / "Music", preview=True, reuse_index=reuse_index, work=work)
     plans = []
     targets_to_resolve = list(selected_targets if selected_targets is not None else download_targets(yt, model, command, args, confirm))
     # For new requests and replayed local discovery, save the full set of
@@ -11093,42 +11528,68 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     def outstanding_targets(jobs, processed, manifest_done):
         return failed_retry_targets(plans, jobs, processed, manifest_done) + deferred_targets
     save_selection = not retry or minimum is not None
-    if save_selection and known and all(known):
+    if known and all(known) and (save_selection or work is None):
+        # Even old/manual retries acquire a managed work journal before resolution.
         require_checkpoint(known)
         save_selection = False
-    Progress.start_phase("Resolving targets", phase_rate=True)
-    for index, target in enumerate(progress_iter(targets_to_resolve, "Resolving download targets",
-                                lambda t: t.get('title') or t.get('id', ''), phase_rate=True)):
-        try:
-            kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
-        except DownloadError as exc:
-            if known[index] is None:
-                # A named selection may be ambiguous or explicitly cancelled.
-                # Preserve the existing confirmation/abort behavior.
-                raise
-            defer_target(known[index], exc)
-            continue
-        if save_selection:
-            known[index] = retry_target_scope(target, kind, ident)
-            if all(known):
-                require_checkpoint(known)
-                save_selection = False
-        resolved_target = retry_target_scope(target, kind, ident)
-        entries = []
-        try:
-            for row, location in catalogue_results(yt, tracks, "Resolving track locations", music_location, label):
-                folder, filename = location
-                if kind == 'playlist' and getattr(args, 'playlist_directory', False):
-                    folder = playlist_directory(title)
-                    filename = clean(row.get('title'))
-                entries.append((row, folder, filename))
+    resume_start_phase(work, "Resolving targets", phase_rate=True)
+    plans_by_index = {}
+    remaining_indices = []
+    for index, target in enumerate(targets_to_resolve):
+        key = resume_plan_key(target, complete_all, getattr(args, "playlist_directory", False))
+        restored = restore_resolved_plan(work, key, target)
+        if restored is None:
+            remaining_indices.append(index)
+        else:
+            plans_by_index[index] = restored
+    if plans_by_index:
+        status_print("info", f"Resolving targets: restored {len(plans_by_index):,}/{len(targets_to_resolve):,} saved plans.")
+    resolving = Progress("Resolving download targets", len(targets_to_resolve), phase_rate=True)
+    # Restored work is a real completed count, not newly measured throughput.
+    resolving.completed = len(plans_by_index)
+    with resolving:
+        for index in resolving.items(remaining_indices,
+                lambda i: targets_to_resolve[i].get("title") or targets_to_resolve[i].get("id", "")):
+            target = targets_to_resolve[index]
+            key = resume_plan_key(target, complete_all, getattr(args, "playlist_directory", False))
+            try:
+                kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
+            except DownloadError as exc:
+                if known[index] is None:
+                    # Named selection may be ambiguous or explicitly cancelled.
+                    raise
+                defer_target(known[index], exc)
+                continue
+            if save_selection:
+                known[index] = retry_target_scope(target, kind, ident)
+                if all(known):
+                    require_checkpoint(known)
+                    save_selection = False
+            resolved_target = retry_target_scope(target, kind, ident)
+            entries = []
+            try:
+                for row, location in catalogue_results(yt, tracks, "Resolving track locations", music_location, label):
+                    folder, filename = location
+                    if kind == 'playlist' and getattr(args, 'playlist_directory', False):
+                        folder = playlist_directory(title)
+                        filename = clean(row.get('title'))
+                    entries.append((row, folder, filename))
+            except DownloadError as exc:
+                if resolved_target is None:
+                    raise
+                defer_target(resolved_target, exc)
+                continue
+            # Persist the complete collection context, before narrowing its retry
+            # scope, so a later track-only replay can still rebuild its manifest.
+            save_resolved_plan(work, key, kind, title, ident, entries, unavailable)
+            if resolved_target is not None:
+                resolved_key = resume_plan_key(resolved_target, complete_all, getattr(args, "playlist_directory", False))
+                if resolved_key != key:
+                    save_resolved_plan(work, resolved_key, kind, title, ident, entries, unavailable)
             unavailable = retry_unavailable(target, tracks, unavailable)
-        except DownloadError as exc:
-            if resolved_target is None:
-                raise
-            defer_target(resolved_target, exc)
-            continue
-        plans.append((kind, title, entries, unavailable, resolved_target))
+            plans_by_index[index] = (kind, title, entries, unavailable, resolved_target)
+    plans = [plan for _, plan in sorted(plans_by_index.items())]
+    for kind, title, entries, unavailable, resolved_target in plans:
         if kind == "album" and not getattr(args, "verbose_downloads", False):
             continue
         selected = [entry for entry in entries if retry_selected(resolved_target or {}, entry[0])]
@@ -11442,6 +11903,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     manifests = []
     unavailable_entries = [(title, unavailable_title(track)) for _, title, _, unavailable, _ in plans for track in unavailable]
     processed = set()
+    restored_processed = set()
     manifest_done = set()
     manifest_problem = False
     deferred_manifests = 0
@@ -11455,9 +11917,9 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
     # slots without a download. Each collection also reserves a manifest decision.
     entry_count = sum(len(entries) for _, _, entries, _, _ in plans)
     Progress.plan_overall(3 * entry_count + len(plans))
-    Progress.start_phase("Checking tracks", phase_rate=True)
+    resume_start_phase(work, "Checking tracks", phase_rate=True)
     try:
-        for kind, title, entries, unavailable, target in plans:
+        for index, (kind, title, entries, unavailable, target) in enumerate(plans):
             manifest = []
             album = album_display_name(title, entries) if kind == "album" else title
             for row, folder, filename in progress_iter(
@@ -11468,6 +11930,8 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                     continue
                 # Deduplicate work only by destination, never across album directories.
                 key = str(folder / filename)
+                work_key = resume_processed_key(target, row, folder, filename, complete_all,
+                                                getattr(args, "playlist_directory", False))
                 if key not in jobs:
                     job = DownloadJob(row, folder, filename)
                     jobs[key] = job
@@ -11482,10 +11946,15 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                             pending[key] = job
                     else:
                         pending[key] = job
+                if jobs[key].status == "skipped" and saved_processed_audio(work, work_key, folder, jobs[key].audio):
+                    processed.add((index, key))
+                    restored_processed.add((index, key))
                 manifest.append(key)
             manifests.append((kind, title, entries, manifest, unavailable, target))
         Progress.advance_overall(entry_count - len(pending))
-        Progress.start_phase("Downloading tracks", phase_rate=True)
+        if restored_processed:
+            status_print("info", f"Restored {len(restored_processed):,} verified completed track processing entries.")
+        resume_start_phase(work, "Downloading tracks", phase_rate=True)
         if pending:
             executable = ensure_ytdlp_current()
             if not executable:
@@ -11522,7 +11991,7 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 for future in futures:
                     future.cancel()
                 raise
-        Progress.start_phase("Processing audio", phase_rate=True)
+        resume_start_phase(work, "Processing audio", phase_rate=True)
         if any(job.audio is not None for job in jobs.values()):
             metadata_tagger = MusicMetadataTagger(yt)
             metadata_tagger.overwrite_tags = getattr(args, 'overwrite_tags', False)
@@ -11563,6 +12032,9 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                     if job.status == "pending":
                         deferred_context = True
                     continue
+                if (index, key) in restored_processed:
+                    ordered_audio.append(audio)
+                    continue
                 if not complete_all or (job.status != "linked" and audio.stat().st_nlink == 1):
                     tag(audio, row, job)
                 if complete_all:
@@ -11587,6 +12059,10 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                         job.post_errors.add(f"MP3 conversion failed ({type(exc).__name__})")
                         continue
                 ordered_audio.append(audio)
+                if not job.post_errors:
+                    work_key = resume_processed_key(target, row, folder, filename, complete_all,
+                                                    getattr(args, "playlist_directory", False))
+                    save_processed_audio(work, work_key, folder, audio)
                 processed.add((index, key))
                 if last_checkpoint is None or time.monotonic() - last_checkpoint >= 30:
                     checkpoint(outstanding_targets(jobs, processed, manifest_done), force=False)
@@ -11602,11 +12078,14 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 continue
             if kind == 'playlist' and ordered_audio:
                 if getattr(args, 'playlist_directory', False):
-                    write_album_m3u(playlist_directory(title), title, ordered_audio)
-                else:
+                    folder = playlist_directory(title)
+                    if work is None or not resume_manifest_matches(folder, title, ordered_audio):
+                        write_album_m3u(folder, title, ordered_audio)
+                elif work is None or not resume_manifest_matches(Path.home() / "Music" / "Playlists", title, ordered_audio, playlist=True):
                     write_music_playlist(title, ordered_audio)
             if kind == 'album' and ordered_audio:
-                write_album_m3u(entries[0][1], title, ordered_audio)
+                if work is None or not resume_manifest_matches(entries[0][1], title, ordered_audio):
+                    write_album_m3u(entries[0][1], title, ordered_audio)
             manifest_done.add(index)
             Progress.advance_overall()
             if last_checkpoint is None or time.monotonic() - last_checkpoint >= 30:
