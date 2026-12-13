@@ -10792,6 +10792,7 @@ def save_resolved_plan(work, key, kind, title, ident, entries, unavailable):
         # Nonstandard/unsafe locations are never restored from disk. Resolve
         # them through the ordinary live path instead, but disclose the gap.
         status_print("warning", f"Cannot save a restorable target plan for {kind} {summary_text(ident)}; it may require fresh resolution.")
+        work.put("resolved-target", key, None)
         return
     work.put("resolved-target", key, data)
 
@@ -12354,6 +12355,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
     processed = set()
     restored_processed = set()
     manifest_done = set()
+    transfer_in_progress = False
     manifest_problem = False
     deferred_manifests = 0
     interrupted = False
@@ -12466,6 +12468,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             transfer = Progress("Downloading tracks", restored_transfers + len(pending),
                                 stack_items=True, track_overall=True, phase_rate=True)
             transfer.restore_completed(restored_transfers)
+            transfer_in_progress = True
             with transfer, transfer.defer_transfer_output(), \
                     ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
                 remaining = iter(pending.values())
@@ -12496,6 +12499,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     for future in futures:
                         future.cancel()
                     raise
+            transfer_in_progress = False
         elif work is not None and restored_checks:
             resume_skip_phase("Downloading tracks")
         if all(job.status not in ("pending", "failed") for job in jobs.values()):
@@ -12609,7 +12613,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         interrupted = True
         # The executor has drained before reaching here. Persist successful
         # in-flight results even if Ctrl+C interrupted the main wait loop.
-        if work is not None:
+        if transfer_in_progress and work is not None:
             try:
                 for job in pending.values():
                     if job.audio is not None and job.status not in ("pending", "failed"):
