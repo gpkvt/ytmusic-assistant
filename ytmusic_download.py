@@ -771,7 +771,7 @@ class Progress:
         """Prioritize the active phase, an item and footer on tiny viewports."""
         return int(Progress._operation is not None and height >= 4)
 
-    def application_header(self, width, height=None):
+    def application_header(self, width, height=None, *, capacity=None):
         title = Progress._operation.application_label
         keys = Progress._key_state is not None
         prompt = Progress._operation.prompt_question is not None
@@ -783,7 +783,7 @@ class Progress:
             return progress_width(title, width)
         room = width - len(hint) - 1
         height = self.terminal_height() if height is None else height
-        capacity = self.diagnostic_capacity(height)
+        capacity = self.diagnostic_capacity(height) if capacity is None else capacity
         total = len(Progress._operation.diagnostics)
         if (keys or prompt) and capacity and total > capacity:
             start, end = self.diagnostic_window(capacity)
@@ -819,8 +819,12 @@ class Progress:
         """Scroll only the diagnostic pane; leave graph and work state alone."""
         with self._lock:
             overall = Progress._operation
-            capacity = self.diagnostic_capacity(self.terminal_height())
-            if overall is None or not capacity:
+            height = self.terminal_height()
+            if overall is None or height < 2:
+                return False
+            width = self.terminal_width()
+            _, _, capacity, _ = self.message_layout(width, height, self.dashboard_lines(width, height))
+            if not capacity:
                 return False
             self.diagnostic_window(capacity)
             old = overall.diagnostic_offset
@@ -1172,31 +1176,46 @@ class Progress:
     def dashboard_lines(self, width, height):
         return self.dashboard_layout(width, height)[0]
 
+    def message_layout(self, width, height, dashboard):
+        """Share spare body rows with session messages; return exact pane geometry."""
+        overall = Progress._operation
+        first = self.application_header_rows(height) + len(dashboard) + bool(dashboard)
+        available = max(0, height - 1 - first)
+        reserved = min(available, self.diagnostic_capacity(height))
+        prompting = overall.prompt_question is not None
+        session = Progress._session_root is not None
+        if session and prompting:
+            # Keep the editor at the bottom, with as much preceding output as fits.
+            phase = self.prompt_lines(width, min(2, available)) if available else []
+        else:
+            phase_height = available - reserved
+            phase = (self.prompt_lines(width, phase_height) if prompting
+                     else self.phase_lines(width, phase_height)) if phase_height else []
+            if not session:
+                phase += [""] * (phase_height - len(phase))
+        if session:
+            reserved = available - len(phase)
+        # In a session, active workers stay at the top and the prompt stays
+        # immediately above the footer. Legacy non-session layouts are unchanged.
+        messages_first = prompting if session else not dashboard
+        message_start = first if messages_first else first + len(phase)
+        phase_start = first + reserved if messages_first else first
+        return phase, phase_start, reserved, message_start
+
     def render_lines(self, width, height):
         """Fill the viewport so the overall footer never moves between redraws."""
         with self._lock:
             overall = Progress._operation
             if overall is not None and height >= 2:
-                # Reserve up to twelve diagnostic slots, leaving the two
-                # headers and, when possible, one current-item row.
                 self.sample_throughput()
                 collection = self.dashboard_lines(width, height)
-                reserved = self.diagnostic_capacity(height)
-                errors = self.diagnostic_lines(width, height)
-                separator = [""] if collection else []
-                header = [self.application_header(width, height)] if self.application_header_rows(height) else []
-                phase_height = height - 1 - reserved - len(collection) - len(separator) - len(header)
-                phase = (self.prompt_lines(width, phase_height) if overall.prompt_question is not None
-                         else self.phase_lines(width, phase_height))
-                # The dashboard is compact and stable; when present, anchor the
-                # active phase immediately beneath it. Keep diagnostics in fixed
-                # slots above the footer, without displacing active items.
+                phase, phase_start, reserved, message_start = self.message_layout(width, height, collection)
+                errors = self.diagnostic_lines(width, height, capacity=reserved)
+                header = [self.application_header(width, height, capacity=reserved)] if self.application_header_rows(height) else []
                 diagnostic_rows = errors + [""] * (reserved - len(errors))
-                phase_rows = phase + [""] * (phase_height - len(phase))
-                body = (collection + separator + phase_rows + diagnostic_rows if collection
-                        else diagnostic_rows + phase_rows)
-                return header + body + [progress_width(overall.prefix(
-                    width, status=self.session_status, active_rate=self.rate_text()), width)]
+                body = diagnostic_rows + phase if message_start < phase_start else phase + diagnostic_rows
+                return header + collection + ([""] if collection else []) + body + [
+                    progress_width(overall.prefix(width, status=self.session_status, active_rate=self.rate_text()), width)]
             if overall is not None and overall.prompt_question is not None:
                 return self.prompt_lines(width, height)
             return self.phase_lines(width, height)
@@ -1220,9 +1239,9 @@ class Progress:
             return [editor]
         return [progress_width(question, width), editor]
 
-    def diagnostic_lines(self, width, height):
+    def diagnostic_lines(self, width, height, *, capacity=None):
         overall = Progress._operation
-        capacity = self.diagnostic_capacity(height)
+        capacity = self.diagnostic_capacity(height) if capacity is None else capacity
         if overall is None or not capacity:
             return []
         rows = []
@@ -1394,9 +1413,10 @@ class Progress:
                 dashboard, graph_start, graph_offset, graph_height = (
                     self.dashboard_layout(width, height) if footer else ([], None, 0, 0))
                 app_rows = self.application_header_rows(height)
-                first_header = app_rows + ((len(dashboard) + 1 if dashboard else self.diagnostic_capacity(height)) if footer else 0)
-                reserved = self.diagnostic_capacity(height) if footer else 0
-                diagnostic_start = height - 1 - reserved if dashboard else app_rows
+                _, first_header, reserved, diagnostic_start = (
+                    self.message_layout(width, height, dashboard) if footer else ([], 0, 0, 0))
+                if Progress._operation is not None and Progress._operation.prompt_question is not None:
+                    first_header = -1  # Do not style a question as a spinner.
                 if graph_start is not None:
                     graph_start += app_rows
                 lines = [self.styled_line(line,

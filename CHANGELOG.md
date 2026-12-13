@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Expand the interactive message pane to fill unused viewport rows; keep questions and input directly above the overall footer and use the actual pane height for scrolling and mouse interaction.
+
 - Fix startup command dispatch after the terminal-session refactor by restoring the MP3 request and sync imports in the dispatch scope.
 
 - Keep startup, ordinary messages, interactive questions, previews, warnings and final exit status in one shared terminal session frame, with scrollable message history and in-frame input.
