@@ -502,14 +502,25 @@ class Progress:
                     line = "".join(ch if ch.isprintable() else " " for ch in line.expandtabs(4))[:4096]
                 else:
                     line = progress_text(line)
-                if line.strip():
-                    overall.diagnostics.append(line)
-                    del overall.diagnostics[:-cls.DIAGNOSTIC_HISTORY_SIZE]
-                    if overall.diagnostic_offset:
-                        # Keep the same visible messages while new ones arrive,
-                        # unless the oldest retained messages have been evicted.
-                        overall.diagnostic_offset = min(
-                            len(overall.diagnostics) - 1, overall.diagnostic_offset + 1)
+                if not line.strip():
+                    continue
+                rows = [line]
+                if cls._session_root is not None and cls._current is not None:
+                    # Make long questions, URLs and messages reviewable before
+                    # answering. Preserve the full original in the transcript.
+                    width = max(4, cls._current.terminal_width() - 3)
+                    rows = []
+                    while line:
+                        part = progress_width(line, width)
+                        rows.append(part)
+                        line = line[len(part):]
+                overall.diagnostics.extend(rows)
+                del overall.diagnostics[:-cls.DIAGNOSTIC_HISTORY_SIZE]
+                if overall.diagnostic_offset:
+                    # Keep the same visible messages while new ones arrive,
+                    # unless the oldest retained messages have been evicted.
+                    overall.diagnostic_offset = min(
+                        len(overall.diagnostics) - 1, overall.diagnostic_offset + len(rows))
 
     @classmethod
     def clear(cls):
@@ -1320,9 +1331,13 @@ class Progress:
                 pieces.append(content[last:])
                 return "".join(pieces)
         if diagnostic:
-            for severity in ("warning", "failure"):
+            for severity in ("failure", "success", "warning", "info"):
                 marker = terminal_status_marker(severity, self.stream, styled=False)
                 if line.startswith(marker + " ") or line == marker:
+                    # The Unicode info and warning glyphs are identical; the
+                    # normalized severity label distinguishes them.
+                    if severity == "warning" and diagnostic_status(line[len(marker):]) != "warning":
+                        continue
                     return terminal_status_marker(severity, self.stream) + line[len(marker):]
             return line
         if not header:
@@ -1854,7 +1869,8 @@ def progress_print(*args, **kwargs):
             owner.deferred_terminal_output.write(json.dumps(
                 [stream is sys.stderr, message_buffer.getvalue()], ensure_ascii=True) + "\n")
             return
-        Progress.clear()
+        if Progress._session_root is None or stream is sys.stdout or stream is sys.stderr:
+            Progress.clear()
         return builtins.print(*args, **kwargs)
 
 
@@ -1885,7 +1901,7 @@ def session_input(prompt):
         overall.prompt_value = ""
         overall.prompt_cursor = 0
         overall.diagnostic_offset = 0
-        Progress.remember_diagnostic(overall.prompt_question, preserve_spacing=True)
+        progress_print(overall.prompt_question, file=sys.stderr)
     try:
         original = termios.tcgetattr(fd)
         settings = termios.tcgetattr(fd)
@@ -1896,9 +1912,13 @@ def session_input(prompt):
         decoder = codecs.getincrementaldecoder(sys.stdin.encoding or "utf-8")(errors="replace")
         while True:
             current._render(force=True)
+            if not select.select([fd], [], [], current.REFRESH_SECONDS)[0]:
+                continue
             data = os.read(fd, 1)
             if not data:
                 raise EOFError
+            if data == b"\x03":
+                raise KeyboardInterrupt
             value, cursor = overall.prompt_value, overall.prompt_cursor
             if data in (b"\r", b"\n"):
                 return value
@@ -1912,6 +1932,11 @@ def session_input(prompt):
                     cursor -= 1
             elif data == b"\x15":
                 value, cursor = value[cursor:], 0
+            elif data == b"\x17":
+                start = len(value[:cursor].rstrip())
+                while start and not value[start - 1].isspace():
+                    start -= 1
+                value, cursor = value[:start] + value[cursor:], start
             elif data == b"\x01":
                 cursor = 0
             elif data == b"\x05":
@@ -3261,19 +3286,20 @@ def ensure_ytdlp_current():
     if not executable.is_file() or time.time() - last_check >= 86400:
         status_print("info", "Checking for yt-dlp updates...", flush=True)
 
-        result = subprocess.run(
-            [
-                str(python),
-                "-m", "pip",
-                "--disable-pip-version-check",
-                "install",
-                "--upgrade",
-                "yt-dlp[default]"
-            ],
-            check=False
-        )
+        command = [str(python), "-m", "pip", "--disable-pip-version-check",
+                   "install", "--upgrade", "yt-dlp[default]"]
+        if Progress._session_root is not None:
+            # The updater used to inherit the terminal and overwrite the frame.
+            with subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, errors="replace") as process:
+                for line in process.stdout:
+                    progress_print(line.rstrip("\r\n"))
+                returncode = process.wait()
+        else:
+            returncode = subprocess.run(command, check=False).returncode
 
-        if result.returncode:
+        if returncode:
             raise DownloadError("yt-dlp update failed.")
 
         if not executable.is_file():
