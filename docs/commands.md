@@ -221,6 +221,16 @@ exit
 
 ### Playlist creation, discovery and additions
 
+#### Read-only YouTube Music catalogue search
+
+```bash
+ytmusic-assistant 'Search for die drei fragezeichen'
+ytmusic-assistant 'Search albums for die drei fragezeichen' --no-progress
+ytmusic-assistant 'Search YouTube Music for die drei fragezeichen' --json
+```
+
+`Search for QUERY` and `Search catalogue for QUERY` use a mixed catalogue search; `Search songs`, `videos`, `albums`, `artists` or `playlists for QUERY` select a provider filter. The assistant requests up to 50 candidates and prints the returned type, title, credits and available validated YouTube Music links. Results are not exhaustive. These commands use existing YouTube Music authentication, require no local AI inference, and do not download or change playlists. JSON includes a structured `catalogue_search` result. Local `Search database TABLE TEXT` is unchanged. Other sources retain their separate history and discovery commands.
+
 #### List the authenticated library; these are equivalent
 
 ```bash
