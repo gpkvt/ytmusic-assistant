@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Populate the local audio-tag cache as verified download destinations become available, including during restricted runs, rather than waiting for network metadata tagging.
+
 - Refresh live collection and taste dashboard snapshots every 15 seconds, retaining the last successful values during transient cache-read failures.
 
 - Retain provider cooldowns across download resumes, suppress duplicate bot-verification warnings, and skip redundant deferred processing scopes and manifest context probes while preserving independent local work.
