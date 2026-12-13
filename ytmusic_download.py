@@ -425,6 +425,8 @@ class Progress:
         self.session_output_rows = 0
         self.session_archived_rows = 0
         self.session_archive_offset = 0
+        self.session_message_epoch = 0
+        self.session_reviewing_history = False
         self.collection_snapshot = None
         self.taste_snapshot = None
         self.stats_refreshed_at = None
@@ -632,7 +634,7 @@ class Progress:
                         del overall.diagnostics[:-cls.DIAGNOSTIC_HISTORY_SIZE]
                     added = len(rows)
                 count += added
-                if overall.diagnostic_offset:
+                if overall.diagnostic_offset or (session and cls._session_root.session_reviewing_history):
                     # Preserve the viewed page as new lines arrive.
                     overall.diagnostic_offset = min(
                         len(overall.diagnostics) - 1, overall.diagnostic_offset + added)
@@ -942,7 +944,7 @@ class Progress:
             start, end = self.diagnostic_window(capacity)
             label = "Msg" if Progress._session_root is not None else "Diag"
             position = f"{label} {start + 1}-{end}/{total}"
-            if end == total:
+            if end == total and not (Progress._session_root and Progress._session_root.session_reviewing_history):
                 position += " live"
             # Prefer the full key legend, then a compact legend, then the
             # range alone. Never hide the application/version or quit hint.
@@ -959,14 +961,46 @@ class Progress:
         """Reserve twelve rows where possible, keeping headers and an item."""
         return min(self.ERROR_ROWS, max(0, height - 3 - self.application_header_rows(height)))
 
+    @staticmethod
+    def session_live_start():
+        """Resolve the last answered prompt's logical boundary after any reflow."""
+        root = Progress._session_root
+        if root is None:
+            return 0
+        history = Progress._operation.diagnostics
+        epoch = root.session_message_epoch
+        if isinstance(history, SessionMessageHistory):
+            return history.ends[min(epoch, len(history.ends)) - 1] if epoch and history.ends else 0
+        return min(epoch, len(history))
+
+    @classmethod
+    def finish_session_prompt(cls):
+        """Clear the live pane without discarding the transcript or its scrollback."""
+        overall = cls._operation
+        root = cls._session_root
+        if root is not None:
+            history = overall.diagnostics
+            root.session_message_epoch = (len(history.ends)
+                                          if isinstance(history, SessionMessageHistory)
+                                          else len(history))
+            root.session_reviewing_history = False
+        overall.prompt_question = None
+        overall.prompt_value = ""
+        overall.prompt_cursor = 0
+        overall.diagnostic_offset = 0
+
     def diagnostic_window(self, capacity):
-        """Return a chronological slice, clamping after resize or eviction."""
+        """Return a chronological page; live output starts after the last prompt."""
         overall = Progress._operation
         total = len(overall.diagnostics)
         overall.diagnostic_offset = max(0, min(overall.diagnostic_offset,
                                                 max(0, total - capacity)))
         end = total - overall.diagnostic_offset
-        return max(0, end - capacity), end
+        start = max(0, end - capacity)
+        root = Progress._session_root
+        if root is not None and not root.session_reviewing_history and not overall.diagnostic_offset:
+            start = max(start, self.session_live_start())
+        return start, end
 
     def scroll_diagnostics(self, action):
         """Scroll only the diagnostic pane; leave graph and work state alone."""
@@ -982,16 +1016,28 @@ class Progress:
                 return False
             self.diagnostic_window(capacity)
             old = overall.diagnostic_offset
-            maximum = max(0, len(overall.diagnostics) - capacity)
+            root = Progress._session_root
+            reviewing = root.session_reviewing_history if root is not None else False
+            total = len(overall.diagnostics)
+            maximum = max(0, total - capacity)
             if action == "home":
                 offset = maximum
             elif action == "end":
+                offset = 0
+            elif root is not None and not reviewing and not old and action in ("up", "page_up") and self.session_live_start() > max(0, total - capacity):
+                # The live pane may be empty; expose the preceding page first.
                 offset = 0
             else:
                 offset = old + {"up": 1, "down": -1, "page_up": capacity,
                                 "page_down": -capacity}[action]
             overall.diagnostic_offset = max(0, min(maximum, offset))
-            return overall.diagnostic_offset != old
+            if root is not None:
+                root.session_reviewing_history = (
+                    bool(overall.diagnostic_offset) or
+                    (action in ("up", "page_up", "home")
+                     and self.session_live_start() > max(0, total - capacity)))
+            return overall.diagnostic_offset != old or (
+                root is not None and root.session_reviewing_history != reviewing)
 
     def collection_lines(self, width, height, *, display_width=None, max_rows=None):
         """Refresh read-only dashboard snapshots periodically, only when visible."""
@@ -1339,11 +1385,9 @@ class Progress:
         prompting = overall.prompt_question is not None
         session = Progress._session_root is not None
         if session and prompting:
-            # Keep a question and its editor at the bottom; long questions
-            # remain in the full message history even on very small screens.
-            question_rows = sum(1 for _ in wrap_message_rows(overall.prompt_question, width))
-            prompt_height = min(available, max(2, min(question_rows + 1, available - 1)))
-            phase = self.prompt_lines(width, prompt_height) if available else []
+            # The question is already in the transcript. Only the editor
+            # belongs to the prompt area, except in a one-row body.
+            phase = self.prompt_lines(width, 1, inline_question=available == 1) if available else []
         else:
             phase_height = available - reserved
             phase = (self.prompt_lines(width, phase_height) if prompting
@@ -1370,7 +1414,9 @@ class Progress:
                 phase, phase_start, reserved, message_start = self.message_layout(width, height, collection)
                 errors = self.diagnostic_lines(width, height, capacity=reserved)
                 header = [self.application_header(width, height, capacity=reserved)] if self.application_header_rows(height) else []
-                diagnostic_rows = errors + [""] * (reserved - len(errors))
+                padding = [""] * (reserved - len(errors))
+                diagnostic_rows = (padding + errors if Progress._session_root is not None
+                                   and overall.prompt_question is not None else errors + padding)
                 body = diagnostic_rows + phase if message_start < phase_start else phase + diagnostic_rows
                 return header + collection + ([""] if collection else []) + body + [
                     progress_width(overall.prefix(width, status=self.session_status, active_rate=self.rate_text()), width)]
@@ -1378,14 +1424,14 @@ class Progress:
                 return self.prompt_lines(width, height)
             return self.phase_lines(width, height)
 
-    def prompt_lines(self, width, height):
+    def prompt_lines(self, width, height, *, inline_question=True):
         """Show the question and editable input without moving the overall footer."""
         overall = Progress._operation
         question = overall.prompt_question or ""
         value, cursor = overall.prompt_value, overall.prompt_cursor
         marker = "▏" if self.unicode_symbols() else "|"
         prefix = "> "
-        if height <= 1:
+        if height <= 1 and inline_question:
             prefix = progress_width(question, max(0, width // 2)) + " > "
         budget = max(1, width - terminal_cells(prefix) - terminal_cells(marker))
         before = value[:cursor]
@@ -1576,7 +1622,9 @@ class Progress:
                     self.message_layout(width, height, dashboard) if footer else ([], 0, 0, 0))
                 if Progress._operation is not None and Progress._operation.prompt_question is not None:
                     first_header = -1  # Do not style a question as a spinner.
-                if footer and Progress._session_root is not None and not Progress._operation.diagnostic_offset:
+                if (footer and Progress._session_root is not None
+                        and not Progress._operation.diagnostic_offset
+                        and not Progress._session_root.session_reviewing_history):
                     Progress._session_root.spill_session_output(reserved)
                 if graph_start is not None:
                     graph_start += app_rows
@@ -2130,6 +2178,7 @@ def session_input(prompt):
             overall.prompt_value = ""
             overall.prompt_cursor = 0
             overall.diagnostic_offset = 0
+            Progress._session_root.session_reviewing_history = False
             progress_print(overall.prompt_question, file=sys.stderr)
         original = termios.tcgetattr(fd)
         settings = termios.tcgetattr(fd)
@@ -2207,10 +2256,7 @@ def session_input(prompt):
                 termios.tcsetattr(fd, termios.TCSANOW, original)
         finally:
             with Progress._lock:
-                overall.prompt_question = None
-                overall.prompt_value = ""
-                overall.prompt_cursor = 0
-                overall.diagnostic_offset = 0
+                Progress.finish_session_prompt()
                 if paused:
                     Progress._paused -= 1
                     Progress.start_keys()
