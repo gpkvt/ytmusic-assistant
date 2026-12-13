@@ -946,3 +946,136 @@ def test_resume_revalidates_saved_audio_concurrently(fake_download, monkeypatch,
     dl.find_audio.assert_not_called()
     dl.ensure_ytdlp_current.assert_not_called()
     assert not recipe.exists()
+
+
+def test_fresh_track_checks_overlap_across_albums(fake_download, monkeypatch, tmp_path):
+    import threading
+
+    music, config, first = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    second = {"kind": "album", "id": "MPREb_second"}
+    rows = [{"title": "Good", "videoId": "a" * 11},
+            {"title": "Bad", "videoId": "b" * 11}]
+    dl.download_targets.return_value = [first, second]
+    dl.resolve.side_effect = [
+        ("album", "First", first["id"], rows[:1], []),
+        ("album", "Second", second["id"], rows[1:], []),
+    ]
+    for row in rows:
+        (music / (row["title"] + ".webm")).write_bytes(b"synthetic audio")
+    barrier = threading.Barrier(2, timeout=5)
+
+    def repair(folder, title):
+        assert threading.current_thread() is threading.main_thread()
+
+    def find(folder, filename, fmt, row, *, repair=True):
+        assert not repair
+        assert threading.current_thread() is not threading.main_thread()
+        barrier.wait()
+        return folder / (filename + ".webm")
+
+    monkeypatch.setattr(dl, "repair_existing_filename", Mock(side_effect=repair))
+    monkeypatch.setattr(dl, "find_audio", Mock(side_effect=find))
+    dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
+    assert dl.find_audio.call_count == 2
+    assert dl.repair_existing_filename.call_count == 2
+    dl.ensure_ytdlp_current.assert_not_called()
+    assert not dl.find_resume_files(config)
+
+
+def test_known_target_resolution_overlaps_with_isolated_clients(fake_download, monkeypatch):
+    import threading
+
+    _, config, first = fake_download
+    second = {"kind": "album", "id": "MPREb_second"}
+    dl.download_targets.return_value = [first, second]
+    barrier = threading.Barrier(2, timeout=5)
+    clients = []
+    closes = []
+
+    def factory():
+        assert threading.current_thread() is threading.main_thread()
+        client = object()
+        clients.append(client)
+        close = Mock()
+        closes.append(close)
+        return client, close
+
+    yt = SimpleNamespace(_assistant_read_factory=factory)
+
+    def resolve(client, target, args, confirm):
+        assert client in clients
+        assert threading.current_thread() is not threading.main_thread()
+        barrier.wait()
+        row = {"title": target["id"], "videoId": ("a" if target == first else "b") * 11}
+        return "album", target["id"], target["id"], [row], []
+
+    monkeypatch.setattr(dl, "resolve", Mock(side_effect=resolve))
+    dl.download(yt, Mock(), "Download album", options(dry_run=True), Mock(), config)
+    assert len(clients) == 2
+    assert len({call.args[0] for call in dl.resolve.call_args_list}) == 2
+    for close in closes:
+        close.assert_called_once()
+    assert not dl.find_resume_files(config)
+
+
+def test_manifest_context_checks_overlap_without_tagging_unselected_tracks(fake_download, monkeypatch, tmp_path):
+    import threading
+
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    rows = [{"title": "Good", "videoId": "a" * 11},
+            {"title": "Bad", "videoId": "b" * 11},
+            {"title": "Other", "videoId": "c" * 11}]
+    for row in rows:
+        (music / (row["title"] + ".webm")).write_bytes(b"synthetic audio")
+    narrow = dict(target, track_ids=["b" * 11], unresolved=[], rebuild_manifest=True)
+    recipe = dl.write_resume_checkpoint(config, [narrow], "original", options())
+    with dl.ResumeWork(recipe) as work:
+        dl.save_resolved_plan(work, dl.resume_plan_key(target, False, False),
+                              "album", "Album", target["id"],
+                              [(row, music, row["title"]) for row in rows], [])
+        dl.resume_save_checked(work, rows[1], music, "Bad", "original", music / "Bad.webm")
+        work.put("phase", "current", {"name": "Processing audio"})
+    barrier = threading.Barrier(2, timeout=5)
+
+    def find(folder, filename, fmt, row, *, repair=True):
+        assert not repair and filename in ("Good", "Other")
+        assert threading.current_thread() is not threading.main_thread()
+        # The selected audio must have been processed before context probes.
+        dl.MusicMetadataTagger.return_value.apply.assert_called_once()
+        barrier.wait()
+        return folder / (filename + ".webm")
+
+    monkeypatch.setattr(dl, "find_audio", Mock(side_effect=find))
+    dl.resolve.side_effect = AssertionError("saved catalogue must not be resolved again")
+    dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
+    assert dl.find_audio.call_count == 2
+    dl.MusicMetadataTagger.return_value.apply.assert_called_once()
+    assert dl.MusicMetadataTagger.return_value.apply.call_args.args[1]["videoId"] == "b" * 11
+    assert dl.write_album_m3u.call_args.args[2] == [music / (row["title"] + ".webm") for row in rows]
+    assert not recipe.exists()
+
+
+def test_interrupted_parallel_track_checks_keep_completed_decisions(fake_download, monkeypatch, tmp_path):
+    music, config, target = fake_download
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    audio = music / "Good.webm"
+    audio.write_bytes(b"synthetic audio")
+
+    def find(folder, filename, fmt, row, *, repair=True):
+        assert not repair
+        if filename == "Bad":
+            raise KeyboardInterrupt
+        return audio
+
+    monkeypatch.setattr(dl, "find_audio", Mock(side_effect=find))
+    with pytest.raises(KeyboardInterrupt):
+        dl.download(Mock(), Mock(), "Download album", options(), Mock(), config)
+    recipe, = dl.find_resume_files(config)
+    with dl.ResumeWork(recipe) as work:
+        assert dl.resume_checked_audio(work, {"title": "Good", "videoId": "a" * 11},
+                                       music, "Good", "original") == audio
+        assert dl.resume_checked_audio(work, {"title": "Bad", "videoId": "b" * 11},
+                                       music, "Bad", "original") is None
+    dl.ensure_ytdlp_current.assert_not_called()

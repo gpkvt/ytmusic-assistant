@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Parallelize known-ID catalogue target resolution with isolated clients, fresh destination checks across albums, and manifest-only context probes; preserve deterministic queue ordering, checkpoint writes, and safe audio publication.
+
 - Revalidate saved track checks with four bounded parallel local workers and shared progress; preserve checkpoint and download admission safety.
 
 - Resume committed track transfers before resolving missing or partially unavailable catalogue plans, retain deferred discovery and prior named-target plans, checkpoint drained workers on interruption, and restore verified transfer queue counts without inflating throughput or ETA.

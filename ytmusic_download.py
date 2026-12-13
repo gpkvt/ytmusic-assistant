@@ -1456,7 +1456,8 @@ def progress_iter(iterable, title, label=None, *, total=None, stack_items=False,
         yield from progress.items(iterable, label)
 
 
-def parallel_results(items, title, function, label=str, *, workers=4, capture_errors=False, restored=0):
+def parallel_results(items, title, function, label=str, *, workers=4, capture_errors=False, restored=0,
+                     stack_items=False, phase_rate=False):
     """Bound independent jobs; yield (item, result) in input order.
 
     Only actual running jobs have live rows. Buffer at most twice the worker
@@ -1484,7 +1485,8 @@ def parallel_results(items, title, function, label=str, *, workers=4, capture_er
         return
     iterator = iter(items)
     pending = deque()
-    progress = Progress(title, total + restored if total is not None else None)
+    progress = Progress(title, total + restored if total is not None else None,
+                        stack_items=stack_items, phase_rate=phase_rate)
     progress.restore_completed(restored)
     with progress, ThreadPoolExecutor(max_workers=workers) as pool:
         def submit_next():
@@ -1512,7 +1514,8 @@ def parallel_results(items, title, function, label=str, *, workers=4, capture_er
                 future.cancel()
 
 
-def catalogue_results(yt, items, title, function, label=str, *, capture_errors=False, restored=0):
+def catalogue_results(yt, items, title, function, label=str, *, capture_errors=False, restored=0,
+                      stack_items=False, phase_rate=False):
     """Run independent read-only catalogue jobs with isolated client sessions.
 
     Only the CLI's explicit browser-auth factory opts in. Other supplied clients
@@ -1525,7 +1528,8 @@ def catalogue_results(yt, items, title, function, label=str, *, capture_errors=F
     items = list(items)
     factory = getattr(yt, "__dict__", {}).get("_assistant_read_factory")
     if not factory or len(items) < 2 or threading.current_thread() is not threading.main_thread():
-        progress = Progress(title, len(items) + restored)
+        progress = Progress(title, len(items) + restored, stack_items=stack_items,
+                            phase_rate=phase_rate)
         progress.restore_completed(restored)
         with progress:
             for item in progress.items(items, label):
@@ -1556,7 +1560,8 @@ def catalogue_results(yt, items, title, function, label=str, *, capture_errors=F
                 available.put(client)
 
         yield from parallel_results(items, title, run, label, workers=workers,
-                                    capture_errors=capture_errors, restored=restored)
+                                    capture_errors=capture_errors, restored=restored,
+                                    stack_items=stack_items, phase_rate=phase_rate)
 
 
 def progress_status(*args, **kwargs):
@@ -12001,15 +12006,58 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
     resolving = Progress("Resolving download targets", len(targets_to_resolve), phase_rate=True)
     # Restored work is a real completed count, not newly measured throughput.
     resolving.restore_completed(len(plans_by_index))
-    from contextlib import nullcontext
+    from contextlib import closing, nullcontext
     unsaved_plans = []
-    with (resolving if remaining_indices else nullcontext()):
-        for index in resolving.items(remaining_indices,
-                lambda i: targets_to_resolve[i].get("title") or targets_to_resolve[i].get("id", "")):
+
+    def target_label(index):
+        target = targets_to_resolve[index]
+        return target.get("title") or target.get("id", "")
+
+    def plan_locations(client, kind, title, tracks, *, parallel):
+        locations = (catalogue_results(client, tracks, "Resolving track locations", music_location, label)
+                     if parallel else ((row, music_location(client, row)) for row in tracks))
+        entries = []
+        for row, (folder, filename) in locations:
+            if kind == "playlist" and getattr(args, "playlist_directory", False):
+                folder = playlist_directory(title)
+                filename = clean(row.get("title"))
+            entries.append((row, folder, filename))
+        return entries
+
+    def known_plan(client, index):
+        # Known IDs cannot prompt. Each worker owns a separate catalogue
+        # client; location reads stay inside that worker, without nested pools.
+        result = resolve(client, targets_to_resolve[index], args, confirm)
+        kind, title, _, tracks, _ = result
+        try:
+            entries = plan_locations(client, kind, title, tracks, parallel=False)
+        except DownloadError as exc:
+            entries = exc
+        return (*result, entries)
+
+    def serial_results():
+        for index in resolving.items(remaining_indices, target_label):
+            try:
+                result = resolve(yt, targets_to_resolve[index], args, confirm)
+            except DownloadError as exc:
+                result = exc
+            yield index, result
+
+    parallel_known = (len(remaining_indices) > 1 and
+                      all(known[index] is not None for index in remaining_indices) and
+                      bool(getattr(yt, "__dict__", {}).get("_assistant_read_factory")))
+    results = (catalogue_results(yt, remaining_indices, "Resolving download targets", known_plan,
+                                 target_label, capture_errors=True, restored=len(plans_by_index),
+                                 stack_items=True, phase_rate=True)
+               if parallel_known else serial_results())
+    with (resolving if remaining_indices and not parallel_known else nullcontext()), closing(results):
+        for index, result in results:
             target = targets_to_resolve[index]
             key = resume_plan_key(target, complete_all, getattr(args, "playlist_directory", False))
             try:
-                kind, title, ident, tracks, unavailable = resolve(yt, target, args, confirm)
+                if isinstance(result, Exception):
+                    raise result
+                kind, title, ident, tracks, unavailable = result[:5]
             except DownloadError as exc:
                 if known[index] is None:
                     # Named selection may be ambiguous or explicitly cancelled.
@@ -12028,14 +12076,13 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                         resume_finish_phase(work, "Selecting targets", "selected", known)
                     save_selection = False
             resolved_target = retry_target_scope(target, kind, ident)
-            entries = []
             try:
-                for row, location in catalogue_results(yt, tracks, "Resolving track locations", music_location, label):
-                    folder, filename = location
-                    if kind == 'playlist' and getattr(args, 'playlist_directory', False):
-                        folder = playlist_directory(title)
-                        filename = clean(row.get('title'))
-                    entries.append((row, folder, filename))
+                if parallel_known:
+                    entries = result[5]
+                    if isinstance(entries, Exception):
+                        raise entries
+                else:
+                    entries = plan_locations(yt, kind, title, tracks, parallel=True)
             except DownloadError as exc:
                 if resolved_target is None:
                     raise
@@ -12423,14 +12470,13 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     checks, "Revalidating saved track checks", revalidate,
                     lambda key: label(checks[key][0]), workers=4):
                 restored_checks[key] = result
-        checking_started = False
+        needed = {}
+        restored_count = 0
         for index, (kind, title, entries, unavailable, target) in enumerate(plans):
             manifest = []
             album = album_display_name(title, entries) if kind == "album" else title
             # Reconstruct saved destinations and context first; preserve
             # original ordering and unique-destination semantics.
-            needed = []
-            restored_count = 0
             for row, folder, filename in entries:
                 if not retry_selected(target or {}, row):
                     manifest.append(None)
@@ -12453,30 +12499,61 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     if resume_was_queued(work, row, folder, filename, fmt):
                         restored_transfers += 1
                 else:
-                    needed.append(job)
-            Progress.advance_overall(restored_count, restored=True)
-            if needed:
-                if not checking_started:
-                    resume_start_phase(work, "Checking tracks", phase_rate=True)
-                    checking_started = True
-                checking = Progress("Checking tracks", len(entries), stack_items=True,
-                                    track_overall=True, phase_rate=True)
-                checking.restore_completed(restored_count)
-                with checking:
-                    for job in checking.items(needed, lambda job: f"{album} — {label(job.row)}"):
-                        existing = find_audio(job.folder, job.filename, fmt, job.row)
-                        if existing:
-                            job.audio, job.status = existing, "skipped"
-                        elif complete_all:
-                            job.audio = completion_reuse(Path.home() / "Music", job.row, job.folder,
-                                                         job.filename, fmt, reuse_index)
-                            if job.audio is not None:
-                                job.status = "linked"
-                        if job.audio is None:
-                            pending[str(job.folder / job.filename)] = job
-                        elif resume_was_queued(work, job.row, job.folder, job.filename, fmt):
-                            restored_transfers += 1
+                    needed[key] = (job, album)
+            manifests.append((kind, title, entries, manifest, unavailable, target))
+        Progress.advance_overall(restored_count, restored=True)
+        if needed:
+            resume_start_phase(work, "Checking tracks", phase_rate=True)
+            def check_label(key):
+                job, album = needed[key]
+                return f"{album} — {label(job.row)}"
+
+            # Filename repairs can change shared directory entries. Finish
+            # them on the caller before any concurrent read-only probes.
+            with Progress("Preparing track checks", len(needed), stack_items=True) as preparation:
+                for key in preparation.items(needed, check_label):
+                    job, _ = needed[key]
+                    repair_existing_filename(job.folder, repair_music_text(job.filename))
+
+            def check_existing(key):
+                job, _ = needed[key]
+                return find_audio(job.folder, job.filename, fmt, job.row, repair=False)
+
+            reuse = []
+            for key, existing in parallel_results(
+                    needed, "Checking tracks", check_existing, check_label,
+                    workers=4, restored=restored_count, stack_items=True, phase_rate=True):
+                job, _ = needed[key]
+                if existing:
+                    job.audio, job.status = existing, "skipped"
+                    if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
+                        restored_transfers += 1
+                elif complete_all:
+                    # Canonical publication may change a probe's source inode.
+                    # Defer all hardlink work until the read-only pool drains.
+                    reuse.append(key)
+                    continue
+                else:
+                    pending[key] = job
+                resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
+                Progress.advance_overall()
+
+            if reuse:
+                with Progress("Checking canonical reuse", len(reuse), stack_items=True) as reuse_progress:
+                    for key in reuse_progress.items(reuse, check_label):
+                        job, _ = needed[key]
+                        job.audio = completion_reuse(Path.home() / "Music", job.row, job.folder,
+                                                     job.filename, fmt, reuse_index)
+                        if job.audio is not None:
+                            job.status = "linked"
+                            if resume_was_queued(work, job.row, job.folder, job.filename, fmt):
+                                restored_transfers += 1
+                        else:
+                            pending[key] = job
                         resume_save_checked(work, job.row, job.folder, job.filename, fmt, job.audio)
+                        Progress.advance_overall()
+
+        for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
             for key, (row, folder, filename) in zip(manifest, entries):
                 if key is not None and jobs[key].status == "skipped":
                     work_key = resume_processed_key(target, row, folder, filename, complete_all,
@@ -12484,8 +12561,10 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     if saved_processed_audio(work, work_key, folder, jobs[key].audio):
                         processed.add((index, key))
                         restored_processed.add((index, key))
-            manifests.append((kind, title, entries, manifest, unavailable, target))
-        if not checking_started and any(value is not None for value in restored_checks.values()):
+        # Preserve the original target/track order even when restored and
+        # freshly checked jobs were discovered in separate passes.
+        pending = {key: jobs[key] for key in jobs if key in pending}
+        if not needed and any(value is not None for value in restored_checks.values()):
             resume_skip_phase("Checking tracks")
         resume_finish_phase(work, "Checking tracks", phase_scope,
                             {"checked": len(jobs), "pending": len(pending)})
@@ -12558,26 +12637,17 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 job.post_errors.add("metadata update failed")
 
         for index, (kind, title, entries, manifest, unavailable, target) in enumerate(manifests):
-            ordered_audio = []
+            audio_by_position = {}
             missing_context = False
             deferred_context = False
             phase = ("Tags: " + album_display_name(title, entries)) if kind == "album" else "Tagging and processing audio"
-            for key, (row, folder, filename) in progress_iter(
-                    zip(manifest, entries), phase, lambda item: label(item[1][0]),
-                    total=len(entries), stack_items=True, track_overall=True, phase_rate=True):
-                if key is None:
-                    # Other collection entries are only inspected to preserve
-                    # the complete manifest; never download, tag or convert them.
-                    context_format = "mp3" if getattr(args, "convert_mp3", False) else fmt
-                    audio = find_audio(folder, filename, context_format, row, repair=False)
-                    if audio is None:
-                        # Keep intact alternate-duration recordings as before.
-                        audio = find_intact_audio(folder, filename, context_format, repair=False)
-                    if audio is None:
-                        missing_context = True
-                    else:
-                        ordered_audio.append(audio)
-                    continue
+            selected = [(position, key, entry) for position, (key, entry) in enumerate(zip(manifest, entries))
+                        if key is not None]
+            context = {position: entry for position, (key, entry) in enumerate(zip(manifest, entries))
+                       if key is None}
+            for position, key, (row, folder, filename) in progress_iter(
+                    selected, phase, lambda item: label(item[2][0]),
+                    total=len(selected), stack_items=True, track_overall=True, phase_rate=True):
                 job = jobs[key]
                 audio = job.audio
                 if audio is None:
@@ -12585,7 +12655,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                         deferred_context = True
                     continue
                 if (index, key) in restored_processed:
-                    ordered_audio.append(audio)
+                    audio_by_position[position] = audio
                     continue
                 if not complete_all or (job.status != "linked" and audio.stat().st_nlink == 1):
                     tag(audio, row, job)
@@ -12610,7 +12680,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     except Exception as exc:
                         job.post_errors.add(f"MP3 conversion failed ({type(exc).__name__})")
                         continue
-                ordered_audio.append(audio)
+                audio_by_position[position] = audio
                 if not job.post_errors:
                     work_key = resume_processed_key(target, row, folder, filename, complete_all,
                                                     getattr(args, "playlist_directory", False))
@@ -12621,6 +12691,28 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     remaining = outstanding_targets(jobs, processed, manifest_done)
                     remember_discovery_completions(remaining)
                     checkpoint(remaining, force=False)
+            if context:
+                context_format = "mp3" if getattr(args, "convert_mp3", False) else fmt
+
+                def check_context(position):
+                    row, folder, filename = context[position]
+                    audio = find_audio(folder, filename, context_format, row, repair=False)
+                    # Preserve intact alternate-duration recordings.
+                    return audio if audio is not None else find_intact_audio(
+                        folder, filename, context_format, repair=False)
+
+                # Inspect non-retry entries only after selected writes finish,
+                # so no worker races with tagging or hardlink publication.
+                for position, audio in parallel_results(
+                        context, "Checking manifest context", check_context,
+                        lambda position: label(context[position][0]),
+                        workers=4, stack_items=True, phase_rate=True):
+                    if audio is None:
+                        missing_context = True
+                    else:
+                        audio_by_position[position] = audio
+                    Progress.advance_overall()
+            ordered_audio = [audio_by_position[position] for position in sorted(audio_by_position)]
             if deferred_context and kind in ("album", "playlist"):
                 deferred_manifests += 1
                 manifest_problem = True
