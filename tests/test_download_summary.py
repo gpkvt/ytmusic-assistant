@@ -1278,6 +1278,38 @@ def test_download_phase_layout_shows_only_current_phase(monkeypatch, width, heig
                 assert "Overall" in lines[-1] or "P" in lines[-1]
 
 
+def test_dashboard_stats_refresh_interval_is_shared_and_retains_busy_cache(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(dl.time, "monotonic", lambda: now[0])
+    def stats(count):
+        return dict(cached_audio_records=count, song_title_credit_pairs=count,
+                    album_credit_title_year_groups=1, artist_names=1, distinct_genres=1)
+    collection = Mock(side_effect=[stats(10), stats(12), None, {}])
+    taste = Mock(side_effect=[{"prose": "Rock"}, {"prose": "Jazz"}, None, {}])
+    monkeypatch.setattr(dl, "collection_progress_snapshot", collection)
+    monkeypatch.setattr(dl, "taste_progress_snapshot", taste)
+    parent = dl.Progress("Checking tracks")
+    child = dl.Progress("Processing audio")
+    interval = dl.Progress.STATS_REFRESH_SECONDS
+    with dl.Progress.operation(reset=True):
+        assert parent.collection_lines(50, 40) == []
+        collection.assert_not_called()
+        assert "Audio records: 10" in "\n".join(parent.collection_lines(120, 40))
+        now[0] += interval - 1
+        assert "Rock" in "\n".join(child.collection_lines(120, 40))
+        assert collection.call_count == taste.call_count == 1
+        now[0] += 1
+        lines = "\n".join(child.collection_lines(120, 40))
+        assert "Audio records: 12" in lines and "Jazz" in lines
+        now[0] += interval
+        assert "Audio records: 12" in "\n".join(parent.collection_lines(120, 40))
+        assert "Jazz" in "\n".join(child.collection_lines(120, 40))
+        assert collection.call_count == taste.call_count == 3
+        now[0] += interval
+        assert parent.collection_lines(120, 40) == []
+        assert collection.call_count == taste.call_count == 4
+
+
 def test_nested_phase_diagnostics_do_not_clear_live_frame(monkeypatch):
     import io
 
