@@ -11888,14 +11888,31 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         work.put("phase", "plan", list(phase_plan))
     if not retry and minimum is None:
         resume_start_phase(work, discovery[0])
+    completed_discovery_ids = set()
+    if work is not None:
+        saved_ids = work.get("phase", "completed-discovery-targets")
+        if isinstance(saved_ids, list) and all(valid_id(ident, "album") for ident in saved_ids):
+            completed_discovery_ids.update(saved_ids)
     if minimum is not None:
         if complete_all:
             selected_targets = local_album_targets(yt, model, minimum, args, confirm, reuse_index=reuse_index, config=config)
         else:
             selected_targets = local_album_targets(yt, model, minimum, args, confirm, config=config)
+        discovery_failed = getattr(args, "resume_discovery_failed", False)
+        if work is not None:
+            # The recipe can hold either discovery parameters or selected
+            # IDs, not both. Preserve unfinished discovery in the journal
+            # before publishing the selected-target recipe.
+            work.put("phase", "pending-discovery", {"minimum": minimum} if discovery_failed else None)
+        if completed_discovery_ids:
+            selected_targets = [target for target in selected_targets or []
+                                if target.get("id") not in completed_discovery_ids]
         if not selected_targets:
             if not args.dry_run:
-                if retry or getattr(args, "resume_discovery_failed", False):
+                if completed_discovery_ids and not discovery_failed:
+                    retire(resume_path, resume_identity)
+                    status_print("success", "Deferred album discovery completed; no additional releases selected.")
+                elif retry or discovery_failed:
                     status_print("warning", "No releases selected; resume checkpoint retained.")
                 else:
                     retire(resume_path, resume_identity)
@@ -12628,8 +12645,22 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         # Save before cleanup/reporting so Ctrl+C and ordinary exceptions
         # leave the most precise available recipe.
         remaining = outstanding_targets(jobs, processed, manifest_done)
+        discovery_retry = work.get("phase", "pending-discovery") if work is not None else None
+        discovery_minimum = discovery_retry.get("minimum") if isinstance(discovery_retry, dict) else None
+        discovery_pending = (type(discovery_minimum) is int and 1 <= discovery_minimum <= 999999
+                             and (not complete_all or discovery_minimum == 1))
         if remaining:
             checkpoint(remaining)
+        elif discovery_pending:
+            # All selected downloads finished, but failed catalogue discovery
+            # must remain retryable. Keep completed selections only in the
+            # temporary journal so the next discovery pass does not repeat them.
+            completed_discovery_ids.update(
+                target["id"] for _, _, _, _, target in plans
+                if target and target["kind"] == "album")
+            work.put("phase", "completed-discovery-targets", sorted(completed_discovery_ids))
+            if checkpoint([], discovery_minimum=discovery_minimum):
+                status_print("info", "Selected downloads completed; deferred album discovery retained for resume.")
         else:
             retire(resume_path, resume_identity)
             retire(previous_resume, previous_identity)
@@ -12651,8 +12682,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             record_json_result("album_completion_links", completion_counts)
         if aborted:
             print("  Run stopped before all processing completed; see the error below.")
-        incomplete = incomplete or manifest_problem or bool(deferred_targets)
-        if remaining:
+        incomplete = incomplete or manifest_problem or bool(deferred_targets) or discovery_pending
+        if remaining or discovery_pending:
             available_resume = resume_path or (previous_resume if previous_identity is not None else None)
             if available_resume is not None:
                 status_print("info", f"Resume file: {available_resume}")
