@@ -5741,7 +5741,10 @@ class MusicMetadataTagger:
                 )
 
             temporary.chmod(path.stat().st_mode & 0o777)
-            os.replace(temporary, path)
+            if isinstance(cache, AudioTagCache):
+                cache.replace_tagged_audio(temporary, path)
+            else:
+                os.replace(temporary, path)
 
             self.updated += 1
             if cache is not None:
@@ -5970,6 +5973,34 @@ class AudioTagCache:
             # A tag read is not a download-integrity decision. Leave the file
             # and resume checkpoint untouched; later tagging can try again.
             return
+
+    def replace_tagged_audio(self, temporary, path):
+        """Retire only an old cached inode proven to have no remaining links."""
+        import sqlite3
+
+        old = None
+        if self.db is not None and not self.preview and not self.unavailable and self.eligible(path):
+            try:
+                old = hardlink_open(path)
+            except (OSError, DownloadError):
+                pass
+        try:
+            os.replace(temporary, path)
+            if old is not None:
+                try:
+                    info = os.fstat(old.fileno())
+                    if info.st_nlink == 0:
+                        # Keep the descriptor open through deletion so this
+                        # inode cannot be reused by an unrelated new file.
+                        with sqlite_write(self.db, self.config):
+                            self.db.execute(
+                                "DELETE FROM audio_tags WHERE root=? AND device=? AND inode=?",
+                                (str(self.root), info.st_dev, info.st_ino))
+                except (OSError, sqlite3.Error, DownloadError):
+                    self.warn()
+        finally:
+            if old is not None:
+                old.close()
 
     def prune(self, seen, started):
         """Remove stale inode records after a complete explicit scan only."""
