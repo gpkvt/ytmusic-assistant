@@ -10547,10 +10547,9 @@ def resume_scan_result(work, root, *, preview, reuse_index=None, frozen=False):
                     if not isinstance(parts, list) or not parts or not all(resume_component(part) for part in parts):
                         raise ValueError
                     path = root.joinpath(*parts)
-                    if root.is_symlink() or path.resolve() != root.resolve().joinpath(*parts):
-                        # A candidate that now points outside the original
-                        # library is never eligible for reuse.
-                        continue
+                    # Validate the relative components now, and the actual
+                    # candidate (including every directory, symlinks, tags
+                    # and bytes) on use. Do not traverse saved paths on replay.
                     restored.append(path)
                 index[(identity[0], identity[1], tuple(identity[2]))] = restored
             if canonical:
@@ -11307,6 +11306,7 @@ class AlbumExclusions:
         self.recheck = recheck
         self.rows = {}
         self.skipped = 0
+        self.deferred = 0
         self.saved = 0
         self.enabled = self.config is not None
         if not self.enabled:
@@ -11338,6 +11338,8 @@ class AlbumExclusions:
         row = self.rows.get(self.key(phase, artist, title))
         if row and row[3] > time.time() and (not row[0] or row[0] == evidence):
             self.skipped += 1
+            if row[1] in ("lookup_failed", "ranking_failed"):
+                self.deferred += 1
             return True
         return False
 
@@ -11452,7 +11454,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
             except DownloadError as exc:
                 exclusions.remember("loose", artist, title, "lookup_failed")
                 failures.append((artist, title, type(exc).__name__))
-        if not failures:
+        if not failures and not exclusions.deferred:
             resume_finish_phase(work, "Matching loose songs", work_evidence, {
                 "seeds": resume_pair_rows(seeds), "catalogue": resume_catalogue_snapshot(catalogue)})
     candidate_key = album_evidence_digest([work_evidence, resume_pair_rows(seeds),
@@ -11466,7 +11468,6 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
     except (ValueError, TypeError, KeyError):
         pass
     if not candidate_restored:
-        previous_failures = len(failures)
         resume_start_phase(work, "Checking candidate albums")
         for ((artist_key, title_key), (artist, title)), rows in resume_search_results(
                 yt, [item for item in sorted(seeds.items()) if not exclusions.skip("album", *item[0], evidence)], "Checking candidate albums",
@@ -11526,7 +11527,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
                 exclusions.remember("album", artist, title, "lookup_failed")
                 failures.append((artist, title, type(exc).__name__))
 
-        if not failures and len(failures) == previous_failures:
+        if not failures and not exclusions.deferred:
             resume_finish_phase(work, "Checking candidate albums", candidate_key,
                                 resume_qualified_rows(qualified))
 
@@ -11607,13 +11608,13 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
             except DownloadError as exc:
                 exclusions.remember("ranking", artist, rank_title, "ranking_failed", rank_evidence)
                 failures.append((artist, options[0]["title"], type(exc).__name__))
-        if not failures:
+        if not failures and not exclusions.deferred:
             resume_finish_phase(work, "Selecting releases", selection_key, list(chosen))
     for artist, title, reason in failures:
         print(f"{terminal_failure_marker()} Skipped unresolved album: {summary_text(artist)} — {summary_text(title)} ({reason})")
-    if failures:
+    if failures or exclusions.deferred:
         args.resume_discovery_failed = True
-        status_print("warning", f"Warning: {len(failures)} album searches or rankings could not be completed.")
+        status_print("warning", f"Warning: {len(failures) + exclusions.deferred} album searches or rankings could not be completed.")
     exclusions.report()
     status_print("success", f"Selected {len(chosen)} albums with at least {minimum} distinct local songs.")
     return list(chosen.values())
@@ -12310,7 +12311,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                         processed.add((index, key))
                         restored_processed.add((index, key))
             manifests.append((kind, title, entries, manifest, unavailable, target))
-        if not checking_started and restored_checks:
+        if not checking_started and any(value is not None for value in restored_checks.values()):
             resume_skip_phase("Checking tracks")
         resume_finish_phase(work, "Checking tracks", phase_scope,
                             {"checked": len(jobs), "pending": len(pending)})
