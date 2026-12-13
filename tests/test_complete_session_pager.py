@@ -46,12 +46,13 @@ def test_history_keeps_every_message_and_blank_row(session):
     assert len(overall.diagnostics) == 5001
     assert overall.diagnostics[:3] == ["line 0", "", "line 1"]
     assert overall.diagnostics[-1:] == ["line 4999"]
+    _, _, capacity, _ = root.message_layout(100, 20, [])
     assert root.scroll_diagnostics("home")
-    assert root.diagnostic_lines(100, 20, capacity=5) == lines[:5]
+    assert root.diagnostic_lines(100, 20, capacity=capacity) == lines[:capacity]
     progress_print("new line")
-    assert root.diagnostic_lines(100, 20, capacity=5) == lines[:5]
+    assert root.diagnostic_lines(100, 20, capacity=capacity) == lines[:capacity]
     assert root.scroll_diagnostics("end")
-    assert root.diagnostic_lines(100, 20, capacity=5)[-1] == "new line"
+    assert root.diagnostic_lines(100, 20, capacity=capacity)[-1] == "new line"
 
 
 def test_reflow_preserves_full_long_and_wide_lines(session, monkeypatch):
@@ -70,7 +71,7 @@ def test_reflow_preserves_full_long_and_wide_lines(session, monkeypatch):
 
 def test_prompt_keeps_editor_and_full_question_in_history(session):
     root, overall, _, _ = session
-    question = "Which album should be selected? " * 25
+    question = "Which album should be selected? " * 100
     overall.prompt_question = question
     overall.prompt_value = "1"
     overall.prompt_cursor = 1
