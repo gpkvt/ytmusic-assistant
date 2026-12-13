@@ -1242,6 +1242,12 @@ class Progress:
                     filled = int(bar_width * ratio)
                     full, empty = ("━", "─") if self.unicode_symbols() else ("#", "-")
                     metric = "[" + full * filled + empty * (bar_width - filled) + "] " + metric
+            if view.get("ready") is not None:
+                queue = f" Ready {view['ready']:,} / held {view.get('held', 0):,}"
+                if terminal_cells(metric + queue + timer) <= size:
+                    metric += queue
+                elif terminal_cells(queue.strip() + timer) <= size and done is None:
+                    metric = queue.strip()
             if rate and terminal_cells(metric + " " + rate + timer) <= size:
                 metric += " " + rate
             if terminal_cells(metric + timer) <= size:
@@ -13000,13 +13006,20 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                                                          run_tracked_download, job, phase="Downloading tracks")
                                 download_futures[future] = key
                                 streamed.add(key)
+                            Progress.update_phase_panel(
+                                "Downloading tracks", ready=len(ready),
+                                held=len(reuse) + len(pending) - len(streamed) - len(ready))
                             # Reuse publication stays on the owning thread.
                             # Only the actual candidate source and destination
                             # probes must have drained, and source_users keeps
                             # conflicting transfers out until publication.
                             if ready_reuse:
                                 key = ready_reuse.popleft()
-                                finish_reuse(key)
+                                checking.note("Canonical reuse: " + check_label(key))
+                                try:
+                                    finish_reuse(key)
+                                finally:
+                                    checking.note("")
                                 reuse.pop(key)
                                 checking.advance()
                                 release_sources(key)
@@ -13093,22 +13106,24 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 if throttle.stopped or time.monotonic() < throttle.cooldown:
                     raise DownloadError("Download queue deferred by service restrictions; successful and partial files retained. Retry later.")
             else:
-                # A non-streamable batch retains the original safe repair
-                # barrier. Revalidate positive records first within each
-                # independent worker, falling back only when necessary.
-                with Progress("Preparing track checks", len(needed), stack_items=True) as preparation:
-                    for key in preparation.items(needed, check_label):
+                # A non-streamable batch retains the safe repair barrier.
+                # Keep restored validations separate from fresh-check rates.
+                validated = set()
+                for key, (existing, _) in parallel_results(
+                        saved_records, "Revalidating saved track checks", check_existing,
+                        check_label, workers=4, stack_items=True):
+                    if existing is not None:
+                        record_check(key, existing, restored=True)
+                        validated.add(key)
+                fresh = [key for key in needed if key not in validated]
+                with Progress("Preparing track checks", len(fresh), stack_items=True) as preparation:
+                    for key in preparation.items(fresh, check_label):
                         repair_check(key)
-
-                def check_nonstreaming(key):
-                    existing, from_saved = check_existing(key)
-                    return (check_existing(key, False) if from_saved and existing is None
-                            else (existing, from_saved))
-
-                for key, (existing, from_saved) in parallel_results(
-                        needed, "Checking tracks", check_nonstreaming, check_label,
-                        workers=4, restored=restored_count, stack_items=True, phase_rate=True):
-                    record_check(key, existing, restored=from_saved)
+                for key, (existing, _) in parallel_results(
+                        fresh, "Checking tracks", lambda key: check_existing(key, False), check_label,
+                        workers=4, restored=restored_count + len(validated),
+                        stack_items=True, phase_rate=True):
+                    record_check(key, existing)
 
             if reuse:
                 with Progress("Checking canonical reuse", len(reuse), stack_items=True) as reuse_progress:
@@ -13139,6 +13154,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         Progress.advance_overall(entry_count - len(pending) - restored_transfers)
         if restored_processed:
             status_print("info", f"Restored {len(restored_processed):,} verified completed track processing entries.")
+        Progress.update_phase_panel("Downloading tracks", ready=None, held=None)
         if pending:
             resume_start_phase(work, "Downloading tracks", phase_rate=True)
             if restored_transfers:
