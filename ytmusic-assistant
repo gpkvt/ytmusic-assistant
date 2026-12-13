@@ -3345,7 +3345,10 @@ def _main(*, json_output=False):
     parser.add_argument('--steam-collection', help='Exact Steam collection tag (default: favorite); requires --steam-collections-file')
     parser.add_argument('--db-limit', type=int, default=None, metavar='N', help='Rows per local database browse/search page (1–200; default 25)')
     parser.add_argument('--db-offset', type=int, default=None, metavar='N', help='Skip N matching database rows (default 0)')
+    from sync_mp3 import add_copy_options, copy_request, run_sync
+    add_copy_options(parser)
     maintenance = parser.add_mutually_exclusive_group()
+    maintenance.add_argument('--sync-mp3', '--copy-mp3', action='store_true', help='Copy missing local audio as MP3 to --destination; no authentication or inference')
     maintenance.add_argument('--resume', action='store_true', help='Resume the newest saved download checkpoint (normal confirmation applies)')
     maintenance.add_argument('--refresh-genres', action='store_true', help='Refresh genre tags only in ~/Music recursively; no downloads or playlist changes')
     maintenance.add_argument('--benchmark-genres', action='store_true', help='Compare local genre inference batch sizes 4, 8, 16, 32, 64 and 128 without audio/cache changes')
@@ -3388,6 +3391,27 @@ def _main(*, json_output=False):
         help="Show complete yt-dlp download output"
     )
     args=parser.parse_args()
+    copy_command = copy_request(' '.join(args.command))
+    if args.sync_mp3 or copy_command:
+        if ((args.sync_mp3 and args.command and not copy_command) or args.recheck or
+                any((args.resume, args.refresh_genres, args.benchmark_genres,
+                     args.hardlink_identical, args.complete_all_albums, args.complete_albums is not None,
+                     args.refresh_tag_cache, args.download_artwork, args.number_album_tracks,
+                     args.overwrite_tags, args.playlist_directory, args.convert_mp3,
+                     args.prefer_m4a, args.select_albums)) or
+                any(getattr(args, name) is not None for name in (
+                    'db_limit', 'db_offset', 'lastfm_file', 'listenbrainz_file', 'limusic_db',
+                    'stats_timezone', 'stats_output', 'letterboxd_file', 'steam_file',
+                    'steam_collections_file', 'steam_collection', 'genre_batch_size'))):
+            parser.error('MP3 sync is a standalone local copy operation')
+        if args.destination is None:
+            parser.error('MP3 sync requires --destination')
+        Progress.enabled = not args.no_progress
+        Progress.configure_options(args)
+        return run_sync(args)
+    if args.require_smb or any(value is not None for value in
+                              (args.source, args.destination, args.quality, args.workers)):
+        parser.error('MP3 copy options require --sync-mp3 or Copy music as MP3')
     if args.json and not args.command and not any((
             args.refresh_genres, args.benchmark_genres, args.hardlink_identical,
             args.complete_albums is not None, args.complete_all_albums, args.refresh_tag_cache, args.download_artwork, args.number_album_tracks, args.recheck, args.resume)):
