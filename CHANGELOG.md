@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Retain 4096 diagnostic lines per operation with keyboard and mouse-wheel scrollback in the existing twelve-row pane; preserve a scrolled view as new messages arrive.
 - Defer individual known-ID catalogue resolution failures instead of aborting the download batch; retain exact failed target scopes in resume checkpoints.
 - Integrate the existing additive MP3 sync engine into the installed main CLI with configurable local or mounted destination, optional SMB guard, dry-run, JSON and shared progress; retain standalone NAS compatibility.
 - Use a shared low-to-high tag weight color scale instead of category-specific colors in the terminal cloud.

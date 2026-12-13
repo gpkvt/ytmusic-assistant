@@ -77,6 +77,7 @@ class Progress:
     _worker = threading.local()
     _operation = None
     ERROR_ROWS = 12
+    DIAGNOSTIC_HISTORY_SIZE = 4096
     COLLECTION_MIN_HEIGHT = 32
     COLLECTION_MIN_WIDTH = 72
     RATE_SAMPLE_SECONDS = 5
@@ -123,7 +124,7 @@ class Progress:
         parser.add_argument("--progress-keys", action=argparse.BooleanOptionalAction, default=True,
                             help="Live foreground-terminal keys (enabled by default; --no-progress-keys disables input)")
         parser.add_argument("--progress-mouse", action=argparse.BooleanOptionalAction, default=None,
-                            help="Clickable graph controls (enabled by default with keys; --no-progress-mouse for keyboard only)")
+                            help="Clickable graph controls and diagnostic mouse-wheel scrolling (enabled by default with keys; --no-progress-mouse for keyboard only)")
 
     @classmethod
     def configure_options(cls, args):
@@ -162,7 +163,7 @@ class Progress:
             termios.tcsetattr(fd, termios.TCSANOW, settings)
             cls._key_state = (fd, original)
             cls._key_buffer = b""
-            if cls.MOUSE_ENABLED and cls.GRAPH_STYLE != "off":
+            if cls.MOUSE_ENABLED:
                 # Use SGR coordinates and button press/release reporting,
                 # not motion events; never enable mouse reporting on a pipe.
                 cls._mouse_active = True
@@ -263,14 +264,28 @@ class Progress:
                     break
                 event = match.group()
                 buffer = buffer[len(event):]
-                mouse = re.fullmatch(rb"\x1b\[<0;(\d{1,5});(\d{1,5})M", event)
+                action = {
+                    b"\x1b[A": "up", b"\x1b[B": "down",
+                    b"\x1b[5~": "page_up", b"\x1b[6~": "page_down",
+                    b"\x1b[H": "home", b"\x1b[1~": "home", b"\x1b[7~": "home",
+                    b"\x1b[F": "end", b"\x1b[4~": "end", b"\x1b[8~": "end",
+                }.get(event)
+                if action:
+                    changed = self.scroll_diagnostics(action) or changed
+                    continue
+                mouse = re.fullmatch(rb"\x1b\[<(0|64|65);(\d{1,5});(\d{1,5})M", event)
                 if (mouse and Progress._mouse_active and Progress._visible
                         and self.drawn_rows == self.terminal_height()
                         and self.drawn_width == self.terminal_width()):
-                    x, y = map(int, mouse.groups())
-                    key = self._refresh_targets.get((y, x))
-                    if key is not None:
-                        changed = bool(Progress.adjust_graph(key)) or changed
+                    button, x, y = map(int, mouse.groups())
+                    if button == 0:
+                        key = self._refresh_targets.get((y, x))
+                        if key is not None:
+                            changed = bool(Progress.adjust_graph(key)) or changed
+                    elif (self._diagnostic_region is not None
+                          and self._diagnostic_region[0] <= y <= self._diagnostic_region[1]
+                          and 1 <= x <= self.drawn_width):
+                        changed = self.scroll_diagnostics("up" if button == 64 else "down") or changed
                 continue
             key, buffer = buffer[:1], buffer[1:]
             if key == b"q":
@@ -310,6 +325,7 @@ class Progress:
         self.phase_index = 0
         self.work_started = None
         self.diagnostics = []
+        self.diagnostic_offset = 0  # Zero follows the live tail.
         self.collection_snapshot = None
         self.taste_snapshot = None
         self.rate_scope = None
@@ -327,6 +343,7 @@ class Progress:
         self.drawn_rows = 0
         self.drawn_lines = ()
         self._refresh_targets = {}
+        self._diagnostic_region = None
         self.drawn_width = None
         self.started = 0.0
         self.parent = None
@@ -407,16 +424,21 @@ class Progress:
 
     @classmethod
     def remember_diagnostic(cls, message):
-        """Keep a bounded live view; the original diagnostic is still logged."""
+        """Retain a bounded per-operation history; original diagnostics are still logged."""
         with cls._lock:
             overall = cls._operation
-            if overall is None or cls._current is None:
+            if overall is None:
                 return
             for line in str(message).splitlines():
                 line = progress_text(re.sub(r"\x1b\[[0-9;]*m", "", line))
                 if line:
                     overall.diagnostics.append(line)
-                    del overall.diagnostics[:-cls.ERROR_ROWS]
+                    del overall.diagnostics[:-cls.DIAGNOSTIC_HISTORY_SIZE]
+                    if overall.diagnostic_offset:
+                        # Keep the same visible messages while new ones arrive,
+                        # unless the oldest retained messages have been evicted.
+                        overall.diagnostic_offset = min(
+                            len(overall.diagnostics) - 1, overall.diagnostic_offset + 1)
 
     @classmethod
     def clear(cls):
@@ -598,7 +620,7 @@ class Progress:
         """Prioritize the active phase, an item and footer on tiny viewports."""
         return int(Progress._operation is not None and height >= 4)
 
-    def application_header(self, width):
+    def application_header(self, width, height=None):
         title = Progress._operation.application_label
         keys = Progress._key_state is not None
         hint = "Strg+C or q to quit" if keys else "Strg+C to quit"
@@ -606,12 +628,58 @@ class Progress:
             hint = "Strg+C/q" if keys else "Strg+C"
         if width <= len(hint) + 1:
             return progress_width(title, width)
-        title = progress_width(title, width - len(hint) - 1)
+        room = width - len(hint) - 1
+        height = self.terminal_height() if height is None else height
+        capacity = self.diagnostic_capacity(height)
+        total = len(Progress._operation.diagnostics)
+        if keys and capacity and total > capacity:
+            start, end = self.diagnostic_window(capacity)
+            position = f"Diag {start + 1}-{end}/{total}"
+            if end == total:
+                position += " live"
+            # Prefer the full key legend, then a compact legend, then the
+            # range alone. Never hide the application/version or quit hint.
+            for suffix in ("  " + position + " Up/Down PgUp/PgDn End",
+                           "  " + position + " PgUp/PgDn End",
+                           "  " + position):
+                if terminal_cells(title + suffix) <= room:
+                    title += suffix
+                    break
+        title = progress_width(title, room)
         return title + " " * (width - terminal_cells(title) - len(hint)) + hint
 
     def diagnostic_capacity(self, height):
         """Reserve twelve rows where possible, keeping headers and an item."""
         return min(self.ERROR_ROWS, max(0, height - 3 - self.application_header_rows(height)))
+
+    def diagnostic_window(self, capacity):
+        """Return a chronological slice, clamping after resize or eviction."""
+        overall = Progress._operation
+        total = len(overall.diagnostics)
+        overall.diagnostic_offset = max(0, min(overall.diagnostic_offset,
+                                                max(0, total - capacity)))
+        end = total - overall.diagnostic_offset
+        return max(0, end - capacity), end
+
+    def scroll_diagnostics(self, action):
+        """Scroll only the diagnostic pane; leave graph and work state alone."""
+        with self._lock:
+            overall = Progress._operation
+            capacity = self.diagnostic_capacity(self.terminal_height())
+            if overall is None or not capacity:
+                return False
+            self.diagnostic_window(capacity)
+            old = overall.diagnostic_offset
+            maximum = max(0, len(overall.diagnostics) - capacity)
+            if action == "home":
+                offset = maximum
+            elif action == "end":
+                offset = 0
+            else:
+                offset = old + {"up": 1, "down": -1, "page_up": capacity,
+                                "page_down": -capacity}[action]
+            overall.diagnostic_offset = max(0, min(maximum, offset))
+            return overall.diagnostic_offset != old
 
     def collection_lines(self, width, height, *, display_width=None, max_rows=None):
         """Load read-only collection and taste snapshots once, only when there is room."""
@@ -953,7 +1021,7 @@ class Progress:
                 reserved = self.diagnostic_capacity(height)
                 errors = self.diagnostic_lines(width, height)
                 separator = [""] if collection else []
-                header = [self.application_header(width)] if self.application_header_rows(height) else []
+                header = [self.application_header(width, height)] if self.application_header_rows(height) else []
                 phase_height = height - 1 - reserved - len(collection) - len(separator) - len(header)
                 phase = self.phase_lines(width, phase_height)
                 # The dashboard is compact and stable; when present, anchor the
@@ -972,7 +1040,8 @@ class Progress:
         if overall is None or not capacity:
             return []
         rows = []
-        for line in overall.diagnostics[-capacity:]:
+        start, end = self.diagnostic_window(capacity)
+        for line in overall.diagnostics[start:end]:
             severity = diagnostic_status(line)
             if severity:
                 line = terminal_status_marker(severity, self.stream, styled=False) + " " + line
@@ -1184,6 +1253,8 @@ class Progress:
                 self.drawn_lines = tuple(lines)
                 self.drawn_width = width
                 self._refresh_targets = self.refresh_targets(dashboard, graph_offset, app_rows) if Progress._mouse_active else {}
+                self._diagnostic_region = ((diagnostic_start + 1, diagnostic_start + reserved)
+                                           if reserved else None)
                 self.shown = Progress._visible = True
             except (OSError, ValueError):
                 self.stop.set()
