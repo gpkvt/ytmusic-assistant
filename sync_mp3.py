@@ -337,20 +337,23 @@ def plan(source, root):
                 natural = casefold_child(parent, candidates[0][1].name, cache)
                 plain = candidates[0] if not colliding else None
                 if colliding:
+                    # Directory aliases can share a destination folder. Only
+                    # the basename, not the chosen directory spelling, may
+                    # distinguish the plain file from other source variants.
+                    names = defaultdict(list)
+                    for entry in candidates:
+                        names[entry[1].name].append(entry)
                     if natural is not None:
-                        # Keep an existing exact-case spelling for at most one
-                        # source; never guess between several source variants.
-                        matches = [entry for entry in candidates
-                                   if entry[1] == natural.relative_to(root)]
-                        if not matches:
-                            matches = [entry for entry in candidates
-                                       if entry[1].name == natural.name]
+                        matches = names.get(natural.name, [])
                         if len(matches) == 1:
                             plain = matches[0]
-                    elif len(exact) == len(candidates):
-                        # A stable winner retains its original name when the
-                        # competing natural names have distinct spellings.
-                        plain = candidates[0]
+                    else:
+                        # Never assign the plain name to a source if another
+                        # source has the very same basename (including
+                        # extension-case variants). That is not recoverable
+                        # from the destination name on the next invocation.
+                        plain = next((entry for entry in candidates
+                                      if len(names[entry[1].name]) == 1), None)
                 for entry in candidates:
                     path, relative = entry
                     try:

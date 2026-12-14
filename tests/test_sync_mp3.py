@@ -532,3 +532,23 @@ def test_ambiguous_casefold_destination_is_preserved(tmp_path):
     assert len(failures) == 1 and "Ambiguous case-insensitive destination" in failures[0]
     assert (root / "TRACK.MP3").read_bytes() == b"one"
     assert (root / "track.mp3").read_bytes() == b"two"
+
+
+def test_casefold_directory_alias_with_same_filename_is_stable(tmp_path):
+    source, root = tmp_path / "source", tmp_path / "target"
+    (source / "Artist" / "Album").mkdir(parents=True)
+    (source / "artist" / "album").mkdir(parents=True)
+    (root / "artist" / "album").mkdir(parents=True)
+    first = source / "Artist" / "Album" / "Track.flac"
+    second = source / "artist" / "album" / "Track.flac"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    pending, skipped, failures = sync_mp3.plan(source, root)
+    assert not failures and skipped == 0 and len(pending) == 2
+    assert all(target.parent == root / "artist" / "album" for _, target in pending)
+    assert all("[case-" in target.name for _, target in pending)
+    assert len({target.name.casefold() for _, target in pending}) == 2
+    for path, target in pending:
+        target.write_bytes(path.read_bytes())
+    assert sync_mp3.plan(source, root) == ([], 2, [])
+    assert {target.read_bytes() for _, target in pending} == {b"first", b"second"}
