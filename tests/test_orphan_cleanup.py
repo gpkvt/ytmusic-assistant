@@ -112,3 +112,166 @@ def test_resume_recipe_is_allowlisted():
     assert dl.operation_resume_command(recipe) == "Remove orphan files"
     assert dl.orphan_cleanup_request("Remove orphan files")
     assert dl._OPERATION_FLAGS["orphans"] == "remove_orphan_files"
+
+
+def youtube_row(title, video, rating=None, album="Album"):
+    row = {"title": title, "videoId": video, "artists": [{"name": "Artist"}],
+           "album": {"name": album}}
+    if rating is not None:
+        row["likeStatus"] = rating
+    return row
+
+
+class FakeYoutube:
+    def __init__(self, history=(), library=(), liked=(), playlists=None):
+        self.history = list(history)
+        self.library = list(library)
+        self.playlists = {"LM": list(liked), **(playlists or {})}
+
+    def get_history(self):
+        return self.history
+
+    def get_library_songs(self, limit):
+        assert limit is None
+        return self.library
+
+    def get_library_playlists(self, limit):
+        assert limit is None
+        return [{"playlistId": pid} for pid in self.playlists]
+
+    def get_playlist(self, pid, limit):
+        assert limit is None
+        return {"tracks": self.playlists[pid]}
+
+
+def test_youtube_feedback_uses_explicit_ratings_and_protects_playlists():
+    bad = youtube_row("Bad", "abcdefghijk", "DISLIKE")
+    good = youtube_row("Good", "bcdefghijkl", "DISLIKE")
+    listed = youtube_row("Listed", "cdefghijklm", "DISLIKE")
+    neutral = youtube_row("Neutral", "defghijklmn", "INDIFFERENT")
+    missing = youtube_row("Missing", "efghijklmno")
+    ambiguous = youtube_row("Ambiguous", "fghijklmnop", "DISLIKE")
+    conflicting = youtube_row("Conflict", "ghijklmnopq", "DISLIKE")
+    malformed = youtube_row("Malformed", "hijklmnopqr", "DISLIKE")
+    malformed["artists"].append({"name": ""})
+    yt = FakeYoutube(
+        history=[bad, good, listed, neutral, missing, ambiguous, conflicting, malformed],
+        library=[bad, youtube_row("Ambiguous", "ijklmnopqrs"),
+                 youtube_row("Conflict", "ghijklmnopq", "INDIFFERENT")],
+        liked=[youtube_row("Good", "bcdefghijkl")],
+        playlists={"PLexample": [listed]},
+    )
+    disliked, loved, protected = dl.orphan_youtube_evidence(yt)
+    key = lambda title: dl.orphan_song_key(title, ["Artist"])
+    assert disliked == {key("Bad"): {"album"}}
+    assert loved == {key("Good")}
+    assert protected == {key("Good"), key("Listed")}
+
+
+def test_youtube_dislike_matches_release_and_respects_protection(tmp_path):
+    tags = {"title": "Song", "artist": "Artist", "album": "Album"}
+    key = dl.orphan_local_identity(tags)
+    path = tmp_path / "Artist" / "Album" / "Song.webm"
+    disliked = {key: {"album"}}
+    def reasons(tags, counts=None, protected=(), loved=(), evidence=disliked):
+        return dl.orphan_reasons(tmp_path, path, tags, counts or {key: 1}, (),
+                                 protected, {}, {}, loved, evidence)
+    assert reasons(tags) == ("youtube-music-dislike",)
+    assert reasons({"title": "Song", "artist": "Artist"}) == ("youtube-music-dislike",)
+    assert not reasons(dict(tags, album="Other"))
+    assert not reasons({"title": "Song", "artist": "Artist"}, evidence={key: {"other"}})
+    assert not reasons(tags, counts={key: 2})
+    assert not reasons(tags, protected={key})
+    assert not reasons(tags, loved={key})
+
+
+def test_youtube_feedback_failure_and_optional_auth(tmp_path):
+    assert dl.orphan_youtube_feedback(tmp_path) == ({}, set(), set(), False)
+    with pytest.raises(dl.DownloadError, match="auth file missing"):
+        dl.orphan_youtube_feedback(tmp_path, tmp_path / "missing.json")
+    auth = tmp_path / "browser.json"
+    auth.write_text("{}")
+    auth.chmod(0o644)
+    with pytest.raises(dl.DownloadError, match="Unsafe YouTube Music auth"):
+        dl.orphan_youtube_feedback(tmp_path)
+    yt = FakeYoutube()
+    yt.get_history = lambda: None
+    with pytest.raises(dl.DownloadError, match="Invalid YouTube Music"):
+        dl.orphan_youtube_evidence(yt)
+    def failed():
+        raise RuntimeError("sensitive provider detail")
+    yt.get_history = failed
+    with pytest.raises(dl.DownloadError, match="Catalogue request failed") as exc:
+        dl.orphan_youtube_evidence(yt)
+    assert "sensitive provider detail" not in str(exc.value)
+
+
+def test_youtube_preview_does_not_move_album_track(tmp_path, monkeypatch):
+    root = tmp_path / "Music"
+    song = root / "Artist" / "Album" / "Song.webm"
+    song.parent.mkdir(parents=True)
+    song.write_bytes(b"audio")
+    tags = {"title": "Song", "artist": "Artist", "album": "Album"}
+    key = dl.orphan_local_identity(tags)
+    monkeypatch.setattr(dl, "iter_audio_tags", lambda *a, **k: iter([(song, tags, None)]))
+    monkeypatch.setattr(dl.shutil, "which", lambda _: "ffprobe")
+    monkeypatch.setattr(dl, "orphan_limusic_evidence", lambda _: (set(), set(), {}, set(), False))
+    monkeypatch.setattr(dl, "orphan_listenbrainz_feedback", lambda _: ({}, set(), False))
+    monkeypatch.setattr(dl, "orphan_youtube_feedback", lambda *_: ({key: {"album"}}, set(), set(), True))
+    monkeypatch.setattr(dl, "orphan_move", lambda *a: pytest.fail("preview attempted to move audio"))
+    results = {}
+    monkeypatch.setattr(dl, "record_json_result", lambda kind, result: results.update(result))
+    args = SimpleNamespace(dry_run=True, yes=True, limusic_db=None)
+    assert dl.remove_orphan_files(args, root=root, config=tmp_path / "config") == 0
+    assert results["youtube_music_checked"] is True
+    assert results["youtube_music_dislike_candidates"] == 1
+    assert song.exists()
+    assert not list(tmp_path.glob(".ytmusic-orphans-*"))
+
+
+def test_youtube_resume_auth_path_is_validated(tmp_path):
+    recipe = dl.operation_resume_recipe("orphans", SimpleNamespace(),
+                                         orphan_auth=str(tmp_path / "browser.json"))
+    assert dl.operation_resume_command(recipe) == "Remove orphan files"
+    with pytest.raises(dl.DownloadError, match="Invalid saved operation path"):
+        dl.operation_resume_recipe("orphans", SimpleNamespace(), orphan_auth="relative.json")
+
+
+def test_youtube_playlist_video_id_protects_incomplete_metadata():
+    rows = [youtube_row("Protected", "abcdefghijk", "DISLIKE"),
+            youtube_row("Loved", "bcdefghijkl", "DISLIKE"),
+            youtube_row("Conflicting title", "cdefghijklm", "DISLIKE")]
+    yt = FakeYoutube(history=rows, library=[youtube_row("Other title", "cdefghijklm")],
+                     liked=[{"videoId": "bcdefghijkl"}],
+                     playlists={"PLexample": [{"videoId": "abcdefghijk"}]})
+    disliked, loved, protected = dl.orphan_youtube_evidence(yt)
+    assert not disliked
+    assert dl.orphan_song_key("Loved", ["Artist"]) in loved
+    assert dl.orphan_song_key("Protected", ["Artist"]) in protected
+
+
+def test_youtube_revalidation_protects_newly_liked_track(tmp_path, monkeypatch):
+    root = tmp_path / "Music"
+    song = root / "Artist" / "Album" / "Song.webm"
+    song.parent.mkdir(parents=True)
+    song.write_bytes(b"audio")
+    tags = {"title": "Song", "artist": "Artist", "album": "Album"}
+    key = dl.orphan_local_identity(tags)
+    monkeypatch.setattr(dl, "iter_audio_tags", lambda *a, **k: iter([(song, tags, None)]))
+    monkeypatch.setattr(dl.shutil, "which", lambda _: "ffprobe")
+    monkeypatch.setattr(dl, "orphan_limusic_evidence", lambda _: (set(), set(), {}, set(), False))
+    monkeypatch.setattr(dl, "orphan_listenbrainz_feedback", lambda _: ({}, set(), False))
+    evidence = iter([({key: {"album"}}, set(), set(), True),
+                     ({}, {key}, {key}, True)])
+    monkeypatch.setattr(dl, "orphan_youtube_feedback", lambda *_: next(evidence))
+    monkeypatch.setattr(dl, "parallel_results",
+                        lambda entries, *a, **k: ((entry, True) for entry in entries))
+    monkeypatch.setattr(dl, "orphan_move", lambda *a: pytest.fail("protected audio moved"))
+    results = {}
+    monkeypatch.setattr(dl, "record_json_result", lambda kind, result: results.update(result))
+    args = SimpleNamespace(dry_run=False, yes=True, limusic_db=None)
+    assert dl.remove_orphan_files(args, root=root, config=tmp_path / "config") == 1
+    assert results["changed"] == 1 and results["moved"] == 0
+    assert results["youtube_music_dislike_candidates"] == 1
+    assert song.exists()
+    assert not list(tmp_path.glob(".ytmusic-orphans-*"))

@@ -2199,6 +2199,46 @@ def parallel_results(items, title, function, label=str, *, workers=None, capture
                 future.cancel()
 
 
+def browser_auth_snapshot(auth_text):
+    import json
+
+    try:
+        headers = json.loads(auth_text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(headers, dict):
+        return None
+    lower = {key.casefold(): value for key, value in headers.items()}
+    if not isinstance(lower.get("cookie"), str) or not isinstance(lower.get("authorization"), str):
+        return None
+    if "SAPISIDHASH" not in lower["authorization"]:
+        return None
+    return json.dumps(headers)
+
+
+def configure_catalogue_reads(yt, auth_text, client_type):
+    """Opt in to isolated read-only sessions for existing browser authentication."""
+    auth_text = browser_auth_snapshot(auth_text)
+    if auth_text is None:
+        return
+
+    def factory():
+        from functools import partial
+        from requests import Session
+
+        session = Session()
+        session.request = partial(session.request, timeout=30)
+        try:
+            # Each worker gets its own headers, mutable context and HTTP session.
+            client = client_type(auth_text, requests_session=session)
+        except BaseException:
+            session.close()
+            raise
+        return client, session.close
+
+    yt._assistant_read_factory = factory
+
+
 def catalogue_results(yt, items, title, function, label=str, *, capture_errors=False, restored=0,
                       stack_items=False, phase_rate=False):
     """Run independent read-only catalogue jobs with isolated client sessions.
@@ -8899,6 +8939,153 @@ def orphan_listenbrainz_feedback(config):
     return disliked, loved, True
 
 
+def orphan_youtube_evidence(yt):
+    """Read explicit ratings and known playlist membership, never mutate an account.
+
+    History and library rows are not a complete dislike collection. Reject
+    ambiguous recording IDs, conflicting ratings and ambiguous release names.
+    """
+    observed, negative, neutral = {}, {}, set()
+    video_keys, protected_videos, loved_videos, neutral_videos = {}, set(), set(), set()
+    loved, protected = set(), set()
+
+    def rows(value):
+        if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
+            raise DownloadError("Invalid YouTube Music track or playlist response; no files moved.")
+        return value
+
+    def playlist_tracks(value):
+        if not isinstance(value, dict):
+            raise DownloadError("Invalid YouTube Music playlist response; no files moved.")
+        return rows(value.get("tracks"))
+
+    def collect(row, *, liked=False, playlist=False):
+        video = row.get("videoId")
+        rating = row.get("likeStatus")
+        has_id = valid_id(video, "song")
+        if has_id:
+            if playlist:
+                protected_videos.add(video)
+            if liked or rating == "LIKE":
+                loved_videos.add(video)
+            if rating == "INDIFFERENT":
+                neutral_videos.add(video)
+        title = row.get("title")
+        artists = credits(row)
+        if not isinstance(title, str) or MusicMetadataTagger.missing(title):
+            return
+        key = orphan_song_key(title, artists)
+        if key is None:
+            return
+        if liked or rating == "LIKE":
+            loved.add(key)
+        if playlist:
+            protected.add(key)
+        if not has_id:
+            return
+        observed.setdefault(key, set()).add(video)
+        video_keys.setdefault(video, set()).add(key)
+        if rating == "INDIFFERENT":
+            neutral.add(key)
+        elif rating == "DISLIKE" and not liked and not playlist:
+            # Do not use uploader names or partially parsed credits as
+            # negative evidence for a local musical recording.
+            raw_artists = row.get("artists")
+            if (not isinstance(raw_artists, list) or not raw_artists
+                    or any(not isinstance(artist, dict)
+                           or not isinstance(artist.get("name"), str)
+                           or MusicMetadataTagger.missing(artist["name"])
+                           for artist in raw_artists)):
+                return
+            album = row.get("album")
+            album = album.get("name") if isinstance(album, dict) else album
+            album = norm(album) if isinstance(album, str) and not MusicMetadataTagger.missing(album) else ""
+            negative.setdefault(key, set()).add(album)
+
+    with Progress("Reading YouTube Music history and library ratings") as progress:
+        for method, kwargs in ((yt.get_history, {}), (yt.get_library_songs, {"limit": None})):
+            for row in rows(api(method, **kwargs)):
+                collect(row)
+                progress.advance()
+
+    with Progress("Reading YouTube Music liked songs") as progress:
+        for row in playlist_tracks(api(yt.get_playlist, "LM", limit=None)):
+            collect(row, liked=True, playlist=True)
+            progress.advance()
+
+    playlists = []
+    for row in rows(api(yt.get_library_playlists, limit=None)):
+        pid = row_id(row, "playlist")
+        if not valid_id(pid, "playlist"):
+            raise DownloadError("Invalid YouTube Music library playlist identity; no files moved.")
+        if pid != "LM" and pid not in playlists:
+            playlists.append(pid)
+    # The shared catalogue reader isolates browser-authenticated clients;
+    # unsupported authentication modes use its serial fallback.
+    for _, tracks in catalogue_results(
+            yt, playlists, "Checking YouTube Music playlist references",
+            lambda client, pid: playlist_tracks(api(client.get_playlist, pid, limit=None)),
+            stack_items=True):
+        for row in tracks:
+            collect(row, playlist=True)
+
+    # A playlist item can lack title/credit metadata while retaining a valid
+    # ID. Resolve such protection against the other returned musical rows.
+    for video in protected_videos:
+        protected.update(video_keys.get(video, ()))
+    for video in loved_videos:
+        loved.update(video_keys.get(video, ()))
+    for video in neutral_videos:
+        neutral.update(video_keys.get(video, ()))
+    disliked = {}
+    for key, albums in negative.items():
+        videos = observed[key]
+        if (len(videos) == 1 and key not in neutral and key not in loved
+                and key not in protected and len(albums - {""}) <= 1
+                and len(video_keys[next(iter(videos))]) == 1):
+            disliked[key] = albums
+    return disliked, loved, protected
+
+
+def orphan_youtube_feedback(config, auth=None):
+    """Use the existing private browser auth; absence of the default is optional."""
+    import stat
+    from functools import partial
+
+    default = (Path(config) / "browser.json").absolute()
+    path = Path(auth if auth is not None else default).expanduser().absolute()
+    if not os.path.lexists(path):
+        if path == default:
+            return {}, set(), set(), False
+        raise DownloadError("YouTube Music auth file missing; no files moved.")
+    try:
+        # Passing the in-memory snapshot rather than the filename prevents
+        # credential-file updates during a read-only preview.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077
+                    or not 0 < info.st_size <= 1024 * 1024):
+                raise DownloadError("Unsafe YouTube Music auth file; no files moved.")
+            auth_text = handle.read(1024 * 1024 + 1)
+            if len(auth_text) > 1024 * 1024:
+                raise DownloadError("Oversized YouTube Music auth file; no files moved.")
+        from ytmusicapi import YTMusic
+        from requests import Session
+
+        with Session() as session:
+            session.request = partial(session.request, timeout=30)
+            yt = YTMusic(auth_text, requests_session=session)
+            configure_catalogue_reads(yt, auth_text, YTMusic)
+            disliked, loved, protected = orphan_youtube_evidence(yt)
+        return disliked, loved, protected, True
+    except DownloadError:
+        raise
+    except Exception as exc:
+        raise DownloadError(f"Cannot safely read YouTube Music feedback ({type(exc).__name__}); no files moved.") from None
+
+
 def orphan_limusic_evidence(path=None):
     """Read known playlist membership and explicit cached SongItem ratings only.
 
@@ -8984,7 +9171,7 @@ def orphan_limusic_evidence(path=None):
 
 
 def orphan_reasons(root, path, tags, counts, protected_paths, protected_keys,
-                   lb_disliked, limusic_disliked, loved):
+                   lb_disliked, limusic_disliked, loved, youtube_disliked=None):
     """Protection takes precedence over every cleanup reason."""
     key = orphan_local_identity(tags)
     if key is None or path in protected_paths or key in protected_keys or key in loved:
@@ -9002,6 +9189,18 @@ def orphan_reasons(root, path, tags, counts, protected_paths, protected_keys,
                                ("limusic-cached-dislike", limusic_disliked)):
             if key in source and (not album or album in source[key]):
                 reasons.append(reason)
+        # When tags are incomplete, a plausible album folder is still
+        # release evidence: do not match a dislike from another edition.
+        youtube_album = album
+        if not youtube_album and orphan_album_evidence(root, path, tags):
+            parts = path.relative_to(root).parts
+            if len(parts) == 3:
+                youtube_album = norm(parts[1])
+            else:
+                return tuple(reasons)
+        if (youtube_disliked and key in youtube_disliked
+                and (not youtube_album or youtube_album in youtube_disliked[key])):
+            reasons.append("youtube-music-dislike")
     return tuple(reasons)
 
 
@@ -9049,6 +9248,7 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
     entries = {}
     identities = Counter()
     limusic_path = getattr(args, "limusic_db", None)
+    youtube_auth = getattr(args, "orphan_auth", None) or getattr(args, "auth", None)
 
     def scan_error(_):
         raise DownloadError("Cannot completely scan music directory; no files moved.")
@@ -9083,10 +9283,16 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
         references = orphan_playlist_references(root, entries)
         lp, lk, ld, ll, lm_available = orphan_limusic_evidence(limusic_path)
         bd, bl, lb_available = orphan_listenbrainz_feedback(config)
-        return references | lp, lk, bd, ld, ll | bl, lm_available, lb_available
+        yd, yl, yk, yt_available = orphan_youtube_feedback(config, youtube_auth)
+        return references | lp, lk | yk, bd, ld, ll | bl | yl, yd, lm_available, lb_available, yt_available
 
     Progress.start_phase("Checking playlist and feedback evidence")
-    protected_paths, protected_keys, bd, ld, loved, lm_available, lb_available = evidence()
+    protected_paths, protected_keys, bd, ld, loved, yd, lm_available, lb_available, yt_available = evidence()
+    if yt_available:
+        status_print("info", f"YouTube Music: {len(yd):,} unambiguous disliked title/credit pair(s) "
+                     "observed in history/library; no complete dislike collection is available.", file=sys.stderr)
+    else:
+        status_print("info", "YouTube Music auth not configured; no live feedback or playlists checked.", file=sys.stderr)
     if not lb_available:
         status_print("info", "ListenBrainz not configured; no live feedback checked.", file=sys.stderr)
     if not lm_available:
@@ -9116,17 +9322,21 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
         if approved_paths is not None and approved_paths.get(path) != stamp:
             continue
         reasons = orphan_reasons(root, path, tags, identities, protected_paths,
-                                 protected_keys, bd, ld, loved)
+                                 protected_keys, bd, ld, loved, yd)
         if reasons:
             candidates.append((path, tags, stamp, reasons))
     counts["candidates"] = len(candidates)
     counts["candidate_bytes"] = sum(row[2][2] for row in candidates)
     counts["protected_or_not_orphan"] = len(entries) - len(candidates)
+    youtube_disliked_identities = len(yd)
     counts["moved"] = counts["changed"] = counts["failed"] = 0
 
     def report(quarantine=None, cancelled=False):
         result = dict(counts, dry_run=bool(args.dry_run), cancelled=cancelled,
                       listenbrainz_checked=lb_available, limusic_checked=lm_available,
+                      youtube_music_checked=yt_available,
+                      youtube_music_disliked_identities=youtube_disliked_identities,
+                      youtube_music_dislike_candidates=sum("youtube-music-dislike" in row[3] for row in candidates),
                       quarantine=str(quarantine) if quarantine else None)
         print(f"Orphan cleanup: {counts['candidates']:,} candidate(s), "
               f"{counts['moved']:,} quarantined, {counts['changed']:,} changed/protected, "
@@ -9149,7 +9359,10 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
                  [[str(path.relative_to(root)), list(stamp)] for path, _, stamp, _ in candidates])
 
     Progress.start_phase("Revalidating candidates")
-    protected_paths, protected_keys, bd, ld, loved, _, _ = evidence()
+    protected_paths, protected_keys, bd, ld, loved, yd, latest_lm, latest_lb, latest_yt = evidence()
+    if (yt_available and not latest_yt or lb_available and not latest_lb
+            or lm_available and not latest_lm):
+        raise DownloadError("A previously checked feedback source disappeared; no files moved.")
 
     def verify(entry):
         path, tags, stamp, _ = entry
@@ -9163,7 +9376,7 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
                                            lambda entry: entry[0].relative_to(root), capture_errors=True):
         path, tags, stamp, reasons = entry
         if (result is not True or not orphan_reasons(root, path, tags, identities,
-                protected_paths, protected_keys, bd, ld, loved)):
+                protected_paths, protected_keys, bd, ld, loved, yd)):
             counts["changed"] += 1
             status_print("warning", "Retained changed or newly protected file: " +
                          progress_text(path.relative_to(root)), file=sys.stderr)
@@ -9188,7 +9401,7 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
             progress.note(path.relative_to(root))
             try:
                 if not orphan_reasons(root, path, tags, identities, protected_paths,
-                                      protected_keys, bd, latest_disliked, loved):
+                                      protected_keys, bd, latest_disliked, loved, yd):
                     counts["changed"] += 1
                     continue
                 orphan_move(root, path, stamp, quarantine)
@@ -12674,12 +12887,12 @@ _OPERATION_FLAGS = {"genres": "refresh_genres", "tag-cache": "refresh_tag_cache"
                     "hardlinks": "hardlink_identical", "number-tracks": "number_album_tracks",
                     "artwork": "download_artwork", "sync": "sync_mp3",
                     "orphans": "remove_orphan_files"}
-_OPERATION_PATHS = {"source", "destination", "lastfm_file", "listenbrainz_file", "limusic_db", "stats_output"}
+_OPERATION_PATHS = {"source", "destination", "lastfm_file", "listenbrainz_file", "limusic_db", "stats_output", "orphan_auth"}
 _OPERATION_OPTIONS = {
     "genres": {"genre_batch_size"}, "missing-metadata": {"genre_batch_size"},
     "sync": {"source", "destination", "quality", "workers", "require_smb"},
     "taste-all": {"lastfm_file", "listenbrainz_file", "limusic_db"},
-    "taste-limusic": {"limusic_db"}, "orphans": {"limusic_db"},
+    "taste-limusic": {"limusic_db"}, "orphans": {"limusic_db", "orphan_auth"},
     "taste-lastfm-all": {"lastfm_file"}, "taste-lastfm-loved": {"lastfm_file"},
     "taste-lastfm-recent": {"lastfm_file", "count"},
     "taste-listenbrainz-export": {"listenbrainz_file"},
