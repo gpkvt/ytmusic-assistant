@@ -443,6 +443,8 @@ class Progress:
         self.collection_snapshot = None
         self.taste_snapshot = None
         self.stats_refreshed_at = None
+        self.load_sample_at = None
+        self.load_averages = None
         self.rate_scope = None
         self.rate_phase_scope = None
         self.phase_rate = phase_rate
@@ -948,6 +950,18 @@ class Progress:
         """Prioritize the active phase, an item and footer on tiny viewports."""
         return int(Progress._operation is not None and height >= 4)
 
+    def system_load(self):
+        """Read system-wide load averages at most once per second per operation."""
+        overall = Progress._operation
+        now = time.monotonic()
+        if overall.load_sample_at is None or now - overall.load_sample_at >= 1:
+            overall.load_sample_at = now
+            try:
+                overall.load_averages = os.getloadavg()
+            except (AttributeError, OSError):
+                overall.load_averages = None
+        return overall.load_averages
+
     def application_header(self, width, height=None, *, capacity=None):
         title = Progress._operation.application_label
         keys = Progress._key_state is not None
@@ -958,6 +972,14 @@ class Progress:
             hint = "Input" if prompt else "Strg+C/q" if keys else "Strg+C"
         if width <= len(hint) + 1:
             return progress_width(title, width)
+        load = self.system_load()
+        if load is not None:
+            for field in ("Load " + " ".join(f"{value:.2f}" for value in load),
+                          f"Load {load[0]:.2f}"):
+                candidate = field + " | " + hint
+                if terminal_cells(title) + 1 + len(candidate) <= width:
+                    hint = candidate
+                    break
         room = width - len(hint) - 1
         height = self.terminal_height() if height is None else height
         capacity = self.diagnostic_capacity(height) if capacity is None else capacity
@@ -1624,6 +1646,7 @@ class Progress:
                     # The Unicode info and warning glyphs are identical; the
                     # normalized severity label distinguishes them.
                     if (severity == "warning"
+                            and marker == terminal_status_marker("info", self.stream, styled=False)
                             and diagnostic_status(line[len(marker):]) != "warning"):
                         continue
                     return terminal_status_marker(severity, self.stream) + line[len(marker):]
@@ -2118,6 +2141,21 @@ def terminal_status_marker(status, stream=None, *, styled=True):
     return marker
 
 
+def prefix_diagnostic_line(line, stream, *, styled=True, default=None):
+    """Mark one nonblank line without duplicating an existing status symbol."""
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", line).lstrip()
+    if not plain.strip():
+        return line
+    # Recognize the shared Unicode/ASCII markers and conventional arrows,
+    # checkmarks and warning signs already emitted by application helpers.
+    if re.match(r"^(?:⠿⠇|[✓✔×✗✘❌⚠➜➔→⇒↪▶►➤➝•])\ufe0f?|^[!+>x](?:\s|$)", plain):
+        return line
+    severity = diagnostic_status(plain) or default
+    if severity is None:
+        return line
+    return terminal_status_marker(severity, stream, styled=styled) + " " + line
+
+
 def terminal_failure_marker(stream=None):
     return terminal_status_marker("failure", stream)
 
@@ -2139,11 +2177,16 @@ def status_print(status, message, **kwargs):
         if Progress._session_root is not None:
             kwargs["_session_diagnostic"] = diagnostic
         else:
-            Progress.remember_diagnostic(diagnostic)
+            if stream is sys.stderr:
+                for line in diagnostic.splitlines():
+                    Progress.remember_diagnostic(prefix_diagnostic_line(line, stream, styled=False, default="info"))
+            else:
+                Progress.remember_diagnostic(diagnostic)
             kwargs["_diagnostic_recorded"] = True
     elif stream is sys.stderr and Progress._session_root is None:
         marker = terminal_status_marker(status, stream, styled=False)
-        Progress.remember_diagnostic(f"{marker} {message}")
+        for line in f"{marker} {message}".splitlines():
+            Progress.remember_diagnostic(prefix_diagnostic_line(line, stream, styled=False, default="info"))
         kwargs["_diagnostic_recorded"] = True
     return progress_print(f"{terminal_status_marker(status, stream)} {message}", **kwargs)
 
@@ -2167,15 +2210,16 @@ def progress_print(*args, **kwargs):
             text = raw if session_diagnostic is None else session_diagnostic
             raw_lines = raw.splitlines(keepends=True)
             display_lines = text.splitlines(keepends=True)
+            if stream is sys.stderr:
+                display_lines = [prefix_diagnostic_line(line, stream, styled=False, default="info")
+                                 for line in display_lines]
+                raw_lines = [prefix_diagnostic_line(line, stream, default="info")
+                             for line in raw_lines]
+            elif session_diagnostic is None and stream.isatty():
+                raw_lines = [prefix_diagnostic_line(line, stream) for line in raw_lines]
             counts = [Progress.remember_diagnostic(line, preserve_spacing=True)
                       for line in display_lines]
-            # Provider diagnostics receive the same marker in native scrollback
-            # as in the live pane; explicit status_print is already marked.
-            if session_diagnostic is None:
-                raw_lines = [terminal_status_marker(severity, stream) + " " + line
-                             if (severity := diagnostic_status(line)) and stream.isatty()
-                             else line for line in raw_lines]
-                raw = "".join(raw_lines)
+            raw = "".join(raw_lines)
             if len(raw_lines) != len(counts):
                 raw_lines, counts = [raw], [sum(counts)]
             for line, count in zip(raw_lines, counts):
@@ -2187,18 +2231,32 @@ def progress_print(*args, **kwargs):
         # output preserve ordinary print semantics and stream destinations.
         if Progress._current is not None:
             kwargs.setdefault("flush", True)
-        message = " ".join(map(str, args))
+        raw_stderr = None
+        if stream is sys.stderr:
+            capture = io.StringIO()
+            builtins.print(*args, sep=kwargs.get("sep"), end=kwargs.get("end"), file=capture)
+            raw_stderr = capture.getvalue()
+        message = raw_stderr if raw_stderr is not None else " ".join(map(str, args))
         plain = re.sub(r"\x1b\[[0-9;]*m", "", message)
         severity = diagnostic_status(plain)
-        if not recorded and (stream is sys.stderr or severity):
-            if not plain.startswith(("!", "×", "x ", "✓", "⠿⠇")):
+        if not recorded:
+            if stream is sys.stderr:
+                for line in plain.splitlines():
+                    Progress.remember_diagnostic(prefix_diagnostic_line(
+                        line, stream, styled=False, default="info"))
+            elif severity:
                 Progress.remember_diagnostic(plain)
         diagnostic = getattr(sys.stdout, "record_diagnostic", None)
         if diagnostic is not None and stream is sys.stderr:
+            # Keep machine-readable diagnostic text independent of presentation.
             diagnostic(*args, sep=kwargs.get("sep"), end=kwargs.get("end"))
-        if (severity and len(args) == 1 and isinstance(args[0], str)
-                and stream.isatty() and not hasattr(sys.stdout, "record_result")):
-            args = (terminal_status_marker(severity, stream) + " " + args[0],)
+        if raw_stderr is not None:
+            args = ("".join(prefix_diagnostic_line(line, stream, default="info")
+                            for line in raw_stderr.splitlines(keepends=True)),)
+            kwargs["end"] = ""
+        elif (severity and len(args) == 1 and isinstance(args[0], str)
+              and stream.isatty() and not hasattr(sys.stdout, "record_result")):
+            args = (prefix_diagnostic_line(args[0], stream),)
         owner = Progress.deferred_output_owner()
         if owner is not None and (stream is sys.stdout or stream is sys.stderr):
             capture = io.StringIO()
@@ -2226,7 +2284,9 @@ class TerminalArgumentParser(argparse.ArgumentParser):
             status_print("failure", f"Error: {message}", file=sys.stderr)
             raise SystemExit(2)
         if getattr(self, "plain_errors", False) or not Progress.session_available():
-            return super().error(message)
+            progress_print(self.format_usage().rstrip("\n"), file=sys.stderr)
+            status_print("failure", f"{self.prog}: error: {message}", file=sys.stderr)
+            raise SystemExit(2)
 
         def report():
             progress_print(self.format_usage().rstrip("\n"), file=sys.stderr)
