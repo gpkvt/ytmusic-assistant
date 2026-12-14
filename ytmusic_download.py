@@ -6631,7 +6631,7 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
     def probe(path):
         return genre_probe_tags(genre_probe(path, ffprobe))
 
-    operation_work = operation_resume_work()
+    operation_work = operation_resume_work() if isinstance(cache, AudioTagCache) and cache.preview else None
     if not isinstance(cache, AudioTagCache) or threading.current_thread() is not threading.main_thread():
         for path in progress_iter(paths, title, label):
             try:
@@ -10711,11 +10711,22 @@ def hardlink_library(args, confirm=input, *, root=None):
     already = 0
     incompatible = 0
     candidates = [entries for entries in sizes.values() if len(entries) > 1]
+    work = operation_resume_work()
+    saved_hashes = {}
+    if work is not None:
+        for entries in candidates:
+            for _, info in entries:
+                stamp = hardlink_snapshot(info)
+                digest = work.get("operation-lookup", ["duplicate-hash", list(stamp)])
+                if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
+                    saved_hashes[stamp] = bytes.fromhex(digest)
+
     def inspect_group(entries):
         plan, failures = [], []
         estimated = already = incompatible = 0
         groups = defaultdict(list)
         hashes = {}
+        verified_hashes = {}
         for path, info in entries:
             progress_note(f"Hashing {path.relative_to(root)}")
             try:
@@ -10726,10 +10737,12 @@ def hardlink_library(args, confirm=input, *, root=None):
                         raise DownloadError("File changed since scan.")
                     inode = (info.st_dev, info.st_ino)
                     if inode not in hashes:
-                        hashes[inode] = hashlib.file_digest(stream, "sha256").digest()
+                        digest = saved_hashes.get(hardlink_snapshot(before))
+                        hashes[inode] = digest if digest is not None else hashlib.file_digest(stream, "sha256").digest()
                     attributes = hardlink_attributes(stream)
                     if hardlink_snapshot(before) != hardlink_snapshot(os.fstat(stream.fileno())):
                         raise DownloadError("File changed while hashing.")
+                    verified_hashes[hardlink_snapshot(before)] = hashes[inode].hex()
                     groups[hashes[inode], attributes].append((path, info))
             except (OSError, DownloadError) as exc:
                 failures.append((path, str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
@@ -10758,11 +10771,14 @@ def hardlink_library(args, confirm=input, *, root=None):
                 except (OSError, DownloadError) as exc:
                     failures.append((target, str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
 
-        return plan, estimated, already, incompatible, failures
+        return plan, estimated, already, incompatible, failures, verified_hashes
 
     for _, result in parallel_results(candidates, "Checking duplicate-size groups", inspect_group,
                                       lambda entries: f"{len(entries)} files — {entries[0][1].st_size:,} bytes"):
-        pairs, size, linked, unmatched, errors = result
+        pairs, size, linked, unmatched, errors, hashes = result
+        if work is not None:
+            for stamp, digest in hashes.items():
+                work.put("operation-lookup", ["duplicate-hash", list(stamp)], digest)
         plan.extend(pairs)
         estimated += size
         already += linked
