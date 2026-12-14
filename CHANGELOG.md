@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Extend managed resume discovery and cleanup to typed maintenance operations, including metadata/genre/tag-cache repair, track numbering, hardlinks, artwork, MP3 sync, taste refresh and reports; restore verified scan/lookups, hashes, completed genre work and committed combined taste snapshots. Preserve safe replanning, dry runs and normal confirmation.
+
 - Default independent parallel worker pools to available logical CPU cores, respecting CPU affinity, explicit MP3 sync overrides, provider limits and serialized publication.
 
 - Add offline `Clean resume` / `--clean-resume` with safe preview, confirmation, active-download locking and structured removal counts; preserve audio, manual retries and cooldowns.
