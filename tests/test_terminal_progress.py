@@ -1954,7 +1954,7 @@ def test_command_summary_appears_once_in_final_panel(terminal, monkeypatch, caps
     monkeypatch.setattr(dl.Progress, "session_available", classmethod(lambda cls: True))
     monkeypatch.setattr(dl.Progress, "terminal_width", lambda self: 200)
     monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: 40)
-    monkeypatch.setattr(dl.Progress, "collection_lines", lambda self, *args, **kwargs: ["Cached collection"])
+    monkeypatch.setattr(dl.Progress, "final_collection_lines", lambda self, *args, **kwargs: ["Music collection (cached)", "Songs: 10", "Albums: 2", "Artists: 1"])
     summary = "Resume cleanup: checkpoints: 2 | journals: 2 | removed_checkpoints: 2 | removed_journals: 2 | skipped: 0 | failed: 0"
     def run():
         dl.command_summary(summary)
@@ -1963,7 +1963,7 @@ def test_command_summary_appears_once_in_final_panel(terminal, monkeypatch, caps
         root.session_exit_code = 0
         root.session_status = "done"
         lines = root.render_lines(200, 40)
-        assert "Cached collection" in lines[1]
+        assert "Music collection (cached)" in lines[1]
         assert "(exit 0)" in "\n".join(lines)
         assert not root._operation.diagnostics.offsets
         assert "Resume cleanup" in lines[1]

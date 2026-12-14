@@ -520,6 +520,11 @@ class Progress:
         self.count_unit = "processed"
         self.phase_names = ()
         self.phase_index = 0
+        # Run-local wall-clock benchmarks, independent of graph sampling and resume.
+        self.phase_benchmarks = []
+        self.benchmark_plan_start = 0
+        self.benchmark_active = None
+        self.benchmark_owner = None
         self.work_started = None
         self.diagnostics = []
         self.diagnostic_offset = 0  # Zero follows the live tail.
@@ -658,6 +663,8 @@ class Progress:
                         if overall.result_code is not None:
                             # Exiting the shell is distinct from its last command.
                             overall.result_summary = "Interactive session finished"
+                            overall.finish_phase_benchmark()
+                            overall.phase_benchmarks.clear()
                         elif not overall.result_summary:
                             overall.result_summary = ("Command completed" if code == 0 else
                                                       "Command interrupted" if code == 130 else
@@ -689,7 +696,16 @@ class Progress:
         """Declare ordered logical stages independently of item totals."""
         with cls._lock:
             if cls._operation is not None:
-                cls._operation.phase_names = tuple(names)
+                overall = cls._operation
+                overall.finish_phase_benchmark()
+                # Drop the enclosing implicit timer when the command declares
+                # its actual phase plan; otherwise its duration overlaps it.
+                if not overall.phase_names:
+                    overall.phase_benchmarks.clear()
+                overall.benchmark_plan_start = len(overall.phase_benchmarks)
+                overall.phase_names = tuple(names)
+                overall.phase_benchmarks.extend(overall.new_phase_benchmark(name)
+                                                for name in overall.phase_names)
                 cls._operation.phase_index = 0
                 cls._operation.rate_phase_scope = None
                 cls._operation.rate_previous_phases.clear()
@@ -702,14 +718,85 @@ class Progress:
             if overall is not None and name in overall.phase_names:
                 index = overall.phase_names.index(name) + 1
                 if index != overall.phase_index:
+                    overall.finish_phase_benchmark()
                     overall.archive_rate_phase()
                     overall.phase_index = index
+                    overall.begin_phase_benchmark(overall.benchmark_plan_start + index - 1)
                     overall.rate_phase_scope = object() if phase_rate else None
                     overall.reset_rate_scope(None)
                     overall.trim_rate_history()
                 elif phase_rate and overall.rate_phase_scope is None:
                     overall.rate_phase_scope = object()
                     overall.reset_rate_scope(None)
+
+    @staticmethod
+    def new_phase_benchmark(name):
+        return dict(name=progress_text(name, width=None), seconds=0.0, count=0,
+                    counted=False, peak=None, visited=False, restored=False)
+
+    def begin_phase_benchmark(self, index, *, owner=None):
+        """Start a wall-clock interval, accumulating repeated phase visits."""
+        self.benchmark_active = (index, time.monotonic())
+        self.benchmark_owner = owner
+        self.phase_benchmarks[index]["visited"] = True
+
+    def finish_phase_benchmark(self):
+        if self.benchmark_active is not None:
+            index, started = self.benchmark_active
+            self.phase_benchmarks[index]["seconds"] += max(0.0, time.monotonic() - started)
+            self.benchmark_active = None
+            self.benchmark_owner = None
+
+    @classmethod
+    def mark_restored_phase(cls, name):
+        """Record explicit resume skips without inventing timings or throughput."""
+        with cls._lock:
+            overall = cls._operation
+            if overall is not None and name in overall.phase_names:
+                index = overall.benchmark_plan_start + overall.phase_names.index(name)
+                overall.phase_benchmarks[index]["restored"] = True
+
+    def record_phase_work(self, scope, count):
+        """Count only fresh designated or exact phase-scope completions."""
+        if self.benchmark_active is None:
+            return
+        index, _ = self.benchmark_active
+        row = self.phase_benchmarks[index]
+        if (scope is self.benchmark_owner or
+                (self.phase_names and
+                 (scope.title == row["name"] or
+                  (self.rate_phase_scope is not None and scope.phase_rate
+                   and scope.rate_phase_scope is self.rate_phase_scope)))):
+            row["counted"] = True
+            row["count"] += max(0, count)
+
+    def phase_benchmark_lines(self, width):
+        """All measured phases, including explicit skips and unentered stages."""
+        if not self.phase_benchmarks:
+            return []
+        rows = ["Phase benchmarks"]
+        active_index, started = self.benchmark_active or (None, None)
+        for index, row in enumerate(self.phase_benchmarks):
+            if not row["visited"]:
+                detail = "restored (not timed)" if row["restored"] else "not run"
+            else:
+                elapsed = row["seconds"]
+                if index == active_index:
+                    elapsed += max(0.0, time.monotonic() - started)
+                detail = f"{elapsed:,.2f}s"
+                if row["counted"]:
+                    detail += f" | {row['count']:,} units"
+                    if elapsed > 0:
+                        detail += f" | {60 * row['count'] / elapsed:,.1f}/min"
+                if row["restored"]:
+                    detail += " | resumed"
+            label = f"{index + 1}. {row['name']}"
+            if terminal_cells(label + "  " + detail) <= width:
+                rows.append(label + " " * (width - terminal_cells(label + detail)) + detail)
+            else:
+                rows.extend(wrap_message_rows(label, width))
+                rows.extend(wrap_message_rows("  " + detail, width))
+        return rows
 
     @classmethod
     def plan_overall(cls, total):
@@ -899,7 +986,13 @@ class Progress:
             self.started = time.monotonic()
             Progress._current = self
             if Progress._operation is not None:
-                Progress._operation.reset_rate_scope(self)
+                overall = Progress._operation
+                if (Progress._session_root is not None and self.parent is Progress._session_root
+                        and not overall.phase_names):
+                    overall.finish_phase_benchmark()
+                    overall.phase_benchmarks.append(overall.new_phase_benchmark(self.title))
+                    overall.begin_phase_benchmark(len(overall.phase_benchmarks) - 1, owner=self)
+                overall.reset_rate_scope(self)
             Progress.start_keys()
         self.thread = threading.Thread(target=self._tick, daemon=True)
         try:
@@ -1661,6 +1754,26 @@ class Progress:
         return progress_width(overall.prefix(width, status=self.session_status,
                                              active_rate=self.rate_text()), width)
 
+    def final_collection_lines(self, width):
+        """Only the three cached collection totals in the permanent report."""
+        overall = Progress._operation
+        # A final report is useful even on a short terminal. Reuse the same
+        # read-only snapshot and refresh cadence; never scan or request music.
+        if (overall.stats_refreshed_at is None
+                or time.monotonic() - overall.stats_refreshed_at >= self.STATS_REFRESH_SECONDS):
+            collection = collection_progress_snapshot()
+            if collection is not None:
+                overall.collection_snapshot = collection
+        stats = overall.collection_snapshot or {}
+        fields = (("Songs", "song_title_credit_pairs"),
+                  ("Albums", "album_credit_title_year_groups"),
+                  ("Artists", "artist_names"))
+        lines = ["Music collection (cached)"]
+        for label, key in fields:
+            value = stats.get(key)
+            lines.append(f"{label}: {value:,}" if value is not None else f"{label}: unavailable")
+        return [part for line in lines for part in wrap_message_rows(line, width)]
+
     def final_summary_lines(self, width):
         """Keep the complete result and an intact exit indicator at normal widths."""
         overall, root = Progress._operation, Progress._session_root
@@ -1668,16 +1781,20 @@ class Progress:
         code = 0 if code is None else code
         title = "Completed" if code == 0 else "Interrupted" if code == 130 else "Exited"
         marker = terminal_status_marker("success" if code == 0 else "failure", self.stream, styled=False)
-        text = marker + " " + (overall.result_summary or overall.title)
+        summary = overall.result_summary or overall.title
+        # A command name, its result counts, and its status are distinct rows.
+        # Keep the colon in the title and preserve the complete remaining text.
+        name, separator, details = summary.partition(": ")
+        text = marker + " " + name + (":" if separator else "")
         elapsed = int(max(0, time.monotonic() - overall.started))
         timer = f"{elapsed // 3600:02}:{elapsed // 60 % 60:02}:{elapsed % 60:02}"
         tail = f"{timer} | {title} (exit {code})"
         if terminal_cells(tail) > width:
             tail = f"{timer} | exit {code}"
         rows = list(wrap_message_rows(text, width))
-        if terminal_cells(rows[-1] + " | " + tail) <= width:
-            rows[-1] += " | " + tail
-        elif terminal_cells(tail) <= width:
+        if details:
+            rows.extend(wrap_message_rows(details, width))
+        if terminal_cells(tail) <= width:
             rows.append(tail)
         else:
             rows.extend(wrap_message_rows(timer, width))
@@ -1690,11 +1807,13 @@ class Progress:
         width = max(2, width)
         wide = width >= 112
         left_width = max(60, width // 2) if wide else width
-        collection = self.collection_lines(width, height, display_width=left_width,
-                                           max_rows=self.DASHBOARD_ROWS - 1)
-        offset = left_width + 3 if wide and collection else 0
+        collection = self.final_collection_lines(left_width)
+        offset = left_width + 3 if wide else 0
         summary_width = width - offset
         summary = self.final_summary_lines(summary_width)
+        benchmarks = overall.phase_benchmark_lines(summary_width)
+        right_rows = [(line, "summary") for line in summary]
+        right_rows.extend((line, "benchmark") for line in benchmarks)
         horizontal, vertical, junction = ("─", "╎", "┴") if self.unicode_symbols() else ("-", "|", "+")
 
         def cell(line, size):
@@ -1705,23 +1824,24 @@ class Progress:
         if self.application_header_rows(height):
             rows.append((progress_width(overall.application_label, width), "header"))
         if offset:
-            for index in range(max(len(collection), len(summary))):
+            for index in range(max(len(collection), len(right_rows))):
                 left = cell(collection[index] if index < len(collection) else "", left_width)
-                right = cell(summary[index] if index < len(summary) else "", summary_width)
-                rows.append((left + " " + vertical + " " + right,
-                             "summary" if index < len(summary) else "stats"))
+                content, kind = right_rows[index] if index < len(right_rows) else ("", "stats")
+                right = cell(content, summary_width)
+                rows.append((left + " " + vertical + " " + right, kind))
             rows.append((horizontal * (left_width + 1) + junction
                          + horizontal * (summary_width + 1), "rule"))
         else:
             rows.extend((cell(line, width), "stats") for line in collection)
-            if collection:
-                rows.append((horizontal * width, "rule"))
-            rows.extend((cell(line, width), "summary") for line in summary)
+            rows.append((horizontal * width, "rule"))
+            rows.extend((cell(line, width), kind) for line, kind in right_rows)
+            rows.append((horizontal * width, "rule"))
         return rows, offset
 
     def write_final_report(self, width, height):
         """Clear the transient frame, print the compact dashboard, then the full log."""
         Progress.clear()
+        Progress._operation.finish_phase_benchmark()
         width = max(2, width)
         rows, offset = self.final_report_layout(width, height)
         for line, kind in rows:
@@ -2125,6 +2245,7 @@ class Progress:
                     if primary:
                         overall.reset_rate_scope(self)
                         overall.rate_sample_count += max(0, count)
+                        overall.record_phase_work(self, count)
                 if self.track_overall:
                     self.advance_overall(count)
                 worker = getattr(self._worker, "activity", None)
@@ -2178,6 +2299,8 @@ class Progress:
                     Progress.stop_keys()
                 overall = Progress._operation
                 if overall is not None:
+                    if overall.benchmark_owner is self:
+                        overall.finish_phase_benchmark()
                     if self.parent is None and overall.phase_names:
                         overall.archive_rate_phase()
                     overall.reset_rate_scope(self.parent)
@@ -14686,6 +14809,7 @@ def resume_finish_phase(work, name, key, result):
 
 
 def resume_skip_phase(name):
+    Progress.mark_restored_phase(name)
     status_print("info", f"Resume: skipping completed phase — {name}.", file=sys.stderr)
 
 

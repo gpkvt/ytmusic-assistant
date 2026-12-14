@@ -179,13 +179,15 @@ def test_final_summary_replaces_graph_beside_stats_and_wraps(session, monkeypatc
     root.session_exit_code = 1
     root.session_status = "stopped"
     overall.result_summary = "Detailed result: " + "many items, " * 18 + "last item"
-    monkeypatch.setattr(root, "collection_lines", lambda *args, **kwargs: ["Cached stats", "Artists: 12"])
+    monkeypatch.setattr(root, "final_collection_lines", lambda *args, **kwargs: ["Music collection (cached)", "Songs: 100", "Albums: 20", "Artists: 12"])
     progress_print("Done")
     root.write_final_report(120, 40)
     output = stdout.getvalue()
     lines = output.splitlines()
-    assert "Cached stats" in lines[1] and "Detailed result" in lines[1]
-    assert "Artists: 12" in lines[2]
+    assert "Music collection (cached)" in lines[1] and "Detailed result" in lines[1]
+    assert "Songs: 100" in lines[2]
+    assert "Albums: 20" in lines[3]
+    assert "Artists: 12" in lines[4]
     assert "last item" in output and output.count("exit 1") == 1
     assert lines[-1].endswith(" stdout - Done")
     assert "Avg" not in output and "Peak" not in output
