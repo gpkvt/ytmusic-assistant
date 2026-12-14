@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add explicit recoverable local artist-song and playlist deletion with exact matching, local playlist backups, safe previews and scoped resume.
+- Place completed command summaries in the shared overall footer, retain the cached stats dashboard after confirmation and keep additional details in the normal output areas.
+
 - Parallelize shared audio-scan filesystem checks even for cached and resumed metadata, group durable scan checkpoints to reduce per-file sync overhead, streamline directory discovery, and parallelize independent playlist-reference and hardlink discovery reads using CPU-affinity-scaled workers.
 
 - Keep missing-metadata repair previews compact in ordinary runs and resume: show file/field totals rather than per-track metadata lines; retain full dry-run previews and failure diagnostics.
