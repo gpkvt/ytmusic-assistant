@@ -15,6 +15,17 @@ class DownloadError(Exception):
     pass
 
 
+def default_worker_count(limit=None):
+    """Use the logical CPUs available to this process, respecting Linux affinity."""
+    try:
+        count = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError, NotImplementedError):
+        count = 0
+    if not count:
+        count = os.cpu_count() or 1
+    return max(1, count if limit is None else min(count, limit))
+
+
 def application_version():
     """Report the installed build without Git or network requests."""
     directory = Path(__file__).resolve().parent
@@ -1913,7 +1924,7 @@ def progress_iter(iterable, title, label=None, *, total=None, stack_items=False,
         yield from progress.items(iterable, label)
 
 
-def parallel_results(items, title, function, label=str, *, workers=4, capture_errors=False, restored=0,
+def parallel_results(items, title, function, label=str, *, workers=None, capture_errors=False, restored=0,
                      stack_items=False, phase_rate=False):
     """Bound independent jobs; yield (item, result) in input order.
 
@@ -1940,6 +1951,7 @@ def parallel_results(items, title, function, label=str, *, workers=4, capture_er
                 result = exc
             yield item, result
         return
+    workers = default_worker_count(total) if workers is None else workers
     iterator = iter(items)
     pending = deque()
     progress = Progress(title, total + restored if total is not None else None,
@@ -1998,7 +2010,7 @@ def catalogue_results(yt, items, title, function, label=str, *, capture_errors=F
                     result = exc
                 yield item, result
         return
-    workers = min(4, len(items))
+    workers = default_worker_count(len(items))
     available = SimpleQueue()
     with ExitStack() as stack:
         # Construct clients serially: ytmusicapi initialization sets process locale.
@@ -4719,7 +4731,7 @@ class DownloadThrottle:
     def __init__(self, config=None):
         self.condition = threading.Condition()
         self.active = 0
-        self.limit = DOWNLOAD_WORKERS
+        self.limit = default_worker_count(DOWNLOAD_WORKERS)
         self.next_start = 0.0
         self.cooldown = 0.0
         self.rate_limits = 0
@@ -6624,10 +6636,11 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
         total = len(paths)
     except TypeError:
         total = None
+    workers = default_worker_count(total)
     iterator = iter(paths)
-    with Progress(title, total) as progress, ThreadPoolExecutor(max_workers=4) as pool:
+    with Progress(title, total) as progress, ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
-            batch = list(islice(iterator, 8))
+            batch = list(islice(iterator, 2 * workers))
             if not batch:
                 break
             prepared, jobs = [], {}
@@ -10080,7 +10093,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
     provider_stats = ArtworkProviderStats()
     saved_by_provider = Counter()
     cache_warnings = 0
-    workers = 4
+    workers = default_worker_count(len(pending))
 
     def identity(target):
         _, scope, title, artist, ident = target
@@ -10727,8 +10740,7 @@ def hardlink_library(args, confirm=input, *, root=None):
         return plan, estimated, already, incompatible, failures
 
     for _, result in parallel_results(candidates, "Checking duplicate-size groups", inspect_group,
-                                      lambda entries: f"{len(entries)} files — {entries[0][1].st_size:,} bytes",
-                                      workers=2):
+                                      lambda entries: f"{len(entries)} files — {entries[0][1].st_size:,} bytes"):
         pairs, size, linked, unmatched, errors = result
         plan.extend(pairs)
         estimated += size
@@ -13926,7 +13938,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 reuse = []
                 for key, existing in parallel_results(
                         needed, "Checking tracks", check_existing, check_label,
-                        workers=4, restored=restored_count, stack_items=True, phase_rate=True):
+                        restored=restored_count, stack_items=True, phase_rate=True):
                     job, _ = needed[key]
                     if existing:
                         job.audio, job.status = existing, "skipped"
@@ -13993,13 +14005,13 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             if fmt != 'original' and not shutil.which('ffmpeg'):
                 raise DownloadError('Install ffmpeg using APT.')
             runtime_options = downloader_js_runtime()
-            status_print("info", f'{len(pending)} unique pending downloads; starting limit {DOWNLOAD_WORKERS} simultaneous downloads.', flush=True)
+            status_print("info", f'{len(pending)} unique pending downloads; starting limit {throttle.limit} simultaneous downloads.', flush=True)
             transfer = Progress("Downloading tracks", restored_transfers + len(pending),
                                 stack_items=True, track_overall=True, phase_rate=True)
             transfer.restore_completed(restored_transfers)
             transfer_in_progress = True
             with transfer, transfer.defer_transfer_output(), \
-                    ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
+                    ThreadPoolExecutor(max_workers=min(throttle.limit, len(pending))) as pool:
                 remaining = iter(pending.values())
                 futures = set()
                 exhausted = False
@@ -14166,7 +14178,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                     for position, audio in parallel_results(
                             context, "Checking manifest context", check_context,
                             lambda position: label(context[position][0]),
-                            workers=4, stack_items=True, phase_rate=True):
+                            stack_items=True, phase_rate=True):
                         if audio is None:
                             missing_context = True
                         else:
