@@ -2454,6 +2454,43 @@ def refresh_all_taste(args):
                 status, reason = ("skipped", skipped) if skipped else ("previewed" if preview else "refreshed", None)
             return {"service": service, "status": status, "reason": reason}, pending
 
+    # Reuse an already committed service only when its input and published
+    # aggregate snapshots still match. No raw history or credentials are saved.
+    work = operation_resume_work()
+    def service_evidence(service):
+        if work is None or preview:
+            return None
+        import sqlite3
+        from ytmusic_download import operation_resume_stamp, album_evidence_digest
+        if service == "Last.fm":
+            source = lastfm_file or CONFIG / "lastfm.json"
+            names = ("lastfm-csv",) if lastfm_file else ("lastfm-live",)
+        elif service == "ListenBrainz":
+            if listenbrainz_file is None and (os.environ.get("LISTENBRAINZ_USER") or os.environ.get("LISTENBRAINZ_TOKEN")):
+                return None
+            source = listenbrainz_file or CONFIG / "listenbrainz.json"
+            names = ("listenbrainz",)
+        else:
+            source = limusic_db or limusic_database_path()
+            names = ("limusic",)
+        try:
+            stamp = operation_resume_stamp(source)
+            database = CONFIG / "taste.sqlite3"
+            if not database.is_file() or database.is_symlink():
+                return None
+            connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)
+            try:
+                rows = connection.execute(
+                    "SELECT source, scope, requested_count, checked, summary FROM taste_profiles "
+                    "WHERE source=? ORDER BY scope", (names[0],)).fetchall()
+            finally:
+                connection.close()
+            if rows:
+                return album_evidence_digest([str(Path(source).absolute()), stamp, rows])
+        except (OSError, sqlite3.Error, DownloadError, ValueError):
+            return None
+        return None
+
     completed = {}
     Progress.plan_overall(len(services))
     with Progress("Refreshing music taste (3 services)" if not preview else "Previewing music taste (3 services)",
@@ -2462,6 +2499,12 @@ def refresh_all_taste(args):
             futures = {}
             try:
                 for service, refresh in services:
+                    evidence = service_evidence(service)
+                    if evidence and work.get("operation-unit", ["taste-service", service]) == evidence:
+                        completed[service] = {"service": service, "status": "refreshed", "reason": "Restored committed snapshot"}
+                        progress.advance()
+                        status_print("info", f"{service}: restored committed taste snapshot.")
+                        continue
                     future = progress.submit(pool, service, read_service, service, refresh)
                     futures[future] = service
                 for future in as_completed(futures):
@@ -2475,6 +2518,10 @@ def refresh_all_taste(args):
                             save_taste_profiles(config, profiles, preview=is_preview)
                     except Exception as exc:
                         result.update(status="failed", reason=failure(exc))
+                    if result["status"] == "refreshed":
+                        evidence = service_evidence(result["service"])
+                        if evidence is not None:
+                            work.put("operation-unit", ["taste-service", result["service"]], evidence)
                     completed[result["service"]] = result
                     progress.advance()
                     progress.note("")
