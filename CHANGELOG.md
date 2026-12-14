@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add a standalone missing-only library metadata repair command with catalogue matching, existing genre resolution, read-only previews, verified staged stream-copy tagging and structured summaries; bypass playlist inference.
+- Add a standalone missing-only library metadata repair command with filesystem-first title/artist/album recovery and catalogue matching, existing genre resolution, read-only previews, verified staged stream-copy tagging and structured summaries; bypass playlist inference.
 
 - Make the shared terminal session the native interactive output path for both CLI entry points; route argument errors into it, separate transient phase rows from messages, show exit status once in the footer, and avoid replaying short reports twice. Keep explicit plain and machine-readable output modes.
 
