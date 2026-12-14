@@ -3494,7 +3494,7 @@ def maintenance_resume_recipe(args, command):
     """Recognize only explicit, safely re-plannable maintenance operations."""
     from sync_mp3 import copy_request
     from ytmusic_reports import calendar_period, report_zone
-    if args.clean_resume or _clean_resume_request(command) or args.benchmark_genres:
+    if args.resume or args.clean_resume or _clean_resume_request(command) or args.benchmark_genres:
         return None
     if any(getattr(args, name, False) for name in (
             "complete_all_albums", "recheck", "overwrite_tags", "playlist_directory",
@@ -3549,8 +3549,31 @@ def maintenance_resume_recipe(args, command):
     return None
 
 
+def resume_recipe_compatible(args, recipe):
+    from ytmusic_download import _OPERATION_FLAGS, _OPERATION_OPTIONS
+    flag = _OPERATION_FLAGS.get(recipe["kind"])
+    if any(getattr(args, name, False) for name in set(_OPERATION_FLAGS.values()) - {flag}):
+        return False
+    if getattr(args, "require_smb", False) and recipe["kind"] != "sync":
+        return False
+    value_options = set().union(*_OPERATION_OPTIONS.values()) - {"count", "period", "source_kind", "report_kind", "require_smb"}
+    value_options.update(("db_limit", "db_offset", "letterboxd_file", "steam_file", "steam_collections_file", "steam_collection"))
+    return not any(getattr(args, name, None) is not None
+                   for name in value_options - _OPERATION_OPTIONS.get(recipe["kind"], set()))
+
+
 def restore_operation_args(args, recipe):
-    from ytmusic_download import _OPERATION_FLAGS, _OPERATION_PATHS
+    from ytmusic_download import _OPERATION_FLAGS, _OPERATION_PATHS, _OPERATION_OPTIONS
+    if not resume_recipe_compatible(args, recipe):
+        raise AssistantError("Resume cannot be combined with unrelated operation options.")
+    for name in _OPERATION_OPTIONS.get(recipe["kind"], set()) - {"count", "period", "source_kind", "report_kind", "require_smb"}:
+        supplied = getattr(args, name, None)
+        if supplied is not None:
+            value = str(Path(supplied).expanduser().absolute()) if name in _OPERATION_PATHS else supplied
+            if value != recipe["options"].get(name):
+                raise AssistantError("Resume must use the original operation inputs.")
+    if getattr(args, "require_smb", False) and not recipe["options"].get("require_smb"):
+        raise AssistantError("Resume must use the original mount requirement.")
     args.resume = False
     args.no_resume_notice = True
     args.command = [operation_resume_command(recipe)]
@@ -3592,6 +3615,8 @@ def _run_main(args, parser):
                 status_print("info", f"Found {len(operations)} saved maintenance operation(s); newest: "
                              f"{progress_text(operations[0][1])}. Use --resume to continue.", file=sys.stderr)
         recipe = maintenance_resume_recipe(args, command)
+        if recipe is not None and not resume_recipe_compatible(args, recipe):
+            recipe = None
         return run_resumable_operation(CONFIG, recipe, args, lambda: _run_main_impl(args, parser))
     except (AssistantError, _DownloadError) as exc:
         status_print("failure", f"Error: {exc}", file=sys.stderr)
@@ -3846,6 +3871,8 @@ def _run_main_impl(args, parser):
                     if command:
                         with Progress.operation(reset=True):
                             recipe = maintenance_resume_recipe(args, command)
+                            if recipe is not None and not resume_recipe_compatible(args, recipe):
+                                recipe = None
                             run_resumable_operation(CONFIG, recipe, args,
                                 lambda: execute(yt,model,command,args))
                 except EOFError: break
