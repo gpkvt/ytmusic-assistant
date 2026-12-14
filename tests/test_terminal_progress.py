@@ -368,9 +368,9 @@ def test_failure_marker(monkeypatch, tty, encoding, no_color, term, expected):
 
 
 @pytest.mark.parametrize("status,glyph,fallback,color", [
-    ("info", "⠿⠇", ">", "97"),
+    ("info", "⠿", ">", "97"),
     ("success", "✓", "+", "32"),
-    ("warning", "⠿⠇", "!", "33"),
+    ("warning", "⠿", "!", "33"),
     ("failure", "×", "x", "31"),
 ])
 def test_shared_status_markers(monkeypatch, status, glyph, fallback, color):
@@ -1749,11 +1749,11 @@ def test_graph_average_uses_complete_actual_intervals(terminal, monkeypatch):
 
 
 @pytest.mark.parametrize("status,message,expected,printed", [
-    ("warning", "example", "Warning: example", "⠿⠇ example"),
-    ("warning", "Warning: example", "Warning: example", "⠿⠇ Warning: example"),
-    ("warning", "WARNING: warning: example", "Warning: example", "⠿⠇ Warning: example"),
-    ("warning", "  warning: WARNING: warning: example", "Warning: example", "⠿⠇ Warning: example"),
-    ("warning", "example contains warning: details", "Warning: example contains warning: details", "⠿⠇ example contains warning: details"),
+    ("warning", "example", "Warning: example", "⠿ example"),
+    ("warning", "Warning: example", "Warning: example", "⠿ Warning: example"),
+    ("warning", "WARNING: warning: example", "Warning: example", "⠿ Warning: example"),
+    ("warning", "  warning: WARNING: warning: example", "Warning: example", "⠿ Warning: example"),
+    ("warning", "example contains warning: details", "Warning: example contains warning: details", "⠿ example contains warning: details"),
     ("failure", "Error: error: example", "Error: example", "× Error: example"),
     ("failure", "Failed: example", "Error: Failed: example", "× Failed: example"),
 ])
@@ -1763,7 +1763,7 @@ def test_status_print_does_not_duplicate_severity(terminal, status, message, exp
         dl.status_print(status, message, file=output)
         assert output.getvalue() == printed + "\n"
         assert dl.Progress._operation.diagnostics == [expected]
-        marker = "⠿⠇" if status == "warning" else "×"
+        marker = "⠿" if status == "warning" else "×"
         assert marker + " " + expected in phase.render_lines(120, 24)
 
 
@@ -1773,17 +1773,17 @@ def test_warning_error_markers_in_live_and_permanent_output(terminal, monkeypatc
         dl.status_print("warning", "Warning: example", file=terminal)
         dl.progress_print("ERROR: provider failure", file=terminal)
         dl.progress_print("ordinary diagnostic", file=terminal)
-        assert "\x1b[33m⠿⠇\x1b[0m Warning: example\n" in terminal.getvalue()
+        assert "\x1b[33m⠿\x1b[0m Warning: example\n" in terminal.getvalue()
         assert "\x1b[31m×\x1b[0m ERROR: provider failure\n" in terminal.getvalue()
         assert dl.Progress._operation.diagnostics == [
             "Warning: example", "ERROR: provider failure", "ordinary diagnostic"]
         phase._render()
-        assert phase.drawn_lines[1] == "\x1b[33m⠿⠇\x1b[0m Warning: example"
+        assert phase.drawn_lines[1] == "\x1b[33m⠿\x1b[0m Warning: example"
         assert phase.drawn_lines[2] == "\x1b[31m×\x1b[0m ERROR: provider failure"
         assert phase.drawn_lines[3] == "ordinary diagnostic"
         monkeypatch.setenv("NO_COLOR", "1")
         phase._render()
-        assert phase.drawn_lines[1] == "⠿⠇ Warning: example"
+        assert phase.drawn_lines[1] == "⠿ Warning: example"
         assert phase.drawn_lines[2] == "× ERROR: provider failure"
         redirected = io.StringIO()
         dl.progress_print("WARNING: provider detail", file=redirected)

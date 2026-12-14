@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Separate the fixed sixteen-row stdout/active-work area from flexible stderr, cap the stats dashboard at fourteen rows without the trailing blank line, and use the same one-cell Braille geometry for static informational/warning markers as the animated spinner. Preserve both streams in chronological scrollback.
+
 - Reserve a fixed maximum of sixteen visible rows for the shared stdout/stderr pane, including prompts and final frames, with full scrollback and adaptive small-terminal layout.
 
 - Offer a unified numbered resume chooser for all valid download and maintenance checkpoints on interactive startup and `--resume`, retaining noninteractive newest-checkpoint behavior.

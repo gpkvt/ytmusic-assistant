@@ -53,9 +53,9 @@ def test_live_diagnostics_stay_above_footer_without_replacing_current_work(monke
             rows = root.render_lines(120, 24)
             assert root.item == "Current track"
             assert rows[:3] == ["Application", "Working", "Current track"]
-            assert all(not row for row in rows[3:-18])
-            assert rows[-18] == "─" * 120
-            assert all(not row for row in rows[-17:-4])
+            assert all(not row for row in rows[3:17])
+            assert rows[17] == "─" * 120
+            assert all(not row for row in rows[18:-4])
             assert "Starting local model: model.gguf" in rows[-4]
             assert "MusicBrainz: HTTP 503; using genre fallback." in rows[-3]
             assert "Provider unavailable" in rows[-2]

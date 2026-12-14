@@ -100,6 +100,7 @@ class SessionMessageHistory:
         self.file = tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+b")
         self.offsets = array("Q")
         self.ends = array("Q")
+        self.stream_indices = {False: array("Q"), True: array("Q")}
         self.width = 80
 
     def __enter__(self):
@@ -115,8 +116,9 @@ class SessionMessageHistory:
         self.file.seek(self.offsets[index])
         return self.file.readline().decode("utf-8").removesuffix("\n")
 
-    def append(self, line):
+    def append(self, line, *, stderr=False):
         self.file.seek(0, os.SEEK_END)
+        self.stream_indices[bool(stderr)].append(len(self.offsets))
         self.offsets.append(self.file.tell())
         self.file.write((line + "\n").encode("utf-8"))
         count = sum(1 for _ in wrap_message_rows(line, self.width))
@@ -140,6 +142,32 @@ class SessionMessageHistory:
         if offset and self.ends:
             return len(self) - self.ends[min(anchor, len(self.ends) - 1)]
         return 0
+
+    def stream_page(self, stderr, capacity, *, end=None, start=0):
+        """Return (global row, text) pairs for a stream at a transcript position."""
+        from bisect import bisect_right
+
+        if capacity <= 0:
+            return []
+        end = len(self) if end is None else min(end, len(self))
+        if end <= start:
+            return []
+        indices = self.stream_indices[bool(stderr)]
+        cursor = bisect_right(indices, bisect_right(self.ends, end - 1)) - 1
+        result = []
+        while cursor >= 0 and len(result) < capacity:
+            index = indices[cursor]
+            base = self.ends[index - 1] if index else 0
+            if self.ends[index] <= start:
+                break
+            rows = list(wrap_message_rows(self.read_line(index), self.width))
+            first = max(0, start - base)
+            last = min(len(rows), end - base)
+            if last > first:
+                first = max(first, last - (capacity - len(result)))
+                result.extend((base + n, rows[n]) for n in range(last - 1, first - 1, -1))
+            cursor -= 1
+        return list(reversed(result))
 
     def __getitem__(self, key):
         """Read only the logical lines intersecting a requested page."""
@@ -210,7 +238,9 @@ class Progress:
     _worker = threading.local()
     _operation = None
     _session_root = None
-    ERROR_ROWS = 16
+    ERROR_ROWS = 16  # standalone (non-session) diagnostics only
+    STDOUT_ROWS = 16
+    DASHBOARD_ROWS = 14
     DIAGNOSTIC_HISTORY_SIZE = 4096
     COLLECTION_MIN_HEIGHT = 32
     COLLECTION_MIN_WIDTH = 72
@@ -417,9 +447,11 @@ class Progress:
                         key = self._refresh_targets.get((y, x))
                         if key is not None:
                             changed = bool(Progress.adjust_graph(key)) or changed
-                    elif (self._diagnostic_region is not None
-                          and self._diagnostic_region[0] <= y <= self._diagnostic_region[1]
-                          and 1 <= x <= self.drawn_width):
+                    elif (1 <= x <= self.drawn_width
+                          and ((self._diagnostic_region is not None
+                                and self._diagnostic_region[0] <= y <= self._diagnostic_region[1])
+                               or (self._stdout_region is not None
+                                   and self._stdout_region[0] < y <= self._stdout_region[1]))):
                         changed = self.scroll_diagnostics("up" if button == 64 else "down") or changed
                 continue
             key, buffer = buffer[:1], buffer[1:]
@@ -497,6 +529,9 @@ class Progress:
         self.drawn_lines = ()
         self._refresh_targets = {}
         self._diagnostic_region = None
+        self._stdout_region = None
+        self._stdout_capacity = 0
+        self._stdout_height = 0
         self.drawn_width = None
         self.started = 0.0
         self.parent = None
@@ -662,7 +697,7 @@ class Progress:
                 max(2, width - 3), overall.diagnostic_offset)
 
     @classmethod
-    def remember_diagnostic(cls, message, *, preserve_spacing=False):
+    def remember_diagnostic(cls, message, *, preserve_spacing=False, stderr=True):
         """Retain complete session messages, or bounded standalone diagnostics."""
         with cls._lock:
             overall = cls._operation
@@ -683,7 +718,7 @@ class Progress:
                 if not line.strip() and not session:
                     continue
                 if isinstance(overall.diagnostics, SessionMessageHistory):
-                    added = overall.diagnostics.append(line)
+                    added = overall.diagnostics.append(line, stderr=stderr)
                 else:
                     rows = [line]
                     if session and cls._current is not None:
@@ -1041,6 +1076,7 @@ class Progress:
         room = width - len(hint) - 1
         height = self.terminal_height() if height is None else height
         capacity = self.diagnostic_capacity(height) if capacity is None else capacity
+        capacity = self.session_pager_capacity(capacity)
         total = len(Progress._operation.diagnostics)
         if (keys or prompt) and capacity and total > capacity:
             start, end = self.diagnostic_window(capacity)
@@ -1092,12 +1128,27 @@ class Progress:
         overall.prompt_cursor = 0
         overall.diagnostic_offset = 0
 
+    def session_pager_capacity(self, stderr_capacity):
+        """Choose a scroll step from the occupied stream areas."""
+        history = Progress._operation.diagnostics
+        if Progress._session_root is None or not isinstance(history, SessionMessageHistory):
+            return stderr_capacity
+        capacities = []
+        if history.stream_indices[False] and self._stdout_height:
+            capacities.append(max(1, self._stdout_capacity))
+        if history.stream_indices[True] and stderr_capacity:
+            capacities.append(stderr_capacity)
+        return min(capacities) if capacities else stderr_capacity
+
     def diagnostic_window(self, capacity):
         """Return a chronological page; live output starts after the last prompt."""
         overall = Progress._operation
         total = len(overall.diagnostics)
-        overall.diagnostic_offset = max(0, min(overall.diagnostic_offset,
-                                                max(0, total - capacity)))
+        # Split panes share one chronological cursor; it must not jump when
+        # a worker appears or a pane grows.
+        split = Progress._session_root is not None and isinstance(overall.diagnostics, SessionMessageHistory)
+        maximum = max(0, total - (1 if split else capacity))
+        overall.diagnostic_offset = max(0, min(overall.diagnostic_offset, maximum))
         end = total - overall.diagnostic_offset
         start = max(0, end - capacity)
         root = Progress._session_root
@@ -1115,6 +1166,7 @@ class Progress:
             width = self.terminal_width()
             self.prepare_message_history(width)
             _, _, capacity, _ = self.message_layout(width, height, self.dashboard_lines(width, height))
+            capacity = self.session_pager_capacity(capacity)
             if not capacity:
                 return False
             self.diagnostic_window(capacity)
@@ -1122,9 +1174,10 @@ class Progress:
             root = Progress._session_root
             reviewing = root.session_reviewing_history if root is not None else False
             total = len(overall.diagnostics)
-            maximum = max(0, total - capacity)
+            split = root is not None and isinstance(overall.diagnostics, SessionMessageHistory)
+            maximum = max(0, total - (1 if split else capacity))
             if action == "home":
-                offset = maximum
+                offset = max(0, total - capacity)
             elif action == "end":
                 offset = 0
             elif root is not None and not reviewing and not old and action in ("up", "page_up") and self.session_live_start() > max(0, total - capacity):
@@ -1425,8 +1478,15 @@ class Progress:
         divider = int(Progress._session_root is not None
                       and Progress._session_root.session_exit_code is None
                       and Progress._operation.prompt_question is None)
-        budget = max(0, height - self.diagnostic_capacity(height) - 5
-                     - self.application_header_rows(height) - divider)
+        session = Progress._session_root is not None
+        if session:
+            reserve = self.STDOUT_ROWS + 4
+            budget = max(0, min(self.DASHBOARD_ROWS - 1,
+                                height - reserve - 2 - self.application_header_rows(height) - divider))
+        else:
+            # Standalone library scopes keep their established compact layout.
+            budget = max(0, height - self.diagnostic_capacity(height) - 5
+                         - self.application_header_rows(height))
         graph_enabled = self.GRAPH_STYLE != "off"
         header_rows = 2 if graph_enabled else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
@@ -1445,6 +1505,8 @@ class Progress:
             line = progress_width(line, size)
             return line + " " * (size - terminal_cells(line))
 
+        if graph_enabled and budget <= header_rows:
+            return [], None, 0, 0
         if not graph_budget:
             collection = self.collection_lines(width, height, display_width=width, max_rows=budget)
             if not collection:
@@ -1483,43 +1545,86 @@ class Progress:
     def dashboard_lines(self, width, height):
         return self.dashboard_layout(width, height)[0]
 
-    def message_layout(self, width, height, dashboard):
-        """Reserve a fixed message pane and return exact viewport coordinates."""
+    def session_stream_page(self, stderr, capacity, *, end=None, live=True):
+        """Read one output stream without changing the chronological pager."""
         overall = Progress._operation
-        first = self.application_header_rows(height) + len(dashboard) + bool(dashboard)
-        available = max(0, height - 1 - first)
-        reserved = min(available, self.diagnostic_capacity(height))
-        prompting = overall.prompt_question is not None
+        history = overall.diagnostics
+        root = Progress._session_root
+        if not isinstance(history, SessionMessageHistory):
+            return []
+        if end is None:
+            end = max(0, len(history) - overall.diagnostic_offset)
+        start = (self.session_live_start()
+                 if live and root is not None and not root.session_reviewing_history
+                 and not overall.diagnostic_offset else 0)
+        return history.stream_page(stderr, capacity, end=end, start=start)
+
+    def message_layout(self, width, height, dashboard):
+        """Allocate stdout (phase/workers/reports) and flexible stderr separately."""
+        overall = Progress._operation
         session = Progress._session_root is not None
-        if session and Progress._session_root.session_exit_code is not None:
-            reserved = min(self.ERROR_ROWS, available)
-            phase = [""] * (available - reserved)
-        elif session and prompting:
-            # The question is already in the transcript. Only the editor
-            # belongs to the prompt area, except in a one-row body.
-            phase = self.prompt_lines(width, 1, inline_question=available == 1) if available else []
-            reserved = min(self.ERROR_ROWS, available - len(phase))
-        else:
-            separator = session and not prompting and available >= 3
-            if separator:
-                # Reserve one separator and at least one message row. Keep
-                # an active item as well when the viewport has four body rows.
-                reserved = min(max(1, reserved), max(1, available - 3))
-            phase_height = available - reserved - int(separator)
+        first = self.application_header_rows(height) + len(dashboard) + int(bool(dashboard) and not session)
+        available = max(0, height - 1 - first)
+        prompting = overall.prompt_question is not None
+        self._stdout_capacity = 0
+        self._stdout_height = 0
+        self._stdout_region = None
+        if not session:
+            reserved = min(available, self.diagnostic_capacity(height))
+            phase_height = available - reserved
             phase = (self.prompt_lines(width, phase_height) if prompting
                      else self.phase_lines(width, phase_height)) if phase_height else []
-            # Keep unused worker rows blank rather than growing the message
-            # pane. The separator remains at a fixed row above that pane.
             phase += [""] * (phase_height - len(phase))
-            if separator:
-                phase.append(("─" if self.unicode_symbols() else "-") * width)
-        # During input, position the capped message pane and editor together
-        # at the bottom. The unused rows precede the messages, not the editor.
-        messages_first = prompting if session else not dashboard
-        spare = max(0, available - reserved - len(phase))
-        message_start = first + spare if messages_first else first + len(phase)
-        phase_start = message_start + reserved if messages_first else first
-        return phase, phase_start, reserved, message_start
+            messages_first = not dashboard
+            return (phase, first + reserved if messages_first else first,
+                    reserved, first if messages_first else first + len(phase))
+
+        final = Progress._session_root.session_exit_code is not None
+        separator = int(not prompting and not final and available >= 3)
+        editor = int(prompting and available > 0)
+        # Keep a stderr row whenever possible and reserve at most sixteen
+        # stdout rows including active work. All surplus height belongs to stderr.
+        body = max(0, available - separator - editor)
+        stderr_floor = min(4, max(1, body // 3))
+        stdout_height = min(self.STDOUT_ROWS, max(0, body - stderr_floor))
+        if not prompting and not final and available:
+            stdout_height = max(1, stdout_height)
+        reserved = max(0, available - stdout_height - separator - editor)
+        self._stdout_height = stdout_height
+        # During input, the upper pane shows the preview, not worker activity.
+        # During history review, prefer stdout history over transient workers.
+        phase = []
+        if not prompting and not final and stdout_height:
+            stdout_limit = stdout_height - 1
+            if not Progress._session_root.session_reviewing_history:
+                stdout_limit = min(stdout_limit, max(1, stdout_height // 2))
+            messages = self.session_stream_page(False, stdout_limit)
+            phase = self.phase_lines(width, stdout_height - len(messages))
+        self._stdout_capacity = max(0, stdout_height - len(phase))
+        messages = [progress_width(row, width) for _, row in
+                    self.session_stream_page(False, self._stdout_capacity)]
+        if messages:
+            self._stdout_region = (first + len(phase), first + len(phase) + len(messages))
+        phase += messages
+        phase += [""] * max(0, stdout_height - len(phase))
+        if separator:
+            phase.append(("─" if self.unicode_symbols() else "-") * width)
+        # The editor stays at the bottom, immediately above the overall footer.
+        if editor:
+            phase += self.prompt_lines(width, 1, inline_question=not reserved)
+        return phase, first, reserved, first + stdout_height + separator
+
+    def session_overflow_capacity(self, stderr_capacity):
+        """Choose the chronological prefix to replay when either pane overflows."""
+        history = Progress._operation.diagnostics
+        if not isinstance(history, SessionMessageHistory):
+            return stderr_capacity
+        cutoff = 0
+        for stderr, capacity in ((False, self._stdout_capacity), (True, stderr_capacity)):
+            page = history.stream_page(stderr, capacity + 1)
+            if len(page) > capacity:
+                cutoff = max(cutoff, page[0][0] + 1)
+        return max(0, len(history) - cutoff)
 
     def overall_line(self, width):
         """The overall footer is the sole final-status presentation."""
@@ -1551,7 +1656,8 @@ class Progress:
                 self.prepare_message_history(width)
                 collection = self.dashboard_lines(width, height)
                 phase, phase_start, reserved, message_start = self.message_layout(width, height, collection)
-                errors = self.diagnostic_lines(width, height, capacity=reserved)
+                errors = self.diagnostic_lines(width, height, capacity=reserved,
+                                               stderr_only=Progress._session_root is not None)
                 header = [self.application_header(width, height, capacity=reserved)] if self.application_header_rows(height) else []
                 padding = [""] * (reserved - len(errors))
                 # Anchor the live transcript to the footer, apart from the
@@ -1559,9 +1665,13 @@ class Progress:
                 live_session = (Progress._session_root is not None
                                 and Progress._session_root.session_exit_code is None)
                 diagnostic_rows = padding + errors if live_session else errors + padding
-                top = header + collection + ([""] if collection else [])
-                if message_start < phase_start:
-                    body = [""] * (message_start - len(top)) + diagnostic_rows + phase
+                top = header + collection
+                if collection and Progress._session_root is None:
+                    top.append("")
+                if Progress._session_root is not None and overall.prompt_question is not None and phase:
+                    body = phase[:-1] + diagnostic_rows + phase[-1:]
+                elif message_start < phase_start:
+                    body = diagnostic_rows + phase
                 else:
                     body = phase + diagnostic_rows
                 return top + body + [self.overall_line(width)]
@@ -1591,14 +1701,18 @@ class Progress:
         question_rows = list(wrap_message_rows(question, width))
         return question_rows[-(height - 1):] + [editor]
 
-    def diagnostic_lines(self, width, height, *, capacity=None):
+    def diagnostic_lines(self, width, height, *, capacity=None, stderr_only=False):
         overall = Progress._operation
         capacity = self.diagnostic_capacity(height) if capacity is None else capacity
         if overall is None or not capacity:
             return []
         rows = []
-        start, end = self.diagnostic_window(capacity)
-        for line in overall.diagnostics[start:end]:
+        if stderr_only and isinstance(overall.diagnostics, SessionMessageHistory):
+            selected = [line for _, line in self.session_stream_page(True, capacity)]
+        else:
+            start, end = self.diagnostic_window(capacity)
+            selected = overall.diagnostics[start:end]
+        for line in selected:
             severity = diagnostic_status(line)
             if severity:
                 line = terminal_status_marker(severity, self.stream, styled=False) + " " + line
@@ -1620,8 +1734,8 @@ class Progress:
             return [progress_width(self.line(width, status=self.session_status), width)]
         prefix = self.prefix(width)
         indent = min(2, max(0, width - 1))
-        # Use the actual viewport, not a fixed worker-row cap. Reserve a
-        # header row so workers never shorten the task-name column.
+        # Use the allocated work region; reserve a header row so workers
+        # never shorten the task-name column.
         capacity = max(1, height) - 1
         if capacity <= 0:
             return [progress_width(prefix, width)]
@@ -1775,7 +1889,7 @@ class Progress:
                         and not Progress._operation.diagnostic_offset
                         and not Progress._session_root.session_reviewing_history
                         and Progress._session_root.session_exit_code is None):
-                    Progress._session_root.spill_session_output(reserved)
+                    Progress._session_root.spill_session_output(self.session_overflow_capacity(reserved))
                 if graph_start is not None:
                     graph_start += app_rows
                 lines = [self.styled_line(line,
@@ -1783,7 +1897,9 @@ class Progress:
                                           overall=(footer and index == len(lines) - 1), width=width,
                                           status=self.session_status if index == first_header else None,
                                           app_header=(index < app_rows),
-                                          diagnostic=(diagnostic_start <= index < diagnostic_start + reserved),
+                                          diagnostic=(diagnostic_start <= index < diagnostic_start + reserved
+                                                      or (self._stdout_region is not None
+                                                          and self._stdout_region[0] <= index < self._stdout_region[1])),
                                           tag_width=(graph_offset - 3 if graph_offset else width)
                                           if app_rows <= index < app_rows + len(dashboard) else None,
                                           control_offset=graph_offset if app_rows <= index < app_rows + len(dashboard) and Progress._key_state is not None else None,
@@ -1956,7 +2072,7 @@ class Progress:
                             width, height, self.dashboard_lines(width, height))
                         overflowing = (self.session_archived_rows > 0
                                        or self.session_message_epoch > 0
-                                       or len(overall.diagnostics) > capacity
+                                       or len(overall.diagnostics) > self.session_overflow_capacity(capacity)
                                        or height < 2)
                         if overflowing:
                             # Preserve every original line in native scrollback;
@@ -2199,9 +2315,9 @@ def terminal_status_marker(status, stream=None, *, styled=True):
     if stream is None:
         stream = sys.stdout
     marker, fallback, color = {
-        "info": ("⠿⠇", ">", "97"),
+        "info": ("⠿", ">", "97"),
         "success": ("✓", "+", "32"),
-        "warning": ("⠿⠇", "!", "33"),
+        "warning": ("⠿", "!", "33"),
         "failure": ("×", "x", "31"),
     }[status]
     try:
@@ -2222,7 +2338,7 @@ def prefix_diagnostic_line(line, stream, *, styled=True, default=None):
         return line
     # Recognize the shared Unicode/ASCII markers and conventional arrows,
     # checkmarks and warning signs already emitted by application helpers.
-    if re.match(r"^(?:⠿⠇|[✓✔×✗✘❌⚠➜➔→⇒↪▶►➤➝•])\ufe0f?|^[!+>x](?:\s|$)", plain):
+    if re.match(r"^(?:⠿|[✓✔×✗✘❌⚠➜➔→⇒↪▶►➤➝•])\ufe0f?|^[!+>x](?:\s|$)", plain):
         return line
     severity = diagnostic_status(plain) or default
     if severity is None:
@@ -2291,8 +2407,10 @@ def progress_print(*args, **kwargs):
                              for line in raw_lines]
             elif session_diagnostic is None and stream.isatty():
                 raw_lines = [prefix_diagnostic_line(line, stream) for line in raw_lines]
-            counts = [Progress.remember_diagnostic(line, preserve_spacing=True)
-                      for line in display_lines]
+            counts = [Progress.remember_diagnostic(
+                line, preserve_spacing=True,
+                stderr=(stream is sys.stderr or bool(session_diagnostic) or bool(diagnostic_status(line))))
+                for line in display_lines]
             raw = "".join(raw_lines)
             if len(raw_lines) != len(counts):
                 raw_lines, counts = [raw], [sum(counts)]

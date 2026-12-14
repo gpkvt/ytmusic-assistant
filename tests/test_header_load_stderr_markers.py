@@ -44,8 +44,8 @@ def test_plain_stderr_prefixes_each_nonblank_line_without_double_marking(capsys)
     result = capsys.readouterr()
     assert result.out == "ordinary stdout\n"
     assert result.err.splitlines() == [
-        "⠿⠇ one", "⠿⠇ two", "", "✓ already", "× failed", "→ arrow",
-        "⠿⠇ Warning: caution", "× Error: failure",
+        "⠿ one", "⠿ two", "", "✓ already", "× failed", "→ arrow",
+        "⠿ Warning: caution", "× Error: failure",
     ]
 
 
@@ -66,7 +66,7 @@ def test_json_diagnostic_capture_is_not_prefixed(monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdout", capture)
     download.progress_print("diagnostic", file=sys.stderr)
     assert capture.getvalue() == "diagnostic\n"
-    assert capsys.readouterr().err == "⠿⠇ diagnostic\n"
+    assert capsys.readouterr().err == "⠿ diagnostic\n"
 
 
 def test_session_and_native_replay_use_same_stderr_markers(monkeypatch):
@@ -82,7 +82,7 @@ def test_session_and_native_replay_use_same_stderr_markers(monkeypatch):
             download.progress_print("one\ntwo\n✓ already", file=sys.stderr)
             download.progress_print("stdout report")
             rows = root.diagnostic_lines(120, 24, capacity=12)
-            assert rows == ["⠿⠇ one", "⠿⠇ two", "✓ already", "stdout report"]
+            assert rows == ["⠿ one", "⠿ two", "✓ already", "stdout report"]
             records = [json.loads(line) for line in root.deferred_terminal_output.getvalue().splitlines()]
             assert [record[0] for record in records] == [True, True, True, False]
             assert [record[1].rstrip("\n") for record in records] == rows
