@@ -2829,10 +2829,20 @@ def soundtrack_plan(command):
         verb, service = (value.lower() for value in shortcut.groups())
         return ("list" if verb in ("list", "show") else "download",
                 service, "favorites", None)
+    likes = re.fullmatch(
+        r"(get|download|list|show)\s+(?:soundtracks?\s+(?:of|from|for)\s+)?"
+        r"(?:my\s+)?letterboxd\s+"
+        r"(likes|liked(?:\s+(?:films|movies))?|(?:favs|favorites|favourites)\s+and\s+likes|"
+        r"likes\s+and\s+(?:favs|favorites|favourites))(?:\s+soundtracks?)?",
+        command.strip(), re.I)
+    if likes:
+        verb, scope = (value.lower() for value in likes.groups())
+        return ("list" if verb in ("list", "show") else "download",
+                "letterboxd", "favorites-and-liked" if " and " in " ".join(scope.split()) else "liked", None)
     match = re.fullmatch(
         r"(list|download|create a playlist) (?:soundtracks? |from soundtracks? )"
         r"(?:of|from|for) (?:my )?"
-        r"(?:(favorite|favourite|liked) (?:films|movies) on letterboxd|"
+        r"(?:(favorite|favourite|liked|favou?rite and liked|liked and favou?rite) (?:films|movies) on letterboxd|"
         r"(?:films|movies) rated at least ([0-9]+(?:\.[0-9]+)?) stars? on letterboxd|"
         r"(favorite|favourite|owned) steam games|"
         r"((?:the )?(?:[0-9]+ )?most[- ]played steam games|"
@@ -2847,7 +2857,9 @@ def soundtrack_plan(command):
     if title is not None and (action != "create" or not title.strip() or len(title) > 150 or not title.isprintable()):
         raise AssistantError("A valid destination title is only supported for soundtrack playlist creation.")
     if films:
-        result = (action, "letterboxd", "liked" if films.lower() == "liked" else "favorites", None)
+        scope = films.lower()
+        result = (action, "letterboxd", "favorites-and-liked" if " and " in scope else
+                  "liked" if scope == "liked" else "favorites", None)
     elif rating:
         value = float(rating)
         if value not in [n / 2 for n in range(1, 11)]:
@@ -2910,7 +2922,7 @@ def steam_local_collection_file():
 def soundtrack_source_help(service):
     if service == "letterboxd":
         return (f"Sign in and download your account ZIP: {LETTERBOXD_EXPORT_URL}",
-                "Use the ZIP directly; a username alone cannot retrieve favorites through an authorized API.")
+                "Use the ZIP directly for pinned favorites, liked films or both; a username alone cannot retrieve these through an authorized API.")
     return (f"Sign in to Steam Cloud: {STEAM_CLOUD_URL}",
             "Open Steam and sync your library, then retry with your configured SteamID64.",
             "Select the local Steam userdata/<accountID>/config/cloudstorage/cloud-storage-namespace-1.json "
@@ -3097,10 +3109,14 @@ def letterboxd_films(path, mode, threshold):
     if path.is_dir() or path.suffix.casefold() == ".zip":
         if mode == "favorites":
             return letterboxd_profile_favorites(path)
-        raw = letterboxd_export_member(path, "likes/films.csv" if mode == "liked" else "ratings.csv")
+        raw = letterboxd_export_member(path, "likes/films.csv" if mode in ("liked", "favorites-and-liked") else "ratings.csv")
+        pinned = letterboxd_profile_favorites(path) if mode == "favorites-and-liked" else []
     else:
         raw = soundtrack_read(path)
-    result = {}
+        pinned = []
+    # Preserve pinned order; use the existing normalized title/year identity
+    # for the combined selection, without collapsing different release years.
+    result = {(norm(title), year): (title, year, appid) for title, year, appid in pinned}
     for row in progress_iter(soundtrack_csv(raw), "Reading films", lambda row: row.get("name", "")):
         title = source_title(row["name"])
         year = row.get("year", "")

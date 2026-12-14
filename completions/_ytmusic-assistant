@@ -16,6 +16,7 @@ _ytmusic_assistant_requests() {
         'Download soundtracks of my liked movies on Letterboxd'
         'Get my Steam favs' 'Get my Letterboxd favs' 'List my Steam favs' 'List my Letterboxd favs'
         'Download my Steam favs soundtracks' 'Download my Letterboxd favs soundtracks'
+        'Get my Letterboxd likes' 'Get my Letterboxd favs and likes' 'List my Letterboxd likes' 'List my Letterboxd favs and likes'
         'Download soundtracks of my Steam most played games' 'List soundtracks of my most played Steam games'
         'Add missing metadata' 'Refresh genres' 'Refresh audio tag cache' 'Rename album tracks'
         'Hardlink all identical files in ~/Music' 'Delete playlist' 'Delete all songs by'

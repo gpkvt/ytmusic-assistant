@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Support direct Letterboxd liked-film and combined pinned-favorites/likes soundtrack commands, deduplicating the combined selection by normalized film title and year while preserving distinct years.
+
 - Accept Steam most-played soundtrack requests in either word order with an optional count (default 25), routing them directly to the configured API or an explicit source snapshot.
 
 - Route favorites commands with an explicit soundtrack suffix or soundtrack-of/from/for prefix directly to the Steam and Letterboxd soundtrack handler, rather than AI download planning.
