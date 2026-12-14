@@ -976,7 +976,7 @@ class Progress:
         if load is not None:
             for field in ("Load " + " ".join(f"{value:.2f}" for value in load),
                           f"Load {load[0]:.2f}"):
-                candidate = hint + " | " + field
+                candidate = field + " | " + hint
                 if terminal_cells(title) + 1 + len(candidate) <= width:
                     hint = candidate
                     break
@@ -2148,7 +2148,7 @@ def prefix_diagnostic_line(line, stream, *, styled=True, default=None):
         return line
     # Recognize the shared Unicode/ASCII markers and conventional arrows,
     # checkmarks and warning signs already emitted by application helpers.
-    if re.match(r"^(?:⠿⠇|[✓✔×✗✘❌⚠➜➔→⇒▶►➤➝•]|[!+>x])(?:\s|$)", plain):
+    if re.match(r"^(?:⠿⠇|[✓✔×✗✘❌⚠➜➔→⇒↪▶►➤➝•])\ufe0f?|^[!+>x](?:\s|$)", plain):
         return line
     severity = diagnostic_status(plain) or default
     if severity is None:
@@ -2177,11 +2177,16 @@ def status_print(status, message, **kwargs):
         if Progress._session_root is not None:
             kwargs["_session_diagnostic"] = diagnostic
         else:
-            Progress.remember_diagnostic(diagnostic)
+            if stream is sys.stderr:
+                for line in diagnostic.splitlines():
+                    Progress.remember_diagnostic(prefix_diagnostic_line(line, stream, styled=False, default="info"))
+            else:
+                Progress.remember_diagnostic(diagnostic)
             kwargs["_diagnostic_recorded"] = True
     elif stream is sys.stderr and Progress._session_root is None:
         marker = terminal_status_marker(status, stream, styled=False)
-        Progress.remember_diagnostic(f"{marker} {message}")
+        for line in f"{marker} {message}".splitlines():
+            Progress.remember_diagnostic(prefix_diagnostic_line(line, stream, styled=False, default="info"))
         kwargs["_diagnostic_recorded"] = True
     return progress_print(f"{terminal_status_marker(status, stream)} {message}", **kwargs)
 
