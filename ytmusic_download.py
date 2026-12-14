@@ -9430,16 +9430,37 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
 
 
 def local_audio_paths(root, *, suffixes=TAG_AUDIO_SUFFIXES, onerror=None):
-    """Stream eligible audio paths; a library traversal has no known total."""
-    for directory, dirs, filenames in os.walk(root, followlinks=False, onerror=onerror):
-        base = Path(directory)
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
+    """Stream regular visible files in deterministic directory order.
+
+    DirEntry type information avoids repeated per-path stat calls during
+    discovery. The CPU-scaled tag reader independently verifies identities
+    before accepting cached or freshly probed tags.
+    """
+    root = Path(root)
+    pending = [root]
+    while pending:
+        base = pending.pop()
+        dirs, files = [], []
+        try:
+            # Never follow a directory replaced with a symlink after discovery.
+            if base.is_symlink():
+                continue
+            with os.scandir(base) as entries:
+                for entry in entries:
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        dirs.append(base / entry.name)
+                    elif (Path(entry.name).suffix.lower() in suffixes
+                          and entry.is_file(follow_symlinks=False)):
+                        files.append(base / entry.name)
+        except OSError as exc:
+            if onerror is not None:
+                onerror(exc)
+            continue
         progress_note(base.relative_to(root))
-        for filename in sorted(filenames):
-            path = base / filename
-            if (not filename.startswith(".") and path.suffix.lower() in suffixes
-                    and not path.is_symlink() and path.is_file()):
-                yield path
+        yield from sorted(files)
+        pending.extend(sorted(dirs, reverse=True))
 
 
 @timed_progress("Scanning audio tags")
