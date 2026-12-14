@@ -20,8 +20,15 @@ def operation(monkeypatch):
     overall.started = 100.0
     overall.stream = stderr
     overall.stats_refreshed_at = 100.0
-    overall.collection_snapshot = dict(song_title_credit_pairs=1234,
-                                       album_credit_title_year_groups=57, artist_names=42)
+    overall.collection_snapshot = dict(cached_audio_records=1300, song_title_credit_pairs=1234,
+                                       album_credit_title_year_groups=57, artist_names=42,
+                                       distinct_genres=17)
+    overall.taste_snapshot = dict(
+        prose="Rock and pop are leading genres.",
+        consumption=[dict(label="Last.fm", count=4321, unit="scrobbles")],
+        daily=[("2026-12-13", {"Last.fm": 15})],
+        tags=[("Genres", [("Rock", 100)])],
+    )
     monkeypatch.setattr(dl, "collection_progress_snapshot",
                         lambda: overall.collection_snapshot or {})
     root = dl.Progress("Ready")
@@ -91,20 +98,27 @@ def test_full_final_layout_and_scrollback(operation):
         dl.Progress.start_phase(name)
         clock[0] += 1
     overall.result_summary = "Playlist cleanup: 24 removed | 8 updated"
+    live = root.dashboard_lines(160, 45)
+    live_stats = [line.split(" ╎ ", 1)[0] for line in live[:-1]]
     root.session_exit_code = 0
     root.session_status = "done"
     dl.progress_print("Example warning", file=sys.stderr)
-    root.write_final_report(120, 10)
+    root.write_final_report(160, 45)
     output = stdout.getvalue().splitlines()
-    assert "Music collection (cached)" in output[1] and "Playlist cleanup:" in output[1]
-    assert "Songs: 1,234" in output[2] and "24 removed | 8 updated" in output[2]
-    assert "Albums: 57" in output[3] and "exit 0" in output[3]
-    assert "Artists: 42" in output[4] and "Phase benchmarks" in output[4]
+    assert "Music collection (cached local metadata)" in output[1] and "Playlist cleanup:" in output[1]
+    assert "Songs (title/credits): 1,234" in output[2] and "24 removed | 8 updated" in output[2]
+    assert "Albums: 57" in output[3] and "Artists: 42" in output[3] and "exit 0" in output[3]
+    assert "Phase benchmarks" in output[4]
+    assert [line.split(" ╎ ", 1)[0] for line in output[1:1 + len(live_stats)]] == live_stats
     assert len(output) > 25
     assert all(any(name in line for line in output[:-1]) for name in names)
     assert output[-1].startswith("<14>1 ") and " stderr - " in output[-1]
     assert "Example warning" in output[-1]
-    assert not any("Genres:" in line or "Musical taste" in line for line in output)
+    assert any("Genres: 17" in line for line in output)
+    assert any("Musical taste" in line for line in output)
+    assert any("Last.fm: 4,321 scrobbles" in line for line in output)
+    assert any("Daily UTC 2026-12-13" in line for line in output)
+    assert any("Genre tags" in line and "Rock" in line for line in output)
     assert stderr.getvalue() == ""
 
 
@@ -137,8 +151,8 @@ def test_narrow_stacked_layout_and_unavailable_counts(operation, monkeypatch):
     rows, offset = root.final_report_layout(32, 8)
     lines = [line for line, _ in rows]
     assert offset == 0
-    assert any("Songs: unavailable" in line for line in lines)
-    assert any("Artists: unavailable" in line for line in lines)
+    assert not any("Songs:" in line or "Artists:" in line for line in lines)
+    assert not any("Music collection" in line for line in lines)
     assert sum("exit 130" in line for line in lines) == 1
     assert any("not run" in line for line in lines)
     assert all(dl.terminal_cells(line) <= 32 for line in lines)
@@ -185,3 +199,14 @@ def test_interrupted_last_phase_and_unstarted_phase(operation):
     assert "not run" in text
     assert text.count("exit 130") == 1
     assert stderr.getvalue() == ""
+
+
+def test_final_graph_disabled_retains_full_width_stats(operation, monkeypatch):
+    root, overall, _, _, _ = operation
+    monkeypatch.setattr(dl.Progress, "GRAPH_STYLE", "off")
+    live = root.dashboard_lines(160, 45)
+    root.session_exit_code = 0
+    rows, offset = root.final_report_layout(160, 45)
+    assert offset == 0
+    assert [line for line, _ in rows[1:1 + len(live)]] == live
+    assert any(kind == "summary" and "exit 0" in line for line, kind in rows)
