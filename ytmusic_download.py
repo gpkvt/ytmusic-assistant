@@ -3073,7 +3073,7 @@ def repair_existing_filename(folder, title):
             os.link(candidate, target)
             candidate.unlink()
         except OSError as exc:
-            print("Filename correction failed:", exc)
+            status_print("warning", f"Filename correction failed: {exc}", file=sys.stderr)
             continue
 
         print(
@@ -3910,7 +3910,7 @@ def ensure_ytdlp_current():
         last_check = 0
 
     if not executable.is_file() or time.time() - last_check >= 86400:
-        status_print("info", "Checking for yt-dlp updates...", flush=True)
+        status_print("info", "Checking for yt-dlp updates...", file=sys.stderr, flush=True)
 
         command = [str(python), "-m", "pip", "--disable-pip-version-check",
                    "install", "--upgrade", "yt-dlp[default]"]
@@ -3920,7 +3920,7 @@ def ensure_ytdlp_current():
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, errors="replace") as process:
                 for line in process.stdout:
-                    progress_print(line.rstrip("\r\n"))
+                    progress_print(line.rstrip("\r\n"), file=sys.stderr)
                 returncode = process.wait()
         else:
             returncode = subprocess.run(command, check=False).returncode
@@ -3944,7 +3944,7 @@ def ensure_ytdlp_current():
     if result.returncode:
         raise DownloadError("Could not determine yt-dlp version.")
 
-    print("yt-dlp version:", result.stdout.strip())
+    status_print("info", f"yt-dlp version: {result.stdout.strip()}", file=sys.stderr)
 
     return str(executable)
 
@@ -4063,7 +4063,7 @@ def expand_artist_discography(yt, name, include_singles, args, confirm):
         params = block.get("params")
 
         if browse_id and params:
-            status_print("info", f"Fetching complete {section} catalogue...")
+            status_print("info", f"Fetching complete {section} catalogue...", file=sys.stderr)
 
             full = api(
                 yt.get_artist_albums,
@@ -4890,25 +4890,25 @@ def downloader_js_runtime():
                     check=False
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
-                print(f"Runtime check failed: {executable}: {exc}")
+                status_print("warning", f"Runtime check failed: {executable}: {exc}", file=sys.stderr)
                 continue
 
             output = result.stdout + "\n" + result.stderr
             match = re.search(r"(\d+)\.(\d+)\.(\d+)", output)
 
             if result.returncode or not match:
-                print(f"Cannot determine runtime version: {executable}")
+                status_print("warning", f"Cannot determine runtime version: {executable}", file=sys.stderr)
                 continue
 
             version = tuple(map(int, match.groups()))
             version_text = ".".join(map(str, version))
 
             if version < minimum:
-                print(f"Ignoring outdated runtime: {executable} ({version_text})")
+                status_print("warning", f"Ignoring outdated runtime: {executable} ({version_text})", file=sys.stderr)
                 continue
 
-            print(f"JavaScript runtime: {runtime} {version_text}")
-            print(f"Runtime executable: {executable}")
+            status_print("info", f"JavaScript runtime: {runtime} {version_text}", file=sys.stderr)
+            status_print("info", f"Runtime executable: {executable}", file=sys.stderr)
 
             return [
                 "--no-js-runtimes",
@@ -5257,7 +5257,7 @@ def download_with_auth_fallback(cmd, folder, config):
     )
     if not any(message in output for message in authentication_errors):
         return result
-    print("Anonymous access rejected. Retrying authenticated...", flush=True)
+    status_print("info", "Anonymous access rejected. Retrying authenticated...", file=sys.stderr, flush=True)
     try:
         auth = downloader_authentication(config)
     except DownloadError:
@@ -5441,7 +5441,7 @@ class MusicGenreResolver:
             data = json.loads(path.read_text(encoding="utf-8"))
             return data if isinstance(data, list) else []
         except (OSError, ValueError):
-            print("Genre corrections could not be read; ignoring invalid file.")
+            status_print("warning", "Genre corrections could not be read; ignoring invalid file.", file=sys.stderr)
             return []
 
     def close(self):
@@ -6701,7 +6701,7 @@ class AudioTagCache:
 
     def warn(self):
         if not self.unavailable:
-            print("Audio tag cache unavailable; reading audio directly.", flush=True)
+            status_print("warning", "Audio tag cache unavailable; reading audio directly.", file=sys.stderr, flush=True)
         self.unavailable = True
 
     def __enter__(self):
@@ -9235,7 +9235,7 @@ def refresh_tag_cache(args, *, root=None, config=None):
 
     Progress.plan_phases(("Refreshing audio tag cache", "Removing stale cache rows"))
     Progress.start_phase("Refreshing audio tag cache")
-    status_print("info", "Scanning local audio metadata...", flush=True)
+    status_print("info", "Scanning local audio metadata...", file=sys.stderr, flush=True)
     with AudioTagCache(root=root, config=config, preview=args.dry_run) as cache:
         def unique_paths():
             nonlocal failures
@@ -9247,13 +9247,13 @@ def refresh_tag_cache(args, *, root=None, config=None):
                         yield path
                 except (OSError, ValueError, DownloadError):
                     failures += 1
-                    print(f"Could not read tags: {summary_text(path.relative_to(root))}")
+                    status_print("failure", f"Could not read tags: {summary_text(path.relative_to(root))}", file=sys.stderr)
 
         for path, tags, error in iter_audio_tags(cache, unique_paths(), ffprobe,
                                                 "Refreshing audio tag cache", lambda p: p.relative_to(root)):
             if error is not None:
                 failures += 1
-                print(f"Could not read tags: {summary_text(path.relative_to(root))}")
+                status_print("failure", f"Could not read tags: {summary_text(path.relative_to(root))}", file=sys.stderr)
         Progress.start_phase("Removing stale cache rows")
         progress_note("Removing stale cache rows")
         removed = cache.prune(seen, started) if not failures else 0
@@ -11469,7 +11469,7 @@ def hardlink_library(args, confirm=input, *, root=None):
                 sizes[info.st_dev, info.st_size].append((path, info))
             except OSError as exc:
                 failures.append((path, type(exc).__name__))
-    print(f"Hardlink scan: {scanned} files; {skipped} skipped. Comparing duplicate sizes.", flush=True)
+    status_print("info", f"Hardlink scan: {scanned} files; {skipped} skipped. Comparing duplicate sizes.", file=sys.stderr, flush=True)
 
     plan = []
     estimated = 0
@@ -12319,7 +12319,7 @@ def read_retry_file(path, args, *, automatic=False):
     for name, value in discovery_options.items():
         setattr(args, name, value)
     if data["version"] == 1:
-        print("Legacy retry file has no failed-track IDs; whole targets will be checked as before.")
+        status_print("warning", "Legacy retry file has no failed-track IDs; whole targets will be checked as before.", file=sys.stderr)
     return result, data["format"]
 
 
@@ -13084,7 +13084,7 @@ def resume_finish_phase(work, name, key, result):
 
 
 def resume_skip_phase(name):
-    status_print("info", f"Resume: skipping completed phase — {name}.")
+    status_print("info", f"Resume: skipping completed phase — {name}.", file=sys.stderr)
 
 
 def resume_library_stamp(root):
@@ -13918,7 +13918,7 @@ def local_album_tracks(root, *, preview=False, reuse_index=None, work=None):
     def names(value):
         return [v.strip() for v in value.split(";") if norm(v) not in unknown]
 
-    status_print("info", "Scanning existing local audio tags...", flush=True)
+    status_print("info", "Scanning existing local audio tags...", file=sys.stderr, flush=True)
     with AudioTagCache(root=root, preview=preview) as cache:
         for path, tags, error in iter_audio_tags(cache, local_audio_paths(root), ffprobe, "Reading local audio tags",
                                                   lambda p: p.relative_to(root), resume_work=work):
@@ -13959,7 +13959,7 @@ def local_album_tracks(root, *, preview=False, reuse_index=None, work=None):
                 skipped += 1
     status_print("info", f"Local scan: {len(seen)} audio inodes; {len(songs)} distinct normalized titles; "
           f"{len(albums)} tagged album candidates; {len(loose)} loose song lookups; "
-          f"{skipped} unreadable or incomplete tags.", flush=True)
+          f"{skipped} unreadable or incomplete tags.", file=sys.stderr, flush=True)
     return songs, albums, loose
 
 
@@ -14083,7 +14083,7 @@ class AlbumExclusions:
             self.change(key)
 
     def report(self):
-        status_print("info", f"Album exclusion cache: {self.skipped:,} skipped, {self.saved:,} saved.")
+        status_print("info", f"Album exclusion cache: {self.skipped:,} skipped, {self.saved:,} saved.", file=sys.stderr)
         record_json_result("album_exclusions", {"skipped": self.skipped, "saved": self.saved,
                                                 "recheck": self.recheck, "preview": self.preview})
 
@@ -14280,7 +14280,7 @@ def local_album_targets(yt, model, minimum, args, confirm, *, root=None, reuse_i
                 if saved_target is not None:
                     target = saved_target
                 elif len(options) > 1:
-                    status_print("info", f"{summary_text(artist)}: {len(options)} competing qualifying releases; ranking estimated commercial success.")
+                    status_print("info", f"{summary_text(artist)}: {len(options)} competing qualifying releases; ranking estimated commercial success.", file=sys.stderr)
                     if getattr(args, "select_albums", False):
                         for index, option in enumerate(options, 1):
                             print(f"  {index}. {summary_text(option['title'])} ({option.get('year') or '?'}) | {option['_local_matches']} local songs | {option['id']}")
@@ -14401,7 +14401,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         raise DownloadError('Invalid audio format.')
     if getattr(args, 'convert_mp3', False):
         fmt = 'original'
-        status_print("info", 'MP3 conversion enabled.')
+        status_print("info", 'MP3 conversion enabled.', file=sys.stderr)
     complete_all = (getattr(args, "resume_canonical", False) if retry
                     else complete_all_albums_request(command))
     reuse_index = {} if complete_all else None
@@ -14426,7 +14426,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             saved_phase = work.get("phase", "current")
             name = saved_phase.get("name") if isinstance(saved_phase, dict) else None
             status_print("info", f"Restored {len(work.records):,} saved phase work records"
-                         + (f"; furthest saved phase: {summary_text(name)}." if isinstance(name, str) else "."))
+                         + (f"; furthest saved phase: {summary_text(name)}." if isinstance(name, str) else "."),
+                         file=sys.stderr)
     args.resume_work = work
     # Keep a verified selected-target recipe intact until its queue and
     # completed processing decisions have been reconstructed. A partial
@@ -14457,7 +14458,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 work = stack.enter_context(ResumeWork(resume_path))
                 args.resume_work = work
             if first:
-                status_print("info", f"Resume checkpoint: {resume_path}")
+                status_print("info", f"Resume checkpoint: {resume_path}", file=sys.stderr)
             return True
         except OSError:
             status_print("warning", "Could not save resume checkpoint; any previous checkpoint was retained.", flush=True)
@@ -14594,10 +14595,10 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
     for index in postponed_indices:
         defer_target(known[index], "Saved target plan missing or unavailable; continuing committed track work first.")
     if plans_by_index:
-        status_print("info", f"Resolving targets: restored {len(plans_by_index):,}/{len(targets_to_resolve):,} saved plans.")
+        status_print("info", f"Resolving targets: restored {len(plans_by_index):,}/{len(targets_to_resolve):,} saved plans.", file=sys.stderr)
     if not remaining_indices and plans_by_index:
         if postponed_indices:
-            status_print("info", "Resume: continuing saved track work before retrying unresolved targets.")
+            status_print("info", "Resume: continuing saved track work before retrying unresolved targets.", file=sys.stderr)
         else:
             resume_skip_phase("Resolving targets")
         saved_phase = work.get("phase", "current") if work is not None else None
@@ -14608,7 +14609,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             Progress.start_phase("Checking tracks", phase_rate=True)
     else:
         if retry and remaining_indices:
-            status_print("info", f"Resume: {len(remaining_indices):,} target plan(s) need fresh catalogue resolution.")
+            status_print("info", f"Resume: {len(remaining_indices):,} target plan(s) need fresh catalogue resolution.", file=sys.stderr)
         resume_start_phase(work, "Resolving targets", phase_rate=True)
     resolving = Progress("Resolving download targets", len(targets_to_resolve), phase_rate=True)
     # Restored work is a real completed count, not newly measured throughput.
@@ -14742,7 +14743,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             if not preserve_replay_recipe:
                 require_checkpoint(deferred_targets)
             if resume_path is not None and not args.dry_run:
-                status_print("info", f"Resume file: {resume_path}")
+                status_print("info", f"Resume file: {resume_path}", file=sys.stderr)
                 record_json_result("download_resume", {"path": str(resume_path)})
             raise DownloadError("Download incomplete. No targets could be resolved.")
     if not getattr(args, 'verbose_downloads', False):
@@ -15111,7 +15112,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             manifests.append((kind, title, entries, manifest, unavailable, target))
         Progress.advance_overall(restored_count, restored=True)
         if restored_checks:
-            status_print("info", f"Resume: restored {len(restored_checks):,} saved track decisions without repeated audio probes.")
+            status_print("info", f"Resume: restored {len(restored_checks):,} saved track decisions without repeated audio probes.", file=sys.stderr)
         if needed:
             resume_start_phase(work, "Checking tracks", phase_rate=True)
             with Progress("Checking tracks") as checking, checking.defer_transfer_output():
@@ -15189,18 +15190,18 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         Progress.advance_overall(restored_transfers, restored=True)
         Progress.advance_overall(entry_count - len(pending) - restored_transfers)
         if restored_processed:
-            status_print("info", f"Restored {len(restored_processed):,} verified completed track processing entries.")
+            status_print("info", f"Restored {len(restored_processed):,} verified completed track processing entries.", file=sys.stderr)
         if pending and not throttle.stopped:
             resume_start_phase(work, "Downloading tracks", phase_rate=True)
             if restored_transfers:
-                status_print("info", f"Resume: restored {restored_transfers:,} completed transfer decisions.")
+                status_print("info", f"Resume: restored {restored_transfers:,} completed transfer decisions.", file=sys.stderr)
             executable = ensure_ytdlp_current()
             if not executable:
                 raise DownloadError('Install yt-dlp using APT.')
             if fmt != 'original' and not shutil.which('ffmpeg'):
                 raise DownloadError('Install ffmpeg using APT.')
             runtime_options = downloader_js_runtime()
-            status_print("info", f'{len(pending)} unique pending downloads; starting limit {throttle.limit} simultaneous downloads.', flush=True)
+            status_print("info", f'{len(pending)} unique pending downloads; starting limit {throttle.limit} simultaneous downloads.', file=sys.stderr, flush=True)
             transfer = Progress("Downloading tracks", restored_transfers + len(pending),
                                 stack_items=True, track_overall=True, phase_rate=True)
             transfer.restore_completed(restored_transfers)
@@ -15438,7 +15439,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                              and (not complete_all or discovery_minimum == 1))
         retain_replay_recipe = preserve_replay_recipe and not checks_ready
         if retain_replay_recipe:
-            status_print("info", "Resume reconstruction stopped; previous checkpoint and later phase work retained.")
+            status_print("info", "Resume reconstruction stopped; previous checkpoint and later phase work retained.", file=sys.stderr)
         else:
             if discovery_pending:
                 # Record finished selections before narrowing the recipe, even if
@@ -15448,7 +15449,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 checkpoint(remaining)
             elif discovery_pending:
                 if checkpoint([], discovery_minimum=discovery_minimum):
-                    status_print("info", "Selected downloads completed; deferred album discovery retained for resume.")
+                    status_print("info", "Selected downloads completed; deferred album discovery retained for resume.", file=sys.stderr)
             else:
                 retire(resume_path, resume_identity)
                 retire(previous_resume, previous_identity)
@@ -15457,7 +15458,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         if deferred_manifests:
             status_print("warning", f"Collection manifests deferred: {deferred_manifests:,}.")
         if throttle.rate_limits:
-            status_print("info", f"Rate-limit events: {throttle.rate_limits:,}; final concurrency limit: {throttle.limit}.")
+            status_print("info", f"Rate-limit events: {throttle.rate_limits:,}; final concurrency limit: {throttle.limit}.", file=sys.stderr)
         if deferred_processing:
             status_print("warning", f"Track processing deferred: {len(deferred_processing):,} entries; retained for resume.")
         details = restriction_outcome or throttle.restriction_details()
@@ -15477,9 +15478,9 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         if remaining or discovery_pending or retain_replay_recipe:
             available_resume = resume_path or (previous_resume if previous_identity is not None else None)
             if available_resume is not None:
-                status_print("info", f"Resume file: {available_resume}")
+                status_print("info", f"Resume file: {available_resume}", file=sys.stderr)
                 request = "Download retry file " + shlex.quote(str(available_resume))
-                print("  ytmusic-assistant " + shlex.quote(request))
+                progress_print("  ytmusic-assistant " + shlex.quote(request), file=sys.stderr)
                 record_json_result("download_resume", {"path": str(available_resume)})
             else:
                 status_print("warning", "No resume checkpoint saved; retry the original download request.", flush=True)

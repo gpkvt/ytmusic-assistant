@@ -284,7 +284,7 @@ def test_legacy_retry_file_is_still_readable(tmp_path, capsys):
     targets, fmt = dl.read_retry_file(path, options())
     assert targets == [target]
     assert fmt == "original"
-    assert "Legacy retry file" in capsys.readouterr().out
+    assert "Legacy retry file" in capsys.readouterr().err
 
 
 def test_pending_tracks_are_counted_not_printed(tmp_path, capsys, monkeypatch):
@@ -715,7 +715,7 @@ def test_resume_reuses_completed_target_plan_without_catalogue_request(fake_down
     dl.resolve.side_effect = resolve_only_second
     dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
     assert dl.resolve.call_count == 1
-    assert "restored 1/2 saved plans" in capsys.readouterr().out
+    assert "restored 1/2 saved plans" in capsys.readouterr().err
     assert not recipe.exists() and not journal.exists()
 
 
@@ -800,7 +800,7 @@ def test_resume_skips_completed_resolution_check_and_transfer_phases(fake_downlo
     dl.find_audio.assert_not_called()
     dl.resolve.assert_not_called()
     assert dl.MusicMetadataTagger.return_value.apply.call_count == 2
-    output = capsys.readouterr().out
+    output = capsys.readouterr().err
     for phase in ("Selecting targets", "Resolving targets", "Checking tracks", "Downloading tracks"):
         assert f"skipping completed phase — {phase}" in output
     assert not recipe.exists()
@@ -828,7 +828,7 @@ def test_saved_queue_decision_rechecks_destination_before_transfer(fake_download
     dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
     finder.assert_called_once()
     downloader.assert_not_called()
-    assert "skipping completed phase — Checking tracks" in capsys.readouterr().out
+    assert "skipping completed phase — Checking tracks" in capsys.readouterr().err
     assert not recipe.exists()
 
 
@@ -962,7 +962,7 @@ def test_transfer_queue_membership_and_position_survive_reopen(fake_download, mo
     monkeypatch.setattr(dl, "download_with_auth_fallback", Mock(side_effect=transfer))
     dl.download(Mock(), Mock(), f'Download retry file "{recipe}"', options(), Mock(), config)
     assert restored == [(1, 2)]
-    assert "restored 1 completed transfer decisions" in capsys.readouterr().out
+    assert "restored 1 completed transfer decisions" in capsys.readouterr().err
     assert dl.download_with_auth_fallback.call_count == 1
     assert not recipe.exists()
 
@@ -1269,7 +1269,7 @@ def test_interrupted_earlier_replay_preserves_later_checkpoint(
                 work, dl.resume_processed_key(target, good, music, "Good", False, False),
                 music, music / "Good.webm")
             assert dl.resume_was_queued(work, good, music, "Good", "original")
-        assert "previous checkpoint and later phase work retained" in capsys.readouterr().out
+        assert "previous checkpoint and later phase work retained" in capsys.readouterr().err
 
     monkeypatch.setattr(dl.AudioTagCache, "stamp", staticmethod(probe))
     monkeypatch.setattr(dl, "find_audio", finder)

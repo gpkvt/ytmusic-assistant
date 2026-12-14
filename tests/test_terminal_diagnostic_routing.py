@@ -108,6 +108,9 @@ def test_catalogue_resume_announcements_are_stderr(monkeypatch, capsys):
     assert list(download.operation_catalogue_results(
         None, ["album"], "Matching catalogue tracks", Mock(), str,
         "metadata-release", str)) == [("album", saved)]
+    assert list(download.operation_catalogue_results(
+        None, ["album"], "Reading matched releases", Mock(), str,
+        "metadata-release", str)) == [("album", saved)]
     work.get.return_value = []
     item = (("artist", "song"), "context")
     assert list(download.resume_search_results(
@@ -117,4 +120,16 @@ def test_catalogue_resume_announcements_are_stderr(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "Matching catalogue tracks: restored 1 saved lookups." in captured.err
+    assert "Reading matched releases: restored 1 saved lookups." in captured.err
     assert "Matching loose songs: restored 1/1 saved lookups." in captured.err
+
+
+def test_resume_phase_and_cache_fallback_diagnostics_are_stderr(capsys, tmp_path):
+    download.resume_skip_phase("Reading matched releases")
+    cache = download.AudioTagCache(root=tmp_path)
+    cache.warn()
+    cache.warn()
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Resume: skipping completed phase — Reading matched releases." in captured.err
+    assert captured.err.count("Audio tag cache unavailable; reading audio directly.") == 1

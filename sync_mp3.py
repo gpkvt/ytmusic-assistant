@@ -595,7 +595,7 @@ def _run_sync(args, *, standalone=False):
                 raise RuntimeError("Noninteractive sync requires --yes")
             if input("Copy missing MP3 files? [y/N] ").strip().lower() not in {"y", "yes"}:
                 return result(cancelled=True)
-        status_print("info", f"Parallel workers: {workers}")
+        status_print("info", f"Parallel workers: {workers}", file=sys.stderr)
         Progress.plan_overall(len(pending))
         Progress.start_phase("Syncing files")
         with Progress("Syncing MP3 files", len(pending), track_overall=True) as progress:

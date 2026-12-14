@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Route operational notices, resume restoration, cache fallbacks and downloader/runtime setup to stderr; preserve stdout results and transient phase progress.
+
 - Route restored catalogue lookup announcements to stderr, separately from active phase progress and stdout reports.
 
 - Fix false metadata-repair and genre-refresh verification failures caused by regenerated WebM/Matroska libavformat version tags; retain media hashes and unrelated tag checks, and identify actual mismatching fields.
