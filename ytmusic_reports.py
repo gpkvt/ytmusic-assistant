@@ -16,7 +16,7 @@ import stat
 import tempfile
 import fcntl
 
-from ytmusic_download import (DownloadError, Progress, progress_print as print, status_print,
+from ytmusic_download import (command_summary, DownloadError, Progress, progress_print as print, status_print,
                               inspect_connection, limusic_database_path, limusic_music_metadata,
                               validate_limusic_schema, norm, taste_genre_lookup, progress_text,
                               record_json_result, listenbrainz_export_events, listenbrainz_window,
@@ -850,7 +850,7 @@ def export_taste_cloud(config, args):
         status_print("info", f"Preview: {len(profiles)} taste profiles; would export {progress_text(output)}.")
     else:
         result["retired_clouds"] = publish_taste_cloud(output, html)
-        status_print("success", f"Saved taste tag cloud: {progress_text(output)}")
+        command_summary(f"Saved taste tag cloud: {progress_text(output)}")
         result["overview"] = refresh_overview(output.parent)
     record_json_result("taste_tag_cloud", result)
 
@@ -919,7 +919,7 @@ def export_report(config, plan, args, live_events):
     Progress.start_phase("Publish report")
     with Progress("Publishing listening report"):
         publish_report(output, html)
-    status_print("success", f"Saved listening report: {progress_text(output)}")
+    command_summary(f"Saved listening report: {progress_text(output)}")
     Progress.start_phase("Update index")
     result["overview"] = refresh_overview(output.parent)
     record_json_result("listening_report", result)
@@ -1026,8 +1026,9 @@ def export_all_months(config, args, zone, zone_name, source, live_events):
                             "coverage_limited": comparison_limited})
             progress.advance()
     counts = Counter(item["status"] for item in results)
-    print(f"{source_name} monthly reports: {counts['saved']} saved, {counts['preview']} planned, "
-          f"{counts['skipped-existing']} existing skipped; {progress_text(directory)}")
+    command_summary(f"{source_name} monthly reports: {counts['saved']} saved, {counts['preview']} planned, "
+                    f"{counts['skipped-existing']} existing skipped")
+    print("Report directory: " + progress_text(directory))
     Progress.start_phase("Update index")
     overview = None if args.dry_run else refresh_overview(directory)
     record_json_result("listening_reports", {"source": source_name, "period_type": "monthly",

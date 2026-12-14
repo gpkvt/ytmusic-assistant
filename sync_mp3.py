@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 
-from ytmusic_download import (Progress, TerminalArgumentParser, progress_text, status_print, application_version,
+from ytmusic_download import (command_summary, Progress, TerminalArgumentParser, progress_text, status_print, application_version,
                               progress_print as print, progress_input as input, record_json_result, default_worker_count,
                               operation_resume_recipe, run_resumable_operation, operation_resume_work, DownloadError)
 
@@ -576,6 +576,8 @@ def _run_sync(args, *, standalone=False):
         for failure in failures:
             status_print("failure", f"Conflict: {progress_text(failure)}", file=sys.stderr)
         def result(copied=0, cancelled=False):
+            command_summary(f"Copied: {copied} | Existing: {skipped} | Failed: {len(failures)}"
+                            + (" | preview" if args.dry_run else " | cancelled" if cancelled else ""))
             record_json_result("mp3_sync", {"source": str(source), "destination": str(root),
                 "preview": args.dry_run, "cancelled": cancelled, "missing": len(pending),
                 "copied": copied, "existing": skipped, "failed": len(failures)})
@@ -605,7 +607,6 @@ def _run_sync(args, *, standalone=False):
         failures.extend(transfer_failures)
         for failure in transfer_failures:
             status_print("failure", f"Failed: {progress_text(failure)}", file=sys.stderr)
-        print(f"Copied: {copied} | Existing: {skipped} | Failed: {len(failures)}")
         return result(copied)
     except KeyboardInterrupt:
         status_print("warning", "Sync interrupted; completed files retained.", file=sys.stderr)

@@ -504,6 +504,8 @@ class Progress:
         self.session_message_epoch = 0
         self.session_reviewing_history = False
         self.session_exit_code = None
+        self.result_summary = ""
+        self.result_code = None
         self.collection_snapshot = None
         self.taste_snapshot = None
         self.stats_refreshed_at = None
@@ -564,12 +566,21 @@ class Progress:
             cls._operation = overall
         try:
             yield
+        except BaseException as exc:
+            if overall.result_code is None:
+                overall.result_code = 130 if isinstance(exc, KeyboardInterrupt) else 1
+            raise
         finally:
             with cls._lock:
                 if previous is None:
                     cls.stop_keys()
                 elif cls._session_root is not None:
                     previous.diagnostic_offset = overall.diagnostic_offset
+                    # An interactive shell command owns a separate operation.
+                    # Retain its summary until the next command starts.
+                    previous.result_summary = overall.result_summary
+                    previous.result_code = overall.result_code
+                    previous.started = overall.started
                 cls._operation = previous
 
     @classmethod
@@ -617,6 +628,14 @@ class Progress:
                     with cls._lock:
                         root.session_status = "done" if code == 0 else "interrupted" if code == 130 else "stopped"
                         root.session_exit_code = code
+                        overall = cls._operation
+                        if overall.result_code is not None:
+                            # Exiting the shell is distinct from its last command.
+                            overall.result_summary = "Interactive session finished"
+                        elif not overall.result_summary:
+                            overall.result_summary = ("Command completed" if code == 0 else
+                                                      "Command interrupted" if code == 130 else
+                                                      "Command incomplete")
                         root.item = ""
                         root.rows = ()
                         root.activities.clear()
@@ -1630,8 +1649,9 @@ class Progress:
         """The overall footer is the sole final-status presentation."""
         overall = Progress._operation
         root = Progress._session_root
-        if root is not None and root.session_exit_code is not None:
-            code = root.session_exit_code
+        code = (root.session_exit_code if root is not None and root.session_exit_code is not None
+                else overall.result_code if root is not None else None)
+        if code is not None:
             title = "Completed" if code == 0 else "Interrupted" if code == 130 else "Exited"
             # Retain the overall elapsed timer and phase/count information
             # while reserving a complete, unambiguous exit indicator.
@@ -1642,6 +1662,15 @@ class Progress:
                 room = width - terminal_cells(suffix)
             if room < 12:
                 return progress_width(f"Exit {code}", width)
+            if overall.result_summary:
+                elapsed = int(max(0, time.monotonic() - overall.started))
+                timer = f" | {elapsed // 3600:02}:{elapsed // 60 % 60:02}:{elapsed % 60:02}"
+                marker = terminal_status_marker("success" if code == 0 else "failure", self.stream, styled=False)
+                summary = marker + " " + overall.result_summary
+                available = room - len(timer)
+                if available > 8:
+                    return progress_width(summary, available) + timer + suffix
+                return progress_width(summary, room) + suffix
             return progress_width(overall.prefix(room, status=root.session_status,
                                                  active_rate=""), room) + suffix
         return progress_width(overall.prefix(width, status=self.session_status,
@@ -2074,7 +2103,17 @@ class Progress:
                                        or self.session_message_epoch > 0
                                        or len(overall.diagnostics) > self.session_overflow_capacity(capacity)
                                        or height < 2)
-                        if overflowing:
+                        if overflowing and overall.result_summary and height >= 2:
+                            # Keep original details in native scrollback and
+                            # leave a clean dashboard and result footer below.
+                            self.flush_deferred_output()
+                            self.session_message_epoch = (len(overall.diagnostics.ends)
+                                if isinstance(overall.diagnostics, SessionMessageHistory)
+                                else len(overall.diagnostics))
+                            overall.diagnostic_offset = 0
+                            self.session_reviewing_history = False
+                            self._render(force=True)
+                        elif overflowing:
                             # Preserve every original line in native scrollback;
                             # do not paint another copy over the report tail.
                             Progress.clear()
@@ -2526,6 +2565,31 @@ class TerminalArgumentParser(argparse.ArgumentParser):
             return 2
 
         raise SystemExit(Progress.run_terminal(report))
+
+
+def command_summary(message):
+    """Put the command's final human summary in the shared footer.
+
+    Plain/redirected/JSON output retains the ordinary summary line. Keep
+    long summaries as ordinary output as well when they cannot fit.
+    """
+    with Progress._lock:
+        overall, root = Progress._operation, Progress._session_root
+        if overall is not None and root is not None:
+            overall.result_summary = progress_text(message, width=None)
+            if terminal_cells(overall.result_summary) + 35 <= root.terminal_width():
+                return
+    print(message)
+
+
+def complete_command_result(code):
+    """Mark a finished interactive shell command, without ending its session."""
+    with Progress._lock:
+        if Progress._session_root is not None and Progress._operation is not None:
+            overall = Progress._operation
+            overall.result_code = code if isinstance(code, int) else 0
+            if not overall.result_summary:
+                overall.result_summary = "Command completed" if not overall.result_code else "Command incomplete"
 
 
 def record_json_result(kind, data):
@@ -7537,6 +7601,7 @@ def save_taste_profiles(config, profiles, *, preview=False):
     for source, scope, count, summary in profiles:
         print(f"{'Preview' if preview else 'Saved'} taste: {source} / {scope}: "
               f"{summary['music_entries']:,} music entries; {summary['distinct_artists']:,} artists.")
+    command_summary(f"Taste: {len(profiles):,} {'planned' if preview else 'saved'} profiles")
     record_json_result("taste_profiles", {"preview": preview, "profiles": [
         {"source": source, "scope": scope, "requested_count": count, "summary": summary}
         for source, scope, count, summary in profiles]})
@@ -8473,6 +8538,7 @@ def inspect_database(request, config, *, limit=25, offset=0):
         return
     if human:
         print(format_status_report(payload))
+        command_summary(f"Cached {selected} status displayed")
     else:
         # Native inspector commands must emit one JSON document, even in
         # the interactive shell. Archive prior human output before writing it.
@@ -8528,7 +8594,8 @@ def numbered_track_stem(path, tags, multidisc, width_total=None):
     return result if len(os.fsencode(result + path.suffix)) <= 255 else None
 
 
-def rename_playlist_payload(path, mapping, *, read_path=None, references=None, blocked=None):
+def rename_playlist_payload(path, mapping, *, read_path=None, references=None, blocked=None,
+                            remove=False, original_out=None):
     """Inspect exact local paths; preserve encoding, comments, repetitions and line endings."""
     from urllib.parse import unquote, urlsplit
 
@@ -8541,6 +8608,8 @@ def rename_playlist_payload(path, mapping, *, read_path=None, references=None, b
         raw = stream.read(16 * 1024 * 1024 + 1)
     if len(raw) > 16 * 1024 * 1024:
         raise DownloadError("Playlist exceeds the rename size limit.")
+    if original_out is not None:
+        original_out.append(raw)
     encoding, bom = "utf-8", b""
     for marker, codec in ((b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")):
         if raw.startswith(marker):
@@ -8589,6 +8658,14 @@ def rename_playlist_payload(path, mapping, *, read_path=None, references=None, b
             continue
         if references is not None:
             references.add(candidate)
+        if remove:
+            lines[index] = ""
+            # EXTINF describes the immediately following track, not the
+            # playlist as a whole. Preserve unrelated comments and entries.
+            if index and lines[index - 1].lstrip().upper().startswith("#EXTINF:"):
+                lines[index - 1] = ""
+            changed = True
+            continue
         if uri:
             replacement = target.as_uri()
         elif Path(value).is_absolute():
@@ -8850,7 +8927,7 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
         raise DownloadError(f"Album filename rename incomplete ({type(exc).__name__}); rerun to finish safely.") from None
     finally:
         record_json_result("album_track_rename", result)
-    status_print("success", f"Renamed {result['renamed']:,} tracks; updated {result['playlists_updated']:,} playlists.")
+    command_summary(f"Renamed {result['renamed']:,} tracks; updated {result['playlists_updated']:,} playlists.")
     print("Rescan external music players or libraries that store absolute filenames.")
 
 
@@ -9368,7 +9445,7 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
                       youtube_music_disliked_identities=youtube_disliked_identities,
                       youtube_music_dislike_candidates=sum("youtube-music-dislike" in row[3] for row in candidates),
                       quarantine=str(quarantine) if quarantine else None)
-        print(f"Orphan cleanup: {counts['candidates']:,} candidate(s), "
+        command_summary(f"Orphan cleanup: {counts['candidates']:,} candidate(s), "
               f"{counts['moved']:,} quarantined, {counts['changed']:,} changed/protected, "
               f"{counts['failed']:,} failed.")
         if quarantine:
@@ -9443,6 +9520,423 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
             finally:
                 progress.advance()
     return report(quarantine)
+
+
+
+def delete_playlist_request(command):
+    """Select a uniquely named local M3U/M3U8; never infer a remote deletion."""
+    match = re.fullmatch(r"\s*(?:delete|remove)\s+(?:local\s+)?playlist\s+(.+?)\s*", command or "", re.I)
+    if not match:
+        return None
+    name = match[1].strip()
+    if len(name) >= 2 and name[0] == name[-1] and name[0] in "\"'":
+        name = name[1:-1].strip()
+    if not name or len(name) > 150 or not name.isprintable():
+        raise DownloadError("Specify a single local playlist title or relative filename.")
+    return name
+
+
+@timed_progress("Deleting local playlist")
+def delete_local_playlist(name, args, confirm=input, *, root=None, config=None):
+    """Quarantine the manifest only; preserve every referenced audio file."""
+    root = Path(root if root is not None else Path.home() / "Music").absolute()
+    config = Path(config if config is not None else
+                  Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant")
+    if not root.is_dir() or root.is_symlink() or root.resolve() != root:
+        raise DownloadError("Music directory missing or a symbolic link.")
+    if not isinstance(name, str) or not name.strip() or len(name) > 150 or not name.isprintable():
+        raise DownloadError("Invalid local playlist name.")
+    requested = Path(name)
+    if requested.is_absolute() or any(p in (".", "..") for p in requested.parts):
+        raise DownloadError("Use a playlist title or library-relative filename.")
+    def scan_error(_):
+        raise DownloadError("Cannot completely scan local playlists; nothing moved.")
+    def find():
+        paths = list(progress_iter(local_playlist_paths(root, scan_error), "Finding local playlists",
+                                  lambda p: p.relative_to(root)))
+        if len(requested.parts) > 1:
+            return [p for p in paths if norm(str(p.relative_to(root))) == norm(name)]
+        return [p for p in paths if norm(p.name) == norm(name) or norm(p.stem) == norm(name)]
+    work = operation_resume_work()
+    key = ["playlist-delete-plan", norm(name)]
+    approved = work.get("operation-unit", key) if work is not None else None
+    if approved is not None:
+        if (not isinstance(approved, list) or len(approved) != 2 or not isinstance(approved[0], str)
+                or not isinstance(approved[1], list) or len(approved[1]) != 5
+                or any(type(v) is not int for v in approved[1])):
+            raise DownloadError("Invalid saved playlist deletion scope.")
+        relative = Path(approved[0])
+        if (not relative.parts or relative.is_absolute() or str(relative) != approved[0]
+                or any(p in (".", "..") for p in relative.parts)
+                or relative.suffix.lower() not in {".m3u", ".m3u8"}):
+            raise DownloadError("Unsafe saved playlist deletion path.")
+        path = root / relative
+    else:
+        matches = find()
+        if len(matches) != 1:
+            for path in matches:
+                print("  " + progress_text(path.relative_to(root)))
+            raise DownloadError("Local playlist not found or ambiguous; use its exact library-relative filename.")
+        path = matches[0]
+    def report(moved=0, cancelled=False, quarantine=None, absent=False):
+        command_summary(f"Playlist deletion: {moved} quarantined; audio unchanged"
+                        + ("; cancelled" if cancelled else "; already absent" if absent else ""))
+        if quarantine:
+            print("Recoverable playlist: " + progress_text(quarantine / path.relative_to(root)))
+        record_json_result("playlist_delete", {"playlist": str(path.relative_to(root)), "moved": moved,
+                          "preview": bool(args.dry_run), "cancelled": cancelled, "absent": absent,
+                          "quarantine": str(quarantine) if quarantine else None})
+        return 0
+    try:
+        state = delete_playlist_state(root, path)
+    except FileNotFoundError:
+        if approved is not None and not os.path.lexists(path):
+            return report(absent=True)
+        raise DownloadError("Playlist disappeared; nothing moved.") from None
+    if not state[3] or state[0] != state[1] or (approved is not None and list(state[0]) != approved[1]):
+        raise DownloadError("Playlist is linked, non-owned or changed; retained.")
+    print("Delete local playlist: " + progress_text(path.relative_to(root))
+          + f" | {state[0][2]:,} bytes. Audio files will be retained.")
+    if args.dry_run:
+        return report()
+    if not getattr(args, "yes", False) and confirm("Quarantine this local playlist? [y/N] ").strip().lower() not in ("y", "yes"):
+        return report(cancelled=True)
+    if work is not None and approved is None:
+        work.put("operation-unit", key, [str(path.relative_to(root)), list(state[0])])
+    if delete_playlist_state(root, path) != state:
+        raise DownloadError("Playlist changed since preview; retained.")
+    quarantine = Path(tempfile.mkdtemp(prefix=".ytmusic-deleted-playlist-", dir=root.parent))
+    status_print("info", "Quarantine: " + progress_text(quarantine), file=sys.stderr)
+    # The same move primitive verifies regular owned single-link paths and
+    # stamps; its checks are not audio-format dependent.
+    try:
+        orphan_move(root, path, state[0], quarantine)
+    except (OSError, ValueError, DownloadError) as exc:
+        raise DownloadError("Playlist quarantine failed; inspect the original and quarantine before retrying.") from exc
+    return report(1, quarantine=quarantine)
+
+
+def delete_artist_request(command):
+    """Recognize only explicit local all-songs-by-artist commands."""
+    command = (command or "").strip()
+    match = re.fullmatch(r"(?:delete|remove)\s+all\s+songs\s+by\s+(.+)", command, re.I)
+    if match is None:
+        match = re.fullmatch(r"(?:delete|remove)\s+all\s+(.+?)\s+songs", command, re.I)
+    if match is None:
+        return None
+    artist = match[1].strip()
+    if not artist or len(artist) > 150 or not artist.isprintable():
+        raise DownloadError("Specify a single artist name of up to 150 printable characters.")
+    return artist
+
+
+def delete_artist_matches(root, path, tags, artist):
+    """Exact credited performer, or compatible canonical missing-artist fallback."""
+    credit = tags.get("artist", "")
+    if MusicMetadataTagger.missing(credit):
+        credit = metadata_from_path(root, path, tags).get("artist", "")
+    return not MusicMetadataTagger.missing(credit) and norm(artist) in metadata_credit_set(credit)
+
+
+def delete_playlist_state(root, path):
+    import stat
+    info = path.lstat()
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(root):
+        raise DownloadError("Playlist points outside the music directory.")
+    actual = resolved.lstat()
+    if not stat.S_ISREG(actual.st_mode):
+        raise DownloadError("Playlist is not a regular file.")
+    def identity(row):
+        return (row.st_dev, row.st_ino, row.st_size, row.st_mtime_ns, row.st_ctime_ns)
+    writable = (resolved == path and stat.S_ISREG(info.st_mode)
+                and info.st_uid == os.getuid() and info.st_nlink == 1)
+    return (identity(info), identity(actual), resolved, writable,
+            stat.S_IMODE(info.st_mode), info.st_gid)
+
+
+def delete_artist_playlist_plan(root, paths):
+    """Read all local manifests; protect unsafe/aliased references."""
+    mapping = {path: path for path in paths}
+    def scan_error(_):
+        raise DownloadError("Cannot completely scan local playlists; no files moved.")
+    def inspect(path):
+        try:
+            state = delete_playlist_state(root, path)
+            refs, blocked, raw = set(), set(), []
+            payload = rename_playlist_payload(path, mapping, read_path=state[2],
+                                              references=refs, blocked=blocked,
+                                              remove=True, original_out=raw)
+            if not state[3]:
+                blocked.update(refs)
+                if state[2] != path:
+                    target_refs = set()
+                    rename_playlist_payload(state[2], mapping, read_path=state[2],
+                                            references=target_refs, blocked=blocked)
+                    blocked.update(target_refs)
+                payload = None
+            if delete_playlist_state(root, path) != state:
+                raise DownloadError("Playlist changed during reading.")
+            return state, payload, raw[0] if payload is not None else None, blocked
+        except (OSError, ValueError, UnicodeError, RuntimeError, DownloadError):
+            raise DownloadError("Cannot safely inspect playlist: " +
+                                progress_text(path.relative_to(root))) from None
+    playlists, protected = {}, set()
+    for path, (state, payload, raw, blocked) in parallel_results(
+            local_playlist_paths(root, scan_error), "Checking local playlists",
+            inspect, lambda p: p.relative_to(root), stack_items=True):
+        protected.update(blocked)
+        # Keep every manifest's identity for the pre-publication comparison.
+        playlists[path] = (state, payload, raw)
+    return playlists, protected
+
+
+def delete_artist_approved_paths(work, root, artist):
+    plan = work.get("operation-unit", ["artist-delete-plan", norm(artist)]) if work else None
+    if plan is None:
+        return None
+    if not isinstance(plan, list):
+        raise DownloadError("Invalid saved artist deletion plan.")
+    approved = {}
+    for row in plan:
+        if (not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str)
+                or not isinstance(row[1], list) or len(row[1]) != 5
+                or any(type(value) is not int for value in row[1])):
+            raise DownloadError("Invalid saved artist deletion entry.")
+        relative = Path(row[0])
+        if (not relative.parts or relative.is_absolute() or str(relative) != row[0]
+                or any(part in (".", "..") or part.startswith(".") for part in relative.parts)
+                or relative.suffix.lower() not in TAG_AUDIO_SUFFIXES
+                or root / relative in approved):
+            raise DownloadError("Unsafe saved artist deletion path.")
+        approved[root / relative] = tuple(row[1])
+    return approved
+
+
+def backup_and_update_delete_playlist(root, path, plan, backup_root):
+    state, payload, raw = plan
+    if payload is None:
+        return
+    if not state[3] or delete_playlist_state(root, path) != state:
+        raise DownloadError("Playlist changed before update; audio retained.")
+    backup = backup_root / path.relative_to(root)
+    backup.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Durable original bytes before replacing any local playlist.
+    with backup.open("xb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    # Sync the complete newly created backup directory chain.
+    directory = backup.parent
+    while True:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if directory == backup_root.parent:
+            break
+        directory = directory.parent
+    fd, name = tempfile.mkstemp(prefix=".ytmusic-delete-playlist-", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            if os.fstat(stream.fileno()).st_gid != state[5]:
+                os.fchown(stream.fileno(), -1, state[5])
+            os.fchmod(stream.fileno(), state[4])
+            os.fsync(stream.fileno())
+        if delete_playlist_state(root, path) != state:
+            raise DownloadError("Playlist changed while updating; audio retained.")
+        os.replace(temporary, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@timed_progress("Deleting local artist songs")
+def delete_artist_songs(artist, args, confirm=input, *, root=None, config=None):
+    """Explicit artist deletion is recoverable local quarantine, not account mutation."""
+    root = Path(root if root is not None else Path.home() / "Music").absolute()
+    config = Path(config if config is not None else
+                  Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant")
+    if (not isinstance(artist, str) or not artist.strip() or len(artist) > 150
+            or not artist.isprintable()):
+        raise DownloadError("Invalid artist name.")
+    if not root.is_dir() or root.is_symlink() or root.resolve() != root:
+        raise DownloadError("Music directory missing or a symbolic link.")
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise DownloadError("Artist deletion requires ffprobe.")
+    work = operation_resume_work()
+    approved = delete_artist_approved_paths(work, root, artist)
+    counts = dict(scanned=0, matched=0, unreadable=0, unsafe=0, protected=0,
+                  changed=0, absent=0, candidates=0, candidate_bytes=0,
+                  moved=0, playlists_updated=0, failed=0)
+    candidates = {}
+    quarantine = None
+
+    def scan_error(_):
+        raise DownloadError("Cannot completely scan music directory; no files moved.")
+
+    def report(cancelled=False):
+        command_summary(f"Artist deletion: {counts['matched']:,} matched; {counts['moved']:,} quarantined; "
+              f"{counts['playlists_updated']:,} playlists updated; {counts['protected']:,} protected; "
+              f"{counts['unsafe']:,} unsafe; {counts['unreadable']:,} unreadable; "
+              f"{counts['changed']:,} changed; {counts['absent']:,} already absent; {counts['failed']:,} failed.")
+        if quarantine is not None:
+            print("Recoverable files and original playlists: " + progress_text(quarantine))
+        record_json_result("artist_delete", dict(counts, artist=artist, dry_run=bool(args.dry_run),
+                                                 cancelled=cancelled,
+                                                 quarantine=str(quarantine) if quarantine else None))
+        return int(not cancelled and bool(counts["failed"] or counts["changed"] or counts["unreadable"]))
+
+    phases = ("Reading local audio", "Checking local playlists", "Previewing artist deletion")
+    Progress.plan_phases(phases if args.dry_run else phases + (
+        "Revalidating candidates", "Updating local playlists", "Quarantining audio"))
+    Progress.start_phase(phases[0])
+    # On a resumed approved operation inspect only original candidates. A
+    # newly downloaded/replaced file is never silently added to the plan.
+    if approved is None:
+        paths = local_audio_paths(root, onerror=scan_error)
+    else:
+        paths = []
+        def approved_identity(path):
+            try:
+                return "present" if orphan_audio_stamp(root, path) == approved[path] else "changed"
+            except FileNotFoundError:
+                return "absent"
+            except (OSError, ValueError, DownloadError):
+                return "changed"
+        for path, state in parallel_results(approved, "Revalidating saved scope", approved_identity,
+                                            lambda p: p.relative_to(root), stack_items=True):
+            if state == "present":
+                paths.append(path)
+            else:
+                counts[state] += 1
+    with AudioTagCache(root=root, config=config, preview=True) as cache:
+        for path, tags, error in iter_audio_tags(cache, paths, ffprobe, phases[0],
+                                                 lambda p: p.relative_to(root)):
+            counts["scanned"] += 1
+            if error is not None:
+                counts["unreadable"] += 1
+                status_print("warning", "Could not read " + progress_text(path.relative_to(root)),
+                             file=sys.stderr)
+                continue
+            if not delete_artist_matches(root, path, tags, artist):
+                if approved is not None:
+                    counts["changed"] += 1
+                continue
+            counts["matched"] += 1
+            try:
+                stamp = orphan_audio_stamp(root, path)
+                if cache.lookup_cached(stamp) != tags or (approved is not None and approved[path] != stamp):
+                    raise DownloadError("Audio changed since scan.")
+            except (OSError, ValueError, DownloadError):
+                counts["unsafe"] += 1
+                continue
+            candidates[path] = (stamp, tags)
+
+    Progress.start_phase(phases[1])
+    playlists, protected = delete_artist_playlist_plan(root, candidates) if candidates else ({}, set())
+    if protected:
+        counts["protected"] = len(protected)
+        for path in protected:
+            candidates.pop(path, None)
+        playlists, remaining = delete_artist_playlist_plan(root, candidates) if candidates else ({}, set())
+        if remaining:
+            raise DownloadError("Playlist protection changed during planning; no files moved.")
+    Progress.start_phase(phases[2])
+    counts["candidates"] = len(candidates)
+    counts["candidate_bytes"] = sum(stamp[2] for stamp, _ in candidates.values())
+    print("Delete local songs by " + progress_text(artist) + " (recoverable quarantine only):")
+    for path, (stamp, _) in candidates.items():
+        print(f"  {progress_text(path.relative_to(root))} | {stamp[2]:,} bytes")
+    print(f"{len(candidates):,} files; {counts['candidate_bytes']:,} bytes; "
+          f"{sum(row[1] is not None for row in playlists.values()):,} local playlists to update; "
+          f"{counts['protected']:,} protected; {counts['unsafe']:,} unsafe; "
+          f"{counts['unreadable']:,} unreadable.")
+    print("Remote playlists, external player databases, and non-audio artwork are not changed.")
+    if args.dry_run or not candidates:
+        return report()
+    if not getattr(args, "yes", False) and confirm(
+            "Quarantine these songs and remove their entries from writable local playlists? [y/N] "
+            ).strip().lower() not in ("y", "yes"):
+        return report(cancelled=True)
+    if work is not None and approved is None:
+        work.put("operation-unit", ["artist-delete-plan", norm(artist)],
+                 [[str(path.relative_to(root)), list(stamp)] for path, (stamp, _) in candidates.items()])
+
+    Progress.start_phase("Revalidating candidates")
+    def verify(path):
+        stamp, tags = candidates[path]
+        if orphan_audio_stamp(root, path) != stamp:
+            return False
+        fresh = genre_probe_tags(genre_probe(path, ffprobe))
+        return (fresh == tags and delete_artist_matches(root, path, fresh, artist)
+                and orphan_audio_stamp(root, path) == stamp)
+
+    for path, valid in parallel_results(candidates, "Revalidating artist audio", verify,
+                                       lambda p: p.relative_to(root), capture_errors=True,
+                                       stack_items=True):
+        if valid is not True:
+            counts["changed"] += 1
+    if counts["changed"] or (approved is not None and counts["unreadable"]):
+        status_print("warning", "Changed or unreadable approved audio; no playlist or audio changes made.",
+                     file=sys.stderr)
+        return report()
+    if delete_artist_playlist_plan(root, candidates) != (playlists, set()):
+        raise DownloadError("Playlists changed since preview; no files moved.")
+    # Use a private sibling tree, with separate audio and playlist backup
+    # namespaces to avoid collisions between unrelated local filenames.
+    quarantine = Path(tempfile.mkdtemp(prefix=".ytmusic-deleted-", dir=root.parent))
+    audio_root = quarantine / "audio"
+    backup_root = quarantine / "playlists"
+    audio_root.mkdir(mode=0o700)
+    backup_root.mkdir(mode=0o700)
+    # Ensure the recovery directory itself survives a crash before any edit.
+    for directory in (quarantine, quarantine.parent):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    # Reject cross-device candidates before editing any playlists.
+    if any(stamp[0] != audio_root.stat().st_dev for stamp, _ in candidates.values()):
+        raise DownloadError("Cannot quarantine across filesystems; no playlists changed.")
+    status_print("info", "Quarantine: " + progress_text(quarantine), file=sys.stderr)
+    try:
+        Progress.start_phase("Updating local playlists")
+        updates = [(path, row) for path, row in playlists.items() if row[1] is not None]
+        for path, row in progress_iter(updates, "Updating local playlists", lambda p: p[0].relative_to(root)):
+            backup_and_update_delete_playlist(root, path, row, backup_root)
+            counts["playlists_updated"] += 1
+        # Fail closed before moving audio if any local references remain or
+        # newly appeared. All modified playlists have recoverable originals.
+        latest, protected = delete_artist_playlist_plan(root, candidates)
+        if protected or any(row[1] is not None for row in latest.values()):
+            raise DownloadError("Local playlist references remain; audio retained.")
+        Progress.start_phase("Quarantining audio")
+        Progress.plan_overall(len(candidates))
+        for path in progress_iter(candidates, "Quarantining audio", lambda p: p.relative_to(root),
+                                  track_overall=True):
+            try:
+                orphan_move(root, path, candidates[path][0], audio_root)
+                counts["moved"] += 1
+            except (OSError, ValueError, DownloadError):
+                counts["failed"] += 1
+                status_print("failure", "Retained " + progress_text(path.relative_to(root)), file=sys.stderr)
+    except (OSError, ValueError, DownloadError) as exc:
+        counts["failed"] += 1
+        status_print("failure", "Artist deletion incomplete; originals and playlist backups retained: "
+                     + progress_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__),
+                     file=sys.stderr)
+    return report()
 
 
 def local_audio_paths(root, *, suffixes=TAG_AUDIO_SUFFIXES, onerror=None):
@@ -9521,7 +10015,7 @@ def refresh_tag_cache(args, *, root=None, config=None):
         Progress.start_phase("Removing stale cache rows")
         progress_note("Removing stale cache rows")
         removed = cache.prune(seen, started) if not failures else 0
-        print(f"Audio tag cache: {cache.hits} hits; {cache.misses} probes; "
+        command_summary(f"Audio tag cache: {cache.hits} hits; {cache.misses} probes; "
               f"{removed} stale rows removed; {failures} failures."
               + (" Preview: no cache changes." if args.dry_run else ""))
         if failures or cache.unavailable:
@@ -9918,7 +10412,7 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
     finally:
         cache.__exit__()
         resolver.close()
-        print("Genre summary: " + " | ".join(f"{count} {key}" for key, count in counts.items()))
+        command_summary("Genre summary: " + " | ".join(f"{count} {key}" for key, count in counts.items()))
         for path, reason in failures:
             print(f"  - {summary_text(path)}: {summary_text(reason)}")
     if counts["failed"]:
@@ -10251,7 +10745,7 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
         counts["failed"] += 1
         failures.append((Path("."), "Library directory could not be read."))
     def report(cancelled=False):
-        print("Metadata summary: " + " | ".join(f"{key}: {value}" for key, value in counts.items()))
+        command_summary("Metadata summary: " + " | ".join(f"{key}: {value}" for key, value in counts.items()))
         for path, reason in failures:
             status_print("failure", f"{summary_text(path)}: {summary_text(reason)}", file=sys.stderr)
         record_json_result("missing_metadata", dict(counts, preview=args.dry_run, cancelled=cancelled))
@@ -11569,7 +12063,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                     progress.advance()
     finally:
         resolver.close()
-        print(f"Artwork summary: {saved} saved ({reused} cache hits, {shared} shared images); {missing} no image; "
+        command_summary(f"Artwork summary: {saved} saved ({reused} cache hits, {shared} shared images); {missing} no image; "
               f"{no_identity} no identity; {skipped} existing; {deferred} deferred; {failures} failed.")
         print(f"Album display fallbacks: {fallback_saved} saved; {fallback_existing} existing; "
               f"{fallback_missing} unavailable; {fallback_failed} failed.")
@@ -11752,13 +12246,13 @@ def benchmark_genres(model, args, *, root=None):
     best = select_genre_batch(results)
     print(f"Fastest measured batch size: {fastest[0]} ({base[1]/fastest[1]:.2f}x baseline throughput).")
     if best is not None:
-        print(f"Recommended batch size: {best[0]} ({base[1]/best[1]:.2f}x baseline throughput; "
-              f"{best[2]}/{len(jobs)} classified, {best[4]} row retries).")
+        command_summary(f"Recommended batch size: {best[0]} ({base[1]/best[1]:.2f}x baseline throughput; "
+                        f"{best[2]}/{len(jobs)} classified, {best[4]} row retries).")
         print(f"ytmusic-assistant --refresh-genres --genre-batch-size {best[0]}")
         if best != fastest:
             print("The fastest measured size had lower classification coverage or more row retries than batch 4.")
     else:
-        print("No batch met the coverage and retry requirements with a nonempty classification; retain the default of 4.")
+        command_summary("No batch met coverage/retry requirements; retain default batch size 4.")
     print("Exact vs 4: identical normalized genre strings, including order; Set vs 4 ignores genre order.")
     print("Primary vs 4: first genre matches. Two empty results count as agreement in all three columns.")
     print("Catalogue: at least one shared tag with an available cached album reference; not an accuracy score.")
@@ -12011,7 +12505,7 @@ def hardlink_library(args, confirm=input, *, root=None):
                 except (OSError, DownloadError) as exc:
                     failures.append((target, str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
         finally:
-            print(f"Hardlink summary: {linked} linked; {already} already linked; "
+            command_summary(f"Hardlink summary: {linked} linked; {already} already linked; "
                   f"{saved / 1024**2:.2f} MiB logical duplicate bytes removed; "
                   f"{len(failures)} failures.")
     if incompatible:
@@ -12283,8 +12777,9 @@ def migrate_playlist(request, args, confirm, *, root=None):
                 except OSError:
                     break
                 parent = parent.parent
-        print(f"Migration complete: {moved} moved, {retained} originals retained, "
-              f"{len(entries)} playlist entries. Playlist: {destination}")
+        command_summary(f"Migration complete: {moved} moved, {retained} originals retained, "
+                        f"{len(entries)} playlist entries.")
+        print(f"Playlist: {destination}")
     except (OSError, UnicodeError, ValueError) as exc:
         raise DownloadError(f"Migration stopped ({type(exc).__name__}); inspect the source and destination before retrying.") from None
 
@@ -12888,7 +13383,8 @@ def clean_resume(config, args, confirm=input):
     plans = []
 
     def report(cancelled=False):
-        print("Resume cleanup: " + " | ".join(f"{key}: {value}" for key, value in counts.items()))
+        command_summary("Resume cleanup: " + " | ".join(f"{key}: {value}" for key, value in counts.items())
+                        + (" | preview" if args.dry_run else " | cancelled" if cancelled else ""))
         record_json_result("resume_cleanup", dict(counts, preview=args.dry_run, cancelled=cancelled))
         if counts["failed"] or counts["skipped"]:
             raise DownloadError("Resume cleanup incomplete; unsafe, busy or changed entries were retained.")
@@ -13108,7 +13604,8 @@ _OPERATION_COMMANDS = {
     "genres": "Refresh genres", "missing-metadata": "Add missing metadata",
     "tag-cache": "Refresh tag cache", "hardlinks": "Hardlink identical files",
     "number-tracks": "Number album tracks", "artwork": "",
-    "orphans": "Remove orphan files",
+    "orphans": "Remove orphan files", "artist-delete": "Delete all songs by {artist}",
+    "playlist-delete": "Delete local playlist {playlist}",
     "sync": "Copy music as MP3", "taste-all": "Refresh taste",
     "taste-limusic": "Refresh Limusic taste",
     "taste-lastfm-all": "Refresh taste from all my Last.fm tracks",
@@ -13130,6 +13627,7 @@ _OPERATION_OPTIONS = {
     "sync": {"source", "destination", "quality", "workers", "require_smb"},
     "taste-all": {"lastfm_file", "listenbrainz_file", "limusic_db"},
     "taste-limusic": {"limusic_db"}, "orphans": {"limusic_db", "orphan_auth"},
+    "artist-delete": {"artist"}, "playlist-delete": {"playlist"},
     "taste-lastfm-all": {"lastfm_file"}, "taste-lastfm-loved": {"lastfm_file"},
     "taste-lastfm-recent": {"lastfm_file", "count"},
     "taste-listenbrainz-export": {"listenbrainz_file"},
@@ -13198,6 +13696,14 @@ def operation_resume_command(recipe):
             raise DownloadError("Invalid saved report period.")
         return f"Export {report_kind} stats for {period} from {source}"
     command = _OPERATION_COMMANDS[kind]
+    if kind == "artist-delete":
+        if "artist" not in options or not options["artist"].strip():
+            raise DownloadError("Missing saved artist name.")
+        return command.format(artist=options["artist"])
+    if kind == "playlist-delete":
+        if "playlist" not in options or not options["playlist"].strip():
+            raise DownloadError("Missing saved playlist name.")
+        return command.format(playlist=options["playlist"])
     if "{count}" in command:
         if "count" not in options:
             raise DownloadError("Missing saved history count.")
@@ -13359,9 +13865,10 @@ def run_resumable_operation(config, recipe, args, callback, *, path=None):
         return callback()
     config = Path(config)
     try:
-        if recipe["kind"] == "orphans":
+        destructive = recipe["kind"] in {"orphans", "artist-delete", "playlist-delete"}
+        if destructive:
             config.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with resume_cleanup_lock(config, exclusive=recipe["kind"] == "orphans"):
+        with resume_cleanup_lock(config, exclusive=destructive):
             resumed = path is not None
             if path is None:
                 path = write_operation_resume(config, recipe)
@@ -14195,8 +14702,9 @@ def print_download_summary(jobs, unavailable, interrupted=False):
     resumed = sum(job.resumed for job in jobs.values())
     mismatches = sum(job.mismatch for job in jobs.values())
     post_failed = sum(bool(job.post_errors) for job in jobs.values())
-    print("\nDownload summary" + (" (interrupted)" if interrupted else ""))
-    print(f"  Files: {counts['downloaded']} downloaded | {counts['skipped']} skipped | {counts['failed']} failed | {counts['pending']} not completed")
+    command_summary(f"Download: {counts['downloaded']} downloaded | {counts['skipped']} skipped | "
+                    f"{counts['failed']} failed | {counts['pending']} pending"
+                    + (" | interrupted" if interrupted else ""))
     if counts["linked"]:
         print(f"  Reused by hardlink: {counts['linked']}")
     print(f"  Recovery: {len(partial_keys)} with partial data retained | {resumed} resume candidates | {retried} retried | {mismatches} duration warnings | {counts['recovered']} recovered from staging")

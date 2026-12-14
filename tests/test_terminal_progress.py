@@ -1948,3 +1948,30 @@ def test_mouse_wheel_scrolls_only_diagnostic_rows(terminal, monkeypatch, height)
             assert not phase.handle_progress_input(f"\x1b[<65;1;{end}m".encode())
             assert phase.handle_progress_input(f"\x1b[<65;1;{end}M".encode())
             assert phase.diagnostic_lines(120, height)[-1] == "Warning 29"
+
+
+def test_command_summary_uses_only_footer_when_it_fits(terminal, monkeypatch, capsys):
+    monkeypatch.setattr(dl.Progress, "session_available", classmethod(lambda cls: True))
+    monkeypatch.setattr(dl.Progress, "terminal_width", lambda self: 200)
+    monkeypatch.setattr(dl.Progress, "terminal_height", lambda self: 40)
+    monkeypatch.setattr(dl.Progress, "dashboard_lines", lambda self, width, height: ["Cached collection"])
+    summary = "Resume cleanup: checkpoints: 2 | journals: 2 | removed_checkpoints: 2 | removed_journals: 2 | skipped: 0 | failed: 0"
+    def run():
+        dl.command_summary(summary)
+        root = dl.Progress._session_root
+        assert root is not None
+        root.session_exit_code = 0
+        root.session_status = "done"
+        lines = root.render_lines(200, 40)
+        assert any("Cached collection" in line for line in lines[:-1])
+        assert summary in lines[-1]
+        assert "(exit 0)" in lines[-1]
+        assert not any(summary in line for line in lines[:-1])
+        return 0
+    assert dl.Progress.run_terminal(run) == 0
+    assert summary not in capsys.readouterr().out
+
+
+def test_command_summary_plain_output_preserved(capsys):
+    dl.command_summary("Test summary: 2 completed")
+    assert capsys.readouterr().out == "Test summary: 2 completed\n"

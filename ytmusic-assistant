@@ -30,7 +30,7 @@ from ytmusic_reports import report_plan, export_report
 from ytmusic_download import listenbrainz_plan, refresh_listenbrainz_taste, limusic_database_path
 from ytmusic_download import collect_taste_profiles, check_taste_cancelled, save_taste_profiles
 from ytmusic_download import progress_print as print, progress_input as input, status_print
-from ytmusic_download import record_json_result, cache_json_value
+from ytmusic_download import record_json_result, cache_json_value, command_summary, complete_command_result
 from ytmusic_download import api, DownloadError, credits as catalogue_credits, valid_id, row_id
 
 class AssistantError(Exception):
@@ -1350,7 +1350,7 @@ def verify_write(yt, pid, ids, *, created=False):
     actual_ids = set(actual)
     verified = sum(v in actual_ids for v in expected)
     operation = 'created tracks' if created else 'additions'
-    print(f'Verified {verified} of {len(expected)} {operation}.')
+    command_summary(f'Verified {verified} of {len(expected)} {operation}.')
     if created and actual != expected:
         raise AssistantError('Created playlist contents or ordering differ from the request; inspect the playlist before retrying.')
     if verified != len(expected):
@@ -1383,7 +1383,7 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
                     i += 1
                 title = f'{base[:140]} ({i})'
             else:
-                status_print("info", 'Cancelled.'); return
+                command_summary('Cancelled; no changes made.'); return
     existing = []
     if target:
         title = target['title']
@@ -1439,17 +1439,17 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
     for t in selected:
         print('  '+label(t))
     if not selected or args.dry_run:
-        print('No changes made.'); return
+        command_summary(f'{len(selected)} tracks selected; no changes made.'); return
     question = 'Add these tracks? [y/N] ' if target else 'Create this unlisted playlist? [y/N] '
     if not args.yes and confirm(question).strip().lower() not in ('y','yes'):
-        status_print("info", 'Cancelled.'); return
+        command_summary('Cancelled; no changes made.'); return
     if target:
         latest = yt.get_playlist(pid,limit=None)
         if latest.get('isEditable') is False:
             raise AssistantError('Playlist is no longer editable.')
         ids = [t['videoId'] for t in dynamic_music_candidates(selected, latest['tracks'], context=locals())]
         if not ids:
-            print('All tracks already present.'); return
+            command_summary('All tracks already present.'); return
         result = yt.add_playlist_items(pid,ids,duplicates=False)
         if (result.get('status') if isinstance(result,dict) else result) != 'STATUS_SUCCEEDED':
             raise AssistantError('Write not confirmed; inspect existing playlist before retrying.')
@@ -1974,10 +1974,10 @@ def write_import_tracks(yt, title, selected, args, confirm, *, pid, old_ids, pri
     for t in selected: print('  '+progress_text(label(t)))
     for m in missing: print('  Unmatched: '+progress_text(m))
     if not selected or args.dry_run:
-        print('No changes made.'); return
+        command_summary(f'{len(selected)} tracks selected; no changes made.'); return
     question = 'Merge these tracks into the existing playlist? [y/N] ' if pid else f'Create this {visibility} playlist with matched tracks only? [y/N] '
     if not args.yes and confirm(question).strip().lower() not in ('y','yes'):
-        status_print("info", 'Cancelled.'); return
+        command_summary('Cancelled; no changes made.'); return
     current_pid, current_tracks = import_destination(yt, title, private=private)
     if current_pid != pid or [t.get('videoId') for t in current_tracks] != old_ids:
         raise AssistantError('Destination changed since preview; rerun the import. Nothing written.')
@@ -2007,7 +2007,7 @@ def write_import_tracks(yt, title, selected, args, confirm, *, pid, old_ids, pri
         expected = Counter(v for v in old_ids + ids if v is not None)
         if expected - actual_counts:
             raise AssistantError('Merge contents could not be verified; inspect the destination before retrying.')
-        print(f'Verified merge of {len(ids)} tracks into {title}.')
+        command_summary(f'Verified merge of {len(ids)} tracks into {title}.')
     else:
         verify_write(yt, new_id, ids, created=True)
 
@@ -2090,7 +2090,7 @@ def search_catalogue(yt, query, result_filter=None):
         print(f'{index:>3}. [{item["type"]}] {title}{suffix}')
         if "url" in item:
             print("     " + item["url"])
-    print(f"Results: {len(results)} (catalogue candidates, not an exhaustive listing)")
+    command_summary(f"Results: {len(results)} (catalogue candidates, not an exhaustive listing)")
     if skipped:
         status_print("warning", f"Skipped {skipped} malformed or unlabelled search result(s).", file=sys.stderr)
     record_json_result("catalogue_search", {"query": query, "filter": result_filter,
@@ -2120,7 +2120,7 @@ def list_library_playlists(yt):
     for playlist in playlists:
         title = ''.join(ch if ch.isprintable() else ' ' for ch in playlist['title'])
         print(title)
-    print(f'Total playlists: {len(playlists)}')
+    command_summary(f'Total playlists: {len(playlists)}')
     record_json_result("playlists", {"count": len(playlists),
                                      "playlists": [{"title": p["title"]} for p in playlists]})
 
@@ -2156,7 +2156,7 @@ def execute(yt, model, command, args, confirm=input):
         return create_playlist(yt,model,command,(title.strip(),theme.strip(),count),args,confirm,liked=source=='likes',append=raw['action']!='create')
     plan = validate_plan(raw)
     if plan['action']=='unsupported':
-        raise AssistantError('Supported: catalogue searches (Search for QUERY), library maintenance (Add missing metadata), adding, recommending, listing, creating, and importing playlists.')
+        raise AssistantError('Supported: catalogue searches (Search for QUERY), library maintenance (Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME), adding, recommending, listing, creating, and importing playlists.')
     if plan['action']=='list':
         return list_library_playlists(yt)
     playlists = yt.get_library_playlists(limit=None)
@@ -2278,9 +2278,9 @@ def execute(yt, model, command, args, confirm=input):
     status_print("success", f"Selected {len(selected)} of {count-present} requested new tracks:")
     for t in selected: print('  '+label(t))
     if not selected or args.dry_run or plan['action']=='recommend':
-        print('No changes made.'); return
+        command_summary(f'{len(selected)} tracks selected; no changes made.'); return
     if not args.yes and confirm('Add these tracks? [y/N] ').strip().lower() not in ('y','yes'):
-        status_print("info", 'Cancelled.'); return
+        command_summary('Cancelled; no changes made.'); return
     # Re-read immediately before writing, in case the playlist changed.
     latest = yt.get_playlist(pid,limit=None)['tracks']
     selected = [t for t in selected if not (any(exact_song(t, title, artist) for title in titles) and any(exact_song(old, t['title'], artist) for old in latest))]
@@ -2294,7 +2294,7 @@ def execute(yt, model, command, args, confirm=input):
         ]
     selected = dynamic_music_candidates(selected, latest, artist, context=locals())
     if not selected:
-        print('All selected tracks already present.'); return
+        command_summary('All selected tracks already present.'); return
     try:
         result = yt.add_playlist_items(pid,[t['videoId'] for t in selected],duplicates=False)
     except TypeError as e:
@@ -2304,7 +2304,7 @@ def execute(yt, model, command, args, confirm=input):
         raise AssistantError('YouTube Music did not confirm success; inspect the playlist before retrying.')
     after = {t.get('videoId') for t in yt.get_playlist(pid,limit=None)['tracks']}
     verified = [t for t in selected if t['videoId'] in after]
-    print(f'Verified {len(verified)} of {len(selected)} additions.')
+    command_summary(f'Verified {len(verified)} of {len(selected)} additions.')
     if len(verified)!=len(selected):
         raise AssistantError('Some additions could not be verified; inspect playlist before retrying.')
 
@@ -2503,6 +2503,8 @@ def refresh_all_taste(args):
                 raise
 
     outcomes = [completed[service] for service, _ in services]
+    counts = Counter(row["status"] for row in outcomes)
+    command_summary("Taste refresh: " + " | ".join(f"{count} {status}" for status, count in sorted(counts.items())))
     record_json_result("taste_refresh", {"preview": preview, "services": outcomes})
     if any(row["status"] == "failed" for row in outcomes):
         raise AssistantError("Some taste refreshes failed; successful snapshots were retained.")
@@ -2767,7 +2769,7 @@ def execute_lastfm(yt, model, plan, args, confirm):
     if action == "list":
         for name, credit, album in tracks:
             print(progress_text(" — ".join([", ".join(credit), album, name])))
-        print(f"Total Last.fm tracks: {len(tracks)}")
+        command_summary(f"Total Last.fm tracks: {len(tracks)}")
         record_json_result("lastfm_tracks", {
             "source": "lastfm-csv" if path is not None else "lastfm-live",
             "scope": "loved" if count is None else "recent",
@@ -3272,7 +3274,7 @@ def execute_soundtracks(yt, model, plan, args, confirm):
             item = candidates[index - 1]
             selected[item["id"]] = item
     if action == "list":
-        print(f"Total source titles: {len(entries)}")
+        command_summary(f"Total source titles: {len(entries)}")
         return
     print(f"Soundtrack discovery: {len(entries)} source titles; {missing} unmatched; {len(selected)} selected albums.")
     if args.dry_run:
@@ -3417,7 +3419,7 @@ def _main(*, json_output=False):
     parser = (JsonArgumentParser if json_output else TerminalArgumentParser)(
         description=__doc__, epilog=f"ytmusic-assistant {application_version()}")
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
-    parser.add_argument('command', nargs='*', help='Music request (including Search for QUERY, Add missing metadata and Clean resume), offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
+    parser.add_argument('command', nargs='*', help='Music request (including Search for QUERY, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME and Clean resume), offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
@@ -3535,6 +3537,12 @@ def maintenance_resume_recipe(args, command):
                 return operation_resume_recipe(kind, args, orphan_auth=str(
                     Path(args.auth).expanduser().absolute()))
             return operation_resume_recipe(kind, args)
+    artist = _delete_artist_request(command)
+    if artist is not None:
+        return operation_resume_recipe("artist-delete", args, artist=artist)
+    playlist = _delete_playlist_request(command)
+    if playlist is not None:
+        return operation_resume_recipe("playlist-delete", args, playlist=playlist)
     if _missing_metadata_request(command):
         return operation_resume_recipe("missing-metadata", args)
     if all_taste_request(command):
@@ -3586,6 +3594,9 @@ def restore_operation_args(args, recipe):
     from ytmusic_download import _OPERATION_FLAGS, _OPERATION_PATHS, _OPERATION_OPTIONS
     if not resume_recipe_compatible(args, recipe):
         raise AssistantError("Resume cannot be combined with unrelated operation options.")
+    if recipe["kind"] in {"artist-delete", "playlist-delete"} and args.dry_run:
+        raise AssistantError("Use --resume for the original approved deletion scope; "
+                             "use the original deletion command with --dry-run for a fresh read-only preview.")
     if recipe["kind"] == "orphans" and "orphan_auth" in recipe["options"]:
         saved = Path(recipe["options"]["orphan_auth"])
         supplied = getattr(args, "auth", None)
@@ -3676,6 +3687,23 @@ def _run_main_impl(args, parser):
     from sync_mp3 import copy_request, run_sync
 
     command = ' '.join(args.command)
+    artist = _delete_artist_request(command)
+    playlist = _delete_playlist_request(command)
+    if artist is not None or playlist is not None:
+        if (any(getattr(args, name, False) for name in (
+                    "resume", "clean_resume", "remove_orphan_files", "sync_mp3", "refresh_genres",
+                    "benchmark_genres", "hardlink_identical", "complete_all_albums",
+                    "refresh_tag_cache", "download_artwork", "number_album_tracks",
+                    "recheck", "overwrite_tags", "playlist_directory", "convert_mp3",
+                    "prefer_m4a", "select_albums", "require_smb"))
+                or any(getattr(args, name, None) is not None for name in (
+                    "complete_albums", "source", "destination", "quality", "workers", "db_limit",
+                    "db_offset", "lastfm_file", "listenbrainz_file", "limusic_db", "stats_timezone",
+                    "stats_output", "letterboxd_file", "steam_file", "steam_collections_file",
+                    "steam_collection", "genre_batch_size"))):
+            parser.error("Deletion is a standalone local maintenance operation.")
+        return (_delete_artist_songs(artist, args, input, config=CONFIG) if artist is not None
+                else _delete_local_playlist(playlist, args, input, config=CONFIG))
     if getattr(args, "remove_orphan_files", False) or _orphan_cleanup_request(command):
         if ((command and not _orphan_cleanup_request(command))
                 or any(getattr(args, name, False) for name in (
@@ -3919,8 +3947,9 @@ def _run_main_impl(args, parser):
                             recipe = maintenance_resume_recipe(args, command)
                             if recipe is not None and not resume_recipe_compatible(args, recipe):
                                 recipe = None
-                            run_resumable_operation(CONFIG, recipe, args,
+                            code = run_resumable_operation(CONFIG, recipe, args,
                                 lambda: execute(yt,model,command,args))
+                            complete_command_result(code)
                 except EOFError: break
                 except AssistantError as e: status_print("failure", f'Error: {e}',file=sys.stderr)
         return 0
@@ -3948,6 +3977,10 @@ from ytmusic_download import clean_resume_request as _clean_resume_request
 from ytmusic_download import clean_resume as _clean_resume
 from ytmusic_download import orphan_cleanup_request as _orphan_cleanup_request
 from ytmusic_download import remove_orphan_files as _remove_orphan_files
+from ytmusic_download import delete_artist_request as _delete_artist_request
+from ytmusic_download import delete_artist_songs as _delete_artist_songs
+from ytmusic_download import delete_playlist_request as _delete_playlist_request
+from ytmusic_download import delete_local_playlist as _delete_local_playlist
 from ytmusic_download import (operation_resume_recipe, operation_resume_command,
                               find_operation_resumes, run_resumable_operation, operation_resume_work)
 from ytmusic_download import missing_metadata_request as _missing_metadata_request
@@ -3975,6 +4008,12 @@ def execute(yt, model, command, args, confirm=input):
             return _clean_resume(CONFIG, args, confirm)
         if _orphan_cleanup_request(command):
             return _remove_orphan_files(args, confirm, config=CONFIG)
+        artist = _delete_artist_request(command)
+        if artist is not None:
+            return _delete_artist_songs(artist, args, confirm, config=CONFIG)
+        playlist = _delete_playlist_request(command)
+        if playlist is not None:
+            return _delete_local_playlist(playlist, args, confirm, config=CONFIG)
         if all_taste_request(command):
             return refresh_all_taste(args)
         listenbrainz = listenbrainz_plan(command)
