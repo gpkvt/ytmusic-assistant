@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Include authenticated YouTube Music history/library dislikes and liked/saved playlist protection in orphan cleanup, with conservative identity matching, refreshed evidence, and retained auth path on resume. Coverage is partial; neutral ratings never imply dislike.
+
 - Fix WebM metadata repair and genre refresh for the YouTube `google/video-file` container muxer; keep stream hashes and all unrelated metadata checks.
 
 - Route operational notices, resume restoration, cache fallbacks and downloader/runtime setup to stderr; preserve stdout results and transient phase progress.
