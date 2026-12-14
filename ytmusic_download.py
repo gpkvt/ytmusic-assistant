@@ -9501,21 +9501,47 @@ def matroska_muxing_app(path):
         value &= (1 << (7 * width)) - 1
         return None if value == (1 << (7 * width)) - 1 else value
 
-    def elements(handle, start, end, *, root=False):
+    def consume_element():
         nonlocal budget
+        budget -= 1
+        if budget < 0:
+            raise ValueError("Too many EBML elements")
+
+    def cluster_end(handle, start, end):
+        # Streaming WebM can contain unknown-size Clusters. Follow only
+        # recognized, finite Cluster children until the next level-one ID.
+        level_one = {0x114D9B74, 0x1549A966, 0x1654AE6B, 0x1F43B675,
+                     0x1C53BB6B, 0x1941A469, 0x1043A770, 0x1254C367}
+        children = {0xE7, 0x5854, 0xA7, 0xAB, 0xA3, 0xA0, 0xAF, 0xEC, 0xBF}
         handle.seek(start)
         while handle.tell() < end:
-            budget -= 1
-            if budget < 0:
-                raise ValueError("Too many EBML elements")
+            consume_element()
+            position = handle.tell()
+            ident = vint(handle, end, identifier=True)
+            if ident in level_one:
+                return position
+            size = vint(handle, end)
+            if ident not in children or size is None or handle.tell() + size > end:
+                raise ValueError("Uncertain unknown-size Cluster boundary")
+            handle.seek(size, os.SEEK_CUR)
+        return end
+
+    def elements(handle, start, end, *, root=False, segment=False):
+        handle.seek(start)
+        while handle.tell() < end:
+            consume_element()
             ident = vint(handle, end, identifier=True)
             size = vint(handle, end)
             offset = handle.tell()
             if size is None:
-                if not root or ident != 0x18538067:
+                if root and ident == 0x18538067:
+                    stop = end
+                elif segment and ident == 0x1F43B675:
+                    stop = cluster_end(handle, offset, end)
+                else:
                     raise ValueError("Unknown EBML element size")
-                size = end - offset
-            stop = offset + size
+            else:
+                stop = offset + size
             if stop > end:
                 raise ValueError("EBML element outside its parent")
             yield ident, offset, stop
@@ -9557,7 +9583,7 @@ def matroska_muxing_app(path):
                 if ident != 0x18538067:  # Segment
                     continue
                 segments += 1
-                for item, x, y in elements(handle, a, b):
+                for item, x, y in elements(handle, a, b, segment=True):
                     if item == 0x1549A966:  # Info
                         for field, p, q in elements(handle, x, y):
                             if field == 0x4D80:  # MuxingApp
@@ -9585,8 +9611,8 @@ def matroska_muxing_app(path):
             # FFmpeg also writes a redundant global encoder tag in some
             # versions. Accept only its exact recognized muxer-version mirror.
             muxer = muxers[0]
-            if explicit and (not re.fullmatch(r"Lavf(?:\d+\.\d+\.\d+)?", muxer)
-                             or any(value != muxer for value in explicit)):
+            known = muxer == "google/video-file" or re.fullmatch(r"Lavf(?:\d+\.\d+\.\d+)?", muxer)
+            if explicit and (not known or any(value != muxer for value in explicit)):
                 return None
             return muxer
     except (OSError, ValueError):
