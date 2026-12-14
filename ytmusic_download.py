@@ -9619,7 +9619,7 @@ def matroska_muxing_app(path):
         return None
 
 
-def genre_preservation_signature(data, ignored=("genre",), *, muxer_path=None):
+def genre_preservation_signature(data, ignored=("genre",), *, normalize_muxer=True):
     # Compare unaffected musical tags, chapter metadata and stream properties.
     # ffprobe exposes Matroska/WebM MuxingApp as the format encoder.
     # FFmpeg regenerates it when remuxing. For actual files verify its
@@ -9631,13 +9631,9 @@ def genre_preservation_signature(data, ignored=("genre",), *, muxer_path=None):
         result = {k.casefold(): v for k, v in item.get("tags", {}).items()
                   if k.casefold() not in ignored and not (stream and k.casefold() == "duration")}
         encoder = str(result.get("encoder", ""))
-        if matroska and not stream and encoder:
-            known = encoder == "google/video-file" or re.fullmatch(r"Lavf(?:\d+\.\d+\.\d+)?", encoder)
-            # Probe-only comparisons retain compatibility. For actual files
-            # require raw EBML provenance even for previously known values.
-            if (muxer_path is None and known) or (
-                    muxer_path is not None and matroska_muxing_app(muxer_path) == encoder):
-                result.pop("encoder")
+        if (normalize_muxer and matroska and not stream and
+                (encoder == "google/video-file" or re.fullmatch(r"Lavf(?:\d+\.\d+\.\d+)?", encoder))):
+            result.pop("encoder")
         return result
     streams = []
     for s in data.get("streams", []):
@@ -9651,8 +9647,20 @@ def genre_preservation_signature(data, ignored=("genre",), *, muxer_path=None):
 def genre_preservation_difference(original, verified, ignored=("genre",), *,
                                   original_path=None, verified_path=None):
     """Name changed fields without exposing arbitrary embedded tag values."""
-    before = genre_preservation_signature(original, ignored, muxer_path=original_path)
-    after = genre_preservation_signature(verified, ignored, muxer_path=verified_path)
+    # Legacy probe-only callers retain the narrow recognized-value comparison.
+    # Actual publication must prove the raw origin of both changed values.
+    raw = original_path is not None and verified_path is not None
+    before = genre_preservation_signature(original, ignored, normalize_muxer=not raw)
+    after = genre_preservation_signature(verified, ignored, normalize_muxer=not raw)
+    if raw and before[0].get("encoder") != after[0].get("encoder"):
+        def generated(data, tags, path):
+            fmt = data.get("format", {}).get("format_name", "")
+            return (bool({"matroska", "webm"} & set(fmt.split(",")))
+                    and ("encoder" not in tags or matroska_muxing_app(path) == tags["encoder"]))
+        if (generated(original, before[0], original_path)
+                and generated(verified, after[0], verified_path)):
+            before[0].pop("encoder", None)
+            after[0].pop("encoder", None)
     changed = []
     def keys(left, right):
         return sorted(k for k in left.keys() | right.keys()
