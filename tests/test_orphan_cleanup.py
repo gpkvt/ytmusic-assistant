@@ -275,3 +275,25 @@ def test_youtube_revalidation_protects_newly_liked_track(tmp_path, monkeypatch):
     assert results["youtube_music_dislike_candidates"] == 1
     assert song.exists()
     assert not list(tmp_path.glob(".ytmusic-orphans-*"))
+
+
+def test_independent_playlist_reference_reads_are_parallel(tmp_path, monkeypatch):
+    import threading
+
+    songs = [tmp_path / f"song-{index}.webm" for index in range(2)]
+    for index, song in enumerate(songs):
+        song.write_bytes(b"audio")
+        (tmp_path / f"list-{index}.m3u8").write_text(song.name + "\n")
+    monkeypatch.setattr(dl.os, "sched_getaffinity", lambda _: {0, 1})
+    barrier = threading.Barrier(2)
+    original = dl.rename_playlist_payload
+    workers = set()
+
+    def inspect(*args, **kwargs):
+        workers.add(threading.get_ident())
+        barrier.wait(timeout=5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dl, "rename_playlist_payload", inspect)
+    assert dl.orphan_playlist_references(tmp_path, songs) == set(songs)
+    assert len(workers) == 2
