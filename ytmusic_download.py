@@ -100,6 +100,7 @@ class SessionMessageHistory:
         self.file = tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+b")
         self.offsets = array("Q")
         self.ends = array("Q")
+        self.stream_indices = {False: array("Q"), True: array("Q")}
         self.width = 80
 
     def __enter__(self):
@@ -115,8 +116,9 @@ class SessionMessageHistory:
         self.file.seek(self.offsets[index])
         return self.file.readline().decode("utf-8").removesuffix("\n")
 
-    def append(self, line):
+    def append(self, line, *, stderr=False):
         self.file.seek(0, os.SEEK_END)
+        self.stream_indices[bool(stderr)].append(len(self.offsets))
         self.offsets.append(self.file.tell())
         self.file.write((line + "\n").encode("utf-8"))
         count = sum(1 for _ in wrap_message_rows(line, self.width))
@@ -140,6 +142,32 @@ class SessionMessageHistory:
         if offset and self.ends:
             return len(self) - self.ends[min(anchor, len(self.ends) - 1)]
         return 0
+
+    def stream_page(self, stderr, capacity, *, end=None, start=0):
+        """Return (global row, text) pairs for a stream at a transcript position."""
+        from bisect import bisect_right
+
+        if capacity <= 0:
+            return []
+        end = len(self) if end is None else min(end, len(self))
+        if end <= start:
+            return []
+        indices = self.stream_indices[bool(stderr)]
+        cursor = bisect_right(indices, bisect_right(self.ends, end - 1)) - 1
+        result = []
+        while cursor >= 0 and len(result) < capacity:
+            index = indices[cursor]
+            base = self.ends[index - 1] if index else 0
+            if self.ends[index] <= start:
+                break
+            rows = list(wrap_message_rows(self.read_line(index), self.width))
+            first = max(0, start - base)
+            last = min(len(rows), end - base)
+            if last > first:
+                first = max(first, last - (capacity - len(result)))
+                result.extend((base + n, rows[n]) for n in range(last - 1, first - 1, -1))
+            cursor -= 1
+        return list(reversed(result))
 
     def __getitem__(self, key):
         """Read only the logical lines intersecting a requested page."""
@@ -210,7 +238,9 @@ class Progress:
     _worker = threading.local()
     _operation = None
     _session_root = None
-    ERROR_ROWS = 16
+    ERROR_ROWS = 16  # standalone (non-session) diagnostics only
+    STDOUT_ROWS = 16
+    DASHBOARD_ROWS = 14
     DIAGNOSTIC_HISTORY_SIZE = 4096
     COLLECTION_MIN_HEIGHT = 32
     COLLECTION_MIN_WIDTH = 72
@@ -662,7 +692,7 @@ class Progress:
                 max(2, width - 3), overall.diagnostic_offset)
 
     @classmethod
-    def remember_diagnostic(cls, message, *, preserve_spacing=False):
+    def remember_diagnostic(cls, message, *, preserve_spacing=False, stderr=True):
         """Retain complete session messages, or bounded standalone diagnostics."""
         with cls._lock:
             overall = cls._operation
@@ -683,7 +713,7 @@ class Progress:
                 if not line.strip() and not session:
                     continue
                 if isinstance(overall.diagnostics, SessionMessageHistory):
-                    added = overall.diagnostics.append(line)
+                    added = overall.diagnostics.append(line, stderr=stderr)
                 else:
                     rows = [line]
                     if session and cls._current is not None:
@@ -2199,9 +2229,9 @@ def terminal_status_marker(status, stream=None, *, styled=True):
     if stream is None:
         stream = sys.stdout
     marker, fallback, color = {
-        "info": ("⠿⠇", ">", "97"),
+        "info": ("⠿", ">", "97"),
         "success": ("✓", "+", "32"),
-        "warning": ("⠿⠇", "!", "33"),
+        "warning": ("⠿", "!", "33"),
         "failure": ("×", "x", "31"),
     }[status]
     try:
@@ -2222,7 +2252,7 @@ def prefix_diagnostic_line(line, stream, *, styled=True, default=None):
         return line
     # Recognize the shared Unicode/ASCII markers and conventional arrows,
     # checkmarks and warning signs already emitted by application helpers.
-    if re.match(r"^(?:⠿⠇|[✓✔×✗✘❌⚠➜➔→⇒↪▶►➤➝•])\ufe0f?|^[!+>x](?:\s|$)", plain):
+    if re.match(r"^(?:⠿|[✓✔×✗✘❌⚠➜➔→⇒↪▶►➤➝•])\ufe0f?|^[!+>x](?:\s|$)", plain):
         return line
     severity = diagnostic_status(plain) or default
     if severity is None:
@@ -2291,8 +2321,10 @@ def progress_print(*args, **kwargs):
                              for line in raw_lines]
             elif session_diagnostic is None and stream.isatty():
                 raw_lines = [prefix_diagnostic_line(line, stream) for line in raw_lines]
-            counts = [Progress.remember_diagnostic(line, preserve_spacing=True)
-                      for line in display_lines]
+            counts = [Progress.remember_diagnostic(
+                line, preserve_spacing=True,
+                stderr=(stream is sys.stderr or bool(session_diagnostic) or bool(diagnostic_status(line))))
+                for line in display_lines]
             raw = "".join(raw_lines)
             if len(raw_lines) != len(counts):
                 raw_lines, counts = [raw], [sum(counts)]
