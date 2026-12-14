@@ -96,3 +96,25 @@ def test_musicbrainz_http_fallback_is_stderr(monkeypatch, tmp_path, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "MusicBrainz: HTTP 503; using genre fallback." in captured.err
+
+
+def test_catalogue_resume_announcements_are_stderr(monkeypatch, capsys):
+    # All results are restored; no provider call or real authentication.
+    monkeypatch.setattr(download, "catalogue_results", lambda *a, **kw: (item for item in ()))
+    saved = {"title": "Example", "tracks": []}
+    work = Mock()
+    work.get.return_value = saved
+    monkeypatch.setattr(download, "operation_resume_work", lambda: work)
+    assert list(download.operation_catalogue_results(
+        None, ["album"], "Matching catalogue tracks", Mock(), str,
+        "metadata-release", str)) == [("album", saved)]
+    work.get.return_value = []
+    item = (("artist", "song"), "context")
+    assert list(download.resume_search_results(
+        None, [item], "Matching loose songs", Mock(), str, work,
+        "search", "evidence")) == [(item, [])]
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Matching catalogue tracks: restored 1 saved lookups." in captured.err
+    assert "Matching loose songs: restored 1/1 saved lookups." in captured.err
