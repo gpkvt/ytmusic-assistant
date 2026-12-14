@@ -2191,7 +2191,7 @@ def execute(yt, model, command, args, confirm=input):
         return create_playlist(yt,model,command,(title.strip(),theme.strip(),count),args,confirm,liked=source=='likes',append=raw['action']!='create')
     plan = validate_plan(raw)
     if plan['action']=='unsupported':
-        raise AssistantError('Supported: catalogue searches (Search for QUERY), adding, recommending, listing, creating, and importing playlists.')
+        raise AssistantError('Supported: catalogue searches (Search for QUERY), library maintenance (Add missing metadata), adding, recommending, listing, creating, and importing playlists.')
     if plan['action']=='list':
         return list_library_playlists(yt)
     playlists = yt.get_library_playlists(limit=None)
@@ -3402,7 +3402,7 @@ def _main(*, json_output=False):
     parser = (JsonArgumentParser if json_output else TerminalArgumentParser)(
         description=__doc__, epilog=f"ytmusic-assistant {application_version()}")
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
-    parser.add_argument('command', nargs='*', help='Music request (including Search for QUERY), offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
+    parser.add_argument('command', nargs='*', help='Music request (including Search for QUERY and Add missing metadata), offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
@@ -3556,6 +3556,13 @@ def _run_main(args, parser):
                 status_print("info", f"Found {len(checkpoints)} download resume checkpoint(s); newest: "
                              f"{progress_text(checkpoints[0])}. {action}", file=sys.stderr)
         command = ' '.join(args.command)
+        if _missing_metadata_request(command) and (
+                any(getattr(args, name, False) for name in (
+                    "refresh_genres", "benchmark_genres", "hardlink_identical", "refresh_tag_cache",
+                    "download_artwork", "number_album_tracks", "recheck", "overwrite_tags",
+                    "playlist_directory", "convert_mp3", "prefer_m4a", "select_albums"))
+                or args.complete_albums is not None):
+            raise AssistantError("Add missing metadata is a standalone missing-only library operation.")
         if args.recheck:
             from ytmusic_download import local_album_request
             album_command = re.sub(r'\s+(?:as|in)\s+(?:mp3|m4a|original)\s*$', '', command, flags=re.I)
@@ -3618,8 +3625,8 @@ def _run_main(args, parser):
                 raise AssistantError("Refresh Limusic taste is a standalone taste refresh.")
             refresh_limusic_taste(CONFIG, args.limusic_db, preview=args.dry_run)
             return 0
-        if args.genre_batch_size is not None and not (args.refresh_genres or _genre_refresh_request(command)):
-            raise AssistantError("--genre-batch-size requires a genre refresh.")
+        if args.genre_batch_size is not None and not (args.refresh_genres or _genre_refresh_request(command) or _missing_metadata_request(command)):
+            raise AssistantError("--genre-batch-size requires a genre refresh or missing metadata repair.")
         if args.benchmark_genres:
             if command or args.db_limit is not None or args.db_offset is not None or args.lastfm_file is not None or args.letterboxd_file is not None or args.steam_file is not None or args.steam_collections_file is not None or args.steam_collection is not None or args.overwrite_tags or args.playlist_directory or args.convert_mp3 or args.prefer_m4a or args.select_albums:
                 raise AssistantError("--benchmark-genres is a standalone read-only benchmark.")
@@ -3728,6 +3735,8 @@ from ytmusic_download import is_download_request as _is_download_request
 from ytmusic_download import DownloadError as _DownloadError
 from ytmusic_download import playlist_migration_request as _migration_request
 from ytmusic_download import migrate_playlist as _migrate_playlist
+from ytmusic_download import missing_metadata_request as _missing_metadata_request
+from ytmusic_download import add_missing_library_metadata as _add_missing_library_metadata
 from ytmusic_download import genre_refresh_request as _genre_refresh_request
 from ytmusic_download import refresh_library_genres as _refresh_library_genres
 from ytmusic_download import benchmark_genres as _benchmark_genres
@@ -3779,6 +3788,11 @@ def execute(yt, model, command, args, confirm=input):
             return _refresh_tag_cache(args, config=CONFIG)
         if _hardlink_request(command):
             return _hardlink_library(args, confirm)
+        if _missing_metadata_request(command):
+            if any(getattr(args, name, False) for name in ("overwrite_tags", "playlist_directory",
+                    "convert_mp3", "prefer_m4a", "select_albums", "recheck")):
+                raise AssistantError("Add missing metadata is a standalone missing-only library operation.")
+            return _add_missing_library_metadata(yt, model, args, confirm, config=CONFIG)
         if _genre_refresh_request(command):
             return _refresh_library_genres(model, args, confirm)
         migration = _migration_request(command)

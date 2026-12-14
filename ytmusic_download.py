@@ -8575,12 +8575,12 @@ def refresh_tag_cache(args, *, root=None, config=None):
             raise DownloadError("Audio tag cache refresh incomplete; audio files were not changed.")
 
 
-def genre_preservation_signature(data):
-    # Compare visible non-genre tags, chapter metadata and stream properties.
+def genre_preservation_signature(data, ignored=("genre",)):
+    # Compare unaffected visible tags, chapter metadata and stream properties.
     # Duration tags in Matroska are muxer-generated and may be reformatted.
     def tags(item, *, stream=False):
         return {k.casefold(): v for k, v in item.get("tags", {}).items()
-                if k.casefold() != "genre" and not (stream and k.casefold() == "duration")}
+                if k.casefold() not in ignored and not (stream and k.casefold() == "duration")}
     streams = []
     for s in data.get("streams", []):
         streams.append(({key: s.get(key) for key in
@@ -8773,6 +8773,415 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
             print(f"  - {summary_text(path)}: {summary_text(reason)}")
     if counts["failed"]:
         raise DownloadError("Genre refresh incomplete; failed files were left unchanged.")
+
+
+
+# Missing-only maintenance is deliberately separate from download tagging and
+# genre overhaul: the current recording is never replaced with a download.
+MISSING_METADATA_FIELDS = ("title", "artist", "album", "album_artist", "date", "track", "disc", "genre")
+METADATA_ALIASES = {
+    "album_artist": ("albumartist",), "track": ("tracknumber", "part_number"),
+    "disc": ("discnumber", "disc_number"), "date": ("year", "date_released"),
+}
+
+
+def missing_metadata_request(command):
+    return bool(re.fullmatch(
+        r"\s*(?:add|fill(?:\s+in)?|complete)\s+(?:all\s+)?missing\s+"
+        r"(?:audio\s+)?(?:metadata|tags)(?:\s+(?:in|for)\s+(?:my\s+)?(?:music|library))?\s*[.!:]?\s*",
+        command, re.I))
+
+
+def missing_metadata_fields(tags):
+    return [key for key in MISSING_METADATA_FIELDS
+            if MusicMetadataTagger.missing(tags.get(key))]
+
+
+def missing_metadata_updates(current, expected):
+    """Only add missing values, never supplement or overwrite existing credits."""
+    return {key: value for key, value in expected.items()
+            if key in MISSING_METADATA_FIELDS + ("composer",)
+            and MusicMetadataTagger.missing(current.get(key))
+            and isinstance(value, str) and value.isprintable()
+            and not MusicMetadataTagger.missing(value)}
+
+
+def metadata_from_path(root, path, tags):
+    """Use the assistant's own local naming conventions as missing-tag evidence."""
+    parts = Path(path).relative_to(root).parts
+    title = Path(path).stem
+    expected = {}
+    if len(parts) == 3:
+        artist, album, _ = parts
+        # The number-album-tracks command produces these prefixes.
+        title = re.sub(r"^(?:[0-9]{2,4}-)?[0-9]{2,4} - (.+)$", r"\1", title)
+        # A conflicting existing tag is evidence against this folder layout.
+        compatible = all(
+            MusicMetadataTagger.missing(tags.get(key))
+            or norm(clean(tags[key])) == norm(value)
+            for key, value in (("album", album),))
+        if compatible:
+            if norm(album) not in {"singles", "unknown", "untitled", "unknown album"}:
+                expected["album"] = album
+            if norm(artist) not in {"various artists", "various", "unknown artist", "unknown", "untitled"}:
+                # The folder can contain a compilation or an album artist.
+                # Prefer actual embedded track credits when available.
+                album_artist = tags.get("album_artist")
+                if MusicMetadataTagger.missing(album_artist) or norm(clean(album_artist)) == norm(artist):
+                    expected["artist"] = artist
+    elif len(parts) == 2:
+        # Dedicated playlist downloads use Music/Playlist/Title.ext.
+        # Never interpret the playlist name as an artist or release.
+        pass
+    if title.strip():
+        expected["title"] = title
+    return missing_metadata_updates(tags, expected)
+
+
+def metadata_credit_set(value):
+    return {norm(name) for name in value.split(";") if name.strip()}
+
+
+def metadata_search_match(yt, entry):
+    """Accept only a unique title, performer/release and duration candidate."""
+    import math
+    tags, path, duration = entry.get("effective", entry["tags"]), entry["path"], entry["duration"]
+    if not math.isfinite(duration) or duration <= 0:
+        return None
+    known = lambda key: "" if MusicMetadataTagger.missing(tags.get(key)) else tags[key]
+    title, artist, album = known("title"), known("artist"), known("album")
+    if not title:
+        # A filename can be a search hint, never a standalone identity.
+        if not artist or not album:
+            return None
+        title = path.stem
+    if not artist and not album:
+        return None
+    # Compare path-derived names through the same sanitization used when
+    # downloads were saved; embedded metadata remains an exact comparison.
+    local = entry.get("local", {})
+    def equal_name(key, candidate, value):
+        return norm(clean(candidate)) == norm(value) if key in local else norm(candidate) == norm(value)
+    artists = metadata_credit_set(artist)
+    results = api(yt.search, " ".join(filter(None, (title, artist, album))), filter="songs", limit=30)
+    if not isinstance(results, list):
+        raise DownloadError("Invalid catalogue search results.")
+    matches = {}
+    for row in results:
+        if not isinstance(row, dict) or row.get("isAvailable") is False:
+            continue
+        vid = row.get("videoId")
+        release = row.get("album")
+        if not valid_id(vid, "song") or not isinstance(release, dict):
+            continue
+        ident = release.get("id")
+        release_name = release.get("name") or release.get("title")
+        if not valid_id(ident, "album") or not isinstance(release_name, str) or not release_name.strip():
+            continue
+        candidate_artists = set(map(norm, credits(row)))
+        if not equal_name("title", row.get("title"), title) or not candidate_artists:
+            continue
+        if artist:
+            if "artist" in local:
+                if not any(equal_name("artist", name, artist) for name in credits(row)):
+                    continue
+            elif not artists.issubset(candidate_artists):
+                continue
+        if album and not equal_name("album", release_name, album):
+            continue
+        seconds = expected_audio_duration(row)
+        if seconds is None or not math.isfinite(seconds) or seconds <= 0 or not duration_matches(duration, row):
+            continue
+        matches[(vid, ident)] = row
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
+def metadata_from_match(row, album, current):
+    """Use album-level fields only when the release contains this exact song."""
+    if not isinstance(row, dict):
+        return {}, {}
+    release = row["album"]
+    release_title = release.get("name") or release.get("title")
+    text = MusicMetadataTagger.text
+    expected = {"title": text(row.get("title")), "artist": "; ".join(credits(row)),
+                "album": text(release_title)}
+    if not isinstance(album, dict) or norm(album.get("title")) != norm(release_title):
+        return {}, {}
+    tracks = album.get("tracks")
+    if not isinstance(tracks, list):
+        return {}, {}
+    found = [(index, track) for index, track in enumerate(tracks, 1)
+             if isinstance(track, dict) and track.get("videoId") == row.get("videoId")]
+    if len(found) != 1:
+        return {}, {}
+    index, track = found[0]
+    if norm(track.get("title")) != norm(row.get("title")):
+        return {}, {}
+    album_artists = set(map(norm, credits(album)))
+    old_album_artist = current.get("album_artist", "")
+    if (not MusicMetadataTagger.missing(old_album_artist) and album_artists
+            and not metadata_credit_set(old_album_artist).issubset(album_artists)):
+        return {}, {}
+    year = text(album.get("year"))
+    old_year = current.get("date", "")[:4]
+    if re.fullmatch(r"\d{4}", old_year) and re.fullmatch(r"\d{4}", year) and old_year != year:
+        return {}, {}
+    # Do not infer disc positions. Only use the index when there is no
+    # multi-disc indication in the returned release and every row is valid.
+    number, _ = track_tag_number(track.get("trackNumber"))
+    disc, _ = track_tag_number(track.get("discNumber"))
+    if number is None and all(isinstance(t, dict) for t in tracks):
+        discs = {track_tag_number(t.get("discNumber"))[0] for t in tracks}
+        if discs <= {None, 1}:
+            number = index
+    if number is not None and track_tag_number(current.get("track"))[0] not in (None, number):
+        return {}, {}
+    if disc is not None and track_tag_number(current.get("disc"))[0] not in (None, disc):
+        return {}, {}
+    expected.update(album_artist="; ".join(dict.fromkeys(credits(album))),
+                    genre=text(track.get("genre") or row.get("genre") or album.get("genre")),
+                    composer=text(track.get("composer") or row.get("composer")))
+    if re.fullmatch(r"\d{4}", year):
+        expected["date"] = year
+    if number:
+        expected["track"] = str(number)
+    if disc:
+        expected["disc"] = str(disc)
+    context = {"tracks": [text(t.get("title")) for t in tracks[:20] if isinstance(t, dict)],
+               "description": text(album.get("description"))[:1000]}
+    return expected, context
+
+
+def replace_missing_metadata(path, updates, original, ffmpeg, ffprobe, *, cache, stamp):
+    """Copy streams, validate all unaffected tags and media, then publish."""
+    path = Path(path)
+    if not cache.eligible(path) or cache.stamp(path) != stamp:
+        raise DownloadError("Original changed since metadata planning.")
+    before = genre_refresh_stat(path)
+    if missing_metadata_updates(genre_probe_tags(original), updates) != updates:
+        raise DownloadError("Existing metadata must not be overwritten.")
+    # A placeholder at format level can hide a valid stream tag, or vice
+    # versa. Refuse an update if any raw spelling carries a valid value.
+    for source in [original.get("format", {}), *original.get("streams", [])]:
+        tags = {key.casefold(): str(value) for key, value in source.get("tags", {}).items()}
+        for key in updates:
+            if any(not MusicMetadataTagger.missing(tags.get(alias))
+                   for alias in (key, *METADATA_ALIASES.get(key, ()))):
+                raise DownloadError("Existing metadata must not be overwritten.")
+    fd, name = tempfile.mkstemp(prefix=".ytmusic-metadata-", suffix=path.suffix, dir=path.parent)
+    os.close(fd)
+    temporary = Path(name)
+    try:
+        cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+               "-i", str(path), "-map", "0", "-map_metadata", "0", "-map_chapters", "0", "-c", "copy"]
+        for key, value in updates.items():
+            cmd += ["-metadata", f"{key}={value}"]
+        result = subprocess.run(cmd + [str(temporary)], capture_output=True, text=True, timeout=300, check=False)
+        if result.returncode or not temporary.stat().st_size:
+            raise DownloadError("Container rejected metadata update.")
+        verified = genre_probe(temporary, ffprobe)
+        actual = genre_probe_tags(verified)
+        if any(norm(actual.get(key)) != norm(value) for key, value in updates.items()):
+            raise DownloadError("Container did not preserve new metadata.")
+        ignored = {alias for key in updates for alias in (key, *METADATA_ALIASES.get(key, ()))}
+        if genre_preservation_signature(original, ignored) != genre_preservation_signature(verified, ignored):
+            raise DownloadError("Unrelated metadata or stream properties would change.")
+        if genre_stream_hash(path, ffmpeg) != genre_stream_hash(temporary, ffmpeg):
+            raise DownloadError("Media stream hashes differ.")
+        if not cache.eligible(path) or cache.stamp(path) != stamp:
+            raise DownloadError("Original changed during verification.")
+        now = genre_refresh_stat(path)
+        if (now.st_uid, now.st_gid, now.st_mode, now.st_nlink) != (before.st_uid, before.st_gid, before.st_mode, before.st_nlink):
+            raise DownloadError("Original permissions or links changed.")
+        shutil.copystat(path, temporary, follow_symlinks=False)
+        os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))
+        if temporary.stat().st_gid != before.st_gid:
+            os.chown(temporary, -1, before.st_gid)
+        if not cache.eligible(path) or cache.stamp(path) != stamp:
+            raise DownloadError("Original changed before publication.")
+        genre_refresh_stat(path)
+        cache.replace_tagged_audio(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@timed_progress("Adding missing metadata")
+def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, config=None):
+    """Repair missing embedded tags in the existing library, without downloading."""
+    import math
+    root = Path(root if root is not None else Path.home() / "Music")
+    if not root.is_dir() or root.is_symlink():
+        raise DownloadError("Music directory missing or a symbolic link.")
+    ffprobe, ffmpeg = shutil.which("ffprobe"), shutil.which("ffmpeg")
+    if not ffprobe or (not args.dry_run and not ffmpeg):
+        raise DownloadError("Metadata repair requires ffprobe and, for writes, ffmpeg.")
+    counts = dict(scanned=0, complete=0, skipped_hardlinks=0, unmatched=0,
+                  unresolved=0, filesystem_fields=0, planned=0, updated=0, failed=0)
+    failures = []
+    entries, plans = [], []
+    def fail(path, exc):
+        counts["failed"] += 1
+        failures.append((path.relative_to(root), str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
+    def scan_error(_):
+        counts["failed"] += 1
+        failures.append((Path("."), "Library directory could not be read."))
+    def report(cancelled=False):
+        print("Metadata summary: " + " | ".join(f"{key}: {value}" for key, value in counts.items()))
+        for path, reason in failures:
+            status_print("failure", f"{summary_text(path)}: {summary_text(reason)}", file=sys.stderr)
+        record_json_result("missing_metadata", dict(counts, preview=args.dry_run, cancelled=cancelled))
+        if counts["failed"]:
+            raise DownloadError("Metadata repair incomplete; failed writes left originals unchanged.")
+    phases = ("Scanning local metadata", "Reading candidate durations", "Matching catalogue tracks",
+              "Reading matched releases", "Resolving missing genres", "Reviewing metadata changes")
+    Progress.plan_phases(phases + (() if args.dry_run else ("Writing missing metadata",)))
+    # All pre-confirmation cache activity is read-only.
+    with AudioTagCache(root=root, config=config, preview=True) as scan:
+        Progress.start_phase(phases[0])
+        paths = local_audio_paths(root, suffixes=TAG_AUDIO_SUFFIXES, onerror=scan_error)
+        for path, tags, error in iter_audio_tags(scan, paths, ffprobe, phases[0], lambda p: p.relative_to(root)):
+            counts["scanned"] += 1
+            if error is not None:
+                fail(path, error)
+                continue
+            missing = missing_metadata_fields(tags)
+            if not missing:
+                counts["complete"] += 1
+                continue
+            try:
+                genre_refresh_stat(path)
+                stamp = scan.stamp(path)
+                if scan.lookup_cached(stamp) != tags:
+                    raise DownloadError("Audio changed since reading metadata.")
+            except GenreHardlinkSkipped:
+                counts["skipped_hardlinks"] += 1
+                continue
+            except Exception as exc:
+                fail(path, exc)
+                continue
+            local = metadata_from_path(root, path, tags)
+            effective = dict(tags, **local)
+            entries.append(dict(path=path, tags=tags, stamp=stamp, missing=missing, row={},
+                                expected=dict(local), local=local, effective=effective, context={}))
+        candidates = [entry for entry in entries if any(
+            key != "genre" and key not in entry["local"] for key in entry["missing"])]
+        Progress.start_phase(phases[1])
+        def duration(entry):
+            data = genre_probe(entry["path"], ffprobe)
+            if scan.stamp(entry["path"]) != entry["stamp"] or genre_probe_tags(data) != entry["tags"]:
+                raise DownloadError("Audio changed since reading metadata.")
+            try:
+                seconds = float(data.get("format", {}).get("duration", 0))
+            except (TypeError, ValueError):
+                return 0
+            return seconds if math.isfinite(seconds) and seconds > 0 else 0
+        ready = []
+        for entry, result in parallel_results(candidates, phases[1], duration, lambda e: e["path"].relative_to(root),
+                                              capture_errors=True):
+            if isinstance(result, Exception):
+                fail(entry["path"], result)
+                entry["failed"] = True
+            else:
+                entry["duration"] = result
+                ready.append(entry)
+        Progress.start_phase(phases[2])
+        for entry, row in catalogue_results(yt, ready, phases[2], metadata_search_match,
+                                            lambda e: e["path"].relative_to(root), capture_errors=True):
+            if isinstance(row, Exception):
+                fail(entry["path"], row)
+            elif row is None:
+                counts["unmatched"] += 1
+            else:
+                entry["row"] = row
+        Progress.start_phase(phases[3])
+        ids = sorted({entry["row"]["album"]["id"] for entry in entries if entry["row"]})
+        albums = dict(catalogue_results(yt, ids, phases[3], lambda client, ident: api(client.get_album, ident),
+                                       capture_errors=True))
+        for entry in entries:
+            if entry["row"]:
+                album = albums[entry["row"]["album"]["id"]]
+                if isinstance(album, Exception):
+                    fail(entry["path"], album)
+                    continue
+                expected, entry["context"] = metadata_from_match(entry["row"], album, entry["tags"])
+                if expected:
+                    # Prefer the exact returned spelling/credits over a
+                    # filesystem fallback when the candidate is verified.
+                    entry["expected"].update(expected)
+                    entry["verified_match"] = True
+                else:
+                    counts["unmatched"] += 1
+        Progress.start_phase(phases[4])
+        # Existing source precedence and batched fallback, without a cache
+        # write before approval; existing genre tags are never reclassified.
+        genre_entries = [e for e in entries if not e.get("failed") and "genre" in e["missing"]]
+        if genre_entries:
+            resolver = MusicGenreResolver(model, preview=True, config=config)
+            try:
+                with Progress(phases[4], len(genre_entries)) as progress:
+                    def inputs():
+                        for entry in genre_entries:
+                            tags = {k: v for k, v in entry["tags"].items() if not MusicMetadataTagger.missing(v)}
+                            tags.update(missing_metadata_updates(entry["tags"], entry["expected"]))
+                            yield entry, entry["row"] if entry.get("verified_match") else {}, tags, entry["context"]
+                    for entry, result in resolver.resolve_many(inputs(), batch_size=getattr(args, "genre_batch_size", None) or 4):
+                        progress.note(entry["path"].relative_to(root))
+                        if isinstance(result, Exception):
+                            fail(entry["path"], result)
+                        elif result[0]:
+                            entry["expected"]["genre"] = result[0]
+                        progress.advance()
+            finally:
+                resolver.close()
+        Progress.start_phase(phases[5])
+        for entry in progress_iter(entries, phases[5], lambda e: e["path"].relative_to(root)):
+            if entry.get("failed"):
+                continue
+            updates = missing_metadata_updates(entry["tags"], entry["expected"])
+            if any(key not in updates for key in entry["missing"]):
+                counts["unresolved"] += 1
+            if updates:
+                plans.append((entry, updates))
+                local_fields = {key for key, value in updates.items()
+                                if entry["local"].get(key) == value}
+                counts["filesystem_fields"] += len(local_fields)
+                print(f"{summary_text(entry['path'].relative_to(root))}: " +
+                      "; ".join(f"{key}={summary_text(value)}" +
+                                (" [filesystem]" if key in local_fields else "")
+                                for key, value in updates.items()))
+        counts["planned"] = len(plans)
+    if args.dry_run or not plans:
+        report()
+        return
+    print(f"Add missing tags to {len(plans)} files; existing metadata and media streams are preserved.")
+    if not args.yes and confirm("Apply missing metadata? [y/N] ").strip().lower() not in ("y", "yes"):
+        report(cancelled=True)
+        return
+    Progress.start_phase("Writing missing metadata")
+    Progress.plan_overall(len(plans))
+    with AudioTagCache(root=root, config=config) as cache, Progress("Writing missing metadata", len(plans), track_overall=True) as progress:
+        for entry, updates in plans:
+            path = entry["path"]
+            progress.note(path.relative_to(root))
+            try:
+                if not cache.eligible(path) or cache.stamp(path) != entry["stamp"]:
+                    raise DownloadError("Audio changed after preview.")
+                genre_refresh_stat(path)
+                original = genre_probe(path, ffprobe)
+                if genre_probe_tags(original) != entry["tags"]:
+                    raise DownloadError("Audio tags changed after preview.")
+                replace_missing_metadata(path, updates, original, ffmpeg, ffprobe,
+                                         cache=cache, stamp=entry["stamp"])
+                counts["updated"] += 1
+                cache.observe_download_audio(path, ffprobe)
+            except GenreHardlinkSkipped:
+                counts["skipped_hardlinks"] += 1
+            except Exception as exc:
+                fail(path, exc)
+            finally:
+                progress.advance()
+    report()
+
 
 
 ARTWORK_LIMIT = 12 * 1024 * 1024

@@ -41,7 +41,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--progress-mouse` / `--no-progress-mouse` | Enable (default with keys) or disable clickable graph controls and diagnostic-pane mouse scrolling |
 | `--json` | Emit a single strict JSON object on stdout for a command or maintenance action |
 | `--refresh-genres` | Reclassify genre tags recursively under `~/Music/`, batching distinct uncached releases per local AI request, without downloads or other tag edits |
-| `--genre-batch-size N` | Set genre refresh batch size to 1–128 (default 4) |
+| `--genre-batch-size N` | Set genre refresh or missing-metadata genre fallback batch size to 1–128 (default 4) |
 | `--benchmark-genres` | Compare local inference batch sizes 4, 8, 16, 32, 64 and 128, repeat the baseline, and report agreement and available cached catalogue overlap |
 | `--hardlink-identical`, `--hardlink` | Explicitly hardlink byte-identical local files under `~/Music/` |
 | `--yes` | Accept supported confirmation prompts, including local migrations |
@@ -628,6 +628,16 @@ ytmusic-assistant --refresh-genres
 ytmusic-assistant --dry-run 'Refresh genres'
 ytmusic-assistant --dry-run 'Overhaul all genres in my library'
 ```
+
+#### Add missing metadata to existing local audio
+
+```bash
+ytmusic-assistant 'Add missing metadata' --dry-run
+ytmusic-assistant 'Add missing metadata'
+ytmusic-assistant 'Add missing metadata' --yes --no-progress
+```
+
+Scans supported audio under `~/Music` recursively for missing or recognized placeholder title, artist, album, album artist, date, track/disc numbers and genre; composer is also filled when available during a matched repair. Fills missing titles from filenames, including the assistant's numbered-track naming convention; fills missing artist and album directly from the canonical `Music/Artist/Album/Title.ext` structure when consistent with existing metadata. Dedicated `Music/Playlist/Title.ext` folders contribute only the title, never an artist or album. Generic compilation artist folders and the `Singles` fallback are not treated as actual performer/release tags. Only remaining missing non-genre fields trigger authenticated YouTube Music lookups using exact effective local title/credit/release evidence, known duration and unique returned identity checked against the returned album tracks. Path-derived names are matched using the same sanitization as downloads. Verified catalogue spelling supersedes a path fallback when available; safe filesystem-derived changes remain eligible even if catalogue lookup fails. Preview and JSON counts identify filesystem-derived fields. Ambiguous or unresolved metadata is left unchanged; this is not proof of recording identity and not an exhaustive catalogue search. Missing genres use the existing optional Last.fm and MusicBrainz sources and batched local-model fallback; no AI request interpretation. Existing genre and other valid tags are preserved, and unknown disc positions are not guessed. Hard-linked files are skipped. The preview lists field-level changes; confirmed writes stage and validate tags, other metadata, chapter/stream properties and stream hashes before atomic replacement. No audio download, conversion, renaming or playlist changes. Unsupported containers and read/write errors leave originals intact. Dry runs do not write audio or persistent tag/genre caches. JSON reports `missing_metadata` counts. Back up the library and avoid concurrent edits; rerun after resolving errors.
 
 #### Refresh the derived metadata cache without changing music
 
