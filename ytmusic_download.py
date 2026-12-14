@@ -11571,6 +11571,161 @@ def find_resume_files(config):
 
 
 
+@contextmanager
+def resume_cleanup_lock(config, *, exclusive=False):
+    """Coordinate managed download lifetimes with explicit cleanup.
+
+    Multiple downloads retain shared access; cleanup takes the exclusive lock.
+    The lock inode is permanent, and older clients' journal locks are checked
+    separately during cleanup.
+    """
+    import fcntl
+    import stat
+    config = Path(config)
+    directory = fd = None
+    try:
+        if not exclusive:
+            config.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            directory = os.open(config, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            if exclusive:
+                yield None
+                return
+            raise
+        fd = os.open("download-resume-cleanup.lock", os.O_RDWR | os.O_CREAT |
+                     os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600, dir_fd=directory)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077):
+            raise DownloadError("Unsafe resume cleanup lock.")
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DownloadError("A download or resume cleanup is active; try again after it finishes.") from None
+        yield directory
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if directory is not None:
+            os.close(directory)
+
+
+def clean_resume_request(command):
+    return bool(re.fullmatch(r"\s*(?:clean|clear)\s+(?:all\s+)?resume(?:\s+(?:files|checkpoints))?\s*[.!]?\s*",
+                             command, re.I))
+
+
+def resume_cleanup_stamp(directory, name):
+    """Never follow links or accept non-private, non-owned resume files."""
+    import stat
+    try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_nlink != 1 or info.st_mode & 0o077):
+        raise DownloadError("Unsafe resume file; retained.")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@timed_progress("Cleaning download resume checkpoints")
+def clean_resume(config, args, confirm=input):
+    """Discard only private managed checkpoints and associated/orphan journals."""
+    import fcntl
+    config = Path(config)
+    counts = dict(checkpoints=0, journals=0, removed_checkpoints=0,
+                  removed_journals=0, skipped=0, failed=0)
+    plans = []
+
+    def report(cancelled=False):
+        print("Resume cleanup: " + " | ".join(f"{key}: {value}" for key, value in counts.items()))
+        record_json_result("resume_cleanup", dict(counts, preview=args.dry_run, cancelled=cancelled))
+        if counts["failed"] or counts["skipped"]:
+            raise DownloadError("Resume cleanup incomplete; unsafe, busy or changed entries were retained.")
+
+    try:
+        directory = os.open(config, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        report()
+        return
+    except OSError:
+        raise DownloadError("Cannot safely open the resume configuration directory.") from None
+    try:
+        stems = set()
+        for name in os.listdir(directory):
+            match = re.fullmatch(r"(download-resume-[a-zA-Z0-9_-]+)(?:\.json|\.work\.jsonl)", name)
+            if match:
+                stems.add(match[1])
+        for stem in progress_iter(sorted(stems), "Finding resume files"):
+            recipe, journal = stem + ".json", stem + ".work.jsonl"
+            try:
+                stamps = tuple(resume_cleanup_stamp(directory, name) for name in (recipe, journal))
+            except (OSError, DownloadError):
+                counts["skipped"] += 1
+                status_print("warning", f"Unsafe or unreadable resume group: {stem}; retained.", file=sys.stderr)
+                continue
+            if not any(stamps):
+                continue
+            counts["checkpoints"] += int(stamps[0] is not None)
+            counts["journals"] += int(stamps[1] is not None)
+            plans.append((recipe, journal, stamps))
+            for name, stamp in zip((recipe, journal), stamps):
+                if stamp is not None:
+                    print(f"  {name}")
+    finally:
+        os.close(directory)
+    if args.dry_run or not plans:
+        report()
+        return
+    print("Discarding these files loses saved download progress. Downloaded audio, partial audio, "
+          "manual retry files, caches and provider cooldowns are not removed.")
+    if not args.yes and confirm("Remove the listed resume checkpoints and journals? [y/N] ").strip().lower() not in ("y", "yes"):
+        report(cancelled=True)
+        return
+    try:
+        with resume_cleanup_lock(config, exclusive=True) as directory:
+            if directory is None:
+                raise DownloadError("Resume configuration directory changed after preview.")
+            for recipe, journal, stamps in progress_iter(plans, "Removing resume files", lambda item: item[0]):
+                fd = None
+                try:
+                    # Older installed versions do not take the global lock.
+                    # Never create or truncate a journal merely to lock it.
+                    if stamps[1] is not None:
+                        fd = os.open(journal, os.O_RDONLY | os.O_NOFOLLOW |
+                                     os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        info = os.fstat(fd)
+                        if (info.st_dev, info.st_ino) != stamps[1][:2]:
+                            raise DownloadError("Resume journal changed.")
+                    if tuple(resume_cleanup_stamp(directory, name)
+                             for name in (recipe, journal)) != stamps:
+                        raise DownloadError("Resume files changed after preview.")
+                    # Retire the recipe first, leaving at worst an orphan
+                    # journal if interrupted between the two removals.
+                    for name, stamp, counter in zip((recipe, journal), stamps,
+                                                    ("removed_checkpoints", "removed_journals")):
+                        if stamp is not None:
+                            os.unlink(name, dir_fd=directory)
+                            counts[counter] += 1
+                except (BlockingIOError, DownloadError):
+                    counts["skipped"] += 1
+                    status_print("warning", f"Busy or changed resume group: {recipe}; retained.", file=sys.stderr)
+                except OSError:
+                    counts["failed"] += 1
+                    status_print("failure", f"Could not remove resume group: {recipe}.", file=sys.stderr)
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+            os.fsync(directory)
+    except (OSError, DownloadError) as exc:
+        counts["failed"] += 1
+        status_print("failure", str(exc) if isinstance(exc, DownloadError) else
+                     "Could not safely lock or synchronize resume cleanup.", file=sys.stderr)
+    report()
+
+
 class ResumeWorkError(DownloadError):
     """The operation cannot safely continue without its work journal."""
 
@@ -12996,6 +13151,11 @@ def print_album_plan(plans):
 def download(yt, model, command, args, confirm, config, *, targets_override=None):
     from contextlib import ExitStack
     with ExitStack() as stack:
+        if not args.dry_run:
+            try:
+                stack.enter_context(resume_cleanup_lock(config))
+            except OSError:
+                raise DownloadError("Cannot safely lock download resume state.") from None
         return _download_with_resume(yt, model, command, args, confirm, config, stack,
                                      targets_override=targets_override)
 

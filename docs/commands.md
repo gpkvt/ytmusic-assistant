@@ -31,6 +31,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--dry-run` | Preview planned actions |
 | `--no-progress` | Disable the live terminal status display; retain ordinary logs |
 | `--resume` | Resume the newest valid automatic download checkpoint |
+| `--clean-resume` | Discard managed resume checkpoints and work journals after confirmation |
 | `--no-resume`, `--no-resume-notice` | Skip automatic resume and suppress the startup checkpoint announcement |
 | `--graph-interval SECONDS` | Throughput sampling interval, 0.25–60 seconds (default 1) |
 | `--graph-history SAMPLES` | Optional history limit, 10–240; default retains up to 4096 samples to fill the graph panel |
@@ -160,6 +161,7 @@ All examples are for Linux. Commands are shown individually, not as a script to 
 | `--dry-run` | `ytmusic-assistant --dry-run 'Download album Showbiz by Muse'` |
 | `--no-progress` | `ytmusic-assistant --no-progress --refresh-tag-cache` |
 | `--resume` | `ytmusic-assistant --resume` |
+| `--clean-resume` | `ytmusic-assistant --clean-resume --dry-run` |
 | `--no-resume`, `--no-resume-notice` | `ytmusic-assistant --no-resume` |
 | `--json` | `ytmusic-assistant --json 'Show Taste status'` |
 | `--yes` | `ytmusic-assistant --yes 'Download album Showbiz by Muse'` |
@@ -551,6 +553,16 @@ ytmusic-assistant --dry-run 'Download https://music.youtube.com/playlist?list=PL
 ```bash
 ytmusic-assistant --dry-run 'Download https://youtu.be/VIDEO_ID_1 and https://youtu.be/VIDEO_ID_2'
 ```
+
+#### Clear saved download progress
+
+```bash
+ytmusic-assistant 'Clean resume' --dry-run
+ytmusic-assistant 'Clean resume'
+ytmusic-assistant --clean-resume --yes
+```
+
+This offline standalone command discards automatic `download-resume-*.json` files and associated or orphan `download-resume-*.work.jsonl` journals, including malformed private managed files. It lists the files first and asks for confirmation unless `--yes` is given. Downloaded and partial audio, manual `download-retry-*.json` files, caches and provider cooldowns are untouched. Unsafe, busy or changed entries remain; the command refuses cleanup during an active download using the current shared lock. Stop older installed clients before cleanup (their existing journal locks are checked as an additional safeguard). The permanent cleanup lock is retained. `--dry-run` makes no changes; `--json` includes structured `resume_cleanup` counts. Lost saved progress cannot be resumed, but existing audio can be checked by a fresh download request.
 
 #### Resume interrupted downloads
 
