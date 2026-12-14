@@ -142,3 +142,46 @@ def test_narrow_stacked_layout_and_unavailable_counts(operation, monkeypatch):
     assert sum("exit 130" in line for line in lines) == 1
     assert any("not run" in line for line in lines)
     assert all(dl.terminal_cells(line) <= 32 for line in lines)
+
+
+def test_peak_is_independent_of_graph_reset_and_durations_are_proportional(operation, monkeypatch):
+    root, overall, clock, _, _ = operation
+    monkeypatch.setattr(dl.Progress, "RATE_SAMPLE_SECONDS", 1.0)
+    dl.Progress.plan_phases(("First", "Second"))
+    dl.Progress.start_phase("First", phase_rate=True)
+    primary = dl.Progress("Primary", phase_rate=True)
+    primary.rate_phase_scope = overall.rate_phase_scope
+    primary.stream = root.stream
+    primary.advance(10)
+    clock[0] += 1
+    root.sample_throughput()
+    overall.rate_samples.clear()
+    primary.advance(2)
+    clock[0] += 1
+    dl.Progress.start_phase("Second")
+    clock[0] += 6
+    overall.finish_phase_benchmark()
+    rows = overall.phase_benchmarks
+    assert rows[0]["peak"] == 600
+    assert rows[1]["peak"] is None
+    text = "\n".join(overall.phase_benchmark_lines(80))
+    assert "Avg 360.0/min" in text
+    assert "Peak 600.0/min" in text
+    assert "25%" in text and "75%" in text
+
+
+def test_interrupted_last_phase_and_unstarted_phase(operation):
+    root, overall, clock, stdout, stderr = operation
+    dl.Progress.plan_phases(("Finished", "Interrupted", "Unstarted"))
+    dl.Progress.start_phase("Finished")
+    clock[0] += 1
+    dl.Progress.start_phase("Interrupted")
+    clock[0] += 2
+    root.session_exit_code = 130
+    root.write_final_report(120, 10)
+    assert overall.phase_benchmarks[1]["outcome"] == "interrupted"
+    text = stdout.getvalue()
+    assert "interrupted" in text
+    assert "not run" in text
+    assert text.count("exit 130") == 1
+    assert stderr.getvalue() == ""

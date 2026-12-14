@@ -540,6 +540,8 @@ class Progress:
         self.benchmark_plan_start = 0
         self.benchmark_active = None
         self.benchmark_owner = None
+        self.benchmark_sample_started = None
+        self.benchmark_sample_count = 0
         self.work_started = None
         self.diagnostics = []
         self.diagnostic_offset = 0  # Zero follows the live tail.
@@ -747,20 +749,45 @@ class Progress:
     @staticmethod
     def new_phase_benchmark(name):
         return dict(name=progress_text(name, width=None), seconds=0.0, count=0,
-                    counted=False, visited=False, restored=False)
+                    counted=False, visited=False, restored=False, peak=None,
+                    outcome="not run")
 
     def begin_phase_benchmark(self, index, *, owner=None):
         """Start a wall-clock interval, accumulating repeated phase visits."""
-        self.benchmark_active = (index, time.monotonic())
+        now = time.monotonic()
+        self.benchmark_active = (index, now)
         self.benchmark_owner = owner
+        self.benchmark_sample_started = now
+        self.benchmark_sample_count = 0
         self.phase_benchmarks[index]["visited"] = True
+        self.phase_benchmarks[index]["outcome"] = "running"
 
-    def finish_phase_benchmark(self):
+    def sample_phase_benchmark(self, now):
+        """Measure full intervals of fresh phase work, separately from graph history."""
+        if self.benchmark_active is None:
+            return
+        elapsed = now - self.benchmark_sample_started
+        if elapsed < self.RATE_SAMPLE_SECONDS:
+            return
+        row = self.phase_benchmarks[self.benchmark_active[0]]
+        if row["counted"]:
+            rate = 60 * self.benchmark_sample_count / elapsed
+            row["peak"] = rate if row["peak"] is None else max(row["peak"], rate)
+        self.benchmark_sample_count = 0
+        self.benchmark_sample_started = now
+
+    def finish_phase_benchmark(self, outcome="finished"):
         if self.benchmark_active is not None:
             index, started = self.benchmark_active
-            self.phase_benchmarks[index]["seconds"] += max(0.0, time.monotonic() - started)
+            now = time.monotonic()
+            self.sample_phase_benchmark(now)
+            row = self.phase_benchmarks[index]
+            row["seconds"] += max(0.0, now - started)
+            row["outcome"] = outcome
             self.benchmark_active = None
             self.benchmark_owner = None
+            self.benchmark_sample_started = None
+            self.benchmark_sample_count = 0
 
     @classmethod
     def mark_restored_phase(cls, name):
@@ -784,6 +811,7 @@ class Progress:
                    and scope.rate_phase_scope is self.rate_phase_scope)))):
             row["counted"] = True
             row["count"] += max(0, count)
+            self.benchmark_sample_count += max(0, count)
 
     def phase_benchmark_lines(self, width):
         """All measured phases, including explicit skips and unentered stages."""
@@ -791,26 +819,43 @@ class Progress:
             return []
         rows = list(wrap_report_rows("Phase benchmarks", width))
         active_index, started = self.benchmark_active or (None, None)
+        elapsed_times = [row["seconds"] for row in self.phase_benchmarks]
+        if active_index is not None:
+            elapsed_times[active_index] += max(0.0, time.monotonic() - started)
+        measured = sum(elapsed_times)
+        filled, empty = ("━", "─") if self.unicode_symbols() else ("#", "-")
         for index, row in enumerate(self.phase_benchmarks):
+            elapsed = elapsed_times[index]
             if not row["visited"]:
                 detail = "restored (not timed)" if row["restored"] else "not run"
             else:
-                elapsed = row["seconds"]
-                if index == active_index:
-                    elapsed += max(0.0, time.monotonic() - started)
                 detail = f"{elapsed:,.2f}s"
                 if row["counted"]:
                     detail += f" | {row['count']:,} units"
                     if elapsed > 0:
-                        detail += f" | {60 * row['count'] / elapsed:,.1f}/min"
+                        detail += f" | Avg {60 * row['count'] / elapsed:,.1f}/min"
+                    if row["peak"] is not None:
+                        detail += f" | Peak {row['peak']:,.1f}/min"
                 if row["restored"]:
                     detail += " | resumed"
+                if row["outcome"] in ("interrupted", "incomplete"):
+                    detail += " | " + row["outcome"]
             label = f"{index + 1}. {row['name']}"
             if terminal_cells(label + "  " + detail) <= width:
                 rows.append(label + " " * (width - terminal_cells(label + detail)) + detail)
             else:
                 rows.extend(wrap_report_rows(label, width))
                 rows.extend(wrap_report_rows("  " + detail, width))
+            # Share of measured phase wall time, not estimated completion.
+            if row["visited"] and measured > 0:
+                share = elapsed / measured
+                percent = f"{share:.0%}"
+                bar_width = min(20, width - terminal_cells(percent) - 5)
+                if bar_width > 0:
+                    length = min(bar_width, max(int(share * bar_width + .5),
+                                                int(share > 0)))
+                    rows.append("  [" + filled * length + empty * (bar_width - length)
+                                + "] " + percent)
         return rows
 
     @classmethod
@@ -1498,6 +1543,7 @@ class Progress:
             return
         overall.reset_rate_scope(self)
         now = time.monotonic()
+        overall.sample_phase_benchmark(now)
         elapsed = now - overall.rate_sample_started
         if elapsed < self.RATE_SAMPLE_SECONDS:
             return
@@ -1859,7 +1905,10 @@ class Progress:
     def write_final_report(self, width, height):
         """Clear the transient frame, print the compact dashboard, then the full log."""
         Progress.clear()
-        Progress._operation.finish_phase_benchmark()
+        overall, root = Progress._operation, Progress._session_root
+        code = root.session_exit_code if root.session_exit_code is not None else overall.result_code
+        overall.finish_phase_benchmark("interrupted" if code == 130 else
+                                       "incomplete" if code else "finished")
         width = max(2, width)
         rows, offset = self.final_report_layout(width, height)
         for line, kind in rows:
@@ -2318,7 +2367,8 @@ class Progress:
                 overall = Progress._operation
                 if overall is not None:
                     if overall.benchmark_owner is self:
-                        overall.finish_phase_benchmark()
+                        overall.finish_phase_benchmark("interrupted" if exc_type is KeyboardInterrupt else
+                                                       "incomplete" if exc_type else "finished")
                     if self.parent is None and overall.phase_names:
                         overall.archive_rate_phase()
                     overall.reset_rate_scope(self.parent)
