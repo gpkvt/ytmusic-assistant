@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add Remove orphan files / --remove-orphan-files with a reasoned preview, local playlist protection, explicit ListenBrainz and cached Limusic feedback, recoverable quarantine, and scoped resume.
+
 - Separate the fixed sixteen-row stdout/active-work area from flexible stderr, cap the stats dashboard at fourteen rows without the trailing blank line, and use the same one-cell Braille geometry for static informational/warning markers as the animated spinner. Preserve both streams in chronological scrollback.
 
 - Reserve a fixed maximum of sixteen visible rows for the shared stdout/stderr pane, including prompts and final frames, with full scrollback and adaptive small-terminal layout.
