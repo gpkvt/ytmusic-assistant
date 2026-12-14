@@ -638,3 +638,19 @@ smallest output, `--yes` for noninteractive runs and `--no-progress` (or
 `YTMUSIC_PROGRESS=0`) to disable live progress. Dry runs do not create folders
 or convert files. This is additive synchronization, not mirroring; source
 deletions or edits do not delete or replace destination files.
+
+### Clean up stale local playlist entries
+
+Preview missing local references in all M3U/M3U8 playlists under `~/Music`:
+
+```bash
+ytmusic-assistant 'Playlist cleanup' --dry-run
+```
+
+Remove the previewed missing entries after confirmation:
+
+```bash
+ytmusic-assistant 'Playlist cleanup'
+```
+
+`Clean up local playlists` is an alias. Use `--yes` for noninteractive confirmation, `--json` for structured counts and `--resume` for an interrupted managed cleanup. Only missing in-library path occurrences and provably dangling in-library links are removed (including adjacent EXTINF metadata). Surviving hardlinks, existing audio, valid repeats, remote URLs, outside-library paths and linked or non-owned manifests are retained. Linux hardlinks do not expire. Original playlists are backed up in a private sibling directory next to the music directory; no audio or external player database is changed. Ensure the library and any storage it references are mounted before running cleanup.
