@@ -1461,8 +1461,11 @@ class Progress:
                 errors = self.diagnostic_lines(width, height, capacity=reserved)
                 header = [self.application_header(width, height, capacity=reserved)] if self.application_header_rows(height) else []
                 padding = [""] * (reserved - len(errors))
-                diagnostic_rows = (padding + errors if Progress._session_root is not None
-                                   and overall.prompt_question is not None else errors + padding)
+                # Anchor the live transcript to the footer, apart from the
+                # active phase and worker rows. Keep final reports top-aligned.
+                live_session = (Progress._session_root is not None
+                                and Progress._session_root.session_exit_code is None)
+                diagnostic_rows = padding + errors if live_session else errors + padding
                 body = diagnostic_rows + phase if message_start < phase_start else phase + diagnostic_rows
                 return header + collection + ([""] if collection else []) + body + [
                     self.overall_line(width)]
@@ -1620,7 +1623,7 @@ class Progress:
                 if line.startswith(marker + " ") or line == marker:
                     # The Unicode info and warning glyphs are identical; the
                     # normalized severity label distinguishes them.
-                    if (severity == "warning" and Progress._session_root is not None
+                    if (severity == "warning"
                             and diagnostic_status(line[len(marker):]) != "warning"):
                         continue
                     return terminal_status_marker(severity, self.stream) + line[len(marker):]
@@ -2034,11 +2037,14 @@ def catalogue_results(yt, items, title, function, label=str, *, capture_errors=F
 
 
 def progress_status(*args, **kwargs):
-    """Use transient status for routine messages, retaining logs on non-TTY output."""
+    """Use transient rows only for routine work, never stderr or severity messages."""
     with Progress._lock:
+        message = " ".join(map(str, args))
+        if kwargs.get("file") is sys.stderr or diagnostic_status(message):
+            return progress_print(*args, **kwargs)
         if Progress._current is not None and not globals().get('VERBOSE_DOWNLOADS', False):
             worker = getattr(Progress._worker, "activity", None)
-            (worker[0] if worker else Progress._current).note(" ".join(map(str, args)))
+            (worker[0] if worker else Progress._current).note(message)
             return
         return progress_print(*args, **kwargs)
 
@@ -2135,6 +2141,10 @@ def status_print(status, message, **kwargs):
         else:
             Progress.remember_diagnostic(diagnostic)
             kwargs["_diagnostic_recorded"] = True
+    elif stream is sys.stderr and Progress._session_root is None:
+        marker = terminal_status_marker(status, stream, styled=False)
+        Progress.remember_diagnostic(f"{marker} {message}")
+        kwargs["_diagnostic_recorded"] = True
     return progress_print(f"{terminal_status_marker(status, stream)} {message}", **kwargs)
 
 
@@ -5290,7 +5300,7 @@ class MusicGenreResolver:
 
         if not contact or "\n" in contact or "\r" in contact:
             if not getattr(self, "contact_warning", False):
-                print("MusicBrainz: contact not configured.")
+                status_print("warning", "MusicBrainz: contact not configured.", file=sys.stderr)
                 self.contact_warning = True
 
             self.offline = True
@@ -5322,7 +5332,7 @@ class MusicGenreResolver:
             self.offline = False
 
             if not getattr(self, "connected", False):
-                print("MusicBrainz: connected successfully.")
+                status_print("info", "MusicBrainz: connected successfully.", file=sys.stderr)
                 self.connected = True
 
             return data
@@ -5330,23 +5340,17 @@ class MusicGenreResolver:
         except ProviderDeferred as exc:
             self.offline = True
             if not getattr(self, "provider_deferred_warning", False):
-                print(f"MusicBrainz: {exc}; using genre fallback.", file=sys.stderr)
+                status_print("warning", f"MusicBrainz: {exc}; using genre fallback.", file=sys.stderr)
                 self.provider_deferred_warning = True
             return {}
         except urllib.error.HTTPError as exc:
-            print(
-                f"MusicBrainz: HTTP {exc.code}; "
-                "using genre fallback.",
-                flush=True
-            )
+            status_print("warning", f"MusicBrainz: HTTP {exc.code}; using genre fallback.",
+                         file=sys.stderr, flush=True)
             exc.close()
 
         except (OSError, ValueError) as exc:
-            print(
-                f"MusicBrainz: {type(exc).__name__}; "
-                "using genre fallback.",
-                flush=True
-            )
+            status_print("warning", f"MusicBrainz: {type(exc).__name__}; using genre fallback.",
+                         file=sys.stderr, flush=True)
 
         # Non-blocking cooldown. Never sleep after an error.
         self.offline = True
@@ -5543,12 +5547,12 @@ class MusicGenreResolver:
                 return None  # Unknown entity, not a service-wide failure.
             if data.get("error") == 33:
                 self.lastfm_outcome = "request failed"
-                progress_print("Last.fm: Pro access required for the API key owner; skipping unavailable lookup.", file=sys.stderr)
+                status_print("warning", "Last.fm: Pro access required for the API key owner; skipping unavailable lookup.", file=sys.stderr)
                 self.lastfm_offline = True
                 self.lastfm_cooldown = time.monotonic() + 300
                 return None
             if info and data.get("error") in (10, 26, 29):
-                progress_print(f"Last.fm: authorization or rate-limit error {data['error']}; deferring identity lookup.", file=sys.stderr)
+                status_print("warning", f"Last.fm: authorization or rate-limit error {data['error']}; deferring identity lookup.", file=sys.stderr)
                 self.lastfm_outcome = "request failed"
                 self.lastfm_cooldown = time.monotonic() + 300
                 return None
@@ -5575,7 +5579,7 @@ class MusicGenreResolver:
                 self.lastfm_cooldown = time.monotonic() + delay
         except (OSError, ValueError) as exc:
             reason = type(exc).__name__
-        progress_print(f"Last.fm: {reason}; skipping unavailable lookup.", file=sys.stderr)
+        status_print("warning", f"Last.fm: {reason}; skipping unavailable lookup.", file=sys.stderr)
         self.lastfm_outcome = "request failed"
         self.lastfm_offline = True
         if not info:
