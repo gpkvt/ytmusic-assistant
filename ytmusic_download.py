@@ -8731,7 +8731,10 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
                         genre_refresh_stat(path)
                         if operation_file_done(path, "genre-refresh"):
                             counts["unchanged"] += 1
-                            progress.advance()
+                            with Progress._lock:
+                                progress.completed += 1
+                                progress.restored_completed += 1
+                                Progress.advance_overall(restored=True)
                             continue
                         tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
                         original_tags = dict(tags)
@@ -11727,9 +11730,9 @@ def clean_resume(config, args, confirm=input):
     if args.dry_run or not plans:
         report()
         return
-    print("Discarding these files loses saved download progress. Downloaded audio, partial audio, "
+    print("Discarding these files loses saved download and maintenance progress. Downloaded audio, partial audio, "
           "manual retry files, caches and provider cooldowns are not removed.")
-    if not args.yes and confirm("Remove the listed resume checkpoints and journals? [y/N] ").strip().lower() not in ("y", "yes"):
+    if not args.yes and confirm("Remove the listed download and maintenance checkpoints and journals? [y/N] ").strip().lower() not in ("y", "yes"):
         report(cancelled=True)
         return
     try:
