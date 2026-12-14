@@ -8806,6 +8806,38 @@ def missing_metadata_updates(current, expected):
             and not MusicMetadataTagger.missing(value)}
 
 
+def metadata_from_path(root, path, tags):
+    """Use the assistant's own local naming conventions as missing-tag evidence."""
+    parts = Path(path).relative_to(root).parts
+    title = Path(path).stem
+    expected = {}
+    if len(parts) == 3:
+        artist, album, _ = parts
+        # The number-album-tracks command produces these prefixes.
+        title = re.sub(r"^(?:[0-9]{2,4}-)?[0-9]{2,4} - (.+)$", r"\1", title)
+        # A conflicting existing tag is evidence against this folder layout.
+        compatible = all(
+            MusicMetadataTagger.missing(tags.get(key))
+            or norm(clean(tags[key])) == norm(value)
+            for key, value in (("album", album),))
+        if compatible:
+            if norm(album) not in {"singles", "unknown", "untitled", "unknown album"}:
+                expected["album"] = album
+            if norm(artist) not in {"various artists", "various", "unknown artist", "unknown", "untitled"}:
+                # The folder can contain a compilation or an album artist.
+                # Prefer actual embedded track credits when available.
+                album_artist = tags.get("album_artist")
+                if MusicMetadataTagger.missing(album_artist) or norm(clean(album_artist)) == norm(artist):
+                    expected["artist"] = artist
+    elif len(parts) == 2:
+        # Dedicated playlist downloads use Music/Playlist/Title.ext.
+        # Never interpret the playlist name as an artist or release.
+        pass
+    if title.strip():
+        expected["title"] = title
+    return missing_metadata_updates(tags, expected)
+
+
 def metadata_credit_set(value):
     return {norm(name) for name in value.split(";") if name.strip()}
 
@@ -8813,7 +8845,7 @@ def metadata_credit_set(value):
 def metadata_search_match(yt, entry):
     """Accept only a unique title, performer/release and duration candidate."""
     import math
-    tags, path, duration = entry["tags"], entry["path"], entry["duration"]
+    tags, path, duration = entry.get("effective", entry["tags"]), entry["path"], entry["duration"]
     if not math.isfinite(duration) or duration <= 0:
         return None
     known = lambda key: "" if MusicMetadataTagger.missing(tags.get(key)) else tags[key]
@@ -8975,7 +9007,7 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
     if not ffprobe or (not args.dry_run and not ffmpeg):
         raise DownloadError("Metadata repair requires ffprobe and, for writes, ffmpeg.")
     counts = dict(scanned=0, complete=0, skipped_hardlinks=0, unmatched=0,
-                  unresolved=0, planned=0, updated=0, failed=0)
+                  unresolved=0, filesystem_fields=0, planned=0, updated=0, failed=0)
     failures = []
     entries, plans = [], []
     def fail(path, exc):
@@ -8990,7 +9022,7 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
             status_print("failure", f"{summary_text(path)}: {summary_text(reason)}", file=sys.stderr)
         record_json_result("missing_metadata", dict(counts, preview=args.dry_run, cancelled=cancelled))
         if counts["failed"]:
-            raise DownloadError("Metadata repair incomplete; failed files were left unchanged.")
+            raise DownloadError("Metadata repair incomplete; failed writes left originals unchanged.")
     phases = ("Scanning local metadata", "Reading candidate durations", "Matching catalogue tracks",
               "Reading matched releases", "Resolving missing genres", "Reviewing metadata changes")
     Progress.plan_phases(phases + (() if args.dry_run else ("Writing missing metadata",)))
@@ -9018,8 +9050,12 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
             except Exception as exc:
                 fail(path, exc)
                 continue
-            entries.append(dict(path=path, tags=tags, stamp=stamp, missing=missing, row={}, expected={}, context={}))
-        candidates = [entry for entry in entries if any(key != "genre" for key in entry["missing"])]
+            local = metadata_from_path(root, path, tags)
+            effective = dict(tags, **local)
+            entries.append(dict(path=path, tags=tags, stamp=stamp, missing=missing, row={},
+                                expected=dict(local), local=local, effective=effective, context={}))
+        candidates = [entry for entry in entries if any(
+            key != "genre" and key not in entry["local"] for key in entry["missing"])]
         Progress.start_phase(phases[1])
         def duration(entry):
             data = genre_probe(entry["path"], ffprobe)
@@ -9044,7 +9080,6 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
                                             lambda e: e["path"].relative_to(root), capture_errors=True):
             if isinstance(row, Exception):
                 fail(entry["path"], row)
-                entry["failed"] = True
             elif row is None:
                 counts["unmatched"] += 1
             else:
@@ -9058,10 +9093,14 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
                 album = albums[entry["row"]["album"]["id"]]
                 if isinstance(album, Exception):
                     fail(entry["path"], album)
-                    entry["failed"] = True
                     continue
-                entry["expected"], entry["context"] = metadata_from_match(entry["row"], album, entry["tags"])
-                if not entry["expected"]:
+                expected, entry["context"] = metadata_from_match(entry["row"], album, entry["tags"])
+                if expected:
+                    # Prefer the exact returned spelling/credits over a
+                    # filesystem fallback when the candidate is verified.
+                    entry["expected"].update(expected)
+                    entry["verified_match"] = True
+                else:
                     counts["unmatched"] += 1
         Progress.start_phase(phases[4])
         # Existing source precedence and batched fallback, without a cache
@@ -9075,12 +9114,11 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
                         for entry in genre_entries:
                             tags = {k: v for k, v in entry["tags"].items() if not MusicMetadataTagger.missing(v)}
                             tags.update(missing_metadata_updates(entry["tags"], entry["expected"]))
-                            yield entry, entry["row"] if entry["expected"] else {}, tags, entry["context"]
+                            yield entry, entry["row"] if entry.get("verified_match") else {}, tags, entry["context"]
                     for entry, result in resolver.resolve_many(inputs(), batch_size=getattr(args, "genre_batch_size", None) or 4):
                         progress.note(entry["path"].relative_to(root))
                         if isinstance(result, Exception):
                             fail(entry["path"], result)
-                            entry["failed"] = True
                         elif result[0]:
                             entry["expected"]["genre"] = result[0]
                         progress.advance()
@@ -9095,8 +9133,13 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
                 counts["unresolved"] += 1
             if updates:
                 plans.append((entry, updates))
+                local_fields = {key for key, value in updates.items()
+                                if entry["local"].get(key) == value}
+                counts["filesystem_fields"] += len(local_fields)
                 print(f"{summary_text(entry['path'].relative_to(root))}: " +
-                      "; ".join(f"{key}={summary_text(value)}" for key, value in updates.items()))
+                      "; ".join(f"{key}={summary_text(value)}" +
+                                (" [filesystem]" if key in local_fields else "")
+                                for key, value in updates.items()))
         counts["planned"] = len(plans)
     if args.dry_run or not plans:
         report()
