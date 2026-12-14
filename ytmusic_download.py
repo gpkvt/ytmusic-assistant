@@ -167,6 +167,38 @@ class SessionMessageHistory:
         return result
 
 
+def read_gpu_utilization():
+    """Best-effort GPU busy percentages from Linux DRM or NVIDIA's optional tool."""
+    values = []
+    def add(value):
+        try:
+            percent = int(value.strip())
+        except (ValueError, AttributeError):
+            return
+        if 0 <= percent <= 100:
+            values.append(percent)
+
+    for card in sorted(Path("/sys/class/drm").glob("card[0-9]*")):
+        if not re.fullmatch(r"card\d+", card.name):
+            continue
+        try:
+            add((card / "device/gpu_busy_percent").read_text())
+        except OSError:
+            pass
+    nvidia = shutil.which("nvidia-smi")
+    if nvidia:
+        try:
+            result = subprocess.run([nvidia, "--query-gpu=utilization.gpu",
+                                     "--format=csv,noheader,nounits"],
+                                    capture_output=True, text=True, timeout=1, check=False)
+            if result.returncode == 0:
+                for line in result.stdout.splitlines():
+                    add(line)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return tuple(values)
+
+
 class Progress:
     """One shared stderr status block; only the main thread owns progress scopes."""
 
@@ -445,6 +477,9 @@ class Progress:
         self.stats_refreshed_at = None
         self.load_sample_at = None
         self.load_averages = None
+        self.gpu_sample_at = None
+        self.gpu_percentages = ()
+        self.gpu_sampler = None
         self.rate_scope = None
         self.rate_phase_scope = None
         self.phase_rate = phase_rate
@@ -962,6 +997,19 @@ class Progress:
                 overall.load_averages = None
         return overall.load_averages
 
+    def gpu_load(self):
+        """Keep optional driver queries off the rendering lock and UI thread."""
+        owner = Progress._session_root or Progress._operation
+        now = time.monotonic()
+        if ((owner.gpu_sample_at is None or now - owner.gpu_sample_at >= 2)
+                and (owner.gpu_sampler is None or not owner.gpu_sampler.is_alive())):
+            owner.gpu_sample_at = now
+            def sample():
+                owner.gpu_percentages = read_gpu_utilization()
+            owner.gpu_sampler = threading.Thread(target=sample, daemon=True)
+            owner.gpu_sampler.start()
+        return owner.gpu_percentages
+
     def application_header(self, width, height=None, *, capacity=None):
         title = Progress._operation.application_label
         keys = Progress._key_state is not None
@@ -973,13 +1021,23 @@ class Progress:
         if width <= len(hint) + 1:
             return progress_width(title, width)
         load = self.system_load()
+        gpu = self.gpu_load()
+        fields = []
         if load is not None:
-            for field in ("Load " + " ".join(f"{value:.2f}" for value in load),
-                          f"Load {load[0]:.2f}"):
-                candidate = field + " | " + hint
-                if terminal_cells(title) + 1 + len(candidate) <= width:
-                    hint = candidate
-                    break
+            full = "Load " + " ".join(f"{value:.2f}" for value in load)
+            short = f"Load {load[0]:.2f}"
+            fields.extend((full, short))
+        if gpu:
+            gpu_full = "GPU " + "/".join(f"{value}%" for value in gpu)
+            gpu_short = f"GPU max {max(gpu)}%" if len(gpu) > 1 else gpu_full
+            fields = ([f"{cpu} | {graphics}" for cpu in fields
+                       for graphics in dict.fromkeys((gpu_full, gpu_short))]
+                      + fields + [gpu_full, gpu_short])
+        for field in fields:
+            candidate = field + " | " + hint
+            if terminal_cells(title) + 1 + len(candidate) <= width:
+                hint = candidate
+                break
         room = width - len(hint) - 1
         height = self.terminal_height() if height is None else height
         capacity = self.diagnostic_capacity(height) if capacity is None else capacity
@@ -1364,7 +1422,11 @@ class Progress:
             return [], None, 0, 0
         # Reserve diagnostics, footer, phase header, active item, separator,
         # and one bottom rule. A stacked divider uses one more content row.
-        budget = max(0, height - self.diagnostic_capacity(height) - 5 - self.application_header_rows(height))
+        divider = int(Progress._session_root is not None
+                      and Progress._session_root.session_exit_code is None
+                      and Progress._operation.prompt_question is None)
+        budget = max(0, height - self.diagnostic_capacity(height) - 5
+                     - self.application_header_rows(height) - divider)
         graph_enabled = self.GRAPH_STYLE != "off"
         header_rows = 2 if graph_enabled else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
@@ -1436,10 +1498,17 @@ class Progress:
             # belongs to the prompt area, except in a one-row body.
             phase = self.prompt_lines(width, 1, inline_question=available == 1) if available else []
         else:
-            phase_height = available - reserved
+            separator = session and not prompting and available >= 3
+            if separator:
+                # Reserve one separator and at least one message row. Keep
+                # an active item as well when the viewport has four body rows.
+                reserved = min(max(1, reserved), max(1, available - 3))
+            phase_height = available - reserved - int(separator)
             phase = (self.prompt_lines(width, phase_height) if prompting
                      else self.phase_lines(width, phase_height)) if phase_height else []
-            if not session:
+            if separator:
+                phase.append(("─" if self.unicode_symbols() else "-") * width)
+            elif not session:
                 phase += [""] * (phase_height - len(phase))
         if session:
             reserved = available - len(phase)
@@ -9052,8 +9121,12 @@ def metadata_from_match(row, album, current):
     return expected, context
 
 
-def replace_missing_metadata(path, updates, original, ffmpeg, ffprobe, *, cache, stamp):
-    """Copy streams, validate all unaffected tags and media, then publish."""
+def stage_missing_metadata(path, updates, original, ffmpeg, ffprobe, *, cache, stamp):
+    """Stage a same-directory remux and verify it without mutating audio or SQLite.
+
+    Workers use only the cache's filesystem eligibility and stat helpers.
+    The returned temporary file belongs to the caller until publication.
+    """
     path = Path(path)
     if not cache.eligible(path) or cache.stamp(path) != stamp:
         raise DownloadError("Original changed since metadata planning.")
@@ -9071,6 +9144,7 @@ def replace_missing_metadata(path, updates, original, ffmpeg, ffprobe, *, cache,
     fd, name = tempfile.mkstemp(prefix=".ytmusic-metadata-", suffix=path.suffix, dir=path.parent)
     os.close(fd)
     temporary = Path(name)
+    retained = False
     try:
         cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
                "-i", str(path), "-map", "0", "-map_metadata", "0", "-map_chapters", "0", "-c", "copy"]
@@ -9100,9 +9174,76 @@ def replace_missing_metadata(path, updates, original, ffmpeg, ffprobe, *, cache,
         if not cache.eligible(path) or cache.stamp(path) != stamp:
             raise DownloadError("Original changed before publication.")
         genre_refresh_stat(path)
-        cache.replace_tagged_audio(temporary, path)
+        staged_stamp = cache.stamp(temporary)
+        retained = True
+        return temporary, staged_stamp
     finally:
-        temporary.unlink(missing_ok=True)
+        if not retained:
+            temporary.unlink(missing_ok=True)
+
+
+def publish_missing_metadata(path, staged, *, cache, stamp):
+    """Revalidate both files and publish on the cache-owning thread only."""
+    temporary, staged_stamp = staged
+    if not cache.eligible(path) or cache.stamp(path) != stamp:
+        raise DownloadError("Original changed before publication.")
+    genre_refresh_stat(path)
+    genre_refresh_stat(temporary)
+    if cache.stamp(temporary) != staged_stamp:
+        raise DownloadError("Staged metadata changed before publication.")
+    cache.replace_tagged_audio(temporary, path)
+
+
+def replace_missing_metadata(path, updates, original, ffmpeg, ffprobe, *, cache, stamp):
+    """Compatibility path for a single verified metadata replacement."""
+    staged = stage_missing_metadata(path, updates, original, ffmpeg, ffprobe,
+                                    cache=cache, stamp=stamp)
+    try:
+        publish_missing_metadata(path, staged, cache=cache, stamp=stamp)
+    finally:
+        staged[0].unlink(missing_ok=True)
+
+
+def iter_staged_missing_metadata(plans, root, ffmpeg, ffprobe, *, cache):
+    """Yield bounded, independently verified stages in deterministic plan order."""
+    from contextlib import closing
+
+    staged_paths = set()
+    staged_lock = threading.Lock()
+
+    def prepare(plan):
+        entry, updates = plan
+        path = entry["path"]
+        if not cache.eligible(path) or cache.stamp(path) != entry["stamp"]:
+            raise DownloadError("Audio changed after preview.")
+        genre_refresh_stat(path)
+        original = genre_probe(path, ffprobe)
+        if genre_probe_tags(original) != entry["tags"]:
+            raise DownloadError("Audio tags changed after preview.")
+        staged = stage_missing_metadata(path, updates, original, ffmpeg, ffprobe,
+                                        cache=cache, stamp=entry["stamp"])
+        with staged_lock:
+            staged_paths.add(staged[0])
+        return staged
+
+    try:
+        # Only the owner publishes or touches SQLite. The shared helper
+        # bounds in-flight stages and drains running jobs on cancellation.
+        with closing(parallel_results(plans, "Staging missing metadata", prepare,
+                                      lambda plan: plan[0]["path"].relative_to(root),
+                                      capture_errors=True)) as results:
+            for plan, staged in results:
+                try:
+                    yield plan, staged
+                finally:
+                    if not isinstance(staged, Exception):
+                        staged[0].unlink(missing_ok=True)
+                        with staged_lock:
+                            staged_paths.discard(staged[0])
+    finally:
+        # The pool has joined: discard even successful unconsumed stages.
+        for temporary in staged_paths:
+            temporary.unlink(missing_ok=True)
 
 
 @timed_progress("Adding missing metadata")
@@ -9260,27 +9401,23 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
         return
     Progress.start_phase("Writing missing metadata")
     Progress.plan_overall(len(plans))
-    with AudioTagCache(root=root, config=config) as cache, Progress("Writing missing metadata", len(plans), track_overall=True) as progress:
-        for entry, updates in plans:
-            path = entry["path"]
-            progress.note(path.relative_to(root))
-            try:
-                if not cache.eligible(path) or cache.stamp(path) != entry["stamp"]:
-                    raise DownloadError("Audio changed after preview.")
-                genre_refresh_stat(path)
-                original = genre_probe(path, ffprobe)
-                if genre_probe_tags(original) != entry["tags"]:
-                    raise DownloadError("Audio tags changed after preview.")
-                replace_missing_metadata(path, updates, original, ffmpeg, ffprobe,
-                                         cache=cache, stamp=entry["stamp"])
-                counts["updated"] += 1
-                cache.observe_download_audio(path, ffprobe)
-            except GenreHardlinkSkipped:
-                counts["skipped_hardlinks"] += 1
-            except Exception as exc:
-                fail(path, exc)
-            finally:
-                progress.advance()
+    from contextlib import closing
+    with AudioTagCache(root=root, config=config) as cache:
+        with closing(iter_staged_missing_metadata(plans, root, ffmpeg, ffprobe, cache=cache)) as results:
+            for (entry, updates), staged in results:
+                path = entry["path"]
+                try:
+                    if isinstance(staged, Exception):
+                        raise staged
+                    publish_missing_metadata(path, staged, cache=cache, stamp=entry["stamp"])
+                    counts["updated"] += 1
+                    cache.observe_download_audio(path, ffprobe)
+                except GenreHardlinkSkipped:
+                    counts["skipped_hardlinks"] += 1
+                except Exception as exc:
+                    fail(path, exc)
+                finally:
+                    Progress.advance_overall()
     report()
 
 
