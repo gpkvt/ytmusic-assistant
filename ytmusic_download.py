@@ -9204,6 +9204,48 @@ def replace_missing_metadata(path, updates, original, ffmpeg, ffprobe, *, cache,
         staged[0].unlink(missing_ok=True)
 
 
+def iter_staged_missing_metadata(plans, root, ffmpeg, ffprobe, *, cache):
+    """Yield bounded, independently verified stages in deterministic plan order."""
+    from contextlib import closing
+
+    staged_paths = set()
+    staged_lock = threading.Lock()
+
+    def prepare(plan):
+        entry, updates = plan
+        path = entry["path"]
+        if not cache.eligible(path) or cache.stamp(path) != entry["stamp"]:
+            raise DownloadError("Audio changed after preview.")
+        genre_refresh_stat(path)
+        original = genre_probe(path, ffprobe)
+        if genre_probe_tags(original) != entry["tags"]:
+            raise DownloadError("Audio tags changed after preview.")
+        staged = stage_missing_metadata(path, updates, original, ffmpeg, ffprobe,
+                                        cache=cache, stamp=entry["stamp"])
+        with staged_lock:
+            staged_paths.add(staged[0])
+        return staged
+
+    try:
+        # Only the owner publishes or touches SQLite. The shared helper
+        # bounds in-flight stages and drains running jobs on cancellation.
+        with closing(parallel_results(plans, "Staging missing metadata", prepare,
+                                      lambda plan: plan[0]["path"].relative_to(root),
+                                      capture_errors=True)) as results:
+            for plan, staged in results:
+                try:
+                    yield plan, staged
+                finally:
+                    if not isinstance(staged, Exception):
+                        staged[0].unlink(missing_ok=True)
+                        with staged_lock:
+                            staged_paths.discard(staged[0])
+    finally:
+        # The pool has joined: discard even successful unconsumed stages.
+        for temporary in staged_paths:
+            temporary.unlink(missing_ok=True)
+
+
 @timed_progress("Adding missing metadata")
 def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, config=None):
     """Repair missing embedded tags in the existing library, without downloading."""
@@ -9361,54 +9403,21 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
     Progress.plan_overall(len(plans))
     from contextlib import closing
     with AudioTagCache(root=root, config=config) as cache:
-        staged_paths = set()
-        staged_lock = threading.Lock()
-
-        def prepare(plan):
-            entry, updates = plan
-            path = entry["path"]
-            if not cache.eligible(path) or cache.stamp(path) != entry["stamp"]:
-                raise DownloadError("Audio changed after preview.")
-            genre_refresh_stat(path)
-            original = genre_probe(path, ffprobe)
-            if genre_probe_tags(original) != entry["tags"]:
-                raise DownloadError("Audio tags changed after preview.")
-            staged = stage_missing_metadata(path, updates, original, ffmpeg, ffprobe,
-                                            cache=cache, stamp=entry["stamp"])
-            with staged_lock:
-                staged_paths.add(staged[0])
-            return staged
-
-        try:
-            # The shared helper bounds in-flight stages to twice the worker
-            # count, drains running work on cancellation, and yields in plan
-            # order. Only the owner publishes or touches SQLite.
-            with closing(parallel_results(plans, "Writing missing metadata", prepare,
-                                          lambda plan: plan[0]["path"].relative_to(root),
-                                          capture_errors=True)) as results:
-                for (entry, updates), staged in results:
-                    path = entry["path"]
-                    try:
-                        if isinstance(staged, Exception):
-                            raise staged
-                        publish_missing_metadata(path, staged, cache=cache, stamp=entry["stamp"])
-                        counts["updated"] += 1
-                        cache.observe_download_audio(path, ffprobe)
-                    except GenreHardlinkSkipped:
-                        counts["skipped_hardlinks"] += 1
-                    except Exception as exc:
-                        fail(path, exc)
-                    finally:
-                        if not isinstance(staged, Exception):
-                            staged[0].unlink(missing_ok=True)
-                            with staged_lock:
-                                staged_paths.discard(staged[0])
-                        Progress.advance_overall()
-        finally:
-            # The iterator is closed and the pool joined before cleanup, so
-            # even successful but unconsumed stages are removed on Ctrl+C.
-            for temporary in staged_paths:
-                temporary.unlink(missing_ok=True)
+        with closing(iter_staged_missing_metadata(plans, root, ffmpeg, ffprobe, cache=cache)) as results:
+            for (entry, updates), staged in results:
+                path = entry["path"]
+                try:
+                    if isinstance(staged, Exception):
+                        raise staged
+                    publish_missing_metadata(path, staged, cache=cache, stamp=entry["stamp"])
+                    counts["updated"] += 1
+                    cache.observe_download_audio(path, ffprobe)
+                except GenreHardlinkSkipped:
+                    counts["skipped_hardlinks"] += 1
+                except Exception as exc:
+                    fail(path, exc)
+                finally:
+                    Progress.advance_overall()
     report()
 
 
