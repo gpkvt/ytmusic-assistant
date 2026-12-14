@@ -529,6 +529,7 @@ class Progress:
         self._diagnostic_region = None
         self._stdout_region = None
         self._stdout_capacity = 0
+        self._stdout_height = 0
         self.drawn_width = None
         self.started = 0.0
         self.parent = None
@@ -1073,6 +1074,7 @@ class Progress:
         room = width - len(hint) - 1
         height = self.terminal_height() if height is None else height
         capacity = self.diagnostic_capacity(height) if capacity is None else capacity
+        capacity = self.session_pager_capacity(capacity)
         total = len(Progress._operation.diagnostics)
         if (keys or prompt) and capacity and total > capacity:
             start, end = self.diagnostic_window(capacity)
@@ -1124,6 +1126,18 @@ class Progress:
         overall.prompt_cursor = 0
         overall.diagnostic_offset = 0
 
+    def session_pager_capacity(self, stderr_capacity):
+        """Choose a scroll step from the occupied stream areas."""
+        history = Progress._operation.diagnostics
+        if Progress._session_root is None or not isinstance(history, SessionMessageHistory):
+            return stderr_capacity
+        capacities = []
+        if history.stream_indices[False] and self._stdout_height:
+            capacities.append(max(1, self._stdout_capacity))
+        if history.stream_indices[True] and stderr_capacity:
+            capacities.append(stderr_capacity)
+        return min(capacities) if capacities else stderr_capacity
+
     def diagnostic_window(self, capacity):
         """Return a chronological page; live output starts after the last prompt."""
         overall = Progress._operation
@@ -1147,6 +1161,7 @@ class Progress:
             width = self.terminal_width()
             self.prepare_message_history(width)
             _, _, capacity, _ = self.message_layout(width, height, self.dashboard_lines(width, height))
+            capacity = self.session_pager_capacity(capacity)
             if not capacity:
                 return False
             self.diagnostic_window(capacity)
@@ -1541,6 +1556,7 @@ class Progress:
         prompting = overall.prompt_question is not None
         session = Progress._session_root is not None
         self._stdout_capacity = 0
+        self._stdout_height = 0
         self._stdout_region = None
         if not session:
             reserved = min(available, self.diagnostic_capacity(height))
@@ -1561,6 +1577,7 @@ class Progress:
         if not prompting and not final and available:
             stdout_height = max(1, stdout_height)
         reserved = max(0, available - stdout_height - separator - editor)
+        self._stdout_height = stdout_height
         # During input, the upper pane shows the preview, not worker activity.
         # During history review, prefer stdout history over transient workers.
         phase = []
