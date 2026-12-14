@@ -91,6 +91,21 @@ def wrap_message_rows(line, width):
     yield line[start:]
 
 
+def wrap_report_rows(text, width):
+    """Wrap dashboard text at word boundaries without splitting wide glyphs."""
+    width = max(2, width)
+    while terminal_cells(text) > width:
+        head = progress_width(text, width)
+        boundary = head.rfind(" ")
+        if boundary > 0:
+            yield head[:boundary]
+            text = text[boundary + 1:]
+        else:
+            yield head
+            text = text[len(head):]
+    yield text
+
+
 class SessionMessageHistory:
     """Full session history, with compact row indices and private temporary storage."""
 
@@ -732,7 +747,7 @@ class Progress:
     @staticmethod
     def new_phase_benchmark(name):
         return dict(name=progress_text(name, width=None), seconds=0.0, count=0,
-                    counted=False, peak=None, visited=False, restored=False)
+                    counted=False, visited=False, restored=False)
 
     def begin_phase_benchmark(self, index, *, owner=None):
         """Start a wall-clock interval, accumulating repeated phase visits."""
@@ -774,7 +789,7 @@ class Progress:
         """All measured phases, including explicit skips and unentered stages."""
         if not self.phase_benchmarks:
             return []
-        rows = ["Phase benchmarks"]
+        rows = list(wrap_report_rows("Phase benchmarks", width))
         active_index, started = self.benchmark_active or (None, None)
         for index, row in enumerate(self.phase_benchmarks):
             if not row["visited"]:
@@ -794,8 +809,8 @@ class Progress:
             if terminal_cells(label + "  " + detail) <= width:
                 rows.append(label + " " * (width - terminal_cells(label + detail)) + detail)
             else:
-                rows.extend(wrap_message_rows(label, width))
-                rows.extend(wrap_message_rows("  " + detail, width))
+                rows.extend(wrap_report_rows(label, width))
+                rows.extend(wrap_report_rows("  " + detail, width))
         return rows
 
     @classmethod
@@ -1002,6 +1017,8 @@ class Progress:
                 if self.parent is not None and Progress._visible:
                     self.parent.inherit_frame(self)
                 Progress._current = self.parent
+                if Progress._operation is not None and Progress._operation.benchmark_owner is self:
+                    Progress._operation.finish_phase_benchmark()
                 if self.parent is None:
                     Progress.stop_keys()
                 self.thread = None
@@ -1764,6 +1781,7 @@ class Progress:
             collection = collection_progress_snapshot()
             if collection is not None:
                 overall.collection_snapshot = collection
+            overall.stats_refreshed_at = time.monotonic()
         stats = overall.collection_snapshot or {}
         fields = (("Songs", "song_title_credit_pairs"),
                   ("Albums", "album_credit_title_year_groups"),
@@ -1772,7 +1790,7 @@ class Progress:
         for label, key in fields:
             value = stats.get(key)
             lines.append(f"{label}: {value:,}" if value is not None else f"{label}: unavailable")
-        return [part for line in lines for part in wrap_message_rows(line, width)]
+        return [part for line in lines for part in wrap_report_rows(line, width)]
 
     def final_summary_lines(self, width):
         """Keep the complete result and an intact exit indicator at normal widths."""
@@ -1791,9 +1809,9 @@ class Progress:
         tail = f"{timer} | {title} (exit {code})"
         if terminal_cells(tail) > width:
             tail = f"{timer} | exit {code}"
-        rows = list(wrap_message_rows(text, width))
+        rows = list(wrap_report_rows(text, width))
         if details:
-            rows.extend(wrap_message_rows(details, width))
+            rows.extend(wrap_report_rows(details, width))
         if terminal_cells(tail) <= width:
             rows.append(tail)
         else:

@@ -22,6 +22,8 @@ def operation(monkeypatch):
     overall.stats_refreshed_at = 100.0
     overall.collection_snapshot = dict(song_title_credit_pairs=1234,
                                        album_credit_title_year_groups=57, artist_names=42)
+    monkeypatch.setattr(dl, "collection_progress_snapshot",
+                        lambda: overall.collection_snapshot or {})
     root = dl.Progress("Ready")
     root.stream = stderr
     monkeypatch.setattr(dl.Progress, "_operation", overall)
@@ -104,6 +106,24 @@ def test_full_final_layout_and_scrollback(operation):
     assert "Example warning" in output[-1]
     assert not any("Genres:" in line or "Musical taste" in line for line in output)
     assert stderr.getvalue() == ""
+
+
+def test_direct_scope_benchmark_ignores_nested_count(operation):
+    root, overall, clock, _, _ = operation
+    scope = dl.Progress("Catalogue")
+    scope.stream = root.stream
+    overall.phase_benchmarks.append(overall.new_phase_benchmark(scope.title))
+    overall.begin_phase_benchmark(0, owner=scope)
+    dl.Progress._current = scope
+    scope.advance(5)
+    nested = dl.Progress("Auxiliary")
+    nested.stream = root.stream
+    dl.Progress._current = nested
+    nested.advance(50)
+    clock[0] += 2
+    overall.finish_phase_benchmark()
+    assert overall.phase_benchmarks[0]["count"] == 5
+    assert "150.0/min" in "\n".join(overall.phase_benchmark_lines(80))
 
 
 def test_narrow_stacked_layout_and_unavailable_counts(operation, monkeypatch):

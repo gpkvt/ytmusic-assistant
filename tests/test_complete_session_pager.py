@@ -30,6 +30,7 @@ def session(monkeypatch):
     monkeypatch.setattr(root, "terminal_width", lambda: 100)
     monkeypatch.setattr(root, "terminal_height", lambda: 20)
     monkeypatch.setattr(root, "sample_throughput", lambda: None)
+    monkeypatch.setattr("ytmusic_download.collection_progress_snapshot", lambda: {})
     monkeypatch.setattr(root, "dashboard_lines", lambda *args: [])
     monkeypatch.setattr(root, "dashboard_layout", lambda *args: ([], None, 0, 0))
     with SessionMessageHistory() as history:
