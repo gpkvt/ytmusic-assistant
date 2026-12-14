@@ -71,7 +71,7 @@ _arguments -s -S \
     '--stats-output=[HTML report file or directory]:path:_files' \
     '--letterboxd-file=[Letterboxd export]:path:_files' \
     '--steam-file=[Steam CSV or JSON]:file:_files' \
-    '--steam-collections-file=[Steam sharedconfig.vdf]:file:_files' \
+    '--steam-collections-file=[Steam collection JSON or sharedconfig.vdf]:file:_files' \
     '--steam-collection=[Exact Steam collection tag]:tag:' \
     '--db-limit=[Database page size]:rows:' \
     '--db-offset=[Database row offset]:rows:' \

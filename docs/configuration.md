@@ -131,7 +131,7 @@ Enter your own values (illustrative placeholders below):
 {"steamid":"YOUR_17_DIGIT_STEAMID64","api_key":"YOUR_32_CHARACTER_API_KEY"}
 ```
 
-The configuration must be a private user-owned regular file; redirects are rejected and errors do not display the request URL. Letterboxd uses local exports only and requires no configuration. See [film and game soundtracks](downloads.md#film-and-game-soundtracks).
+The configuration must be a private user-owned regular file; redirects are rejected and errors do not display the request URL. Steam favorites commands also use this SteamID64 to locate the matching local Steam collection cache automatically (modern JSON or legacy VDF). Keep Steam synced; its local snapshot may lag the cloud. Explicit file options override detection. Letterboxd uses local exports only and requires no configuration. See [film and game soundtracks](downloads.md#film-and-game-soundtracks).
 
 ## Privacy
 

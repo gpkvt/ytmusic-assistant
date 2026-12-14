@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Automatically detect the configured Steam account's local favorites collection cache (modern JSON or legacy VDF), join static membership with authorized game metadata, and retain explicit file fallback without prompting when detection succeeds.
+
 - Show official account-export and Steam Cloud download links, legacy collection-file fallback instructions and Steam API key guidance before favorites-source prompts and in noninteractive diagnostics. Explain why username-only favorites retrieval is unavailable.
 
 - Route Steam and Letterboxd favorites shorthand commands directly to soundtrack discovery or source listings before local AI planning, with an explicit interactive source-path prompt or actionable file-option error.
