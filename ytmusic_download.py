@@ -9492,6 +9492,96 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
 
 
 
+def delete_playlist_request(command):
+    """Select a uniquely named local M3U/M3U8; never infer a remote deletion."""
+    match = re.fullmatch(r"\s*(?:delete|remove)\s+(?:local\s+)?playlist\s+(.+?)\s*", command or "", re.I)
+    if not match:
+        return None
+    name = match[1].strip()
+    if len(name) >= 2 and name[0] == name[-1] and name[0] in "\"'":
+        name = name[1:-1].strip()
+    if not name or len(name) > 150 or not name.isprintable():
+        raise DownloadError("Specify a single local playlist title or relative filename.")
+    return name
+
+
+@timed_progress("Deleting local playlist")
+def delete_local_playlist(name, args, confirm=input, *, root=None, config=None):
+    """Quarantine the manifest only; preserve every referenced audio file."""
+    root = Path(root if root is not None else Path.home() / "Music").absolute()
+    config = Path(config if config is not None else
+                  Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant")
+    if not root.is_dir() or root.is_symlink() or root.resolve() != root:
+        raise DownloadError("Music directory missing or a symbolic link.")
+    if not isinstance(name, str) or not name.strip() or len(name) > 150 or not name.isprintable():
+        raise DownloadError("Invalid local playlist name.")
+    requested = Path(name)
+    if requested.is_absolute() or any(p in (".", "..") for p in requested.parts):
+        raise DownloadError("Use a playlist title or library-relative filename.")
+    def scan_error(_):
+        raise DownloadError("Cannot completely scan local playlists; nothing moved.")
+    def find():
+        paths = list(progress_iter(local_playlist_paths(root, scan_error), "Finding local playlists",
+                                  lambda p: p.relative_to(root)))
+        if len(requested.parts) > 1:
+            return [p for p in paths if norm(str(p.relative_to(root))) == norm(name)]
+        return [p for p in paths if norm(p.name) == norm(name) or norm(p.stem) == norm(name)]
+    work = operation_resume_work()
+    key = ["playlist-delete-plan", norm(name)]
+    approved = work.get("operation-unit", key) if work is not None else None
+    if approved is not None:
+        if (not isinstance(approved, list) or len(approved) != 2 or not isinstance(approved[0], str)
+                or not isinstance(approved[1], list) or len(approved[1]) != 5
+                or any(type(v) is not int for v in approved[1])):
+            raise DownloadError("Invalid saved playlist deletion scope.")
+        relative = Path(approved[0])
+        if (not relative.parts or relative.is_absolute() or str(relative) != approved[0]
+                or any(p in (".", "..") for p in relative.parts)
+                or relative.suffix.lower() not in {".m3u", ".m3u8"}):
+            raise DownloadError("Unsafe saved playlist deletion path.")
+        path = root / relative
+    else:
+        matches = find()
+        if len(matches) != 1:
+            for path in matches:
+                print("  " + progress_text(path.relative_to(root)))
+            raise DownloadError("Local playlist not found or ambiguous; use its exact library-relative filename.")
+        path = matches[0]
+    def report(moved=0, cancelled=False, quarantine=None, absent=False):
+        command_summary(f"Playlist deletion: {moved} quarantined; audio unchanged"
+                        + ("; cancelled" if cancelled else "; already absent" if absent else ""))
+        if quarantine:
+            print("Recoverable playlist: " + progress_text(quarantine / path.relative_to(root)))
+        record_json_result("playlist_delete", {"playlist": str(path.relative_to(root)), "moved": moved,
+                          "preview": bool(args.dry_run), "cancelled": cancelled, "absent": absent,
+                          "quarantine": str(quarantine) if quarantine else None})
+        return 0
+    try:
+        state = delete_playlist_state(root, path)
+    except FileNotFoundError:
+        if approved is not None and not os.path.lexists(path):
+            return report(absent=True)
+        raise DownloadError("Playlist disappeared; nothing moved.") from None
+    if not state[3] or state[0] != state[1] or (approved is not None and list(state[0]) != approved[1]):
+        raise DownloadError("Playlist is linked, non-owned or changed; retained.")
+    print("Delete local playlist: " + progress_text(path.relative_to(root))
+          + f" | {state[0][2]:,} bytes. Audio files will be retained.")
+    if args.dry_run:
+        return report()
+    if not getattr(args, "yes", False) and confirm("Quarantine this local playlist? [y/N] ").strip().lower() not in ("y", "yes"):
+        return report(cancelled=True)
+    if work is not None and approved is None:
+        work.put("operation-unit", key, [str(path.relative_to(root)), list(state[0])])
+    if delete_playlist_state(root, path) != state:
+        raise DownloadError("Playlist changed since preview; retained.")
+    quarantine = Path(tempfile.mkdtemp(prefix=".ytmusic-deleted-playlist-", dir=root.parent))
+    status_print("info", "Quarantine: " + progress_text(quarantine), file=sys.stderr)
+    # The same move primitive verifies regular owned single-link paths and
+    # stamps; its checks are not audio-format dependent.
+    orphan_move(root, path, state[0], quarantine)
+    return report(1, quarantine=quarantine)
+
+
 def delete_artist_request(command):
     """Recognize only explicit local all-songs-by-artist commands."""
     command = (command or "").strip()
@@ -13479,6 +13569,7 @@ _OPERATION_COMMANDS = {
     "tag-cache": "Refresh tag cache", "hardlinks": "Hardlink identical files",
     "number-tracks": "Number album tracks", "artwork": "",
     "orphans": "Remove orphan files", "artist-delete": "Delete all songs by {artist}",
+    "playlist-delete": "Delete local playlist {playlist}",
     "sync": "Copy music as MP3", "taste-all": "Refresh taste",
     "taste-limusic": "Refresh Limusic taste",
     "taste-lastfm-all": "Refresh taste from all my Last.fm tracks",
@@ -13500,7 +13591,7 @@ _OPERATION_OPTIONS = {
     "sync": {"source", "destination", "quality", "workers", "require_smb"},
     "taste-all": {"lastfm_file", "listenbrainz_file", "limusic_db"},
     "taste-limusic": {"limusic_db"}, "orphans": {"limusic_db", "orphan_auth"},
-    "artist-delete": {"artist"},
+    "artist-delete": {"artist"}, "playlist-delete": {"playlist"},
     "taste-lastfm-all": {"lastfm_file"}, "taste-lastfm-loved": {"lastfm_file"},
     "taste-lastfm-recent": {"lastfm_file", "count"},
     "taste-listenbrainz-export": {"listenbrainz_file"},
@@ -13573,6 +13664,10 @@ def operation_resume_command(recipe):
         if "artist" not in options or not options["artist"].strip():
             raise DownloadError("Missing saved artist name.")
         return command.format(artist=options["artist"])
+    if kind == "playlist-delete":
+        if "playlist" not in options or not options["playlist"].strip():
+            raise DownloadError("Missing saved playlist name.")
+        return command.format(playlist=options["playlist"])
     if "{count}" in command:
         if "count" not in options:
             raise DownloadError("Missing saved history count.")
@@ -13734,7 +13829,7 @@ def run_resumable_operation(config, recipe, args, callback, *, path=None):
         return callback()
     config = Path(config)
     try:
-        destructive = recipe["kind"] in {"orphans", "artist-delete"}
+        destructive = recipe["kind"] in {"orphans", "artist-delete", "playlist-delete"}
         if destructive:
             config.mkdir(mode=0o700, parents=True, exist_ok=True)
         with resume_cleanup_lock(config, exclusive=destructive):
@@ -14571,8 +14666,9 @@ def print_download_summary(jobs, unavailable, interrupted=False):
     resumed = sum(job.resumed for job in jobs.values())
     mismatches = sum(job.mismatch for job in jobs.values())
     post_failed = sum(bool(job.post_errors) for job in jobs.values())
-    print("\nDownload summary" + (" (interrupted)" if interrupted else ""))
-    print(f"  Files: {counts['downloaded']} downloaded | {counts['skipped']} skipped | {counts['failed']} failed | {counts['pending']} not completed")
+    command_summary(f"Download: {counts['downloaded']} downloaded | {counts['skipped']} skipped | "
+                    f"{counts['failed']} failed | {counts['pending']} pending"
+                    + (" | interrupted" if interrupted else ""))
     if counts["linked"]:
         print(f"  Reused by hardlink: {counts['linked']}")
     print(f"  Recovery: {len(partial_keys)} with partial data retained | {resumed} resume candidates | {retried} retried | {mismatches} duration warnings | {counts['recovered']} recovered from staging")
