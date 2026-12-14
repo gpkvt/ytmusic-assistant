@@ -8946,6 +8946,7 @@ def orphan_youtube_evidence(yt):
     ambiguous recording IDs, conflicting ratings and ambiguous release names.
     """
     observed, negative, neutral = {}, {}, set()
+    video_keys, protected_videos, loved_videos, neutral_videos = {}, set(), set(), set()
     loved, protected = set(), set()
 
     def rows(value):
@@ -8959,6 +8960,16 @@ def orphan_youtube_evidence(yt):
         return rows(value.get("tracks"))
 
     def collect(row, *, liked=False, playlist=False):
+        video = row.get("videoId")
+        rating = row.get("likeStatus")
+        has_id = valid_id(video, "song")
+        if has_id:
+            if playlist:
+                protected_videos.add(video)
+            if liked or rating == "LIKE":
+                loved_videos.add(video)
+            if rating == "INDIFFERENT":
+                neutral_videos.add(video)
         title = row.get("title")
         artists = credits(row)
         if not isinstance(title, str) or MusicMetadataTagger.missing(title):
@@ -8966,15 +8977,14 @@ def orphan_youtube_evidence(yt):
         key = orphan_song_key(title, artists)
         if key is None:
             return
-        rating = row.get("likeStatus")
         if liked or rating == "LIKE":
             loved.add(key)
         if playlist:
             protected.add(key)
-        video = row.get("videoId")
-        if not valid_id(video, "song"):
+        if not has_id:
             return
         observed.setdefault(key, set()).add(video)
+        video_keys.setdefault(video, set()).add(key)
         if rating == "INDIFFERENT":
             neutral.add(key)
         elif rating == "DISLIKE" and not liked and not playlist:
@@ -9019,11 +9029,21 @@ def orphan_youtube_evidence(yt):
         for row in tracks:
             collect(row, playlist=True)
 
-    disliked = {
-        key: albums for key, albums in negative.items()
-        if len(observed[key]) == 1 and key not in neutral and key not in loved
-        and key not in protected and len(albums - {""}) <= 1
-    }
+    # A playlist item can lack title/credit metadata while retaining a valid
+    # ID. Resolve such protection against the other returned musical rows.
+    for video in protected_videos:
+        protected.update(video_keys.get(video, ()))
+    for video in loved_videos:
+        loved.update(video_keys.get(video, ()))
+    for video in neutral_videos:
+        neutral.update(video_keys.get(video, ()))
+    disliked = {}
+    for key, albums in negative.items():
+        videos = observed[key]
+        if (len(videos) == 1 and key not in neutral and key not in loved
+                and key not in protected and len(albums - {""}) <= 1
+                and len(video_keys[next(iter(videos))]) == 1):
+            disliked[key] = albums
     return disliked, loved, protected
 
 
@@ -9308,13 +9328,14 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
     counts["candidates"] = len(candidates)
     counts["candidate_bytes"] = sum(row[2][2] for row in candidates)
     counts["protected_or_not_orphan"] = len(entries) - len(candidates)
+    youtube_disliked_identities = len(yd)
     counts["moved"] = counts["changed"] = counts["failed"] = 0
 
     def report(quarantine=None, cancelled=False):
         result = dict(counts, dry_run=bool(args.dry_run), cancelled=cancelled,
                       listenbrainz_checked=lb_available, limusic_checked=lm_available,
                       youtube_music_checked=yt_available,
-                      youtube_music_disliked_identities=len(yd),
+                      youtube_music_disliked_identities=youtube_disliked_identities,
                       youtube_music_dislike_candidates=sum("youtube-music-dislike" in row[3] for row in candidates),
                       quarantine=str(quarantine) if quarantine else None)
         print(f"Orphan cleanup: {counts['candidates']:,} candidate(s), "
