@@ -27,7 +27,8 @@ def operation(monkeypatch):
         prose="Rock and pop are leading genres.",
         consumption=[dict(label="Last.fm", count=4321, unit="scrobbles")],
         daily=[("2026-12-13", {"Last.fm": 15})],
-        tags=[("Genres", [("Rock", 100)])],
+        tags=[("Genres", [("Rock", 100)]), ("Artists", [("Example Artist", 80)]),
+              ("Songs", [("Example Song", 60)]), ("Albums", [("Example Album", 40)])],
     )
     monkeypatch.setattr(dl, "collection_progress_snapshot",
                         lambda: overall.collection_snapshot or {})
@@ -119,8 +120,10 @@ def test_full_final_layout_and_scrollback(operation):
     assert any("Genres: 17" in line for line in output)
     assert any("Musical taste" in line for line in output)
     assert any("Last.fm: 4,321 scrobbles" in line for line in output)
-    assert any("Daily UTC 2026-12-13" in line for line in output)
+    assert not any("Daily UTC" in line for line in output)
     assert any("Genre tags" in line and "Rock" in line for line in output)
+    assert all(any(category + " tags" in line for line in output)
+               for category in ("Artist", "Song", "Album"))
     assert stderr.getvalue() == ""
 
 

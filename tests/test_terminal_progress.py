@@ -1255,7 +1255,7 @@ def test_dashboard_uses_fixed_height_and_preserves_workers(terminal, monkeypatch
         assert "Work" in lines[9] and "Worker 0" in lines[10]
 
 
-def test_single_line_taste_tags_and_daily_counts(terminal, monkeypatch):
+def test_single_line_taste_tags_omit_daily_counts(terminal, monkeypatch):
     categories = [("Genres", [(f"Genre {i}", 100 - i) for i in range(10)]),
                   ("Artists", [(f"Artist {i}", 90 - i) for i in range(10)])]
     monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {})
@@ -1274,17 +1274,15 @@ def test_single_line_taste_tags_and_daily_counts(terminal, monkeypatch):
         for width, height in ((80, 32), (120, 32), (160, 60)):
             lines = phase.render_lines(width, height)
             joined = "\n".join(lines)
-            assert "Daily UTC 2026-12-12: FM 15 | LB - | LM 10" in joined
-            assert "Daily UTC 2026-12-11: FM - | LB 20 | LM -" in joined
+            assert "Daily UTC" not in joined
             assert "Genre tags" in joined and "Artist tags" in joined
-            assert joined.index("Daily UTC 2026-12-11") < joined.index("Genre tags")
             assert joined.count("Genre tags") == joined.count("Artist tags") == 1
             assert len(lines) == height
             assert all(dl.terminal_cells(line) <= width for line in lines)
             assert "Overall progress" in lines[-1]
 
 
-def test_daily_dates_take_priority_over_tag_rows(terminal, monkeypatch):
+def test_tag_cloud_takes_priority_over_daily_rows(terminal, monkeypatch):
     daily = [(f"2026-12-{day:02d}", {"Last.fm": day}) for day in range(12, 5, -1)]
     monkeypatch.setattr(dl, "collection_progress_snapshot", lambda: {
         "cached_audio_records": 10, "song_title_credit_pairs": 9,
@@ -1292,7 +1290,8 @@ def test_daily_dates_take_priority_over_tag_rows(terminal, monkeypatch):
     })
     monkeypatch.setattr(dl, "taste_progress_snapshot", lambda: {
         "prose": "Leading genre is Rock.",
-        "tags": [("Genres", [("Rock", 100)]), ("Artists", [("Artist", 90)])],
+        "tags": [("Genres", [("Rock", 100)]), ("Artists", [("Artist", 90)]),
+                 ("Songs", [("Song", 80)]), ("Albums", [("Album", 70)])],
         "consumption": [
             {"label": "Last.fm (recent)", "count": 100, "unit": "scrobbles"},
             {"label": "ListenBrainz (recent sample)", "count": 50, "unit": "listens"},
@@ -1303,12 +1302,14 @@ def test_daily_dates_take_priority_over_tag_rows(terminal, monkeypatch):
     with dl.Progress.operation(), dl.Progress("Work") as phase:
         phase.note("Current item")
         narrow = phase.collection_lines(80, 32, max_rows=11)
-        assert [row for row in narrow if row.startswith("Daily UTC")] == phase.daily_listen_lines(daily[:4])
-        assert not any("tags (0" in row for row in narrow)
+        assert not any(row.startswith("Daily UTC") for row in narrow)
         assert any(row.startswith("Musical taste") for row in narrow)
+        for category in ("Genre", "Artist", "Song", "Album"):
+            assert any(row.startswith(category + " tags") for row in narrow)
         wide = "\n".join(phase.render_lines(160, 50))
-        assert all(row in wide for row in phase.daily_listen_lines(daily))
-        assert wide.index("Daily UTC 2026-12-06") < wide.index("Genre tags")
+        assert "Daily UTC" not in wide
+        assert all(category + " tags" in wide for category in ("Genre", "Artist", "Song", "Album"))
+        assert dl.Progress._operation.taste_snapshot["daily"] == daily
 
 
 def test_dashboard_sections_and_graph_key_legend(terminal, monkeypatch):
@@ -1324,12 +1325,11 @@ def test_dashboard_sections_and_graph_key_legend(terminal, monkeypatch):
     })
     with dl.Progress.operation(), dl.Progress("Work") as phase:
         rows = phase.collection_lines(80, 50)
-        assert [i for i, row in enumerate(rows) if not row] == [3, 5, 8, 10]
-        assert rows[6:8] == phase.daily_listen_lines(dl.Progress._operation.taste_snapshot["daily"])
-        assert "Rock" in rows[9] and "Genre tags" in rows[11]
+        assert [i for i, row in enumerate(rows) if not row] == [3, 5, 7]
+        assert "Rock" in rows[6] and "Genre tags" in rows[8]
+        assert not any(row.startswith("Daily UTC") for row in rows)
         compact = phase.collection_lines(80, 32, max_rows=7)
-        assert "" not in compact
-        assert all(row in compact for row in rows[6:8])
+        assert [row for row in compact if row] == [row for row in rows if row]
         with monkeypatch.context() as m:
             # Simulate the already-tested foreground-TTY opt-in state.
             m.setattr(dl.Progress, "_key_state", (0, None))
