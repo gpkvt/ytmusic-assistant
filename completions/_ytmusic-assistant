@@ -1,0 +1,88 @@
+#compdef ytmusic-assistant
+
+_ytmusic_assistant_requests() {
+    local -a requests
+    requests=(
+        'Search for' 'Search songs for' 'Search videos for'
+        'Search albums for' 'Search artists for' 'Search playlists for'
+        'Search YouTube Music for' 'Search catalogue for'
+        'List all playlists' 'Show my playlists' 'Create a playlist'
+        'Recommend' 'Add' 'Import playlist' 'Migrate playlist'
+        'Download' 'Download retry file' 'Complete all albums'
+        'Add missing metadata' 'Refresh audio tag cache' 'Rename album tracks'
+        'Remove orphan files' 'Delete all songs by' 'Delete local playlist'
+        'Clean resume' 'Copy music as MP3'
+        'Inspect databases' 'Inspect database' 'Browse database' 'Search database'
+        'Catalog status' 'Technical status' 'Music status' 'Taste status'
+        'Show Catalog status' 'Show Technical status' 'Show Music status' 'Show Taste status'
+        'Refresh taste' 'Refresh Limusic taste' 'Refresh ListenBrainz taste'
+        'Refresh taste from all my Last.fm tracks'
+        'Refresh taste from all my loved tracks on Last.fm'
+        'Refresh taste from all my loved tracks on ListenBrainz'
+        'Refresh taste from all my hated tracks on ListenBrainz'
+        'List all my loved tracks on Last.fm'
+        'Generate taste tag cloud as HTML'
+        'Export weekly stats website' 'Export monthly stats website'
+        'Export yearly stats website' 'Export stats overview website'
+        'List soundtracks of my owned Steam games'
+    )
+    _wanted requests expl 'music request' compadd -M 'm:{a-zA-Z}={A-Za-z}' -a requests
+}
+
+_arguments -s -S \
+    '(-h --help)'{-h,--help}'[Show help]' \
+    '--version[Show installed version]' \
+    '--backend=[Local AI backend]:backend:(auto server cli)' \
+    '--server=[Local inference endpoint]:URL:' \
+    '--model=[GGUF path or server model identifier]:model:_files' \
+    '--auth=[YouTube Music request-header JSON]:authentication file:_files' \
+    '--timeout=[Local AI timeout in seconds]:seconds:' \
+    '--dry-run[Preview without changes]' \
+    '--no-progress[Disable live terminal progress]' \
+    '(--no-resume --no-resume-notice)'{--no-resume,--no-resume-notice}'[Suppress automatic resume and notices]' \
+    '--graph-interval=[Graph sampling interval]:seconds:' \
+    '--graph-history=[Graph history limit]:samples:' \
+    '--progress-refresh=[Screen redraw interval]:seconds:' \
+    '--graph-height=[Graph height]:height:(auto 2 3 4 5 6 7 8 9 10 11 12)' \
+    '--graph-style=[Graph style]:style:(braille ascii off)' \
+    '(--progress-keys --no-progress-keys)'{--progress-keys,--no-progress-keys}'[Enable or disable progress keys]' \
+    '(--progress-mouse --no-progress-mouse)'{--progress-mouse,--no-progress-mouse}'[Enable or disable progress mouse input]' \
+    '--json[Emit a single JSON object]' \
+    '--genre-batch-size=[Genre inference batch size]:size:' \
+    '--lastfm-file=[Local Last.fm CSV]:file:_files' \
+    '--listenbrainz-file=[ListenBrainz history ZIP]:file:_files' \
+    '--limusic-db=[Limusic SQLite database]:file:_files' \
+    '--stats-timezone=[IANA timezone]:timezone:' \
+    '--stats-output=[HTML report file or directory]:path:_files' \
+    '--letterboxd-file=[Letterboxd export]:path:_files' \
+    '--steam-file=[Steam CSV or JSON]:file:_files' \
+    '--steam-collections-file=[Steam sharedconfig.vdf]:file:_files' \
+    '--steam-collection=[Exact Steam collection tag]:tag:' \
+    '--db-limit=[Database page size]:rows:' \
+    '--db-offset=[Database row offset]:rows:' \
+    '--source=[MP3 sync source directory]:directory:_directories' \
+    '--destination=[MP3 sync destination directory]:directory:_directories' \
+    '--quality=[LAME VBR quality]:quality:(0 1 2 3 4 5 6 7 8 9)' \
+    '(-j --workers)'{-j+,--workers=}'[Parallel worker count]:workers:' \
+    '--require-smb[Require an SMB or GVFS destination]' \
+    '(--sync-mp3 --copy-mp3)'{--sync-mp3,--copy-mp3}'[Copy missing audio as MP3]' \
+    '--resume[Resume a saved operation]' \
+    '--clean-resume[Discard managed resume files after confirmation]' \
+    '--refresh-genres[Refresh genre tags]' \
+    '--benchmark-genres[Benchmark genre inference]' \
+    '(--hardlink-identical --hardlink)'{--hardlink-identical,--hardlink}'[Hardlink byte-identical local audio]' \
+    '--complete-all-albums[Complete discoverable albums]' \
+    '--recheck[Ignore saved album lookup exclusions]' \
+    '--complete-albums=[Complete albums with a minimum song count]:songs:' \
+    '--remove-orphan-files[Quarantine orphan and disliked audio]' \
+    '--number-album-tracks[Number existing album tracks]' \
+    '--refresh-tag-cache[Refresh the local audio-tag cache]' \
+    '--download-artwork[Download missing covers and artist photos]' \
+    '--yes[Accept supported confirmations]' \
+    '--playlist-directory[Store playlist audio in a dedicated directory]' \
+    '--overwrite-tags[Refresh existing metadata]' \
+    '--convert-mp3[Convert downloaded audio to MP3]' \
+    '--prefer-m4a[Prefer native M4A audio]' \
+    '--select-albums[Select releases interactively]' \
+    '--verbose-downloads[Show detailed download output]' \
+    '*:music request:_ytmusic_assistant_requests'
