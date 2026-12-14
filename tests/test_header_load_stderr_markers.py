@@ -14,6 +14,7 @@ def test_system_load_header_compacts_and_caches(monkeypatch):
     monkeypatch.setattr(download.os, "getloadavg", load, raising=False)
     monkeypatch.setattr(download.time, "monotonic", clock)
     monkeypatch.setattr(download.Progress, "_key_state", None)
+    monkeypatch.setattr(download.Progress, "gpu_load", lambda self: ())
 
     with download.Progress.operation():
         root = download.Progress("Working")
