@@ -9265,18 +9265,48 @@ def refresh_tag_cache(args, *, root=None, config=None):
 
 
 def genre_preservation_signature(data, ignored=("genre",)):
-    # Compare unaffected visible tags, chapter metadata and stream properties.
-    # Duration tags in Matroska are muxer-generated and may be reformatted.
+    # Compare unaffected musical tags, chapter metadata and stream properties.
+    # FFmpeg regenerates Matroska/WebM WritingApp (format ENCODER) when
+    # remuxing with a different libavformat version. It is not the stream
+    # encoder or a user-supplied credit. Ignore only recognized Lavf values
+    # for these containers; preserve arbitrary encoder tags and stream tags.
+    format_data = data.get("format", {})
+    matroska = bool({"matroska", "webm"} & set(format_data.get("format_name", "").split(",")))
+
     def tags(item, *, stream=False):
-        return {k.casefold(): v for k, v in item.get("tags", {}).items()
-                if k.casefold() not in ignored and not (stream and k.casefold() == "duration")}
+        result = {k.casefold(): v for k, v in item.get("tags", {}).items()
+                  if k.casefold() not in ignored and not (stream and k.casefold() == "duration")}
+        if (matroska and not stream and
+                re.fullmatch(r"Lavf(?:\d+\.\d+\.\d+)?", str(result.get("encoder", "")))):
+            result.pop("encoder")
+        return result
     streams = []
     for s in data.get("streams", []):
         streams.append(({key: s.get(key) for key in
                          ("codec_type", "codec_name", "profile", "sample_rate", "channels",
                           "channel_layout", "width", "height", "pix_fmt", "extradata_hash",
                           "disposition")}, tags(s, stream=True)))
-    return tags(data.get("format", {})), streams, data.get("chapters", [])
+    return tags(format_data), streams, data.get("chapters", [])
+
+
+def genre_preservation_difference(original, verified, ignored=("genre",)):
+    """Name changed fields without exposing arbitrary embedded tag values."""
+    before, after = (genre_preservation_signature(data, ignored) for data in (original, verified))
+    changed = []
+    def keys(left, right):
+        return sorted(k for k in left.keys() | right.keys()
+                      if k not in left or k not in right or left[k] != right[k])
+    changed.extend("format tag " + progress_text(key, 60) for key in keys(before[0], after[0]))
+    if len(before[1]) != len(after[1]):
+        changed.append("stream count")
+    for index, (old, new) in enumerate(zip(before[1], after[1])):
+        changed.extend(f"stream {index} property {key}" for key in keys(old[0], new[0]))
+        changed.extend(f"stream {index} tag {progress_text(key, 60)}" for key in keys(old[1], new[1]))
+    if before[2] != after[2]:
+        changed.append("chapters")
+    if len(changed) > 8:
+        changed = changed[:8] + [f"+{len(changed) - 8} more"]
+    return ", ".join(changed)
 
 
 def genre_stream_hash(path, ffmpeg):
@@ -9323,8 +9353,9 @@ def replace_genre_only(path, genre, original, ffmpeg, ffprobe):
         verified = genre_probe(temporary, ffprobe)
         if norm(genre_probe_tags(verified).get("genre")) != norm(genre):
             raise DownloadError("Container did not preserve new genre.")
-        if genre_preservation_signature(original) != genre_preservation_signature(verified):
-            raise DownloadError("Non-genre metadata or stream properties would change.")
+        difference = genre_preservation_difference(original, verified)
+        if difference:
+            raise DownloadError(f"Non-genre metadata or stream properties would change: {difference}.")
         if genre_stream_hash(path, ffmpeg) != genre_stream_hash(temporary, ffmpeg):
             raise DownloadError("Media stream hashes differ.")
         now = path.stat()
@@ -9687,8 +9718,9 @@ def stage_missing_metadata(path, updates, original, ffmpeg, ffprobe, *, cache, s
         if any(norm(actual.get(key)) != norm(value) for key, value in updates.items()):
             raise DownloadError("Container did not preserve new metadata.")
         ignored = {alias for key in updates for alias in (key, *METADATA_ALIASES.get(key, ()))}
-        if genre_preservation_signature(original, ignored) != genre_preservation_signature(verified, ignored):
-            raise DownloadError("Unrelated metadata or stream properties would change.")
+        difference = genre_preservation_difference(original, verified, ignored)
+        if difference:
+            raise DownloadError(f"Unrelated metadata or stream properties would change: {difference}.")
         if genre_stream_hash(path, ffmpeg) != genre_stream_hash(temporary, ffmpeg):
             raise DownloadError("Media stream hashes differ.")
         if not cache.eligible(path) or cache.stamp(path) != stamp:
