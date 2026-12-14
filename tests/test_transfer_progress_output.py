@@ -57,7 +57,7 @@ def test_transfer_diagnostics_do_not_clear_frame(transfer, interrupt):
     assert clears == [True]
     assert phase.deferred_terminal_output is None
     assert stdout.getvalue().splitlines() == [
-        "⠿⠇ WARNING: first", "⠿⠇ second", "× ERROR: third",
+        "⠿ WARNING: first", "⠿ second", "× ERROR: third",
     ]
 
 
