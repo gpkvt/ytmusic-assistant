@@ -6916,16 +6916,23 @@ class AudioTagCache:
 
 
 def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None):
-    """Prefetch independent ffprobe misses, never share the cache connection.
+    """Read independent filesystem identities and uncached tags with CPU workers.
 
-    Yield (path, tags, error) in scan order. All cache lookups, freshness
-    checks, hit/miss accounting and writes stay on the owning thread.
+    The cache and journals remain on the owning thread. Preserve scan order,
+    coalesce same-inode probes within a bounded window, and verify identities
+    before accepting results. Commit completed scan records in bounded groups.
     """
     from concurrent.futures import ThreadPoolExecutor
     from itertools import islice
 
     def probe(path):
         return genre_probe_tags(genre_probe(path, ffprobe))
+
+    def identity(path):
+        absolute = Path(path).absolute()
+        if not cache.eligible(absolute):
+            raise DownloadError("Unsafe or unavailable audio path.")
+        return cache.stamp(absolute)
 
     operation_work = operation_resume_work() if isinstance(cache, AudioTagCache) and cache.preview else None
     if not isinstance(cache, AudioTagCache) or threading.current_thread() is not threading.main_thread():
@@ -6944,19 +6951,21 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
         total = None
     workers = default_worker_count(total)
     iterator = iter(paths)
-    with Progress(title, total) as progress, ThreadPoolExecutor(max_workers=workers) as pool:
+    with Progress(title, total, stack_items=True) as progress, ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
             batch = list(islice(iterator, 2 * workers))
             if not batch:
                 break
-            prepared, jobs = [], {}
+            prepared, jobs, identities = [], {}, []
+            results, scan_records, operation_records = [], [], []
             try:
+                # The filesystem-only preparation is independent even when
+                # every file already has a cached or saved tag record.
                 for path in batch:
+                    identities.append(progress.submit(pool, label(path), identity, path))
+                for path, pending_identity in zip(batch, identities):
                     try:
-                        absolute = Path(path).absolute()
-                        if not cache.eligible(absolute):
-                            raise DownloadError("Unsafe or unavailable audio path.")
-                        stamp = cache.stamp(absolute)
+                        stamp = pending_identity.result()
                         cached = cache.lookup_cached(stamp)
                         restored = False
                         if cached is None and resume_work is not None:
@@ -6964,13 +6973,12 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
                             restored = cached is not None
                         if cached is None and operation_work is not None:
                             cached = operation_saved_tags(operation_work, stamp)
-                        key = stamp
                         if cached is not None:
                             future = None
-                        elif key in jobs:
-                            future = jobs[key]
+                        elif stamp in jobs:
+                            future = jobs[stamp]
                         else:
-                            future = jobs[key] = progress.submit(pool, label(path), probe, path)
+                            future = jobs[stamp] = progress.submit(pool, label(path), probe, path)
                         prepared.append((path, stamp, cached, future, restored, None))
                     except Exception as exc:
                         prepared.append((path, None, None, None, False, exc))
@@ -6980,37 +6988,50 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
                     tags = None
                     if error is None:
                         try:
-                            if stamp is not None and (not cache.eligible(path) or cache.stamp(path) != stamp):
-                                raise DownloadError("Audio changed while preparing tags.")
-                            # Wait before rechecking the original identity; tags()
-                            # also checks freshness before publishing its record.
                             result = future.result() if future is not None else cached
-                            if stamp is not None and (not cache.eligible(path) or cache.stamp(path) != stamp):
-                                raise DownloadError("Audio changed while reading tags.")
                             if restored:
                                 # These are only the four fields needed for album
                                 # discovery, not a complete persistent tag-cache row.
+                                if not cache.eligible(path) or cache.stamp(path) != stamp:
+                                    raise DownloadError("Audio changed while reading tags.")
                                 tags = dict(result)
                             else:
                                 if cached is not None:
-                                    # The original stamp is still checked inside tags().
                                     cache.session.setdefault(stamp, cached)
+                                # tags() rechecks path eligibility and freshness
+                                # before accepting either a hit or a fresh probe.
                                 tags = cache.tags(path, lambda: result, expected_stamp=stamp)
-                            if stamp is not None and cache.stamp(path) != stamp:
-                                raise DownloadError("Audio changed while reading tags.")
                         except Exception as exc:
                             error = exc
                             tags = None
                     if error is None and resume_work is not None and not restored:
-                        save_resume_scan_tags(resume_work, stamp, tags)
-                    if error is None and operation_work is not None:
-                        operation_save_tags(operation_work, stamp, tags)
+                        data = resume_scan_tag_data(tags)
+                        if data is not None:
+                            scan_records.append(("local-tags", list(stamp), data))
+                    if error is None and operation_work is not None and operation_tags_valid(tags):
+                        operation_records.append(("operation-lookup", ["audio-tags", list(stamp)], tags))
                     progress.advance()
-                    yield path, tags, error
+                    results.append((path, stamp, tags, error))
             finally:
-                for future in jobs.values():
+                for future in (*identities, *jobs.values()):
                     future.cancel()
                 progress.note("")
+                # Save all accepted records even on cooperative interruption.
+                # A batch is durable before any of its rows reach the caller.
+                if scan_records:
+                    resume_work.put_many(scan_records)
+                if operation_records:
+                    operation_work.put_many(operation_records)
+            for path, stamp, tags, error in results:
+                if error is None:
+                    try:
+                        # The group may have waited for a slow later probe or
+                        # disk sync. Never expose a row changed in that window.
+                        if cache.stamp(path) != stamp:
+                            raise DownloadError("Audio changed while reading tags.")
+                    except Exception as exc:
+                        tags, error = None, exc
+                yield path, tags, error
 
 
 # Explicit allowlist of the application's own caches and supported tables.
@@ -8704,49 +8725,48 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
     def scan_playlists(*, report=False):
         result = {}
         protected = set()
-        for directory, dirs, names in os.walk(root, followlinks=False, onerror=scan_error):
-            base = Path(directory)
-            # Hidden playlists can still refer to the audio; inspect them too.
-            dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink())
-            for name in sorted(names):
-                path = base / name
-                if path.suffix.lower() not in (".m3u", ".m3u8"):
-                    continue
-                progress_note(path.relative_to(root))
-                try:
-                    original, writable, mode, resolved = playlist_state(path)
-                    references = set()
-                    blocked = set()
-                    payload = rename_playlist_payload(path, mapping, read_path=resolved,
-                                                       references=references, blocked=blocked)
-                    if not writable:
-                        # Inspect linked/read-only playlists without altering their topology.
-                        blocked.update(references)
-                        if resolved != path:
-                            # Relative paths may also be interpreted from the symlink target.
-                            target_refs = set()
-                            rename_playlist_payload(resolved, mapping, read_path=resolved,
-                                                    references=target_refs, blocked=blocked)
-                            blocked.update(target_refs)
-                        payload = None
-                    if playlist_state(path)[0] != original:
-                        raise DownloadError("Playlist changed during scan.")
-                    if blocked and report:
-                        status_print("warning", f"Warning: retaining {len(blocked):,} referenced tracks for "
-                              f"{progress_text(path.relative_to(root))} (linked, non-owned or aliased references).")
-                    protected.update(blocked)
-                    result[path] = (original, mode, payload)
-                except (OSError, UnicodeError, ValueError, RuntimeError, DownloadError) as exc:
-                    if isinstance(exc, DownloadError):
-                        reason = str(exc)
-                    elif isinstance(exc, UnicodeError):
-                        reason = "Unsupported playlist text encoding."
-                    elif isinstance(exc, OSError):
-                        reason = exc.strerror or type(exc).__name__
-                    else:
-                        reason = type(exc).__name__
-                    raise DownloadError(f"Cannot safely inspect playlist {progress_text(path.relative_to(root))}: "
-                                        f"{progress_text(reason)} Originals retained.") from exc
+
+        def inspect(path):
+            try:
+                original, writable, mode, resolved = playlist_state(path)
+                references = set()
+                blocked = set()
+                payload = rename_playlist_payload(path, mapping, read_path=resolved,
+                                                   references=references, blocked=blocked)
+                if not writable:
+                    # Inspect linked/read-only playlists without altering their topology.
+                    blocked.update(references)
+                    if resolved != path:
+                        # Relative paths may also be interpreted from the symlink target.
+                        target_refs = set()
+                        rename_playlist_payload(resolved, mapping, read_path=resolved,
+                                                references=target_refs, blocked=blocked)
+                        blocked.update(target_refs)
+                    payload = None
+                if playlist_state(path)[0] != original:
+                    raise DownloadError("Playlist changed during scan.")
+                return (original, mode, payload), blocked
+            except (OSError, UnicodeError, ValueError, RuntimeError, DownloadError) as exc:
+                if isinstance(exc, DownloadError):
+                    reason = str(exc)
+                elif isinstance(exc, UnicodeError):
+                    reason = "Unsupported playlist text encoding."
+                elif isinstance(exc, OSError):
+                    reason = exc.strerror or type(exc).__name__
+                else:
+                    reason = type(exc).__name__
+                raise DownloadError(f"Cannot safely inspect playlist {progress_text(path.relative_to(root))}: "
+                                    f"{progress_text(reason)} Originals retained.") from exc
+
+        # No worker changes mapping, the playlists or another worker's sets.
+        for path, (state, blocked) in parallel_results(
+                local_playlist_paths(root, scan_error), "Checking local playlist references",
+                inspect, lambda path: path.relative_to(root), stack_items=True):
+            if blocked and report:
+                status_print("warning", f"Warning: retaining {len(blocked):,} referenced tracks for "
+                             f"{progress_text(path.relative_to(root))} (linked, non-owned or aliased references).")
+            protected.update(blocked)
+            result[path] = state
         return result, protected
 
     result = {"planned": len(mapping), "renamed": 0, "playlists_updated": 0,
@@ -8876,6 +8896,17 @@ def orphan_audio_stamp(root, path):
     return AudioTagCache.stamp(path)
 
 
+def local_playlist_paths(root, onerror):
+    """Include hidden manifests and symlinked playlist files, not linked directories."""
+    for directory, dirs, names in os.walk(root, followlinks=False, onerror=onerror):
+        base = Path(directory)
+        dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink())
+        for name in sorted(names):
+            path = base / name
+            if path.suffix.casefold() in {".m3u", ".m3u8"}:
+                yield path
+
+
 def orphan_playlist_references(root, paths):
     """Read all local M3U/M3U8 manifests without modifying any of them."""
     import stat
@@ -8886,30 +8917,29 @@ def orphan_playlist_references(root, paths):
     def scan_error(_):
         raise DownloadError("Cannot completely scan local playlists; no files moved.")
 
-    with Progress("Checking local playlist references"):
-        for directory, dirs, names in os.walk(root, followlinks=False, onerror=scan_error):
-            base = Path(directory)
-            dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink())
-            for name in sorted(names):
-                manifest = base / name
-                if manifest.suffix.casefold() not in {".m3u", ".m3u8"}:
-                    continue
-                progress_note(manifest.relative_to(root))
-                try:
-                    actual = manifest.resolve(strict=True)
-                    if not actual.is_relative_to(root) or not stat.S_ISREG(actual.lstat().st_mode):
-                        raise DownloadError("Unsafe playlist.")
-                    before = (operation_resume_stamp(actual), manifest.lstat().st_ino,
-                              manifest.lstat().st_ctime_ns)
-                    rename_playlist_payload(manifest, mapping, read_path=actual,
-                                            references=protected, blocked=protected)
-                    if (manifest.resolve(strict=True) != actual or
-                            before != (operation_resume_stamp(actual), manifest.lstat().st_ino,
-                                       manifest.lstat().st_ctime_ns)):
-                        raise DownloadError("Playlist changed during reading.")
-                except (OSError, ValueError, UnicodeError, RuntimeError, DownloadError):
-                    raise DownloadError("Cannot safely inspect playlist: " +
-                                        progress_text(manifest.relative_to(root))) from None
+    def inspect(manifest):
+        references = set()
+        try:
+            actual = manifest.resolve(strict=True)
+            if not actual.is_relative_to(root) or not stat.S_ISREG(actual.lstat().st_mode):
+                raise DownloadError("Unsafe playlist.")
+            before = (operation_resume_stamp(actual), manifest.lstat().st_ino,
+                      manifest.lstat().st_ctime_ns)
+            rename_playlist_payload(manifest, mapping, read_path=actual,
+                                    references=references, blocked=references)
+            if (manifest.resolve(strict=True) != actual or
+                    before != (operation_resume_stamp(actual), manifest.lstat().st_ino,
+                               manifest.lstat().st_ctime_ns)):
+                raise DownloadError("Playlist changed during reading.")
+        except (OSError, ValueError, UnicodeError, RuntimeError, DownloadError):
+            raise DownloadError("Cannot safely inspect playlist: " +
+                                progress_text(manifest.relative_to(root))) from None
+        return references
+
+    for _, references in parallel_results(
+            local_playlist_paths(root, scan_error), "Checking local playlist references",
+            inspect, lambda path: path.relative_to(root), stack_items=True):
+        protected.update(references)
     return protected
 
 
@@ -9416,16 +9446,37 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
 
 
 def local_audio_paths(root, *, suffixes=TAG_AUDIO_SUFFIXES, onerror=None):
-    """Stream eligible audio paths; a library traversal has no known total."""
-    for directory, dirs, filenames in os.walk(root, followlinks=False, onerror=onerror):
-        base = Path(directory)
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
+    """Stream regular visible files in deterministic directory order.
+
+    DirEntry type information avoids repeated per-path stat calls during
+    discovery. The CPU-scaled tag reader independently verifies identities
+    before accepting cached or freshly probed tags.
+    """
+    root = Path(root)
+    pending = [root]
+    while pending:
+        base = pending.pop()
+        dirs, files = [], []
+        try:
+            # Never follow a directory replaced with a symlink after discovery.
+            if base.is_symlink():
+                continue
+            with os.scandir(base) as entries:
+                for entry in entries:
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        dirs.append(base / entry.name)
+                    elif (Path(entry.name).suffix.lower() in suffixes
+                          and entry.is_file(follow_symlinks=False)):
+                        files.append(base / entry.name)
+        except OSError as exc:
+            if onerror is not None:
+                onerror(exc)
+            continue
         progress_note(base.relative_to(root))
-        for filename in sorted(filenames):
-            path = base / filename
-            if (not filename.startswith(".") and path.suffix.lower() in suffixes
-                    and not path.is_symlink() and path.is_file()):
-                yield path
+        yield from sorted(files)
+        pending.extend(sorted(dirs, reverse=True))
 
 
 @timed_progress("Scanning audio tags")
@@ -11828,25 +11879,31 @@ def hardlink_library(args, confirm=input, *, root=None):
     Progress.plan_phases(("Scanning directories", "Checking duplicate-size groups") if args.dry_run else
                          ("Scanning directories", "Checking duplicate-size groups", "Applying hardlinks"))
     Progress.start_phase("Scanning directories")
-    for directory, dirs, names in progress_iter(os.walk(root, followlinks=False, onerror=scan_error),
-                                                "Scanning directories", lambda row: Path(row[0]).relative_to(root)):
-        base = Path(directory)
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
-        for name in sorted(names):
-            if name.startswith(".") or name.casefold().endswith((".part", ".ytdl", ".tmp", ".temp", ".partial")):
-                skipped += 1
-                continue
-            path = base / name
-            progress_note(path.relative_to(root))
-            try:
-                info = path.lstat()
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or not info.st_size:
+    def paths():
+        nonlocal skipped
+        for directory, dirs, names in os.walk(root, followlinks=False, onerror=scan_error):
+            base = Path(directory)
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
+            for name in sorted(names):
+                if name.startswith(".") or name.casefold().endswith((".part", ".ytdl", ".tmp", ".temp", ".partial")):
                     skipped += 1
                     continue
-                scanned += 1
-                sizes[info.st_dev, info.st_size].append((path, info))
-            except OSError as exc:
-                failures.append((path, type(exc).__name__))
+                yield base / name
+
+    def inspect(path):
+        info = path.lstat()
+        return info if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size else None
+
+    for path, info in parallel_results(paths(), "Scanning directories", inspect,
+                                       lambda path: path.relative_to(root),
+                                       capture_errors=True, stack_items=True):
+        if isinstance(info, Exception):
+            failures.append((path, type(info).__name__))
+        elif info is None:
+            skipped += 1
+        else:
+            scanned += 1
+            sizes[info.st_dev, info.st_size].append((path, info))
     status_print("info", f"Hardlink scan: {scanned} files; {skipped} skipped. Comparing duplicate sizes.", file=sys.stderr, flush=True)
 
     plan = []
@@ -12996,15 +13053,31 @@ class ResumeWork:
         return self.records.get((phase, album_evidence_digest(key)))
 
     def put(self, phase, key, value):
+        self.put_many(((phase, key, value),))
+
+    def put_many(self, records):
+        """Append a bounded completed-work group and synchronize it once."""
         import json
-        digest = album_evidence_digest(key)
-        if (phase, digest) in self.records and self.records[(phase, digest)] == value:
-            return
+
+        pending = {}
+        data = bytearray()
         try:
-            data = (json.dumps([1, phase, digest, value], ensure_ascii=True,
-                               allow_nan=False, separators=(",", ":")) + "\n").encode("ascii")
-            if self.fd is None or self.size + len(data) > self.LIMIT:
-                raise OSError("Resume journal limit exceeded")
+            for phase, key, value in records:
+                digest = album_evidence_digest(key)
+                identity = (phase, digest)
+                previous = pending if identity in pending else self.records
+                if identity in previous and previous[identity] == value:
+                    continue
+                if phase not in self.PHASES:
+                    raise ValueError("Invalid resume journal phase")
+                record = (json.dumps([1, phase, digest, value], ensure_ascii=True,
+                                     allow_nan=False, separators=(",", ":")) + "\n").encode("ascii")
+                if self.fd is None or self.size + len(data) + len(record) > self.LIMIT:
+                    raise OSError("Resume journal limit exceeded")
+                data.extend(record)
+                pending[identity] = value
+            if not data:
+                return
             view = memoryview(data)
             while view:
                 written = os.write(self.fd, view)
@@ -13013,7 +13086,7 @@ class ResumeWork:
                 view = view[written:]
             os.fsync(self.fd)
             self.size += len(data)
-            self.records[(phase, digest)] = value
+            self.records.update(pending)
         except (OSError, TypeError, ValueError, OverflowError):
             raise ResumeWorkError("Cannot save completed phase work; resume recipe and earlier journal records retained.") from None
 
@@ -13445,9 +13518,14 @@ def resume_scan_tags(work, stamp):
     return None
 
 
-def save_resume_scan_tags(work, stamp, tags):
+def resume_scan_tag_data(tags):
     data = {field: tags.get(field, "") for field in _RESUME_SCAN_TAGS}
-    if all(isinstance(value, str) and len(value) <= 4096 for value in data.values()):
+    return data if all(isinstance(value, str) and len(value) <= 4096 for value in data.values()) else None
+
+
+def save_resume_scan_tags(work, stamp, tags):
+    data = resume_scan_tag_data(tags)
+    if data is not None:
         work.put("local-tags", list(stamp), data)
 
 

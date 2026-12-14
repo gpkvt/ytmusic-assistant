@@ -215,3 +215,94 @@ def test_expected_stamp_cannot_cache_prefetched_tags_after_change(tmp_path):
             cache.tags(audio, probe, expected_stamp=stamp)
         probe.assert_not_called()
         assert cache.db.execute("SELECT COUNT(*) FROM audio_tags").fetchone()[0] == 0
+
+
+def test_cached_audio_identity_reads_use_cpu_workers(tmp_path, monkeypatch):
+    import threading
+
+    root = tmp_path / "Music"
+    root.mkdir()
+    paths = [root / f"{index}.webm" for index in range(4)]
+    for path in paths:
+        path.write_bytes(b"synthetic audio")
+    monkeypatch.setattr(dl.os, "sched_getaffinity", lambda _: {0, 1})
+    barrier = threading.Barrier(2)
+    workers = set()
+    owner = threading.get_ident()
+    with dl.AudioTagCache(root=root, preview=True) as cache:
+        for path in paths:
+            cache.session[cache.stamp(path)] = {"title": path.stem}
+        eligible = cache.eligible
+        lookup = cache.lookup_cached
+
+        def check(path):
+            if threading.get_ident() != owner:
+                workers.add(threading.get_ident())
+                barrier.wait(timeout=5)
+            return eligible(path)
+
+        def lookup_on_owner(stamp):
+            assert threading.get_ident() == owner
+            return lookup(stamp)
+
+        monkeypatch.setattr(cache, "eligible", check)
+        monkeypatch.setattr(cache, "lookup_cached", lookup_on_owner)
+        probe = Mock(side_effect=AssertionError("cache hits must not probe audio"))
+        monkeypatch.setattr(dl, "genre_probe", probe)
+        rows = list(dl.iter_audio_tags(cache, paths, "ffprobe", "Probe"))
+        assert [path for path, _, _ in rows] == paths
+        assert all(error is None for _, _, error in rows)
+        assert cache.hits == len(paths)
+        assert len(workers) == 2
+        probe.assert_not_called()
+
+
+def test_audio_scan_checkpoints_one_durable_group_and_restores(tmp_path, monkeypatch):
+    root = tmp_path / "Music"
+    root.mkdir()
+    paths = [root / f"{index}.webm" for index in range(4)]
+    for path in paths:
+        path.write_bytes(b"synthetic audio")
+    monkeypatch.setattr(dl.os, "sched_getaffinity", lambda _: {0, 1})
+    probe = Mock(side_effect=lambda path, _: {"format": {"tags": {"title": path.stem}},
+                                               "streams": [{"codec_type": "audio"}]})
+    monkeypatch.setattr(dl, "genre_probe", probe)
+    recipe = tmp_path / "operation-resume-test.json"
+    with dl.ResumeWork(recipe) as work:
+        monkeypatch.setattr(dl, "operation_resume_work", lambda: work)
+        with monkeypatch.context() as scoped:
+            sync = Mock(wraps=dl.os.fsync)
+            scoped.setattr(dl.os, "fsync", sync)
+            with dl.AudioTagCache(root=root, preview=True) as cache:
+                rows = list(dl.iter_audio_tags(cache, paths, "ffprobe", "Probe"))
+                assert all(error is None for _, _, error in rows)
+            assert sync.call_count == 1
+        assert probe.call_count == 4
+    with dl.ResumeWork(recipe) as work:
+        monkeypatch.setattr(dl, "operation_resume_work", lambda: work)
+        with dl.AudioTagCache(root=root, preview=True) as cache:
+            rows = list(dl.iter_audio_tags(cache, paths, "ffprobe", "Probe"))
+            assert [tags["title"] for _, tags, error in rows if error is None] == ["0", "1", "2", "3"]
+            assert cache.hits == 4
+        assert probe.call_count == 4
+    paths[1].write_bytes(b"changed synthetic audio")
+    with dl.ResumeWork(recipe) as work:
+        monkeypatch.setattr(dl, "operation_resume_work", lambda: work)
+        with dl.AudioTagCache(root=root, preview=True) as cache:
+            rows = list(dl.iter_audio_tags(cache, paths, "ffprobe", "Probe"))
+            assert all(error is None for _, _, error in rows)
+        assert probe.call_count == 5
+
+
+def test_local_audio_discovery_preserves_order_and_excludes_links(tmp_path):
+    root = tmp_path / "Music"
+    root.mkdir()
+    for folder in ("z", "a", ".hidden"):
+        (root / folder).mkdir()
+        (root / folder / "song.webm").write_bytes(b"audio")
+    (root / "top.webm").write_bytes(b"audio")
+    (root / "link.webm").symlink_to(root / "top.webm")
+    (root / "linked-dir").symlink_to(root / "a", target_is_directory=True)
+    (root / "not-audio.txt").write_text("text")
+    assert [str(path.relative_to(root)) for path in dl.local_audio_paths(root)] == [
+        "top.webm", "a/song.webm", "z/song.webm"]
