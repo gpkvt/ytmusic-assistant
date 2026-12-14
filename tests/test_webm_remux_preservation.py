@@ -113,6 +113,8 @@ def test_real_webm_remux_with_older_or_youtube_muxer_header(tmp_path, source_mux
         old = version[:4] + (b"0" if version[4:5] != b"0" else b"1") + version[5:]
         path.write_bytes(original_bytes.replace(version, old))
         expected_encoder = old.decode()
+    before_path = tmp_path / 'source-before.webm'
+    shutil.copyfile(path, before_path)
     original = dl.genre_probe(path, ffprobe)
     assert {k.casefold(): v for k, v in original["format"]["tags"].items()}["encoder"] == expected_encoder
     original_hash = dl.genre_stream_hash(path, ffmpeg)
@@ -125,11 +127,8 @@ def test_real_webm_remux_with_older_or_youtube_muxer_header(tmp_path, source_mux
     verified = dl.genre_probe(path, ffprobe)
     assert dl.genre_probe_tags(verified)["genre"] == "Rock"
     assert dl.matroska_muxing_app(path) == verified["format"]["tags"]["ENCODER"]
-    # The original raw provenance was verified before publication; only
-    # the newly published file remains here. Check all non-encoder fields.
-    normalized = copy.deepcopy(original)
-    normalized["format"]["tags"]["ENCODER"] = verified["format"]["tags"]["ENCODER"]
-    assert dl.genre_preservation_difference(normalized, verified) == ""
+    assert dl.genre_preservation_difference(
+        original, verified, original_path=before_path, verified_path=path) == ""
     assert dl.genre_stream_hash(path, ffmpeg) == original_hash
     assert not list(tmp_path.glob(".ytmusic-metadata-*"))
     assert not list(tmp_path.glob(".ytmusic-genre-*"))
