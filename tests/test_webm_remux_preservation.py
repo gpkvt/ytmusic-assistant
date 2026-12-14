@@ -126,7 +126,8 @@ def test_real_webm_remux_with_older_or_youtube_muxer_header(tmp_path, source_mux
                                         cache=cache, stamp=cache.stamp(path))
     verified = dl.genre_probe(path, ffprobe)
     assert dl.genre_probe_tags(verified)["genre"] == "Rock"
-    assert dl.matroska_muxing_app(path) == verified["format"]["tags"]["ENCODER"]
+    assert dl.matroska_muxing_app(path) == {
+        key.casefold(): value for key, value in verified["format"]["tags"].items()}["encoder"]
     assert dl.genre_preservation_difference(
         original, verified, original_path=before_path, verified_path=path) == ""
     assert dl.genre_stream_hash(path, ffmpeg) == original_hash
@@ -155,10 +156,15 @@ def test_muxer_provenance_distinguishes_explicit_encoder_credit(tmp_path):
     assert dl.matroska_muxing_app(path) == muxer.decode()
     before = fixture()
     before["format"]["tags"]["ENCODER"] = muxer.decode()
-    assert dl.genre_preservation_difference(before, fixture(), original_path=path) == ""
+    staged = tmp_path / "staged.webm"
+    staged.write_bytes(header + ebml(0x18538067,
+        ebml(0x1549A966, ebml(0x4D80, b"Lavf60.7.103"))))
+    assert dl.genre_preservation_difference(
+        before, fixture(), original_path=path, verified_path=staged) == ""
     path.write_bytes(header + ebml(0x18538067, info + global_tag))
     assert dl.matroska_muxing_app(path) is None
-    assert dl.genre_preservation_difference(before, fixture(), original_path=path) == "format tag encoder"
+    assert dl.genre_preservation_difference(
+        before, fixture(), original_path=path, verified_path=staged) == "format tag encoder"
     path.write_bytes(header + ebml(0x18538067, info)[:-1])
     assert dl.matroska_muxing_app(path) is None
 
@@ -170,3 +176,17 @@ def test_muxer_provenance_keeps_unknown_segment_size_and_ignores_media_bytes(tmp
     path = tmp_path / "source.webm"
     path.write_bytes(header + b"\x18\x53\x80\x67\xff" + info + cluster)
     assert dl.matroska_muxing_app(path) == "DifferentMuxer"
+
+
+def test_unknown_cluster_boundary_does_not_hide_global_encoder(tmp_path):
+    header = ebml(0x1A45DFA3, ebml(0x4282, b"webm"))
+    info = ebml(0x1549A966, ebml(0x4D80, b"DifferentMuxer"))
+    cluster = b"\x1f\x43\xb6\x75\xff" + ebml(0xE7, b"\x00") + ebml(0xA3, b"data")
+    simple = ebml(0x67C8, ebml(0x45A3, b"ENCODER") + ebml(0x4487, b"Credit"))
+    tags = ebml(0x1254C367, ebml(0x7373, simple))
+    path = tmp_path / "source.webm"
+    prefix = header + b"\x18\x53\x80\x67\xff" + info + cluster
+    path.write_bytes(prefix)
+    assert dl.matroska_muxing_app(path) == "DifferentMuxer"
+    path.write_bytes(prefix + tags)
+    assert dl.matroska_muxing_app(path) is None
