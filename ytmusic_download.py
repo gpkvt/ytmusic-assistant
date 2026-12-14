@@ -1,4 +1,5 @@
 
+import argparse
 import os
 import re
 from dataclasses import dataclass, field
@@ -427,6 +428,7 @@ class Progress:
         self.session_archive_offset = 0
         self.session_message_epoch = 0
         self.session_reviewing_history = False
+        self.session_exit_code = None
         self.collection_snapshot = None
         self.taste_snapshot = None
         self.stats_refreshed_at = None
@@ -503,15 +505,27 @@ class Progress:
             return False
 
     @classmethod
+    def run_plain(cls, callback):
+        """Use the same application messages without a transient terminal frame."""
+        enabled = cls.enabled
+        cls.enabled = False
+        try:
+            return callback()
+        finally:
+            cls.enabled = enabled
+
+    @classmethod
     def run_terminal(cls, callback):
         """Own one live frame for startup, work, prompts and final status."""
-        if cls._session_root is not None or not cls.session_available():
+        if cls._session_root is not None:
             return callback()
+        if not cls.session_available():
+            return cls.run_plain(callback)
         with cls.operation(), tempfile.SpooledTemporaryFile(
                 max_size=1024 * 1024, mode="w+t", encoding="utf-8", newline="") as output, SessionMessageHistory() as history:
             with cls("Ready") as root:
                 if root.thread is None:
-                    return callback()
+                    return cls.run_plain(callback)
                 with cls._lock:
                     cls._session_root = root
                     root.deferred_terminal_output = output
@@ -519,13 +533,10 @@ class Progress:
                 def finish(code):
                     with cls._lock:
                         root.session_status = "done" if code == 0 else "interrupted" if code == 130 else "stopped"
-                        title = "Completed" if code == 0 else "Interrupted" if code == 130 else "Exited"
-                        root.title = f"{title} (exit {code})"
+                        root.session_exit_code = code
                         root.item = ""
                         root.rows = ()
                         root.activities.clear()
-                        status_print("success" if code == 0 else "warning" if code == 130 else "failure",
-                                     root.title, file=sys.stderr)
                 try:
                     code = callback()
                 except KeyboardInterrupt:
@@ -734,7 +745,7 @@ class Progress:
         """Keep compact phase diagnostics live, replay permanent output once."""
         # Redirected and JSON output must retain its usual delivery behavior.
         # Explicit verbose mode also keeps its immediate detailed output.
-        if (self.stream is None or Progress._current is not self
+        if (not Progress.enabled or self.stream is None or Progress._current is not self
                 or VERBOSE_DOWNLOADS or not sys.stdout.isatty()
                 or not sys.stderr.isatty() or hasattr(sys.stdout, "record_result")):
             yield
@@ -1385,7 +1396,9 @@ class Progress:
         reserved = min(available, self.diagnostic_capacity(height))
         prompting = overall.prompt_question is not None
         session = Progress._session_root is not None
-        if session and prompting:
+        if session and Progress._session_root.session_exit_code is not None:
+            phase = []
+        elif session and prompting:
             # The question is already in the transcript. Only the editor
             # belongs to the prompt area, except in a one-row body.
             phase = self.prompt_lines(width, 1, inline_question=available == 1) if available else []
@@ -1404,6 +1417,27 @@ class Progress:
         phase_start = first + reserved if messages_first else first
         return phase, phase_start, reserved, message_start
 
+    def overall_line(self, width):
+        """The overall footer is the sole final-status presentation."""
+        overall = Progress._operation
+        root = Progress._session_root
+        if root is not None and root.session_exit_code is not None:
+            code = root.session_exit_code
+            title = "Completed" if code == 0 else "Interrupted" if code == 130 else "Exited"
+            # Retain the overall elapsed timer and phase/count information
+            # while reserving a complete, unambiguous exit indicator.
+            suffix = f" | {title} (exit {code})"
+            room = width - terminal_cells(suffix)
+            if room < 24:
+                suffix = f" | exit {code}"
+                room = width - terminal_cells(suffix)
+            if room < 12:
+                return progress_width(f"Exit {code}", width)
+            return progress_width(overall.prefix(room, status=root.session_status,
+                                                 active_rate=""), room) + suffix
+        return progress_width(overall.prefix(width, status=self.session_status,
+                                             active_rate=self.rate_text()), width)
+
     def render_lines(self, width, height):
         """Fill the viewport so the overall footer never moves between redraws."""
         with self._lock:
@@ -1420,9 +1454,11 @@ class Progress:
                                    and overall.prompt_question is not None else errors + padding)
                 body = diagnostic_rows + phase if message_start < phase_start else phase + diagnostic_rows
                 return header + collection + ([""] if collection else []) + body + [
-                    progress_width(overall.prefix(width, status=self.session_status, active_rate=self.rate_text()), width)]
+                    self.overall_line(width)]
             if overall is not None and overall.prompt_question is not None:
                 return self.prompt_lines(width, height)
+            if overall is not None and Progress._session_root is not None and Progress._session_root.session_exit_code is not None:
+                return [self.overall_line(width)]
             return self.phase_lines(width, height)
 
     def prompt_lines(self, width, height, *, inline_question=True):
@@ -1621,11 +1657,13 @@ class Progress:
                 app_rows = self.application_header_rows(height)
                 _, first_header, reserved, diagnostic_start = (
                     self.message_layout(width, height, dashboard) if footer else ([], 0, 0, 0))
-                if Progress._operation is not None and Progress._operation.prompt_question is not None:
-                    first_header = -1  # Do not style a question as a spinner.
+                if ((Progress._operation is not None and Progress._operation.prompt_question is not None)
+                        or (Progress._session_root is not None and Progress._session_root.session_exit_code is not None)):
+                    first_header = -1  # Neither messages nor input are phase headers.
                 if (footer and Progress._session_root is not None
                         and not Progress._operation.diagnostic_offset
-                        and not Progress._session_root.session_reviewing_history):
+                        and not Progress._session_root.session_reviewing_history
+                        and Progress._session_root.session_exit_code is None):
                     Progress._session_root.spill_session_output(reserved)
                 if graph_start is not None:
                     graph_start += app_rows
@@ -1806,17 +1844,21 @@ class Progress:
                         _, _, capacity, _ = self.message_layout(
                             width, height, self.dashboard_lines(width, height))
                         overflowing = (self.session_archived_rows > 0
-                                       or len(overall.diagnostics) > capacity)
+                                       or self.session_message_epoch > 0
+                                       or len(overall.diagnostics) > capacity
+                                       or height < 2)
                         if overflowing:
-                            # Print the remaining report contiguously, without
-                            # another full-height dashboard hiding its tail.
+                            # Preserve every original line in native scrollback;
+                            # do not paint another copy over the report tail.
                             Progress.clear()
                             self.flush_deferred_output()
-                            footer = progress_width(overall.prefix(
-                                width, status=self.session_status, active_rate=self.rate_text()), width)
-                            self.stream.write(self.styled_line(footer, overall=True, width=width))
+                            self.stream.write(self.styled_line(self.overall_line(width),
+                                                               overall=True, width=width))
                         else:
-                            self.flush_deferred_output()
+                            # All output is visible in the final frame on the
+                            # shared TTY. Replaying it first would duplicate it.
+                            overall.diagnostic_offset = 0
+                            self.session_reviewing_history = False
                             self._render(force=True)
                         self.stream.write("\r\n")
                         self.stream.flush()
@@ -1845,20 +1887,16 @@ class Progress:
                 if (exc_type is None and overall is not None
                         and overall.total is None and not overall.phase_names):
                     overall.completed += 1
-                if self.shown and (not keep_frame or (in_session and (exc_type is not None or not planned))):
-                    # Session summaries join the live transcript; ordinary
-                    # planned transitions remain quiet.
+                if self.shown and not in_session and not keep_frame:
+                    # Only standalone library progress scopes have a separate
+                    # completion line. CLI phase rows are transient UI state.
                     suffix = " (interrupted)" if exc_type is KeyboardInterrupt else " (stopped)" if exc_type else ""
                     try:
                         width = self.terminal_width()
                         status = "interrupted" if exc_type is KeyboardInterrupt else "stopped" if exc_type else "done"
                         line = progress_width(self.line(width, status=status) + suffix, width)
-                        if in_session:
-                            status_print("success" if status == "done" else "failure",
-                                         line, file=sys.stderr)
-                        else:
-                            self.stream.write(self.styled_line(line, header=True, status=status) + "\n")
-                            self.stream.flush()
+                        self.stream.write(self.styled_line(line, header=True, status=status) + "\n")
+                        self.stream.flush()
                     except (OSError, ValueError):
                         pass
 
@@ -2089,64 +2127,91 @@ def status_print(status, message, **kwargs):
 
 
 def progress_print(*args, **kwargs):
-    # Application messages must not overwrite the transient stderr line.
+    """Emit one application message to the session, or to the plain stream."""
+    import io
+    import json
+
     with Progress._lock:
-        current = Progress._current
-        if current is not None:
-            kwargs.setdefault("flush", True)
         recorded = kwargs.pop("_diagnostic_recorded", False)
         session_diagnostic = kwargs.pop("_session_diagnostic", None)
-        session_counts = None
+        stream = kwargs.get("file") or sys.stdout
+        root = Progress._session_root
+        if root is not None and (stream is sys.stdout or stream is sys.stderr):
+            # One capture, one history entry per display line, and one original
+            # record for native scrollback. No phase-local output or clear.
+            capture = io.StringIO()
+            builtins.print(*args, sep=kwargs.get("sep"), end=kwargs.get("end"), file=capture)
+            raw = capture.getvalue()
+            text = raw if session_diagnostic is None else session_diagnostic
+            raw_lines = raw.splitlines(keepends=True)
+            display_lines = text.splitlines(keepends=True)
+            counts = [Progress.remember_diagnostic(line, preserve_spacing=True)
+                      for line in display_lines]
+            # Provider diagnostics receive the same marker in native scrollback
+            # as in the live pane; explicit status_print is already marked.
+            if session_diagnostic is None:
+                raw_lines = [terminal_status_marker(severity, stream) + " " + line
+                             if (severity := diagnostic_status(line)) and stream.isatty()
+                             else line for line in raw_lines]
+                raw = "".join(raw_lines)
+            if len(raw_lines) != len(counts):
+                raw_lines, counts = [raw], [sum(counts)]
+            for line, count in zip(raw_lines, counts):
+                root.deferred_terminal_output.write(json.dumps(
+                    [stream is sys.stderr, line, count], ensure_ascii=True) + "\n")
+                root.session_output_rows += count
+            return
+        # Explicit plain, machine-readable, redirected and standalone library
+        # output preserve ordinary print semantics and stream destinations.
+        if Progress._current is not None:
+            kwargs.setdefault("flush", True)
         message = " ".join(map(str, args))
         plain = re.sub(r"\x1b\[[0-9;]*m", "", message)
         severity = diagnostic_status(plain)
-        if Progress._session_root is not None and not recorded and (
-                kwargs.get("file") is None or kwargs.get("file") is sys.stdout or kwargs.get("file") is sys.stderr):
-            import io
-            capture = io.StringIO()
-            builtins.print(*args, sep=kwargs.get("sep"), end=kwargs.get("end"), file=capture)
-            text = capture.getvalue() if session_diagnostic is None else session_diagnostic
-            session_counts = [Progress.remember_diagnostic(line, preserve_spacing=True)
-                              for line in text.splitlines(keepends=True)]
-        elif not recorded and (kwargs.get("file") is sys.stderr or severity):
-            # Status messages above are already recorded; avoid duplicating
-            # their marked form while keeping ordinary stderr diagnostics.
+        if not recorded and (stream is sys.stderr or severity):
             if not plain.startswith(("!", "×", "x ", "✓", "⠿⠇")):
                 Progress.remember_diagnostic(plain)
         diagnostic = getattr(sys.stdout, "record_diagnostic", None)
-        if diagnostic is not None and kwargs.get("file") is sys.stderr:
+        if diagnostic is not None and stream is sys.stderr:
             diagnostic(*args, sep=kwargs.get("sep"), end=kwargs.get("end"))
-        # Explicit diagnostic lines from providers also use the shared glyphs
-        # on terminals; preserve redirected and JSON output verbatim.
-        stream = kwargs.get("file") or sys.stdout
         if (severity and len(args) == 1 and isinstance(args[0], str)
                 and stream.isatty() and not hasattr(sys.stdout, "record_result")):
             args = (terminal_status_marker(severity, stream) + " " + args[0],)
         owner = Progress.deferred_output_owner()
         if owner is not None and (stream is sys.stdout or stream is sys.stderr):
-            # Diagnostics have already entered the live history above. Keep
-            # the frame intact even when a nested scope logs provider output.
-            import io
-            import json
-            message_buffer = io.StringIO()
-            kwargs["file"] = message_buffer
+            capture = io.StringIO()
+            kwargs["file"] = capture
             builtins.print(*args, **kwargs)
-            raw = message_buffer.getvalue()
-            if owner is Progress._session_root and session_counts is not None:
-                raw_lines = raw.splitlines(keepends=True)
-                if len(raw_lines) != len(session_counts):
-                    raw_lines, session_counts = [raw], [sum(session_counts)]
-                for line, count in zip(raw_lines, session_counts):
-                    owner.deferred_terminal_output.write(json.dumps(
-                        [stream is sys.stderr, line, count], ensure_ascii=True) + "\n")
-                    owner.session_output_rows += count
-            else:
-                owner.deferred_terminal_output.write(json.dumps(
-                    [stream is sys.stderr, raw], ensure_ascii=True) + "\n")
+            owner.deferred_terminal_output.write(json.dumps(
+                [stream is sys.stderr, capture.getvalue()], ensure_ascii=True) + "\n")
             return
-        if Progress._session_root is None or stream is sys.stdout or stream is sys.stderr:
+        if root is None or stream is sys.stdout or stream is sys.stderr:
             Progress.clear()
         return builtins.print(*args, **kwargs)
+
+
+class TerminalArgumentParser(argparse.ArgumentParser):
+    """Report CLI syntax errors through the same terminal session as work."""
+
+    def parse_args(self, args=None, namespace=None):
+        argv = list(sys.argv[1:] if args is None else args)
+        options = argv[:argv.index("--")] if "--" in argv else argv
+        self.plain_errors = "--no-progress" in options
+        return super().parse_args(argv, namespace)
+
+    def error(self, message):
+        if Progress._session_root is not None:
+            status_print("failure", f"Error: {message}", file=sys.stderr)
+            raise SystemExit(2)
+        if getattr(self, "plain_errors", False) or not Progress.session_available():
+            return super().error(message)
+
+        def report():
+            progress_print(self.format_usage().rstrip("\n"), file=sys.stderr)
+            status_print("failure", f"Error: {message}", file=sys.stderr)
+            return 2
+
+        raise SystemExit(Progress.run_terminal(report))
 
 
 def record_json_result(kind, data):

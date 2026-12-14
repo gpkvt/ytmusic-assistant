@@ -137,3 +137,46 @@ def test_repeated_prompt_clears_each_preview_without_losing_history(session):
         assert question not in root.render_lines(100, 20)
     assert overall.diagnostics[:] == [
         "Options for First?", "First?", "Options for Second?", "Second?"]
+
+
+@pytest.mark.parametrize("code,status", [(0, "done"), (1, "stopped"), (130, "interrupted")])
+def test_final_status_is_only_in_footer(session, code, status):
+    root, overall, _, _ = session
+    progress_print("Result")
+    root.session_exit_code = code
+    root.session_status = status
+    rows = root.render_lines(100, 20)
+    assert len(rows) == 20
+    assert rows.count("Result") == 1
+    assert sum(f"exit {code}" in row for row in rows) == 1
+    assert f"exit {code}" in rows[-1]
+    assert "Overall progress" in rows[-1]
+    assert "Ready" not in "\n".join(rows)
+
+
+def test_fitting_output_is_not_replayed_before_final_frame(session):
+    root, overall, stdout, stderr = session
+    progress_print("Short report")
+    root.session_exit_code = 0
+    root.session_status = "done"
+    root.thread = SimpleNamespace(join=lambda: None)
+    root.__exit__(None)
+    assert stdout.getvalue() == ""
+    assert stderr.getvalue().count("Short report") == 1
+    assert stderr.getvalue().count("exit 0") == 1
+
+
+def test_nested_completion_is_not_an_application_message(session):
+    root, overall, _, _ = session
+    phase = Progress("Read cache")
+    phase.parent = root
+    phase.stream = root.stream
+    phase.thread = SimpleNamespace(join=lambda: None)
+    phase.shown = True
+    Progress._current = phase
+    try:
+        phase.__exit__(None)
+        assert Progress._current is root
+        assert overall.diagnostics[:] == []
+    finally:
+        Progress._current = root
