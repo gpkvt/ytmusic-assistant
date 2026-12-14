@@ -504,6 +504,7 @@ class Progress:
         self.session_message_epoch = 0
         self.session_reviewing_history = False
         self.session_exit_code = None
+        self.result_summary = ""
         self.collection_snapshot = None
         self.taste_snapshot = None
         self.stats_refreshed_at = None
@@ -1642,6 +1643,15 @@ class Progress:
                 room = width - terminal_cells(suffix)
             if room < 12:
                 return progress_width(f"Exit {code}", width)
+            if overall.result_summary:
+                elapsed = int(max(0, time.monotonic() - overall.started))
+                timer = f" | {elapsed // 3600:02}:{elapsed // 60 % 60:02}:{elapsed % 60:02}"
+                marker = terminal_status_marker("success" if code == 0 else "failure", self.stream, styled=False)
+                summary = marker + " " + overall.result_summary
+                available = room - len(timer)
+                if available > 8:
+                    return progress_width(summary, available) + timer + suffix
+                return progress_width(summary, room) + suffix
             return progress_width(overall.prefix(room, status=root.session_status,
                                                  active_rate=""), room) + suffix
         return progress_width(overall.prefix(width, status=self.session_status,
@@ -2074,7 +2084,17 @@ class Progress:
                                        or self.session_message_epoch > 0
                                        or len(overall.diagnostics) > self.session_overflow_capacity(capacity)
                                        or height < 2)
-                        if overflowing:
+                        if overflowing and overall.result_summary and height >= 2:
+                            # Keep original details in native scrollback and
+                            # leave a clean dashboard and result footer below.
+                            self.flush_deferred_output()
+                            self.session_message_epoch = (len(overall.diagnostics.ends)
+                                if isinstance(overall.diagnostics, SessionMessageHistory)
+                                else len(overall.diagnostics))
+                            overall.diagnostic_offset = 0
+                            self.session_reviewing_history = False
+                            self._render(force=True)
+                        elif overflowing:
                             # Preserve every original line in native scrollback;
                             # do not paint another copy over the report tail.
                             Progress.clear()
@@ -2526,6 +2546,21 @@ class TerminalArgumentParser(argparse.ArgumentParser):
             return 2
 
         raise SystemExit(Progress.run_terminal(report))
+
+
+def command_summary(message):
+    """Put the command's final human summary in the shared footer.
+
+    Plain/redirected/JSON output retains the ordinary summary line. Keep
+    long summaries as ordinary output as well when they cannot fit.
+    """
+    with Progress._lock:
+        overall, root = Progress._operation, Progress._session_root
+        if overall is not None and root is not None:
+            overall.result_summary = progress_text(message, width=None)
+            if terminal_cells(overall.result_summary) + 35 <= root.terminal_width():
+                return
+    print(message)
 
 
 def record_json_result(kind, data):
@@ -8861,7 +8896,7 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
         raise DownloadError(f"Album filename rename incomplete ({type(exc).__name__}); rerun to finish safely.") from None
     finally:
         record_json_result("album_track_rename", result)
-    status_print("success", f"Renamed {result['renamed']:,} tracks; updated {result['playlists_updated']:,} playlists.")
+    command_summary(f"Renamed {result['renamed']:,} tracks; updated {result['playlists_updated']:,} playlists.")
     print("Rescan external music players or libraries that store absolute filenames.")
 
 
@@ -9379,7 +9414,7 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
                       youtube_music_disliked_identities=youtube_disliked_identities,
                       youtube_music_dislike_candidates=sum("youtube-music-dislike" in row[3] for row in candidates),
                       quarantine=str(quarantine) if quarantine else None)
-        print(f"Orphan cleanup: {counts['candidates']:,} candidate(s), "
+        command_summary(f"Orphan cleanup: {counts['candidates']:,} candidate(s), "
               f"{counts['moved']:,} quarantined, {counts['changed']:,} changed/protected, "
               f"{counts['failed']:,} failed.")
         if quarantine:
@@ -9626,7 +9661,7 @@ def delete_artist_songs(artist, args, confirm=input, *, root=None, config=None):
         raise DownloadError("Cannot completely scan music directory; no files moved.")
 
     def report(cancelled=False):
-        print(f"Artist deletion: {counts['matched']:,} matched; {counts['moved']:,} quarantined; "
+        command_summary(f"Artist deletion: {counts['matched']:,} matched; {counts['moved']:,} quarantined; "
               f"{counts['playlists_updated']:,} playlists updated; {counts['protected']:,} protected; "
               f"{counts['unsafe']:,} unsafe; {counts['unreadable']:,} unreadable; "
               f"{counts['changed']:,} changed; {counts['absent']:,} already absent; {counts['failed']:,} failed.")
@@ -9856,7 +9891,7 @@ def refresh_tag_cache(args, *, root=None, config=None):
         Progress.start_phase("Removing stale cache rows")
         progress_note("Removing stale cache rows")
         removed = cache.prune(seen, started) if not failures else 0
-        print(f"Audio tag cache: {cache.hits} hits; {cache.misses} probes; "
+        command_summary(f"Audio tag cache: {cache.hits} hits; {cache.misses} probes; "
               f"{removed} stale rows removed; {failures} failures."
               + (" Preview: no cache changes." if args.dry_run else ""))
         if failures or cache.unavailable:
@@ -10253,7 +10288,7 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
     finally:
         cache.__exit__()
         resolver.close()
-        print("Genre summary: " + " | ".join(f"{count} {key}" for key, count in counts.items()))
+        command_summary("Genre summary: " + " | ".join(f"{count} {key}" for key, count in counts.items()))
         for path, reason in failures:
             print(f"  - {summary_text(path)}: {summary_text(reason)}")
     if counts["failed"]:
@@ -10586,7 +10621,7 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
         counts["failed"] += 1
         failures.append((Path("."), "Library directory could not be read."))
     def report(cancelled=False):
-        print("Metadata summary: " + " | ".join(f"{key}: {value}" for key, value in counts.items()))
+        command_summary("Metadata summary: " + " | ".join(f"{key}: {value}" for key, value in counts.items()))
         for path, reason in failures:
             status_print("failure", f"{summary_text(path)}: {summary_text(reason)}", file=sys.stderr)
         record_json_result("missing_metadata", dict(counts, preview=args.dry_run, cancelled=cancelled))
@@ -11904,7 +11939,7 @@ def download_library_artwork(args, confirm=input, *, root=None, config=None):
                     progress.advance()
     finally:
         resolver.close()
-        print(f"Artwork summary: {saved} saved ({reused} cache hits, {shared} shared images); {missing} no image; "
+        command_summary(f"Artwork summary: {saved} saved ({reused} cache hits, {shared} shared images); {missing} no image; "
               f"{no_identity} no identity; {skipped} existing; {deferred} deferred; {failures} failed.")
         print(f"Album display fallbacks: {fallback_saved} saved; {fallback_existing} existing; "
               f"{fallback_missing} unavailable; {fallback_failed} failed.")
@@ -12346,7 +12381,7 @@ def hardlink_library(args, confirm=input, *, root=None):
                 except (OSError, DownloadError) as exc:
                     failures.append((target, str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
         finally:
-            print(f"Hardlink summary: {linked} linked; {already} already linked; "
+            command_summary(f"Hardlink summary: {linked} linked; {already} already linked; "
                   f"{saved / 1024**2:.2f} MiB logical duplicate bytes removed; "
                   f"{len(failures)} failures.")
     if incompatible:
@@ -13223,7 +13258,7 @@ def clean_resume(config, args, confirm=input):
     plans = []
 
     def report(cancelled=False):
-        print("Resume cleanup: " + " | ".join(f"{key}: {value}" for key, value in counts.items()))
+        command_summary("Resume cleanup: " + " | ".join(f"{key}: {value}" for key, value in counts.items()))
         record_json_result("resume_cleanup", dict(counts, preview=args.dry_run, cancelled=cancelled))
         if counts["failed"] or counts["skipped"]:
             raise DownloadError("Resume cleanup incomplete; unsafe, busy or changed entries were retained.")
