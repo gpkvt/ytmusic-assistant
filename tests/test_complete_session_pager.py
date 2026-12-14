@@ -46,13 +46,16 @@ def test_history_keeps_every_message_and_blank_row(session):
     assert len(overall.diagnostics) == 5001
     assert overall.diagnostics[:3] == ["line 0", "", "line 1"]
     assert overall.diagnostics[-1:] == ["line 4999"]
-    _, _, capacity, _ = root.message_layout(100, 20, [])
+    root.message_layout(100, 20, [])
+    capacity = root._stdout_height - 1
     assert root.scroll_diagnostics("home")
-    assert root.diagnostic_lines(100, 20, capacity=capacity) == lines[:capacity]
+    def stdout_page():
+        return [line for _, line in root.session_stream_page(False, capacity)]
+    assert stdout_page() == lines[:capacity]
     progress_print("new line")
-    assert root.diagnostic_lines(100, 20, capacity=capacity) == lines[:capacity]
+    assert stdout_page() == lines[:capacity]
     assert root.scroll_diagnostics("end")
-    assert root.diagnostic_lines(100, 20, capacity=capacity)[-1] == "new line"
+    assert stdout_page()[-1] == "new line"
 
 
 def test_reflow_preserves_full_long_and_wide_lines(session, monkeypatch):
@@ -76,7 +79,7 @@ def test_prompt_keeps_editor_and_full_question_in_history(session):
     overall.prompt_value = "1"
     overall.prompt_cursor = 1
     progress_print(question, file=sys.stderr)
-    assert "".join(overall.diagnostics[:]) == question
+    assert "".join(overall.diagnostics[:]) == "⠿ " + question
     rows = root.render_lines(100, 20)
     assert len(rows) == 20
     assert "1" in rows[-2]
@@ -107,17 +110,17 @@ def test_question_appears_once_and_answer_clears_live_pane(session, monkeypatch)
     overall.prompt_value = "yes"
     overall.prompt_cursor = 3
     rows = root.render_lines(100, 20)
-    assert rows.count("Proceed?") == 1
-    assert rows[-3] == "Proceed?"
+    assert rows.count("⠿ Proceed?") == 1
+    assert rows[-3] == "⠿ Proceed?"
     assert "yes" in rows[-2]
     Progress.finish_session_prompt()
     rows = root.render_lines(100, 20)
     assert not any("Preview" in row or "Proceed?" in row or "yes" in row for row in rows)
-    assert overall.diagnostics[:] == ["Preview first", "Preview second", "Proceed?"]
+    assert overall.diagnostics[:] == ["Preview first", "Preview second", "⠿ Proceed?"]
     assert root.scroll_diagnostics("page_up")
-    assert "Proceed?" in root.render_lines(100, 20)
+    assert "⠿ Proceed?" in root.render_lines(100, 20)
     assert root.scroll_diagnostics("end")
-    assert "Proceed?" not in root.render_lines(100, 20)
+    assert "⠿ Proceed?" not in root.render_lines(100, 20)
     progress_print("New work")
     assert "New work" in root.render_lines(100, 20)
     assert "Preview first" not in root.render_lines(100, 20)
@@ -132,11 +135,11 @@ def test_repeated_prompt_clears_each_preview_without_losing_history(session):
         progress_print("Options for " + question)
         overall.prompt_question = question
         progress_print(question, file=sys.stderr)
-        assert root.render_lines(100, 20).count(question) == 1
+        assert root.render_lines(100, 20).count("⠿ " + question) == 1
         Progress.finish_session_prompt()
-        assert question not in root.render_lines(100, 20)
+        assert "⠿ " + question not in root.render_lines(100, 20)
     assert overall.diagnostics[:] == [
-        "Options for First?", "First?", "Options for Second?", "Second?"]
+        "Options for First?", "⠿ First?", "Options for Second?", "⠿ Second?"]
 
 
 @pytest.mark.parametrize("code,status", [(0, "done"), (1, "stopped"), (130, "interrupted")])
