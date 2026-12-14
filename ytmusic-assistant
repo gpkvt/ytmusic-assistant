@@ -2454,6 +2454,43 @@ def refresh_all_taste(args):
                 status, reason = ("skipped", skipped) if skipped else ("previewed" if preview else "refreshed", None)
             return {"service": service, "status": status, "reason": reason}, pending
 
+    # Reuse an already committed service only when its input and published
+    # aggregate snapshots still match. No raw history or credentials are saved.
+    work = operation_resume_work()
+    def service_evidence(service):
+        if work is None or preview:
+            return None
+        import sqlite3
+        from ytmusic_download import operation_resume_stamp, album_evidence_digest
+        if service == "Last.fm":
+            source = lastfm_file or CONFIG / "lastfm.json"
+            names = ("lastfm-csv",) if lastfm_file else ("lastfm-live",)
+        elif service == "ListenBrainz":
+            if listenbrainz_file is None and (os.environ.get("LISTENBRAINZ_USER") or os.environ.get("LISTENBRAINZ_TOKEN")):
+                return None
+            source = listenbrainz_file or CONFIG / "listenbrainz.json"
+            names = ("listenbrainz",)
+        else:
+            source = limusic_db or limusic_database_path()
+            names = ("limusic",)
+        try:
+            stamp = operation_resume_stamp(source)
+            database = CONFIG / "taste.sqlite3"
+            if not database.is_file() or database.is_symlink():
+                return None
+            connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)
+            try:
+                rows = connection.execute(
+                    "SELECT source, scope, requested_count, checked, summary FROM taste_profiles "
+                    "WHERE source=? ORDER BY scope", (names[0],)).fetchall()
+            finally:
+                connection.close()
+            if rows:
+                return album_evidence_digest([str(Path(source).absolute()), stamp, rows])
+        except (OSError, sqlite3.Error, DownloadError, ValueError):
+            return None
+        return None
+
     completed = {}
     Progress.plan_overall(len(services))
     with Progress("Refreshing music taste (3 services)" if not preview else "Previewing music taste (3 services)",
@@ -2462,6 +2499,15 @@ def refresh_all_taste(args):
             futures = {}
             try:
                 for service, refresh in services:
+                    evidence = service_evidence(service)
+                    if evidence and work.get("operation-unit", ["taste-service", service]) == evidence:
+                        completed[service] = {"service": service, "status": "refreshed", "reason": "Restored committed snapshot"}
+                        with Progress._lock:
+                            progress.completed += 1
+                            progress.restored_completed += 1
+                            Progress.advance_overall(restored=True)
+                        status_print("info", f"{service}: restored committed taste snapshot.")
+                        continue
                     future = progress.submit(pool, service, read_service, service, refresh)
                     futures[future] = service
                 for future in as_completed(futures):
@@ -2475,6 +2521,10 @@ def refresh_all_taste(args):
                             save_taste_profiles(config, profiles, preview=is_preview)
                     except Exception as exc:
                         result.update(status="failed", reason=failure(exc))
+                    if result["status"] == "refreshed":
+                        evidence = service_evidence(result["service"])
+                        if evidence is not None:
+                            work.put("operation-unit", ["taste-service", result["service"]], evidence)
                     completed[result["service"]] = result
                     progress.advance()
                     progress.note("")
@@ -3416,7 +3466,7 @@ def _main(*, json_output=False):
     parser.add_argument('--dry-run',action='store_true')
     parser.add_argument('--no-progress',action='store_true',help='Disable live terminal progress and retain ordinary logs')
     parser.add_argument('--no-resume-notice', '--no-resume', dest='no_resume_notice', action='store_true',
-                        help='Do not announce or automatically load saved download checkpoints on startup')
+                        help='Do not announce or automatically load saved operation checkpoints on startup')
     Progress.add_options(parser)
     parser.add_argument('--json', action='store_true', help='Emit one JSON object on stdout; progress and prompts remain on stderr')
     parser.add_argument('--genre-batch-size', type=int, choices=range(1, 129), default=None, metavar='N', help='Local AI release batch size for genre refresh (1–128; default 4)')
@@ -3435,8 +3485,8 @@ def _main(*, json_output=False):
     add_copy_options(parser)
     maintenance = parser.add_mutually_exclusive_group()
     maintenance.add_argument('--sync-mp3', '--copy-mp3', action='store_true', help='Copy missing local audio as MP3 to --destination; no authentication or inference')
-    maintenance.add_argument('--resume', action='store_true', help='Resume the newest saved download checkpoint (normal confirmation applies)')
-    maintenance.add_argument('--clean-resume', action='store_true', help='Discard managed download resume files and journals after confirmation; preserve audio and manual retry files')
+    maintenance.add_argument('--resume', action='store_true', help='Resume the newest saved download or maintenance checkpoint (normal confirmation applies)')
+    maintenance.add_argument('--clean-resume', action='store_true', help='Discard managed download and maintenance resume files and journals after confirmation; preserve audio and manual retry files')
     maintenance.add_argument('--refresh-genres', action='store_true', help='Refresh genre tags only in ~/Music recursively; no downloads or playlist changes')
     maintenance.add_argument('--benchmark-genres', action='store_true', help='Compare local genre inference batch sizes 4, 8, 16, 32, 64 and 128 without audio/cache changes')
     maintenance.add_argument('--hardlink-identical', '--hardlink', dest='hardlink_identical', action='store_true', help='Hardlink byte-identical local files under ~/Music, preserving names and directories')
@@ -3490,7 +3540,143 @@ def _main(*, json_output=False):
     return Progress.run_terminal(lambda: _run_main(args, parser))
 
 
+def maintenance_resume_recipe(args, command):
+    """Recognize only explicit, safely re-plannable maintenance operations."""
+    from sync_mp3 import copy_request
+    from ytmusic_reports import calendar_period, report_zone
+    if args.resume or args.clean_resume or _clean_resume_request(command) or args.benchmark_genres:
+        return None
+    if any(getattr(args, name, False) for name in (
+            "complete_all_albums", "recheck", "overwrite_tags", "playlist_directory",
+            "convert_mp3", "prefer_m4a", "select_albums")) or args.complete_albums is not None:
+        return None
+    for flag, kind, recognizer in (
+            ("refresh_genres", "genres", _genre_refresh_request),
+            ("refresh_tag_cache", "tag-cache", _tag_cache_request),
+            ("hardlink_identical", "hardlinks", _hardlink_request),
+            ("number_album_tracks", "number-tracks", _track_filename_request),
+            ("download_artwork", "artwork", lambda _: False),
+            ("sync_mp3", "sync", copy_request)):
+        if ((getattr(args, flag, False) and (not command or recognizer(command)))
+                or (command and recognizer(command))):
+            if kind == "sync":
+                if args.destination is None:
+                    return None
+                return operation_resume_recipe(kind, args, source=str(
+                    (args.source or Path.home() / "Music").expanduser().absolute()))
+            return operation_resume_recipe(kind, args)
+    if _missing_metadata_request(command):
+        return operation_resume_recipe("missing-metadata", args)
+    if all_taste_request(command):
+        return operation_resume_recipe("taste-all", args)
+    if re.fullmatch(r"refresh\s+limusic\s+taste", command.strip(), re.I):
+        return operation_resume_recipe("taste-limusic", args)
+    listen = listenbrainz_plan(command)
+    if listen:
+        mode, count = listen
+        kind = {"combined": "taste-listenbrainz", "export-history": "taste-listenbrainz-export",
+                "loved": "taste-listenbrainz-loved", "hated": "taste-listenbrainz-hated",
+                "recent": "taste-listenbrainz-recent"}.get(mode)
+        if kind:
+            return operation_resume_recipe(kind, args, **({"count": count} if mode == "recent" else {}))
+    lastfm = lastfm_plan(command)
+    if lastfm and lastfm[0] == "refresh":
+        count = lastfm[1]
+        kind = "taste-lastfm-all" if count == "all" else "taste-lastfm-loved" if count is None else "taste-lastfm-recent"
+        return operation_resume_recipe(kind, args, **({"count": count} if isinstance(count, int) else {}))
+    report = report_plan(command)
+    if report:
+        kind, period, source = report
+        options = {"report_kind": kind}
+        if source is not None:
+            options["source_kind"] = source
+        if kind in ("weekly", "monthly", "yearly"):
+            if period != "all":
+                zone, _ = report_zone(args.stats_timezone)
+                period = calendar_period(kind, period, zone)[3]
+            options["period"] = period
+        return operation_resume_recipe("report", args, **options)
+    return None
+
+
+def resume_recipe_compatible(args, recipe):
+    from ytmusic_download import _OPERATION_FLAGS, _OPERATION_OPTIONS
+    flag = _OPERATION_FLAGS.get(recipe["kind"])
+    if any(getattr(args, name, False) for name in set(_OPERATION_FLAGS.values()) - {flag}):
+        return False
+    if getattr(args, "require_smb", False) and recipe["kind"] != "sync":
+        return False
+    value_options = set().union(*_OPERATION_OPTIONS.values()) - {"count", "period", "source_kind", "report_kind", "require_smb"}
+    value_options.update(("db_limit", "db_offset", "letterboxd_file", "steam_file", "steam_collections_file", "steam_collection"))
+    return not any(getattr(args, name, None) is not None
+                   for name in value_options - _OPERATION_OPTIONS.get(recipe["kind"], set()))
+
+
+def restore_operation_args(args, recipe):
+    from ytmusic_download import _OPERATION_FLAGS, _OPERATION_PATHS, _OPERATION_OPTIONS
+    if not resume_recipe_compatible(args, recipe):
+        raise AssistantError("Resume cannot be combined with unrelated operation options.")
+    for name in _OPERATION_OPTIONS.get(recipe["kind"], set()) - {"count", "period", "source_kind", "report_kind", "require_smb"}:
+        supplied = getattr(args, name, None)
+        if supplied is not None:
+            value = str(Path(supplied).expanduser().absolute()) if name in _OPERATION_PATHS else supplied
+            if value != recipe["options"].get(name):
+                raise AssistantError("Resume must use the original operation inputs.")
+    if getattr(args, "require_smb", False) and not recipe["options"].get("require_smb"):
+        raise AssistantError("Resume must use the original mount requirement.")
+    args.resume = False
+    args.no_resume_notice = True
+    args.command = [operation_resume_command(recipe)]
+    flag = _OPERATION_FLAGS.get(recipe["kind"])
+    if flag:
+        setattr(args, flag, True)
+        args.command = []
+    for name, value in recipe["options"].items():
+        if name not in ("count", "period", "source_kind", "report_kind"):
+            setattr(args, name, Path(value) if name in _OPERATION_PATHS else value)
+    return args
+
+
 def _run_main(args, parser):
+    """Select the newest managed download or maintenance recipe, then run normally."""
+    from ytmusic_download import find_resume_files, resume_file_identity
+    command = ' '.join(args.command)
+    try:
+        # Never replace explicit commands or maintenance with an automatic resume.
+        maintenance = any(getattr(args, name, False) for name in (
+            "sync_mp3", "refresh_genres", "benchmark_genres", "hardlink_identical",
+            "complete_all_albums", "refresh_tag_cache", "download_artwork",
+            "number_album_tracks", "recheck", "clean_resume")) or args.complete_albums is not None
+        if not maintenance and not command and (args.resume or not args.no_resume_notice):
+            operations = find_operation_resumes(CONFIG)
+            if operations:
+                newest_time, path, recipe = operations[0]
+                downloads = find_resume_files(CONFIG)
+                newest_download = max((identity[2] for p in downloads
+                                       if (identity := resume_file_identity(p, CONFIG)) is not None), default=-1)
+                if newest_time >= newest_download and (args.resume or (not args.json and sys.stdin.isatty())):
+                    restore_operation_args(args, recipe)
+                    if args.dry_run:
+                        status_print("info", f"Previewing saved operation: {path}", file=sys.stderr)
+                    return run_resumable_operation(CONFIG, recipe, args,
+                        lambda: _run_main_impl(args, parser), path=path)
+        if not args.clean_resume and not _clean_resume_request(command) and not args.no_resume_notice:
+            operations = find_operation_resumes(CONFIG)
+            if operations:
+                status_print("info", f"Found {len(operations)} saved maintenance operation(s); newest: "
+                             f"{progress_text(operations[0][1])}. Use --resume to continue.", file=sys.stderr)
+        recipe = maintenance_resume_recipe(args, command)
+        if recipe is not None and not resume_recipe_compatible(args, recipe):
+            recipe = None
+        return run_resumable_operation(CONFIG, recipe, args, lambda: _run_main_impl(args, parser))
+    except (AssistantError, _DownloadError) as exc:
+        status_print("failure", f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+def _run_main_impl(args, parser):
     from sync_mp3 import copy_request, run_sync
 
     command = ' '.join(args.command)
@@ -3735,7 +3921,11 @@ def _run_main(args, parser):
                     if command.lower() in ('quit','exit'): break
                     if command:
                         with Progress.operation(reset=True):
-                            execute(yt,model,command,args)
+                            recipe = maintenance_resume_recipe(args, command)
+                            if recipe is not None and not resume_recipe_compatible(args, recipe):
+                                recipe = None
+                            run_resumable_operation(CONFIG, recipe, args,
+                                lambda: execute(yt,model,command,args))
                 except EOFError: break
                 except AssistantError as e: status_print("failure", f'Error: {e}',file=sys.stderr)
         return 0
@@ -3761,6 +3951,8 @@ from ytmusic_download import playlist_migration_request as _migration_request
 from ytmusic_download import migrate_playlist as _migrate_playlist
 from ytmusic_download import clean_resume_request as _clean_resume_request
 from ytmusic_download import clean_resume as _clean_resume
+from ytmusic_download import (operation_resume_recipe, operation_resume_command,
+                              find_operation_resumes, run_resumable_operation, operation_resume_work)
 from ytmusic_download import missing_metadata_request as _missing_metadata_request
 from ytmusic_download import add_missing_library_metadata as _add_missing_library_metadata
 from ytmusic_download import genre_refresh_request as _genre_refresh_request

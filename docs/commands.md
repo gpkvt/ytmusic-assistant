@@ -30,7 +30,7 @@ Use quotation marks around requests containing spaces or shell-special character
 | `--version` | Display the installed version with PR build suffix without authentication |
 | `--dry-run` | Preview planned actions |
 | `--no-progress` | Disable the live terminal status display; retain ordinary logs |
-| `--resume` | Resume the newest valid automatic download checkpoint |
+| `--resume` | Resume the newest valid automatic download or maintenance checkpoint |
 | `--clean-resume` | Discard managed resume checkpoints and work journals after confirmation |
 | `--no-resume`, `--no-resume-notice` | Skip automatic resume and suppress the startup checkpoint announcement |
 | `--graph-interval SECONDS` | Throughput sampling interval, 0.25–60 seconds (default 1) |
@@ -554,7 +554,19 @@ ytmusic-assistant --dry-run 'Download https://music.youtube.com/playlist?list=PL
 ytmusic-assistant --dry-run 'Download https://youtu.be/VIDEO_ID_1 and https://youtu.be/VIDEO_ID_2'
 ```
 
-#### Clear saved download progress
+#### Resume long-running maintenance
+
+```bash
+ytmusic-assistant 'Add missing metadata'
+ytmusic-assistant --resume
+ytmusic-assistant --resume --dry-run
+```
+
+Non-preview metadata repair, genre refresh, tag-cache refresh, album filename numbering, hardlinking, artwork retrieval, MP3 sync (including standalone NAS sync), taste refresh and listening report exports create private `operation-resume-*.json` recipes and bounded work journals before work. `--resume` and ordinary interactive startup choose the newest valid download or maintenance checkpoint. Explicit commands and `--no-resume` retain their existing priority; `--no-resume` suppresses startup selection, not checkpoint creation. Replay restores the original typed operation and local input options, not credentials or approval answers; re-supply any custom authentication or inference settings if needed. Normal confirmation still applies, and a declined resumed confirmation retains the recipe. A preview never creates or removes a checkpoint.
+
+Unchanged complete allowlisted scan tags, successful catalogue lookup projections, duplicate hashes and completed genre updates can be restored; full byte comparisons and publication checks still apply. Combined taste refresh can skip a completed provider if its input and saved snapshot evidence match. Other maintenance steps re-plan from current filesystem/cache state (e.g. skip existing MP3 destinations and artwork). Completed results remain intact. A partially read listening history/report may be read again; raw history is not saved. Report periods are resolved to an explicit calendar label; partial periods and live-source cutoffs can change when restarted. A standalone NAS sync checkpoint retains the selected destination and SMB requirement; resume it with the main `ytmusic-assistant --resume` command. Migration, arbitrary remote playlist operations, benchmarks and ordinary read-only inspection do not yet have dedicated operation checkpoints. Never blindly replay uncertain playlist writes.
+
+#### Clear saved download and maintenance progress
 
 ```bash
 ytmusic-assistant 'Clean resume' --dry-run
@@ -562,7 +574,7 @@ ytmusic-assistant 'Clean resume'
 ytmusic-assistant --clean-resume --yes
 ```
 
-This offline standalone command discards automatic `download-resume-*.json` files and associated or orphan `download-resume-*.work.jsonl` journals, including malformed private managed files. It lists the files first and asks for confirmation unless `--yes` is given. Downloaded and partial audio, manual `download-retry-*.json` files, caches and provider cooldowns are untouched. Unsafe, busy or changed entries remain; the command refuses cleanup during an active download using the current shared lock. Stop older installed clients before cleanup (their existing journal locks are checked as an additional safeguard). The permanent cleanup lock is retained. `--dry-run` makes no changes; `--json` includes structured `resume_cleanup` counts. Lost saved progress cannot be resumed, but existing audio can be checked by a fresh download request.
+This offline standalone command discards automatic `download-resume-*.json` and `operation-resume-*.json` files and associated or orphan `.work.jsonl` journals, including malformed private managed files. It lists the files first and asks for confirmation unless `--yes` is given. Downloaded and partial audio, manual `download-retry-*.json` files, caches and provider cooldowns are untouched. Unsafe, busy or changed entries remain; the command refuses cleanup during an active download or checkpointed maintenance operation using the current shared lock. Stop older installed clients before cleanup (their existing journal locks are checked as an additional safeguard). The permanent cleanup lock is retained. `--dry-run` makes no changes; `--json` includes structured `resume_cleanup` counts. Lost saved progress cannot be resumed, but existing audio can be checked by a fresh download request.
 
 #### Resume interrupted downloads
 

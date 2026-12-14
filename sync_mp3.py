@@ -17,7 +17,8 @@ import tempfile
 import threading
 
 from ytmusic_download import (Progress, TerminalArgumentParser, progress_text, status_print, application_version,
-                              progress_print as print, progress_input as input, record_json_result, default_worker_count)
+                              progress_print as print, progress_input as input, record_json_result, default_worker_count,
+                              operation_resume_recipe, run_resumable_operation, operation_resume_work, DownloadError)
 
 MAX_WORKERS = 1024
 DEFAULT_WORKERS = default_worker_count(MAX_WORKERS)
@@ -529,6 +530,26 @@ def main(argv=None):
 
 
 def run_sync(args, *, standalone=False):
+    """The standalone helper uses the same durable recipe as the main CLI."""
+    if not standalone or args.dry_run or operation_resume_work() is not None:
+        return _run_sync(args, standalone=standalone)
+    from copy import copy
+    try:
+        args = copy(args)
+        args.source = (args.source or Path.home() / "Music").expanduser().absolute()
+        args.destination = (args.destination.expanduser().absolute() if args.destination is not None
+                            else destination_for(args.host, args.share, args.drive))
+        # Never resume a standalone NAS copy as an ordinary local copy.
+        args.require_smb = True
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant"
+        recipe = operation_resume_recipe("sync", args)
+        return run_resumable_operation(config, recipe, args, lambda: _run_sync(args, standalone=True))
+    except (OSError, RuntimeError, ValueError, DownloadError) as error:
+        status_print("failure", f"Error: {progress_text(error)}", file=sys.stderr)
+        return 1
+
+
+def _run_sync(args, *, standalone=False):
     """Shared offline additive MP3 copy; return the CLI exit code."""
     try:
         source = (args.source or Path.home() / "Music").expanduser().resolve(strict=True)
