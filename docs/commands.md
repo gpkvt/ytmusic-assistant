@@ -1190,6 +1190,31 @@ python3 sync_mp3.py --workers 1024 --yes
 
 `--workers` (alias `-j`) accepts 1–1024 concurrent conversion/transfer/publication jobs; the default is the number of logical CPU cores available to the process (respecting Linux CPU affinity), capped at 1024. Actual concurrency is subject to available system and NAS resources.
 
+### Delete local artist songs or playlists
+
+Preview a specific artist's local audio:
+
+```bash
+ytmusic-assistant 'Delete all songs by ARTIST' --dry-run
+```
+
+Quarantine matching songs after confirmation:
+
+```bash
+ytmusic-assistant 'Delete all ARTIST songs'
+```
+
+Artist matching uses exact normalized performer credits (including semicolon-separated collaborators), with a conservative canonical artist/album filesystem fallback only when the embedded performer is missing. Writable local M3U/M3U8 playlists lose only matching entries; originals are backed up in the quarantine. Linked, non-owned, changed or otherwise unsafe files and protected playlist references are retained. Quarantines are private sibling directories named `~/.ytmusic-deleted-*`, with `audio/` and `playlists/` subtrees. Restore manually; disk space is not freed by quarantine.
+
+Preview or remove a uniquely named local playlist without removing any audio:
+
+```bash
+ytmusic-assistant 'Delete local playlist "Playlist name"' --dry-run
+ytmusic-assistant 'Delete playlist "Playlist name"'
+```
+
+If several local manifests share a title, specify the exact library-relative filename. The manifest is retained in `~/.ytmusic-deleted-playlist-*`. Neither command modifies YouTube Music, Spotify, Last.fm, ListenBrainz or Limusic databases/playlists. Stop external library writers first. Both accept `--yes` and `--json`; approved deletion scope is preserved on `--resume`. Use the original command with `--dry-run` for a fresh read-only preview.
+
 ### Remove orphan files
 
 ```sh
@@ -1205,3 +1230,5 @@ Scans `~/Music` using fresh or revalidated audio tags and local M3U/M3U8 files. 
 The preview lists paths, reasons and byte sizes. Confirmation (or `--yes`) moves candidates into a private sibling directory named `~/.ytmusic-orphans-*`, preserving library-relative paths. Restore manually from this directory; the command does not permanently delete audio or free its disk space. Cross-filesystem moves are refused. Uncertain metadata, unsafe files and unreadable manifests are protected; configured provider failures stop cleanup before moves. Rechecks use fresh audio metadata, local references and renewed provider feedback; a saved operation retains its original authentication path, not credentials. The preview and JSON distinguish `youtube-music-dislike` candidates and whether live YouTube Music was checked. Stop external library writers while running. `--json` exposes counts and the quarantine path; `--resume` rechecks the approved scope and asks again. `--dry-run` does not create a quarantine or modify audio/cache data.
 
 WebM/Matroska metadata and genre repairs allow FFmpeg to regenerate a container-level encoder only when its EBML `MuxingApp` origin can be verified in the original and staged files (including recognized redundant muxer-version tags). This works for previously unrecognized muxer identifiers without treating arbitrary encoder credits as bookkeeping. Ambiguous or malformed container metadata remains protected. Other encoder credits, musical tags, stream properties and chapters remain protected; media stream hashes must still match. A failed preservation check now identifies the differing field names without printing embedded values, and leaves the original audio unchanged.
+
+The interactive terminal uses a shared final-result footer for compact command summaries, with elapsed time and exit code. Additional reports and diagnostics remain in stdout and stderr. The cached dashboard remains visible after a confirmed operation, with earlier messages preserved in scrollback. Plain and JSON output remain non-interactive.
