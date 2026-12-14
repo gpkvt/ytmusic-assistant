@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Default independent parallel worker pools to available logical CPU cores, respecting CPU affinity, explicit MP3 sync overrides, provider limits and serialized publication.
+
 - Add offline `Clean resume` / `--clean-resume` with safe preview, confirmation, active-download locking and structured removal counts; preserve audio, manual retries and cooldowns.
 
 - Add a standalone missing-only library metadata repair command with filesystem-first title/artist/album recovery and catalogue matching, existing genre resolution, read-only previews, verified staged stream-copy tagging and structured summaries; bypass playlist inference.
