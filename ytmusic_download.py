@@ -167,6 +167,38 @@ class SessionMessageHistory:
         return result
 
 
+def read_gpu_utilization():
+    """Best-effort GPU busy percentages from Linux DRM or NVIDIA's optional tool."""
+    values = []
+    def add(value):
+        try:
+            percent = int(value.strip())
+        except (ValueError, AttributeError):
+            return
+        if 0 <= percent <= 100:
+            values.append(percent)
+
+    for card in sorted(Path("/sys/class/drm").glob("card[0-9]*")):
+        if not re.fullmatch(r"card\d+", card.name):
+            continue
+        try:
+            add((card / "device/gpu_busy_percent").read_text())
+        except OSError:
+            pass
+    nvidia = shutil.which("nvidia-smi")
+    if nvidia:
+        try:
+            result = subprocess.run([nvidia, "--query-gpu=utilization.gpu",
+                                     "--format=csv,noheader,nounits"],
+                                    capture_output=True, text=True, timeout=1, check=False)
+            if result.returncode == 0:
+                for line in result.stdout.splitlines():
+                    add(line)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return tuple(values)
+
+
 class Progress:
     """One shared stderr status block; only the main thread owns progress scopes."""
 
@@ -445,6 +477,9 @@ class Progress:
         self.stats_refreshed_at = None
         self.load_sample_at = None
         self.load_averages = None
+        self.gpu_sample_at = None
+        self.gpu_percentages = ()
+        self.gpu_sampler = None
         self.rate_scope = None
         self.rate_phase_scope = None
         self.phase_rate = phase_rate
@@ -962,6 +997,19 @@ class Progress:
                 overall.load_averages = None
         return overall.load_averages
 
+    def gpu_load(self):
+        """Keep optional driver queries off the rendering lock and UI thread."""
+        owner = Progress._session_root or Progress._operation
+        now = time.monotonic()
+        if ((owner.gpu_sample_at is None or now - owner.gpu_sample_at >= 2)
+                and (owner.gpu_sampler is None or not owner.gpu_sampler.is_alive())):
+            owner.gpu_sample_at = now
+            def sample():
+                owner.gpu_percentages = read_gpu_utilization()
+            owner.gpu_sampler = threading.Thread(target=sample, daemon=True)
+            owner.gpu_sampler.start()
+        return owner.gpu_percentages
+
     def application_header(self, width, height=None, *, capacity=None):
         title = Progress._operation.application_label
         keys = Progress._key_state is not None
@@ -973,13 +1021,23 @@ class Progress:
         if width <= len(hint) + 1:
             return progress_width(title, width)
         load = self.system_load()
+        gpu = self.gpu_load()
+        fields = []
         if load is not None:
-            for field in ("Load " + " ".join(f"{value:.2f}" for value in load),
-                          f"Load {load[0]:.2f}"):
-                candidate = field + " | " + hint
-                if terminal_cells(title) + 1 + len(candidate) <= width:
-                    hint = candidate
-                    break
+            full = "Load " + " ".join(f"{value:.2f}" for value in load)
+            short = f"Load {load[0]:.2f}"
+            fields.extend((full, short))
+        if gpu:
+            gpu_full = "GPU " + "/".join(f"{value}%" for value in gpu)
+            gpu_short = f"GPU max {max(gpu)}%" if len(gpu) > 1 else gpu_full
+            fields = ([f"{cpu} | {graphics}" for cpu in fields
+                       for graphics in dict.fromkeys((gpu_full, gpu_short))]
+                      + fields + [gpu_full, gpu_short])
+        for field in fields:
+            candidate = field + " | " + hint
+            if terminal_cells(title) + 1 + len(candidate) <= width:
+                hint = candidate
+                break
         room = width - len(hint) - 1
         height = self.terminal_height() if height is None else height
         capacity = self.diagnostic_capacity(height) if capacity is None else capacity
@@ -1364,7 +1422,11 @@ class Progress:
             return [], None, 0, 0
         # Reserve diagnostics, footer, phase header, active item, separator,
         # and one bottom rule. A stacked divider uses one more content row.
-        budget = max(0, height - self.diagnostic_capacity(height) - 5 - self.application_header_rows(height))
+        divider = int(Progress._session_root is not None
+                      and Progress._session_root.session_exit_code is None
+                      and Progress._operation.prompt_question is None)
+        budget = max(0, height - self.diagnostic_capacity(height) - 5
+                     - self.application_header_rows(height) - divider)
         graph_enabled = self.GRAPH_STYLE != "off"
         header_rows = 2 if graph_enabled else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
@@ -1436,10 +1498,17 @@ class Progress:
             # belongs to the prompt area, except in a one-row body.
             phase = self.prompt_lines(width, 1, inline_question=available == 1) if available else []
         else:
-            phase_height = available - reserved
+            separator = session and not prompting and available >= 3
+            if separator:
+                # Reserve one separator and at least one message row. Keep
+                # an active item as well when the viewport has four body rows.
+                reserved = min(max(1, reserved), max(1, available - 3))
+            phase_height = available - reserved - int(separator)
             phase = (self.prompt_lines(width, phase_height) if prompting
                      else self.phase_lines(width, phase_height)) if phase_height else []
-            if not session:
+            if separator:
+                phase.append(("─" if self.unicode_symbols() else "-") * width)
+            elif not session:
                 phase += [""] * (phase_height - len(phase))
         if session:
             reserved = available - len(phase)
