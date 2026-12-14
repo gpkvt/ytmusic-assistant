@@ -196,7 +196,7 @@ def test_resume_enters_only_interrupted_release_selection(tmp_path, monkeypatch,
         assert dl.local_album_targets(yt, Mock(), 2, args, input, root=tmp_path) == [{"kind": "album", "id": "MPREa"}]
     assert scanner.call_count == 1
     assert rank.call_count == 2
-    output = capsys.readouterr().out
+    output = capsys.readouterr().err
     for name in ("Scanning local audio", "Matching loose songs", "Checking candidate albums"):
         assert f"skipping completed phase — {name}" in output
 
