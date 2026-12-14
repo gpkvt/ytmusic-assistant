@@ -11681,7 +11681,7 @@ def resume_cleanup_stamp(directory, name):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-@timed_progress("Cleaning download resume checkpoints")
+@timed_progress("Cleaning resume checkpoints")
 def clean_resume(config, args, confirm=input):
     """Discard only private managed checkpoints and associated/orphan journals."""
     import fcntl
@@ -12038,12 +12038,15 @@ def find_operation_resumes(config):
 def write_operation_resume(config, recipe):
     import json
     operation_resume_command(recipe)
+    payload = json.dumps(recipe, ensure_ascii=True, allow_nan=False).encode("ascii")
+    if len(payload) > 65536:
+        raise DownloadError("Operation resume recipe exceeds its size limit.")
     fd, name = tempfile.mkstemp(prefix=".operation-resume-", suffix=".json", dir=config)
     temporary = Path(name)
     path = temporary.with_name(temporary.name[1:])
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(recipe, stream, ensure_ascii=True, allow_nan=False)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
         os.link(temporary, path)
@@ -12131,9 +12134,21 @@ def operation_catalogue_results(yt, items, title, function, label, stage, key):
         yield from catalogue_results(yt, items, title, function, label, capture_errors=True)
         return
     items = list(items)
+    def usable(value):
+        if not isinstance(value, dict) or not value or value != resume_music_data(value):
+            return False
+        if stage == "metadata-match":
+            album = value.get("album")
+            return (valid_id(value.get("videoId"), "song") and isinstance(value.get("title"), str)
+                    and isinstance(album, dict) and valid_id(album.get("id"), "album")
+                    and isinstance(album.get("name") or album.get("title"), str))
+        if stage == "metadata-release":
+            return isinstance(value.get("title"), str) and isinstance(value.get("tracks"), list)
+        return True
+
     def saved(item):
         value = work.get("operation-lookup", [stage, key(item)])
-        return value if isinstance(value, dict) and value and value == resume_music_data(value) else None
+        return value if usable(value) else None
     missing = [item for item in items if saved(item) is None]
     if len(missing) != len(items):
         status_print("info", f"{title}: restored {len(items) - len(missing):,} saved lookups.")
@@ -12146,7 +12161,7 @@ def operation_catalogue_results(yt, items, title, function, label, stage, key):
                 _, value = next(live)
                 if isinstance(value, dict) and value:
                     projected = resume_music_data(value)
-                    if projected:
+                    if usable(projected):
                         work.put("operation-lookup", [stage, key(item)], projected)
             yield item, value
         next(live, None)
