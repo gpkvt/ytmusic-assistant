@@ -3419,7 +3419,7 @@ def _main(*, json_output=False):
     parser = (JsonArgumentParser if json_output else TerminalArgumentParser)(
         description=__doc__, epilog=f"ytmusic-assistant {application_version()}")
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
-    parser.add_argument('command', nargs='*', help='Music request (including Search for QUERY, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Playlist cleanup and Clean resume), offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
+    parser.add_argument('command', nargs='*', help='Music request (including Search for QUERY, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Playlist cleanup, Replace instrumental versions and Clean resume), offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
@@ -3545,6 +3545,8 @@ def maintenance_resume_recipe(args, command):
         return operation_resume_recipe("playlist-delete", args, playlist=playlist)
     if _playlist_cleanup_request(command):
         return operation_resume_recipe("playlist-cleanup", args)
+    if _instrumental_replacement_request(command):
+        return operation_resume_recipe("instrumental-replacement", args)
     if _missing_metadata_request(command):
         return operation_resume_recipe("missing-metadata", args)
     if all_taste_request(command):
@@ -3596,7 +3598,7 @@ def restore_operation_args(args, recipe):
     from ytmusic_download import _OPERATION_FLAGS, _OPERATION_PATHS, _OPERATION_OPTIONS
     if not resume_recipe_compatible(args, recipe):
         raise AssistantError("Resume cannot be combined with unrelated operation options.")
-    if recipe["kind"] in {"artist-delete", "playlist-delete", "playlist-cleanup"} and args.dry_run:
+    if recipe["kind"] in {"artist-delete", "playlist-delete", "playlist-cleanup", "instrumental-replacement"} and args.dry_run:
         raise AssistantError("Use --resume for the original approved scope; "
                              "use the original command with --dry-run for a fresh read-only preview.")
     if recipe["kind"] == "orphans" and "orphan_auth" in recipe["options"]:
@@ -3691,7 +3693,8 @@ def _run_main_impl(args, parser):
     command = ' '.join(args.command)
     artist = _delete_artist_request(command)
     playlist = _delete_playlist_request(command)
-    if artist is not None or playlist is not None or _playlist_cleanup_request(command):
+    if (artist is not None or playlist is not None or _playlist_cleanup_request(command)
+            or _instrumental_replacement_request(command)):
         if (any(getattr(args, name, False) for name in (
                     "resume", "clean_resume", "remove_orphan_files", "sync_mp3", "refresh_genres",
                     "benchmark_genres", "hardlink_identical", "complete_all_albums",
@@ -3703,7 +3706,9 @@ def _run_main_impl(args, parser):
                     "db_offset", "lastfm_file", "listenbrainz_file", "limusic_db", "stats_timezone",
                     "stats_output", "letterboxd_file", "steam_file", "steam_collections_file",
                     "steam_collection", "genre_batch_size"))):
-            parser.error("Deletion and playlist cleanup are standalone local maintenance operations.")
+            parser.error("Deletion, playlist cleanup and instrumental replacement are standalone local maintenance operations.")
+        if _instrumental_replacement_request(command):
+            return _replace_instrumental_playlists(args, input, config=CONFIG)
         if _playlist_cleanup_request(command):
             return _cleanup_local_playlists(args, input)
         return (_delete_artist_songs(artist, args, input, config=CONFIG) if artist is not None
@@ -3987,6 +3992,8 @@ from ytmusic_download import delete_playlist_request as _delete_playlist_request
 from ytmusic_download import delete_local_playlist as _delete_local_playlist
 from ytmusic_download import playlist_cleanup_request as _playlist_cleanup_request
 from ytmusic_download import cleanup_local_playlists as _cleanup_local_playlists
+from ytmusic_download import instrumental_replacement_request as _instrumental_replacement_request
+from ytmusic_download import replace_instrumental_playlists as _replace_instrumental_playlists
 from ytmusic_download import (operation_resume_recipe, operation_resume_command,
                               find_operation_resumes, run_resumable_operation, operation_resume_work)
 from ytmusic_download import missing_metadata_request as _missing_metadata_request
@@ -4016,6 +4023,8 @@ def execute(yt, model, command, args, confirm=input):
             return _remove_orphan_files(args, confirm, config=CONFIG)
         if _playlist_cleanup_request(command):
             return _cleanup_local_playlists(args, confirm)
+        if _instrumental_replacement_request(command):
+            return _replace_instrumental_playlists(args, confirm, config=CONFIG)
         artist = _delete_artist_request(command)
         if artist is not None:
             return _delete_artist_songs(artist, args, confirm, config=CONFIG)

@@ -8596,7 +8596,8 @@ def numbered_track_stem(path, tags, multidisc, width_total=None):
 
 def rename_playlist_payload(path, mapping, *, read_path=None, references=None, blocked=None,
                             remove=False, original_out=None, missing_root=None,
-                            approved_missing=None, removed_out=None):
+                            approved_missing=None, removed_out=None,
+                            replaced_out=None, drop_replaced_extinf=False):
     """Inspect exact local paths; preserve encoding, comments, repetitions and line endings."""
     from urllib.parse import unquote, urlsplit
 
@@ -8689,6 +8690,12 @@ def rename_playlist_payload(path, mapping, *, read_path=None, references=None, b
             if value.startswith("./") and not replacement.startswith("../"):
                 replacement = "./" + replacement
         lines[index] = replacement + ending
+        if replaced_out is not None:
+            replaced_out.append(candidate)
+        if (drop_replaced_extinf and index
+                and lines[index - 1].lstrip().upper().startswith("#EXTINF:")):
+            # The old recording's duration/title no longer describe the entry.
+            lines[index - 1] = ""
         changed = True
     return bom + "".join(lines).encode(encoding) if changed else None
 
@@ -9762,6 +9769,355 @@ def cleanup_local_playlists(args, confirm=input, *, root=None):
             for entry in plan[3]:
                 print(f"Removed: {progress_text(path.relative_to(root))} | "
                       + progress_text(entry.relative_to(root)))
+        except (OSError, ValueError, UnicodeError, RuntimeError, DownloadError) as exc:
+            failure(path, exc)
+    return report()
+
+
+def instrumental_replacement_request(command):
+    return bool(re.fullmatch(
+        r"\s*replace\s+(?:all\s+)?instrumental(?:\s+(?:versions?|tracks?|songs?))?"
+        r"(?:\s+with\s+(?:the\s+)?(?:normal|regular|original|vocal)\s+(?:versions?|tracks?|songs?))?"
+        r"(?:\s+in\s+(?:local\s+)?playlists)?\s*[.!]?\s*", command or "", re.I))
+
+
+_INSTRUMENTAL_SUFFIX = re.compile(
+    r"\s*(?:\(\s*instrumental(?:\s+(?:version|mix|edit))?\s*\)|"
+    r"\[\s*instrumental(?:\s+(?:version|mix|edit))?\s*\]|"
+    r"\s+[-–—]\s+instrumental(?:\s+(?:version|mix|edit))?)\s*$", re.I)
+
+
+def instrumental_track_key(tags, *, instrumental=False):
+    """Match explicit variant labels and exact embedded title/performer credits."""
+    title = tags.get("title", "")
+    artist = tags.get("artist", "")
+    if MusicMetadataTagger.missing(title) or MusicMetadataTagger.missing(artist):
+        return None
+    match = _INSTRUMENTAL_SUFFIX.search(title)
+    if instrumental:
+        if match is None:
+            return None
+        title = title[:match.start()].strip()
+    elif match is not None:
+        return None
+    # Do not silently substitute another explicitly marked alternative.
+    if (re.search(r"\b(?:karaoke|tribute|cover version)\b", norm(artist))
+            or (not instrumental and re.search(r"\b(?:karaoke|tribute|instrumental)\b",
+                                               norm(tags.get("album"))))
+            or re.search(r"(?:\(|\[|\s[-–—]\s)(?:instrumental|karaoke|live|remix|demo|acoustic)"
+                         r"\b", title, re.I)):
+        return None
+    title, artist = norm(title), norm(artist)
+    return (title, artist) if title and artist else None
+
+
+def instrumental_audio_stamp(root, path):
+    if (not path.is_relative_to(root) or path.suffix.casefold() not in TAG_AUDIO_SUFFIXES
+            or any(part.startswith(".") for part in path.relative_to(root).parts)
+            or path.resolve(strict=True) != path):
+        raise DownloadError("Unsafe or changed local audio path.")
+    return AudioTagCache.stamp(path)
+
+
+def instrumental_candidate_pairs(root, rows):
+    """Pick only one distinct normal inode, preferring matching release metadata."""
+    from collections import defaultdict
+
+    normal = defaultdict(list)
+    sources = []
+    for path, tags, stamp in rows:
+        key = instrumental_track_key(tags, instrumental=True)
+        if key is not None:
+            sources.append((path, tags, stamp, key))
+        else:
+            key = instrumental_track_key(tags)
+            if key is not None:
+                normal[key].append((path, tags, stamp))
+
+    pairs, unresolved = {}, []
+    for old, tags, stamp, key in sources:
+        matches = normal.get(key, [])
+        album = norm(tags.get("album"))
+        same_album = [row for row in matches if album and norm(row[1].get("album")) == album]
+        choices = same_album or matches
+        identities = {row[2][:2] for row in choices}
+        if len(identities) != 1 or stamp[:2] in identities:
+            unresolved.append(old)
+            continue
+        target, _, target_stamp = min(choices, key=lambda row: str(row[0]))
+        pairs[old] = (target, stamp, target_stamp)
+    return pairs, unresolved
+
+
+def verify_instrumental_pair(root, old, pair, ffprobe):
+    target, old_stamp, new_stamp = pair
+    if (instrumental_audio_stamp(root, old) != old_stamp
+            or instrumental_audio_stamp(root, target) != new_stamp):
+        raise DownloadError("Instrumental or replacement audio changed.")
+    source_key = instrumental_track_key(genre_probe_tags(genre_probe(old, ffprobe)),
+                                        instrumental=True)
+    target_key = instrumental_track_key(genre_probe_tags(genre_probe(target, ffprobe)))
+    if source_key is None or source_key != target_key or not audio_integrity(target)[0]:
+        raise DownloadError("Replacement metadata or audio could not be verified.")
+    if (instrumental_audio_stamp(root, old) != old_stamp
+            or instrumental_audio_stamp(root, target) != new_stamp):
+        raise DownloadError("Audio changed during replacement verification.")
+    return True
+
+
+def saved_instrumental_playlist_plan(work, root):
+    saved = work.get("operation-unit", ["instrumental-playlist-plan"]) if work else None
+    if saved is None:
+        return None
+
+    def path(value, suffixes):
+        if not isinstance(value, str) or not value or "\x00" in value:
+            raise DownloadError("Invalid saved instrumental replacement path.")
+        relative = Path(value)
+        if (not relative.parts or relative.is_absolute() or str(relative) != value
+                or any(part in (".", "..") for part in relative.parts)
+                or relative.suffix.casefold() not in suffixes):
+            raise DownloadError("Unsafe saved instrumental replacement path.")
+        return root / relative
+
+    def stamp(value):
+        if (not isinstance(value, list) or len(value) != 5
+                or any(type(v) is not int for v in value)):
+            raise DownloadError("Invalid saved instrumental replacement identity.")
+        return tuple(value)
+
+    if not isinstance(saved, list):
+        raise DownloadError("Invalid saved instrumental replacement plan.")
+    result, known_pairs = {}, {}
+    for row in saved:
+        if (not isinstance(row, list) or len(row) != 4
+                or not isinstance(row[2], str) or not re.fullmatch(r"[a-f0-9]{64}", row[2])
+                or not isinstance(row[3], list) or not row[3]):
+            raise DownloadError("Invalid saved instrumental playlist.")
+        manifest = path(row[0], {".m3u", ".m3u8"})
+        if manifest in result:
+            raise DownloadError("Duplicate saved instrumental playlist.")
+        pairs = {}
+        for pair in row[3]:
+            if not isinstance(pair, list) or len(pair) != 4:
+                raise DownloadError("Invalid saved instrumental replacement pair.")
+            old, target = (path(value, TAG_AUDIO_SUFFIXES) for value in pair[:2])
+            old_stamp, new_stamp = stamp(pair[2]), stamp(pair[3])
+            if old == target or old in pairs or old_stamp[:2] == new_stamp[:2]:
+                raise DownloadError("Unsafe saved instrumental replacement pair.")
+            value = (target, old_stamp, new_stamp)
+            if old in known_pairs and known_pairs[old] != value:
+                raise DownloadError("Conflicting saved instrumental replacement pair.")
+            known_pairs[old] = pairs[old] = value
+        result[manifest] = (stamp(row[1]), row[2], pairs)
+    return result
+
+
+@timed_progress("Replacing instrumental playlist entries")
+def replace_instrumental_playlists(args, confirm=input, *, root=None, config=None):
+    """Switch local playlist references only; preserve both recordings on disk."""
+    import hashlib
+
+    root = Path(root if root is not None else Path.home() / "Music").absolute()
+    config = Path(config if config is not None else
+                  Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant")
+    if not root.is_dir() or root.is_symlink() or root.resolve() != root:
+        raise DownloadError("Music directory missing or a symbolic link.")
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise DownloadError("Instrumental replacement requires ffprobe.")
+    root_info = root.stat()
+    root_identity = (root_info.st_dev, root_info.st_ino)
+
+    def verify_root():
+        info = root.stat()
+        if root.resolve(strict=True) != root or (info.st_dev, info.st_ino) != root_identity:
+            raise DownloadError("Music directory changed; playlists retained.")
+
+    def digest(raw):
+        return hashlib.sha256(raw).hexdigest()
+
+    work = operation_resume_work()
+    approved = saved_instrumental_playlist_plan(work, root)
+    counts = dict(audio_scanned=0, matched=0, unresolved=0, playlists_scanned=0,
+                  planned=0, entries_planned=0, updated=0, entries_replaced=0,
+                  already_updated=0, unsafe=0, failed=0)
+    backup_root = None
+
+    def report(cancelled=False):
+        command_summary(f"Instrumental replacement: {counts['entries_replaced']:,} replaced; "
+                        f"{counts['updated']:,} playlists updated; {counts['unresolved']:,} unresolved; "
+                        f"{counts['unsafe']:,} unsafe; {counts['failed']:,} failed"
+                        + ("; cancelled" if cancelled else ""))
+        record_json_result("instrumental_replacement", dict(counts, dry_run=bool(args.dry_run),
+                           cancelled=cancelled, backup=str(backup_root) if backup_root else None))
+        return int(not cancelled and bool(counts["failed"]))
+
+    def scan_error(_):
+        raise DownloadError("Cannot completely scan the music directory; playlists retained.")
+
+    def failure(path, exc):
+        counts["failed"] += 1
+        status_print("failure", f"{progress_text(path.relative_to(root))}: "
+                     + progress_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__),
+                     file=sys.stderr)
+
+    phases = ("Scanning local recordings", "Checking local playlists", "Previewing replacements")
+    Progress.plan_phases(phases if args.dry_run else phases + (
+        "Revalidating recordings", "Updating local playlists"))
+    Progress.start_phase(phases[0])
+    pairs = {}
+    if approved is None:
+        rows = []
+        with AudioTagCache(root=root, config=config, preview=True) as cache:
+            for path, tags, error in iter_audio_tags(
+                    cache, local_audio_paths(root, onerror=scan_error), ffprobe, phases[0],
+                    lambda p: p.relative_to(root)):
+                counts["audio_scanned"] += 1
+                try:
+                    if error is not None:
+                        raise DownloadError("Cannot read audio metadata.")
+                    stamp = instrumental_audio_stamp(root, path)
+                    if cache.lookup_cached(stamp) != tags:
+                        raise DownloadError("Audio changed during metadata scan.")
+                    if instrumental_track_key(tags, instrumental=True) or instrumental_track_key(tags):
+                        rows.append((path, tags, stamp))
+                except (OSError, ValueError, RuntimeError, DownloadError) as exc:
+                    failure(path, exc)
+        if counts["failed"]:
+            # An incomplete scan cannot establish that the normal version is unique.
+            return report()
+        pairs, unresolved = instrumental_candidate_pairs(root, rows)
+        counts["matched"], counts["unresolved"] = len(pairs), len(unresolved)
+        for path in unresolved:
+            print("No unique local normal version: " + progress_text(path.relative_to(root)))
+    else:
+        counts["matched"] = len({old for _, _, group in approved.values() for old in group})
+
+    def inspect(path, group, scope=None):
+        verify_root()
+        state = delete_playlist_state(root, path)
+        if not state[3] or state[0] != state[1]:
+            if scope is not None:
+                raise DownloadError("Approved playlist is no longer writable.")
+            return "unsafe", None
+        raw, replaced = [], []
+        payload = rename_playlist_payload(path, {old: pair[0] for old, pair in group.items()},
+                    read_path=state[2], blocked=set(), original_out=raw,
+                    replaced_out=replaced, drop_replaced_extinf=True)
+        if delete_playlist_state(root, path) != state:
+            raise DownloadError("Playlist changed during reading.")
+        if scope is not None:
+            if digest(raw[0]) == scope[1]:
+                return "completed", None
+            if state[0] != scope[0] or payload is None or digest(payload) != scope[1]:
+                raise DownloadError("Approved playlist changed; retained.")
+        if payload is None:
+            return "planned", None
+        selected = {old: group[old] for old in replaced}
+        if scope is not None and selected != group:
+            raise DownloadError("Approved replacement entries changed.")
+        return "planned", (state, payload, raw[0], tuple(replaced), selected)
+
+    Progress.start_phase(phases[1])
+    paths = approved if approved is not None else local_playlist_paths(root, scan_error)
+    plans = {}
+    for path, result in parallel_results(paths, phases[1],
+            lambda p: inspect(p, approved[p][2], approved[p]) if approved is not None else inspect(p, pairs),
+            lambda p: p.relative_to(root), capture_errors=True, stack_items=True):
+        counts["playlists_scanned"] += 1
+        if isinstance(result, Exception):
+            failure(path, result)
+            continue
+        status, plan = result
+        if status == "unsafe":
+            counts["unsafe"] += 1
+            status_print("warning", "Linked or non-owned playlist retained: " +
+                         progress_text(path.relative_to(root)), file=sys.stderr)
+        elif status == "completed":
+            counts["already_updated"] += 1
+        elif plan is not None:
+            plans[path] = plan
+
+    Progress.start_phase(phases[2])
+    counts["planned"] = len(plans)
+    counts["entries_planned"] = sum(len(plan[3]) for plan in plans.values())
+    print("Replace instrumental versions in local playlists (no audio files changed):")
+    for path, plan in plans.items():
+        print(f"  {progress_text(path.relative_to(root))}: {len(plan[3]):,} entries")
+        for old in plan[3]:
+            print("    " + progress_text(old.relative_to(root)) + " -> " +
+                  progress_text(plan[4][old][0].relative_to(root)))
+    if args.dry_run or not plans:
+        return report()
+    if not getattr(args, "yes", False) and confirm(
+            "Replace these local playlist entries? [y/N] "
+            ).strip().lower() not in ("y", "yes"):
+        return report(cancelled=True)
+
+    if approved is None and work is not None:
+        work.put("operation-unit", ["instrumental-playlist-plan"], [
+            [str(path.relative_to(root)), list(plan[0][0]), digest(plan[1]),
+             [[str(old.relative_to(root)), str(pair[0].relative_to(root)),
+               list(pair[1]), list(pair[2])] for old, pair in plan[4].items()]]
+            for path, plan in plans.items()])
+
+    Progress.start_phase("Revalidating recordings")
+    unique_pairs = {old: pair for plan in plans.values() for old, pair in plan[4].items()}
+    verified = set()
+    for old, result in parallel_results(unique_pairs, "Revalidating recordings",
+            lambda p: verify_instrumental_pair(root, p, unique_pairs[p], ffprobe),
+            lambda p: p.relative_to(root), capture_errors=True, stack_items=True):
+        if result is True:
+            verified.add(old)
+        else:
+            failure(old, result)
+    valid = [path for path, plan in plans.items() if set(plan[4]) <= verified]
+    if not valid:
+        return report()
+
+    def revalidate(path):
+        original = plans[path]
+        scope = (original[0][0], digest(original[1]), original[4])
+        status, plan = inspect(path, original[4], scope)
+        if status != "planned" or plan != original:
+            raise DownloadError("Playlist changed since preview; retained.")
+        for old, (target, old_stamp, new_stamp) in original[4].items():
+            if (instrumental_audio_stamp(root, old) != old_stamp
+                    or instrumental_audio_stamp(root, target) != new_stamp):
+                raise DownloadError("Instrumental or replacement audio changed.")
+
+    try:
+        verify_root()
+        backup_dir = Path(tempfile.mkdtemp(prefix=".ytmusic-instrumental-replacement-", dir=root.parent))
+        backup_root = backup_dir / "playlists"
+        backup_root.mkdir(mode=0o700)
+        for directory in (backup_dir, backup_dir.parent):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except (OSError, DownloadError) as exc:
+        counts["failed"] += 1
+        status_print("failure", "Cannot prepare recoverable playlist backups: " +
+                     progress_text(type(exc).__name__), file=sys.stderr)
+        return report()
+    print("Recoverable original playlists: " + progress_text(backup_root))
+
+    Progress.start_phase("Updating local playlists")
+    for path in progress_iter(valid, "Updating local playlists", lambda p: p.relative_to(root)):
+        plan = plans[path]
+        try:
+            revalidate(path)
+            backup_and_update_delete_playlist(root, path, plan[:3], backup_root,
+                                              before_publish=lambda: revalidate(path))
+            counts["updated"] += 1
+            counts["entries_replaced"] += len(plan[3])
+            for old in plan[3]:
+                print(f"Replaced: {progress_text(path.relative_to(root))} | "
+                      + progress_text(old.relative_to(root)) + " -> "
+                      + progress_text(plan[4][old][0].relative_to(root)))
         except (OSError, ValueError, UnicodeError, RuntimeError, DownloadError) as exc:
             failure(path, exc)
     return report()
@@ -13853,6 +14209,7 @@ _OPERATION_COMMANDS = {
     "orphans": "Remove orphan files", "artist-delete": "Delete all songs by {artist}",
     "playlist-delete": "Delete local playlist {playlist}",
     "playlist-cleanup": "Playlist cleanup",
+    "instrumental-replacement": "Replace instrumental versions",
     "sync": "Copy music as MP3", "taste-all": "Refresh taste",
     "taste-limusic": "Refresh Limusic taste",
     "taste-lastfm-all": "Refresh taste from all my Last.fm tracks",
@@ -14112,7 +14469,8 @@ def run_resumable_operation(config, recipe, args, callback, *, path=None):
         return callback()
     config = Path(config)
     try:
-        destructive = recipe["kind"] in {"orphans", "artist-delete", "playlist-delete", "playlist-cleanup"}
+        destructive = recipe["kind"] in {"orphans", "artist-delete", "playlist-delete", "playlist-cleanup",
+                                          "instrumental-replacement"}
         if destructive:
             config.mkdir(mode=0o700, parents=True, exist_ok=True)
         with resume_cleanup_lock(config, exclusive=destructive):

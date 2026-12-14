@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add offline replacement of explicitly labelled instrumental entries in local playlists with uniquely matched existing regular recordings, preserving audio and recoverable original playlists.
+
 - Add offline local playlist cleanup of missing audio references and dangling local links, preserving surviving hardlinks, remote entries and all audio; preview, confirm, back up original manifests and resume the approved scope.
 
 - Add offline native Zsh tab completion for CLI flags, option values, paths and natural-language request templates, installed by source setup and Debian packages.

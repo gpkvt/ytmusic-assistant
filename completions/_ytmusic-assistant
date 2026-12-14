@@ -16,7 +16,7 @@ _ytmusic_assistant_requests() {
         'Download soundtracks of my liked movies on Letterboxd'
         'Add missing metadata' 'Refresh genres' 'Refresh audio tag cache' 'Rename album tracks'
         'Hardlink all identical files in ~/Music' 'Delete playlist' 'Delete all songs by'
-        'Remove orphan files' 'Delete local playlist' 'Playlist cleanup' 'Clean up local playlists'
+        'Remove orphan files' 'Delete local playlist' 'Playlist cleanup' 'Clean up local playlists' 'Replace instrumental versions'
         'Clean resume' 'Copy music as MP3'
         'Inspect databases' 'Inspect database' 'Browse database' 'Search database'
         'Catalog status' 'Technical status' 'Music status' 'Taste status'
