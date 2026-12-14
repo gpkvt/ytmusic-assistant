@@ -1581,7 +1581,9 @@ class Progress:
         editor = int(prompting and available > 0)
         # Keep a stderr row whenever possible and reserve at most sixteen
         # stdout rows including active work. All surplus height belongs to stderr.
-        stdout_height = min(self.STDOUT_ROWS, max(0, available - separator - editor - 1))
+        body = max(0, available - separator - editor)
+        stderr_floor = min(4, max(1, body // 3))
+        stdout_height = min(self.STDOUT_ROWS, max(0, body - stderr_floor))
         if not prompting and not final and available:
             stdout_height = max(1, stdout_height)
         reserved = max(0, available - stdout_height - separator - editor)
