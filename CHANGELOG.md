@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Parallelize shared audio-scan filesystem checks even for cached and resumed metadata, group durable scan checkpoints to reduce per-file sync overhead, streamline directory discovery, and parallelize independent playlist-reference and hardlink discovery reads using CPU-affinity-scaled workers.
+
 - Keep missing-metadata repair previews compact in ordinary runs and resume: show file/field totals rather than per-track metadata lines; retain full dry-run previews and failure diagnostics.
 
 - Fix recurring WebM format encoder preservation failures by verifying the actual EBML MuxingApp origin rather than guessing additional muxer names; retain real encoder tags and stream hashes, with bounded streaming-container inspection.
