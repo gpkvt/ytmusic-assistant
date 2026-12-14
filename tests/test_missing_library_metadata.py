@@ -86,7 +86,15 @@ def test_preview_or_decline_never_writes(library, monkeypatch, capsys, dry_run):
                                        confirm, root=root, config=config)
     assert path.read_bytes() == b"original audio"
     assert not config.exists()
-    assert "date=2020" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "planned: 1" in output
+    if dry_run:
+        assert "Track.webm: date=2020" in output
+    else:
+        assert "date=2020" not in output
+        assert "Track.webm:" not in output
+        assert "Planned fields: date: 1" in output
+        assert "Use --dry-run" in output
     write.assert_not_called()
     assert confirm.call_count == (0 if dry_run else 1)
     model.ask.assert_not_called()
