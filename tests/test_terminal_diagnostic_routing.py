@@ -1,0 +1,96 @@
+"""Regression coverage for permanent diagnostic and transient progress routing."""
+
+import io
+import json
+import sys
+import urllib.error
+import urllib.request
+from contextlib import nullcontext
+from unittest.mock import Mock
+
+import ytmusic_download as download
+
+
+def test_stderr_and_warning_statuses_do_not_replace_worker(monkeypatch):
+    worker = Mock()
+    emit = Mock()
+    monkeypatch.setattr(download.Progress, "_current", worker)
+    monkeypatch.setattr(download, "progress_print", emit)
+    monkeypatch.setattr(download, "VERBOSE_DOWNLOADS", False, raising=False)
+
+    download.progress_status("Current track")
+    download.progress_status("Starting local model", file=sys.stderr)
+    download.progress_status("Warning: provider fallback")
+    download.progress_status("Error: provider unavailable")
+
+    worker.note.assert_called_once_with("Current track")
+    assert emit.call_count == 3
+    assert emit.call_args_list[0].kwargs["file"] is sys.stderr
+
+
+def test_live_diagnostics_stay_above_footer_without_replacing_current_work(monkeypatch):
+    progress = download.Progress
+    with progress.operation():
+        root = progress("Working")
+        root.stream = sys.stderr
+        root.item = "Current track"
+        root.deferred_terminal_output = io.StringIO()
+        with monkeypatch.context() as patch:
+            patch.setattr(progress, "_current", root)
+            patch.setattr(progress, "_session_root", root)
+            patch.setattr(root, "terminal_width", lambda: 120)
+            patch.setattr(root, "sample_throughput", lambda: None)
+            patch.setattr(root, "dashboard_lines", lambda *_: [])
+            patch.setattr(root, "application_header_rows", lambda *_: 1)
+            patch.setattr(root, "application_header", lambda *_, **kw: "Application")
+            patch.setattr(root, "phase_lines", lambda *_: ["Working", "Current track"])
+            patch.setattr(root, "overall_line", lambda *_: "Overall")
+
+            download.status_print("info", "Starting local model: model.gguf", file=sys.stderr)
+            download.status_print("warning", "MusicBrainz: HTTP 503; using genre fallback.",
+                                  file=sys.stderr)
+            download.progress_status("Provider unavailable", file=sys.stderr)
+            rows = root.render_lines(120, 24)
+            assert root.item == "Current track"
+            assert rows[:3] == ["Application", "Working", "Current track"]
+            assert all(not row for row in rows[3:-4])
+            assert "Starting local model: model.gguf" in rows[-4]
+            assert "MusicBrainz: HTTP 503; using genre fallback." in rows[-3]
+            assert "Provider unavailable" in rows[-2]
+            assert rows[-1] == "Overall"
+            records = [json.loads(line) for line in root.deferred_terminal_output.getvalue().splitlines()]
+            assert len(records) == 3
+            assert all(record[0] is True for record in records)
+        root.deferred_terminal_output.close()
+
+
+def test_standalone_stderr_info_is_retained_once(capsys):
+    with download.Progress.operation():
+        download.status_print("info", "Starting local model: model.gguf", file=sys.stderr)
+        messages = download.Progress._operation.diagnostics
+        assert len(messages) == 1
+        assert "Starting local model: model.gguf" in messages[0]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Starting local model: model.gguf" in captured.err
+
+
+def test_musicbrainz_http_fallback_is_stderr(monkeypatch, tmp_path, capsys):
+    (tmp_path / "musicbrainz-contact").write_text("test@example.invalid", encoding="utf-8")
+    resolver = object.__new__(download.MusicGenreResolver)
+    resolver.config = tmp_path
+    resolver.requests = {}
+    resolver.cooldown = 0
+
+    monkeypatch.setattr(download, "provider_request_slot", lambda *_: nullcontext())
+    monkeypatch.setattr(download, "measured_request", lambda *_: nullcontext())
+    opener = Mock()
+    opener.open.side_effect = urllib.error.HTTPError(
+        "https://musicbrainz.org", 503, "Unavailable", {}, io.BytesIO())
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_: opener)
+
+    assert resolver.request("release", {"query": "example"}) == {}
+    assert resolver.offline
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "MusicBrainz: HTTP 503; using genre fallback." in captured.err
