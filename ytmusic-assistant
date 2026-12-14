@@ -3463,6 +3463,11 @@ def execute_soundtracks(yt, model, plan, args, confirm):
                   f" ({progress_text(item['year'] or 'year unknown')}; {item['track_count']} tracks)")
         if args.dry_run:
             continue
+        if action == "download" and len(candidates) == 1:
+            item = candidates[0]
+            selected[item["id"]] = item
+            print("  Automatically selected the only eligible soundtrack album.")
+            continue
         choice = confirm("Select soundtrack number(s), comma-separated; Enter skips, q cancels all: ").strip()
         if choice.lower() == "q":
             status_print("info", "Cancelled; nothing changed.")
@@ -3482,7 +3487,7 @@ def execute_soundtracks(yt, model, plan, args, confirm):
         return
     print(f"Soundtrack discovery: {len(entries)} source titles; {missing} unmatched; {len(selected)} selected albums.")
     if args.dry_run:
-        print("Preview only; candidate identities require selection in a non-preview run. No downloads or changes.")
+        print("Preview only; a non-preview download automatically selects sole eligible candidates and prompts for competing candidates. No downloads or changes.")
         return
     if selected:
         if action == "create":

@@ -146,12 +146,13 @@ def test_local_source_listing_before_authentication(assistant, tmp_path, monkeyp
 def test_invalid_choice_never_downloads(assistant, monkeypatch):
     monkeypatch.setattr(assistant, "letterboxd_films", lambda *args: [("Film", "2020", "")])
     monkeypatch.setattr(assistant, "soundtrack_candidates", lambda *args: [
-        {"id": "MPRE_one", "title": "Film OST", "artist": "Composer", "year": "2020", "track_count": 10}])
+        {"id": "MPRE_one", "title": "Film OST", "artist": "Composer", "year": "2020", "track_count": 10},
+        {"id": "MPRE_two", "title": "Film Score", "artist": "Composer", "year": "2020", "track_count": 20}])
     handler = Mock()
     monkeypatch.setattr(assistant, "_download_audio", handler)
     with pytest.raises(assistant.AssistantError, match="Invalid soundtrack selection"):
         assistant.execute_soundtracks(Mock(), Mock(), ("download", "letterboxd", "liked", None),
-                                      SimpleNamespace(dry_run=False, yes=True), lambda _: "2")
+                                      SimpleNamespace(dry_run=False, yes=True), lambda _: "3")
     handler.assert_not_called()
 
 
@@ -535,3 +536,44 @@ def test_letterboxd_likes_list_without_auth(assistant, monkeypatch, tmp_path, ca
     assert assistant.main() == 0
     assert "Liked only (2003)" in capsys.readouterr().out
     model.assert_not_called()
+
+
+@pytest.mark.parametrize("service", ["steam", "letterboxd"])
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("yes", [True, False])
+def test_single_soundtrack_download_selection(assistant, monkeypatch, capsys, service, dry_run, yes):
+    entries = [("First", "2020", ""), ("Second", "2021", ""), ("Missing", "", "")]
+    monkeypatch.setattr(assistant, "letterboxd_films", lambda *args: entries)
+    monkeypatch.setattr(assistant, "steam_games", lambda *args, **kwargs: entries)
+    candidate = {"id": "MPRE_one", "title": "Film OST", "artist": "Composer", "year": "2020", "track_count": 10}
+    monkeypatch.setattr(assistant, "soundtrack_candidates", lambda yt, title, year: [] if title == "Missing" else [candidate])
+    handler = Mock()
+    monkeypatch.setattr(assistant, "_download_audio", handler)
+    confirm = Mock(side_effect=AssertionError("must not prompt for one eligible album"))
+    args = SimpleNamespace(dry_run=dry_run, yes=yes)
+    yt, model = Mock(), Mock()
+    assistant.execute_soundtracks(yt, model, ("download", service, "favorites", None), args, confirm)
+    confirm.assert_not_called()
+    if dry_run:
+        handler.assert_not_called()
+        assert "Automatically selected" not in capsys.readouterr().out
+    else:
+        handler.assert_called_once_with(yt, model, "Download selected soundtracks", args, confirm,
+                                        assistant.CONFIG, targets_override=[{"kind": "album", "id": "MPRE_one"}])
+        assert "Automatically selected" in capsys.readouterr().out
+
+
+def test_cancel_after_automatic_selection_never_downloads(assistant, monkeypatch):
+    monkeypatch.setattr(assistant, "letterboxd_films", lambda *args: [("First", "", ""), ("Second", "", "")])
+    first = {"id": "MPRE_one", "title": "First OST", "artist": "Composer", "year": "", "track_count": 10}
+    second = dict(first, id="MPRE_two", title="Second OST")
+    third = dict(second, id="MPRE_three", title="Second Score")
+    monkeypatch.setattr(assistant, "soundtrack_candidates",
+                        lambda yt, title, year: [first] if title == "First" else [second, third])
+    handler = Mock()
+    monkeypatch.setattr(assistant, "_download_audio", handler)
+    confirm = Mock(return_value="q")
+    assistant.execute_soundtracks(Mock(), Mock(), ("download", "letterboxd", "liked", None),
+                                  SimpleNamespace(dry_run=False, yes=True), confirm)
+    confirm.assert_called_once()
+    handler.assert_not_called()

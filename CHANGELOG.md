@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Automatically select the sole eligible soundtrack album for Steam and Letterboxd downloads without an extra choice prompt; retain multiple-candidate choices, final confirmation and explicit playlist selection.
+
 - Support direct Letterboxd liked-film and combined pinned-favorites/likes soundtrack commands, deduplicating the combined selection by normalized film title and year while preserving distinct years.
 
 - Accept Steam most-played soundtrack requests in either word order with an optional count (default 25), routing them directly to the configured API or an explicit source snapshot.
