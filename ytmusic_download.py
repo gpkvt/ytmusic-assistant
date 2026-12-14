@@ -7759,7 +7759,7 @@ def _listenbrainz_window(user, token, since, until, *, recent_sample=False):
     # The final deferred second may be incomplete. Never publish it in a sample.
 
 
-def listenbrainz_feedback(user, token, score, lookup):
+def listenbrainz_feedback(user, token, score, lookup, *, collect=None):
     """Read the entire explicit feedback collection; never interpret it as plays."""
     from urllib.parse import quote
 
@@ -7794,6 +7794,8 @@ def listenbrainz_feedback(user, token, score, lookup):
                             continue
                         entry = listenbrainz_metadata(row)
                         progress.note(f"{entry[1][0]} — {entry[0]}")
+                        if collect is not None:
+                            collect(entry)
                         yield entry
                     offset += len(rows)
                 except (KeyError, TypeError, AttributeError, ValueError):
@@ -8794,6 +8796,410 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
 
 def tag_cache_request(command):
     return bool(re.fullmatch(r"\s*(?:refresh|update|scan)\s+(?:the\s+)?(?:audio\s+)?tag\s+cache\s*[.!]?\s*", command, re.I))
+
+
+def orphan_cleanup_request(command):
+    return bool(re.fullmatch(r"\s*(?:remove|clean|quarantine)\s+(?:orphan|orphaned)\s+(?:audio\s+)?files\s*",
+                             command or "", re.I))
+
+
+def orphan_song_key(title, credits):
+    """Use exact normalized name evidence, never fuzzy matching or guessed credits."""
+    key = taste_song_key(title, credits)
+    return key if all(key) else None
+
+
+def orphan_local_identity(tags):
+    title, artist = tags.get("title", ""), tags.get("artist", "")
+    if MusicMetadataTagger.missing(title) or MusicMetadataTagger.missing(artist):
+        return None
+    return orphan_song_key(title, artist.split(";"))
+
+
+def orphan_album_evidence(root, path, tags):
+    """Protect tagged releases and plausible canonical album folders."""
+    if not MusicMetadataTagger.missing(tags.get("album")):
+        return True
+    parts = path.relative_to(root).parts
+    # A two-level folder can be a dedicated playlist, not a known album.
+    # Deeper or ordinary artist/album paths are protected conservatively.
+    if len(parts) > 3:
+        return True
+    return (len(parts) == 3 and norm(parts[1]) not in
+            {"singles", "unknown", "unknown album", "untitled", "undefined", "n/a", "none"})
+
+
+def orphan_audio_stamp(root, path):
+    if not path.is_relative_to(root) or path.resolve(strict=True) != path:
+        raise DownloadError("Unsafe audio path.")
+    genre_refresh_stat(path)
+    return AudioTagCache.stamp(path)
+
+
+def orphan_playlist_references(root, paths):
+    """Read all local M3U/M3U8 manifests without modifying any of them."""
+    import stat
+
+    mapping = {path: path for path in paths}
+    protected = set()
+
+    def scan_error(_):
+        raise DownloadError("Cannot completely scan local playlists; no files moved.")
+
+    with Progress("Checking local playlist references"):
+        for directory, dirs, names in os.walk(root, followlinks=False, onerror=scan_error):
+            base = Path(directory)
+            dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink())
+            for name in sorted(names):
+                manifest = base / name
+                if manifest.suffix.casefold() not in {".m3u", ".m3u8"}:
+                    continue
+                progress_note(manifest.relative_to(root))
+                try:
+                    actual = manifest.resolve(strict=True)
+                    if not actual.is_relative_to(root) or not stat.S_ISREG(actual.lstat().st_mode):
+                        raise DownloadError("Unsafe playlist.")
+                    before = (operation_resume_stamp(actual), manifest.lstat().st_ino,
+                              manifest.lstat().st_ctime_ns)
+                    rename_playlist_payload(manifest, mapping, read_path=actual,
+                                            references=protected, blocked=protected)
+                    if (manifest.resolve(strict=True) != actual or
+                            before != (operation_resume_stamp(actual), manifest.lstat().st_ino,
+                                       manifest.lstat().st_ctime_ns)):
+                        raise DownloadError("Playlist changed during reading.")
+                except (OSError, ValueError, UnicodeError, RuntimeError, DownloadError):
+                    raise DownloadError("Cannot safely inspect playlist: " +
+                                        progress_text(manifest.relative_to(root))) from None
+    return protected
+
+
+def orphan_listenbrainz_feedback(config):
+    """Fetch complete explicit feedback when configured, not bounded taste leaders."""
+    configured = (os.environ.get("LISTENBRAINZ_USER") or
+                  os.path.lexists(Path(config) / "listenbrainz.json"))
+    if not configured:
+        return {}, set(), False
+    user, token = read_listenbrainz_config(config)
+    disliked, loved = {}, set()
+
+    def collect(entry, score):
+        title, credits, album = entry[:3]
+        key = orphan_song_key(title, credits)
+        if key is not None:
+            if score == 1:
+                loved.add(key)
+            else:
+                disliked.setdefault(key, set()).add(norm(album))
+    for score in (1, -1):
+        summary = listenbrainz_feedback(user, token, score, lambda *_: (),
+                                       collect=lambda entry: collect(entry, score))
+        if summary["feedback_without_metadata"]:
+            status_print("warning", "ListenBrainz feedback without musical metadata cannot be matched.",
+                         file=sys.stderr)
+    return disliked, loved, True
+
+
+def orphan_limusic_evidence(path=None):
+    """Read known playlist membership and explicit cached SongItem ratings only.
+
+    Upstream sends rating mutations to YouTube Music. Its local listen_songs
+    records are playback-time snapshots, not a current or complete dislike list.
+    """
+    import json
+    import sqlite3
+
+    explicit = path is not None
+    path = Path(path).expanduser() if explicit else limusic_database_path()
+    paths, protected, disliked, loved = set(), set(), {}, set()
+    try:
+        with inspect_connection(path.parent, path.name) as db:
+            if db is None:
+                if explicit:
+                    raise DownloadError("Limusic database not found.")
+                return paths, protected, disliked, loved, False
+            db.execute("BEGIN")
+            validate_limusic_schema(db)
+            def exists(table):
+                return db.execute("SELECT 1 FROM sqlite_schema WHERE name=? AND type='table'",
+                                  (table,)).fetchone() is not None
+
+            def local_path(video_id):
+                if isinstance(video_id, str) and video_id.startswith("LOCAL:"):
+                    value = Path(video_id[6:])
+                    if value.is_absolute():
+                        paths.add(value.resolve())
+                    return True
+                return False
+
+            def music(raw):
+                try:
+                    metadata = limusic_music_metadata(raw)
+                    if metadata is None:
+                        return None
+                    title, credits, album = metadata
+                    key = orphan_song_key(title, credits)
+                    return (key, norm(album)) if key is not None else None
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    return None
+
+            with Progress("Reading Limusic playlist references and cached feedback") as progress:
+                # The local playlist is user-owned data. Every LOCAL: id
+                # encodes an absolute path, including paths not played yet.
+                if exists("local_playlist_tracks"):
+                    for row in db.execute("SELECT video_id, song_json FROM local_playlist_tracks"):
+                        if not local_path(row["video_id"]):
+                            entry = music(row["song_json"])
+                            if entry is None:
+                                raise DownloadError("Cannot interpret a Limusic local playlist entry.")
+                            protected.add(entry[0])
+                        progress.advance()
+                if exists("playlist_track"):
+                    for row in db.execute(
+                            "SELECT p.video_id, s.song_json FROM playlist_track p "
+                            "LEFT JOIN listen_songs s ON s.video_id=p.video_id"):
+                        if not local_path(row["video_id"]):
+                            entry = music(row["song_json"])
+                            if entry is not None:
+                                protected.add(entry[0])
+                        progress.advance()
+                for row in db.execute("SELECT video_id, song_json FROM listen_songs"):
+                    progress.advance()
+                    # Local synthetic IDs are never YouTube ratings.
+                    if not valid_id(row["video_id"], "song"):
+                        continue
+                    entry = music(row["song_json"])
+                    if entry is None:
+                        continue
+                    rating = json.loads(row["song_json"]).get("rating")
+                    if not isinstance(rating, str):
+                        continue
+                    key, album = entry
+                    if rating.casefold() == "dislike":
+                        disliked.setdefault(key, set()).add(album)
+                    elif rating.casefold() == "like":
+                        loved.add(key)
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        raise DownloadError(f"Cannot safely inspect Limusic ({type(exc).__name__}).") from None
+    return paths, protected, disliked, loved, True
+
+
+def orphan_reasons(root, path, tags, counts, protected_paths, protected_keys,
+                   lb_disliked, limusic_disliked, loved):
+    """Protection takes precedence over every cleanup reason."""
+    key = orphan_local_identity(tags)
+    if key is None or path in protected_paths or key in protected_keys or key in loved:
+        return ()
+    reasons = []
+    if not orphan_album_evidence(root, path, tags):
+        reasons.append("no-album-or-playlist")
+    # Match explicit dislikes only to an unambiguous local title/credit pair.
+    # For files with a known album require agreement on the release as well.
+    album = norm(tags.get("album"))
+    if MusicMetadataTagger.missing(tags.get("album")):
+        album = ""
+    if counts[key] == 1:
+        for reason, source in (("listenbrainz-dislike", lb_disliked),
+                               ("limusic-cached-dislike", limusic_disliked)):
+            if key in source and (not album or album in source[key]):
+                reasons.append(reason)
+    return tuple(reasons)
+
+
+def orphan_move(root, path, stamp, quarantine):
+    """Move a verified file atomically into a private, same-filesystem directory."""
+    if orphan_audio_stamp(root, path) != stamp:
+        raise DownloadError("Audio changed since preview.")
+    target = quarantine / path.relative_to(root)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Quarantine is a newly-created private directory; never replace even
+    # an unexpected existing name. No cross-filesystem copy/delete fallback.
+    if os.path.lexists(target):
+        raise DownloadError("Quarantine destination already exists.")
+    source_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        target_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            import stat
+            info = os.stat(path.name, dir_fd=source_fd, follow_symlinks=False)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1
+                    or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != stamp):
+                raise DownloadError("Audio changed immediately before quarantine.")
+            os.rename(path.name, target.name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+        finally:
+            os.close(target_fd)
+    finally:
+        os.close(source_fd)
+
+
+@timed_progress("Removing orphan files")
+def remove_orphan_files(args, confirm=input, *, root=None, config=None):
+    """Preview and quarantine orphaned/disliked audio; never unlink audio."""
+    from collections import Counter
+
+    root = Path(root if root is not None else Path.home() / "Music").absolute()
+    config = Path(config if config is not None else
+                  Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant")
+    if not root.is_dir() or root.is_symlink() or root.resolve() != root:
+        raise DownloadError("Music directory missing or a symbolic link.")
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise DownloadError("Orphan cleanup requires ffprobe.")
+    counts = Counter(dict(scanned=0, unreadable=0, unsafe=0, uncertain_metadata=0))
+    entries = {}
+    identities = Counter()
+    limusic_path = getattr(args, "limusic_db", None)
+
+    def scan_error(_):
+        raise DownloadError("Cannot completely scan music directory; no files moved.")
+
+    Progress.plan_phases(("Reading local audio", "Checking playlist and feedback evidence",
+                          "Previewing orphan files") if args.dry_run else
+                         ("Reading local audio", "Checking playlist and feedback evidence",
+                          "Previewing orphan files", "Revalidating candidates", "Quarantining audio"))
+    Progress.start_phase("Reading local audio")
+    with AudioTagCache(root=root, config=config, preview=True) as cache:
+        for path, tags, error in iter_audio_tags(
+                cache, local_audio_paths(root, onerror=scan_error), ffprobe,
+                "Reading local audio", lambda path: path.relative_to(root)):
+            counts["scanned"] += 1
+            if error is not None:
+                counts["unreadable"] += 1
+                continue
+            key = orphan_local_identity(tags)
+            if key is not None:
+                identities[key] += 1
+            try:
+                stamp = orphan_audio_stamp(root, path)
+            except (OSError, ValueError, DownloadError):
+                counts["unsafe"] += 1
+                continue
+            if key is None:
+                counts["uncertain_metadata"] += 1
+                continue
+            entries[path] = (tags, stamp)
+
+    def evidence():
+        references = orphan_playlist_references(root, entries)
+        lp, lk, ld, ll, lm_available = orphan_limusic_evidence(limusic_path)
+        bd, bl, lb_available = orphan_listenbrainz_feedback(config)
+        return references | lp, lk, bd, ld, ll | bl, lm_available, lb_available
+
+    Progress.start_phase("Checking playlist and feedback evidence")
+    protected_paths, protected_keys, bd, ld, loved, lm_available, lb_available = evidence()
+    if not lb_available:
+        status_print("info", "ListenBrainz not configured; no live feedback checked.", file=sys.stderr)
+    if not lm_available:
+        status_print("info", "Limusic database not found; no Limusic evidence checked.", file=sys.stderr)
+    else:
+        status_print("warning", "Limusic dislike evidence is cached at playback, not a current complete rating list.",
+                     file=sys.stderr)
+    work = operation_resume_work()
+    approved = work.get("operation-unit", ["orphan-quarantine-plan"]) if work is not None else None
+    approved_paths = None
+    if approved is not None:
+        if not isinstance(approved, list):
+            raise DownloadError("Invalid saved orphan cleanup plan.")
+        approved_paths = {}
+        for record in approved:
+            if (not isinstance(record, list) or len(record) != 2 or not isinstance(record[0], str)
+                    or not isinstance(record[1], list) or len(record[1]) != 5
+                    or any(type(value) is not int for value in record[1])):
+                raise DownloadError("Invalid saved orphan cleanup entry.")
+            relative = Path(record[0])
+            if relative.is_absolute() or any(part in ("..", ".") or part.startswith(".") for part in relative.parts):
+                raise DownloadError("Unsafe saved orphan cleanup path.")
+            approved_paths[root / relative] = tuple(record[1])
+    Progress.start_phase("Previewing orphan files")
+    candidates = []
+    for path, (tags, stamp) in entries.items():
+        if approved_paths is not None and approved_paths.get(path) != stamp:
+            continue
+        reasons = orphan_reasons(root, path, tags, identities, protected_paths,
+                                 protected_keys, bd, ld, loved)
+        if reasons:
+            candidates.append((path, tags, stamp, reasons))
+    counts["candidates"] = len(candidates)
+    counts["candidate_bytes"] = sum(row[2][2] for row in candidates)
+    counts["protected_or_not_orphan"] = len(entries) - len(candidates)
+    counts["moved"] = counts["changed"] = counts["failed"] = 0
+
+    def report(quarantine=None, cancelled=False):
+        result = dict(counts, dry_run=bool(args.dry_run), cancelled=cancelled,
+                      listenbrainz_checked=lb_available, limusic_checked=lm_available,
+                      quarantine=str(quarantine) if quarantine else None)
+        print(f"Orphan cleanup: {counts['candidates']:,} candidate(s), "
+              f"{counts['moved']:,} quarantined, {counts['changed']:,} changed/protected, "
+              f"{counts['failed']:,} failed.")
+        if quarantine:
+            print("Recoverable files: " + progress_text(quarantine))
+        record_json_result("orphan_cleanup", result)
+        return int(bool(counts["failed"] or counts["changed"] or counts["unreadable"]))
+
+    print("Orphan cleanup preview (quarantine only; album tracks require explicit dislike; playlist entries and loved tracks are protected):")
+    for path, _, stamp, reasons in candidates:
+        print(f"  {progress_text(path.relative_to(root))} | {', '.join(reasons)} | {stamp[2]:,} bytes")
+    print(f"Candidates: {len(candidates):,} | {counts['candidate_bytes']:,} bytes")
+    if args.dry_run or not candidates:
+        return report()
+    if not getattr(args, "yes", False) and confirm("Move these files to a private recoverable quarantine? [y/N] ").strip().lower() not in ("y", "yes"):
+        return report(cancelled=True)
+    if work is not None and approved_paths is None:
+        work.put("operation-unit", ["orphan-quarantine-plan"],
+                 [[str(path.relative_to(root)), list(stamp)] for path, _, stamp, _ in candidates])
+
+    Progress.start_phase("Revalidating candidates")
+    protected_paths, protected_keys, bd, ld, loved, _, _ = evidence()
+
+    def verify(entry):
+        path, tags, stamp, _ = entry
+        if orphan_audio_stamp(root, path) != stamp:
+            return False
+        fresh = genre_probe_tags(genre_probe(path, ffprobe))
+        return fresh == tags and orphan_audio_stamp(root, path) == stamp
+
+    verified = []
+    for entry, result in parallel_results(candidates, "Revalidating orphan audio", verify,
+                                           lambda entry: entry[0].relative_to(root), capture_errors=True):
+        path, tags, stamp, reasons = entry
+        if (result is not True or not orphan_reasons(root, path, tags, identities,
+                protected_paths, protected_keys, bd, ld, loved)):
+            counts["changed"] += 1
+            status_print("warning", "Retained changed or newly protected file: " +
+                         progress_text(path.relative_to(root)), file=sys.stderr)
+        else:
+            verified.append(entry)
+    if not verified:
+        return report()
+    # Expensive audio probes are finished. Re-read local references before
+    # publishing; do not rely on the pre-confirmation playlist snapshot.
+    latest_paths = orphan_playlist_references(root, [row[0] for row in verified])
+    lp, lk, latest_disliked, latest_loved, _ = orphan_limusic_evidence(limusic_path)
+    protected_paths |= latest_paths | lp
+    protected_keys |= lk
+    loved |= latest_loved
+    # New private directory outside the active music tree. Same-device rename
+    # is atomic; a mount mismatch fails rather than copying and deleting.
+    quarantine = Path(tempfile.mkdtemp(prefix=".ytmusic-orphans-", dir=root.parent))
+    status_print("info", "Quarantine: " + progress_text(quarantine), file=sys.stderr)
+    Progress.start_phase("Quarantining audio")
+    with Progress("Quarantining audio", len(verified), track_overall=True) as progress:
+        for path, tags, stamp, _ in verified:
+            progress.note(path.relative_to(root))
+            try:
+                if not orphan_reasons(root, path, tags, identities, protected_paths,
+                                      protected_keys, bd, latest_disliked, loved):
+                    counts["changed"] += 1
+                    continue
+                orphan_move(root, path, stamp, quarantine)
+                counts["moved"] += 1
+            except (OSError, ValueError, DownloadError) as exc:
+                counts["failed"] += 1
+                status_print("failure", f"Retained {progress_text(path.relative_to(root))} ({type(exc).__name__}).",
+                             file=sys.stderr)
+            finally:
+                progress.advance()
+    return report(quarantine)
 
 
 def local_audio_paths(root, *, suffixes=TAG_AUDIO_SUFFIXES, onerror=None):
@@ -12219,6 +12625,7 @@ _OPERATION_COMMANDS = {
     "genres": "Refresh genres", "missing-metadata": "Add missing metadata",
     "tag-cache": "Refresh tag cache", "hardlinks": "Hardlink identical files",
     "number-tracks": "Number album tracks", "artwork": "",
+    "orphans": "Remove orphan files",
     "sync": "Copy music as MP3", "taste-all": "Refresh taste",
     "taste-limusic": "Refresh Limusic taste",
     "taste-lastfm-all": "Refresh taste from all my Last.fm tracks",
@@ -12232,13 +12639,14 @@ _OPERATION_COMMANDS = {
 }
 _OPERATION_FLAGS = {"genres": "refresh_genres", "tag-cache": "refresh_tag_cache",
                     "hardlinks": "hardlink_identical", "number-tracks": "number_album_tracks",
-                    "artwork": "download_artwork", "sync": "sync_mp3"}
+                    "artwork": "download_artwork", "sync": "sync_mp3",
+                    "orphans": "remove_orphan_files"}
 _OPERATION_PATHS = {"source", "destination", "lastfm_file", "listenbrainz_file", "limusic_db", "stats_output"}
 _OPERATION_OPTIONS = {
     "genres": {"genre_batch_size"}, "missing-metadata": {"genre_batch_size"},
     "sync": {"source", "destination", "quality", "workers", "require_smb"},
     "taste-all": {"lastfm_file", "listenbrainz_file", "limusic_db"},
-    "taste-limusic": {"limusic_db"},
+    "taste-limusic": {"limusic_db"}, "orphans": {"limusic_db"},
     "taste-lastfm-all": {"lastfm_file"}, "taste-lastfm-loved": {"lastfm_file"},
     "taste-lastfm-recent": {"lastfm_file", "count"},
     "taste-listenbrainz-export": {"listenbrainz_file"},
@@ -12468,7 +12876,9 @@ def run_resumable_operation(config, recipe, args, callback, *, path=None):
         return callback()
     config = Path(config)
     try:
-        with resume_cleanup_lock(config):
+        if recipe["kind"] == "orphans":
+            config.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with resume_cleanup_lock(config, exclusive=recipe["kind"] == "orphans"):
             resumed = path is not None
             if path is None:
                 path = write_operation_resume(config, recipe)

@@ -1189,3 +1189,17 @@ python3 sync_mp3.py --workers 1024 --yes
 ```
 
 `--workers` (alias `-j`) accepts 1–1024 concurrent conversion/transfer/publication jobs; the default is the number of logical CPU cores available to the process (respecting Linux CPU affinity), capped at 1024. Actual concurrency is subject to available system and NAS resources.
+
+### Remove orphan files
+
+```sh
+ytmusic-assistant 'Remove orphan files' --dry-run
+```
+
+```sh
+ytmusic-assistant --remove-orphan-files
+```
+
+Scans `~/Music` using fresh or revalidated audio tags and local M3U/M3U8 files. A track with a known title/artist, no album evidence and no known playlist reference is a candidate. Explicit ListenBrainz dislikes and explicit cached Limusic dislikes can also qualify when title/credit and available album evidence match an unambiguous local track. Known playlist references and positive feedback take precedence. Limusic uses its default local database or `--limusic-db PATH`; its ratings are playback-time snapshots, not a current complete dislike list. The local database does not guarantee complete remote playlist membership, and playlists outside the library are not scanned. Last.fm does not supply a supported explicit dislike collection. No negative feedback is inferred from absence of plays or likes.
+
+The preview lists paths, reasons and byte sizes. Confirmation (or `--yes`) moves candidates into a private sibling directory named `~/.ytmusic-orphans-*`, preserving library-relative paths. Restore manually from this directory; the command does not permanently delete audio or free its disk space. Cross-filesystem moves are refused. Uncertain metadata, unsafe files and unreadable manifests are protected; configured provider failures stop cleanup before moves. Rechecks use fresh audio metadata and local references. Stop external library writers while running. `--json` exposes counts and the quarantine path; `--resume` rechecks the approved scope and asks again. `--dry-run` does not create a quarantine or modify audio/cache data.

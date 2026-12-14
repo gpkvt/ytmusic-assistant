@@ -3493,6 +3493,7 @@ def _main(*, json_output=False):
     maintenance.add_argument('--complete-all-albums', action='store_true', help='Complete all discoverable local albums; prefer canonical album hardlinks')
     parser.add_argument('--recheck', action='store_true', help='Ignore saved album lookup exclusions; alone, complete all local albums')
     maintenance.add_argument('--complete-albums', type=int, metavar='N', help='Download verified albums with at least N distinct matching local songs in ~/Music')
+    maintenance.add_argument('--remove-orphan-files', action='store_true', help='Preview and quarantine orphan or explicitly disliked unreferenced audio; Limusic ratings are cached only')
     maintenance.add_argument('--number-album-tracks', action='store_true', help='Prefix existing album audio filenames with verified track/disc numbers and update local M3U playlists')
     maintenance.add_argument('--refresh-tag-cache', action='store_true', help='Refresh local SQLite audio tag cache without changing music files')
     maintenance.add_argument('--download-artwork', action='store_true', help='Download missing album covers and artist photos for existing library folders')
@@ -3555,6 +3556,7 @@ def maintenance_resume_recipe(args, command):
             ("refresh_tag_cache", "tag-cache", _tag_cache_request),
             ("hardlink_identical", "hardlinks", _hardlink_request),
             ("number_album_tracks", "number-tracks", _track_filename_request),
+            ("remove_orphan_files", "orphans", _orphan_cleanup_request),
             ("download_artwork", "artwork", lambda _: False),
             ("sync_mp3", "sync", copy_request)):
         if ((getattr(args, flag, False) and (not command or recognizer(command)))
@@ -3647,7 +3649,7 @@ def _run_main(args, parser):
         maintenance = any(getattr(args, name, False) for name in (
             "sync_mp3", "refresh_genres", "benchmark_genres", "hardlink_identical",
             "complete_all_albums", "refresh_tag_cache", "download_artwork",
-            "number_album_tracks", "recheck", "clean_resume")) or args.complete_albums is not None
+            "number_album_tracks", "recheck", "clean_resume", "remove_orphan_files")) or args.complete_albums is not None
         if args.resume and (maintenance or command):
             parser.error('--resume cannot be combined with another music request or maintenance action')
         interactive = sys.stdin.isatty()
@@ -3699,6 +3701,20 @@ def _run_main_impl(args, parser):
     from sync_mp3 import copy_request, run_sync
 
     command = ' '.join(args.command)
+    if getattr(args, "remove_orphan_files", False) or _orphan_cleanup_request(command):
+        if ((command and not _orphan_cleanup_request(command))
+                or any(getattr(args, name, False) for name in (
+                    "resume", "clean_resume", "sync_mp3", "refresh_genres", "benchmark_genres",
+                    "hardlink_identical", "complete_all_albums", "refresh_tag_cache",
+                    "download_artwork", "number_album_tracks", "recheck", "overwrite_tags",
+                    "playlist_directory", "convert_mp3", "prefer_m4a", "select_albums", "require_smb"))
+                or any(getattr(args, name, None) is not None for name in (
+                    "complete_albums", "source", "destination", "quality", "workers", "db_limit",
+                    "db_offset", "lastfm_file", "listenbrainz_file", "stats_timezone", "stats_output",
+                    "letterboxd_file", "steam_file", "steam_collections_file", "steam_collection",
+                    "genre_batch_size"))):
+            parser.error("Orphan cleanup is a standalone local maintenance operation.")
+        return _remove_orphan_files(args, input, config=CONFIG)
     if args.clean_resume or _clean_resume_request(command):
         if ((args.clean_resume and command and not _clean_resume_request(command))
                 or any(getattr(args, name, False) for name in (
@@ -3955,6 +3971,8 @@ from ytmusic_download import playlist_migration_request as _migration_request
 from ytmusic_download import migrate_playlist as _migrate_playlist
 from ytmusic_download import clean_resume_request as _clean_resume_request
 from ytmusic_download import clean_resume as _clean_resume
+from ytmusic_download import orphan_cleanup_request as _orphan_cleanup_request
+from ytmusic_download import remove_orphan_files as _remove_orphan_files
 from ytmusic_download import (operation_resume_recipe, operation_resume_command,
                               find_operation_resumes, run_resumable_operation, operation_resume_work)
 from ytmusic_download import missing_metadata_request as _missing_metadata_request
@@ -3980,6 +3998,8 @@ def execute(yt, model, command, args, confirm=input):
     try:
         if _clean_resume_request(command):
             return _clean_resume(CONFIG, args, confirm)
+        if _orphan_cleanup_request(command):
+            return _remove_orphan_files(args, confirm, config=CONFIG)
         if all_taste_request(command):
             return refresh_all_taste(args)
         listenbrainz = listenbrainz_plan(command)
