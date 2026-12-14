@@ -31,16 +31,20 @@ def frame(monkeypatch):
 
 @pytest.mark.parametrize("dashboard", [[], ["Stats", "Graph", "---"]])
 @pytest.mark.parametrize("workers", [0, 3])
-def test_session_uses_all_spare_rows(frame, monkeypatch, dashboard, workers):
+def test_session_keeps_fixed_sixteen_row_pane(frame, monkeypatch, dashboard, workers):
     phase, overall = frame
     phase.rows = tuple(f"Worker {i}" for i in range(workers))
     monkeypatch.setattr(phase, "dashboard_lines", lambda *args: dashboard)
     monkeypatch.setattr(phase, "dashboard_layout", lambda *args: (dashboard, None, 0, 0))
     lines = phase.render_lines(120, 40)
-    start = 1 + len(dashboard) + bool(dashboard) + 1 + workers
-    capacity = 39 - start
+    capacity = 16
+    start = 39 - capacity
+    work_start = 1 + len(dashboard) + bool(dashboard)
     assert len(lines) == 40
-    assert capacity > 12
+    assert "Working" in lines[work_start]
+    assert all(f"Worker {i}" in lines[work_start + 1 + i] for i in range(workers))
+    assert all(not row for row in lines[work_start + 1 + workers:start - 1])
+    assert lines[start - 1] == "─" * 120
     assert lines[start:39] == overall.diagnostics[-capacity:]
     assert "Overall progress" in lines[-1]
     phase._render()
@@ -66,16 +70,51 @@ def test_prompt_keeps_editor_above_footer(frame, monkeypatch, height):
         assert lines[-3] == "Proceed?"
     if height >= 10:
         first = int(height >= 4)
-        capacity = height - first - 2
-        assert lines[first:-2] == overall.diagnostics[-capacity:]
+        capacity = min(16, height - first - 2)
+        assert all(not row for row in lines[first:height - 2 - capacity])
+        assert lines[-2 - capacity:-2] == overall.diagnostics[-capacity:]
         assert lines.count("Proceed?") == 1
 
 
-def test_non_session_retains_twelve_row_limit(frame, monkeypatch):
+def test_non_session_retains_sixteen_row_limit(frame, monkeypatch):
     phase, overall = frame
     monkeypatch.setattr(Progress, "_session_root", None)
     monkeypatch.setattr(phase, "dashboard_lines", lambda *args: [])
     lines = phase.render_lines(120, 40)
     assert len(lines) == 40
-    assert lines[1:13] == overall.diagnostics[-12:]
-    assert "Working" in lines[13]
+    assert lines[1:17] == overall.diagnostics[-16:]
+    assert "Working" in lines[17]
+
+
+@pytest.mark.parametrize("height", [2, 3, 4, 5, 6, 10, 20, 24, 40, 100])
+def test_message_capacity_respects_viewport(frame, monkeypatch, height):
+    phase, overall = frame
+    phase.rows = tuple(f"Worker {i}" for i in range(100))
+    monkeypatch.setattr(phase, "dashboard_lines", lambda *args: [])
+    lines = phase.render_lines(120, height)
+    work, phase_start, capacity, start = phase.message_layout(120, height, [])
+    assert len(lines) == height
+    assert 0 <= capacity <= 16
+    assert start + capacity == height - 1
+    assert "Working" in lines[phase_start]
+    if height >= 21:
+        assert capacity == 16
+    if capacity:
+        assert lines[start:-1] == overall.diagnostics[-capacity:]
+
+
+def test_empty_pane_stays_reserved_and_final_frame_is_capped(frame, monkeypatch):
+    phase, overall = frame
+    monkeypatch.setattr(phase, "dashboard_lines", lambda *args: [])
+    overall.diagnostics = []
+    lines = phase.render_lines(120, 40)
+    assert lines[-18] == "─" * 120
+    assert lines[-17:-1] == [""] * 16
+    overall.diagnostics = [f"Final {i}" for i in range(30)]
+    phase.session_exit_code = 0
+    phase.session_status = "done"
+    lines = phase.render_lines(120, 40)
+    assert len(lines) == 40
+    assert lines[-17:-1] == overall.diagnostics[-16:]
+    assert all(not row for row in lines[1:-17])
+    assert "exit 0" in lines[-1]
