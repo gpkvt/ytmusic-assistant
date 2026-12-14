@@ -447,9 +447,11 @@ class Progress:
                         key = self._refresh_targets.get((y, x))
                         if key is not None:
                             changed = bool(Progress.adjust_graph(key)) or changed
-                    elif (self._diagnostic_region is not None
-                          and self._diagnostic_region[0] <= y <= self._diagnostic_region[1]
-                          and 1 <= x <= self.drawn_width):
+                    elif (1 <= x <= self.drawn_width
+                          and ((self._diagnostic_region is not None
+                                and self._diagnostic_region[0] <= y <= self._diagnostic_region[1])
+                               or (self._stdout_region is not None
+                                   and self._stdout_region[0] < y <= self._stdout_region[1]))):
                         changed = self.scroll_diagnostics("up" if button == 64 else "down") or changed
                 continue
             key, buffer = buffer[:1], buffer[1:]
@@ -1133,7 +1135,9 @@ class Progress:
             return stderr_capacity
         capacities = []
         if history.stream_indices[False] and self._stdout_height:
-            capacities.append(max(1, self._stdout_capacity))
+            active = (Progress._operation.prompt_question is None
+                      and Progress._session_root.session_exit_code is None)
+            capacities.append(max(1, self._stdout_height - int(active)))
         if history.stream_indices[True] and stderr_capacity:
             capacities.append(stderr_capacity)
         return min(capacities) if capacities else stderr_capacity
@@ -1142,8 +1146,11 @@ class Progress:
         """Return a chronological page; live output starts after the last prompt."""
         overall = Progress._operation
         total = len(overall.diagnostics)
-        overall.diagnostic_offset = max(0, min(overall.diagnostic_offset,
-                                                max(0, total - capacity)))
+        # Split panes share one chronological cursor; it must not jump when
+        # a worker appears or a pane grows.
+        split = Progress._session_root is not None and isinstance(overall.diagnostics, SessionMessageHistory)
+        maximum = max(0, total - (1 if split else capacity))
+        overall.diagnostic_offset = max(0, min(overall.diagnostic_offset, maximum))
         end = total - overall.diagnostic_offset
         start = max(0, end - capacity)
         root = Progress._session_root
@@ -1169,9 +1176,10 @@ class Progress:
             root = Progress._session_root
             reviewing = root.session_reviewing_history if root is not None else False
             total = len(overall.diagnostics)
-            maximum = max(0, total - capacity)
+            split = root is not None and isinstance(overall.diagnostics, SessionMessageHistory)
+            maximum = max(0, total - (1 if split else capacity))
             if action == "home":
-                offset = maximum
+                offset = max(0, total - capacity)
             elif action == "end":
                 offset = 0
             elif root is not None and not reviewing and not old and action in ("up", "page_up") and self.session_live_start() > max(0, total - capacity):
