@@ -31,7 +31,7 @@ def frame(monkeypatch):
 
 @pytest.mark.parametrize("dashboard", [[], ["Stats", "Graph", "---"]])
 @pytest.mark.parametrize("workers", [0, 3])
-def test_session_keeps_fixed_sixteen_row_pane(frame, monkeypatch, dashboard, workers):
+def test_session_keeps_fixed_stdout_and_flexible_stderr(frame, monkeypatch, dashboard, workers):
     phase, overall = frame
     phase.rows = tuple(f"Worker {i}" for i in range(workers))
     monkeypatch.setattr(phase, "dashboard_lines", lambda *args: dashboard)
@@ -70,8 +70,9 @@ def test_prompt_keeps_editor_above_footer(frame, monkeypatch, height):
         assert lines[-3] == "Proceed?"
     if height >= 10:
         first = int(height >= 4)
-        stdout_rows = min(16, height - first - 3)
-        capacity = height - first - stdout_rows - 2
+        body = height - first - 2
+        stdout_rows = min(16, body - min(4, max(1, body // 3)))
+        capacity = body - stdout_rows
         assert all(not row for row in lines[first:first + stdout_rows])
         assert lines[-2 - capacity:-2] == overall.diagnostics[-capacity:]
         assert lines.count("Proceed?") == 1
@@ -99,7 +100,7 @@ def test_message_capacity_respects_viewport(frame, monkeypatch, height):
     assert capacity >= 0
     assert start + capacity == height - 1
     assert "Working" in lines[phase_start]
-    if height >= 21:
+    if height >= 23:
         assert phase._stdout_height == 16
         assert capacity == height - 19
     if capacity:
