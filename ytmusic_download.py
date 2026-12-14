@@ -2228,6 +2228,8 @@ class TerminalArgumentParser(argparse.ArgumentParser):
 
 def record_json_result(kind, data):
     """Publish structured data to the CLI's optional JSON capture, not ordinary output."""
+    if operation_resume_work() is not None and isinstance(data, dict) and data.get("cancelled"):
+        _operation_resume.cancelled = True
     recorder = getattr(sys.stdout, "record_result", None)
     if recorder is None:
         return False
@@ -2342,6 +2344,13 @@ def session_input(prompt):
 
 
 def progress_input(prompt=""):
+    value = _progress_input(prompt)
+    if operation_resume_work() is not None and re.search(r"\[y/n\]", prompt, re.I) and value.strip().lower() not in ("y", "yes"):
+        _operation_resume.cancelled = True
+    return value
+
+
+def _progress_input(prompt=""):
     if Progress._session_root is not None and Progress._current is not None:
         return session_input(prompt)
     with Progress._lock:
@@ -8715,6 +8724,10 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
                     try:
                         # Skip before inference in both real runs and previews.
                         genre_refresh_stat(path)
+                        if operation_file_done(path, "genre-refresh"):
+                            counts["unchanged"] += 1
+                            progress.advance()
+                            continue
                         tags = cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
                         original_tags = dict(tags)
                         old = tags.pop("genre", "")
@@ -8751,6 +8764,7 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
                             counts["unknown"] += 1
                         elif norm(old) == norm(genre):
                             counts["unchanged"] += 1
+                            operation_file_complete(path, "genre-refresh")
                         else:
                             (print if args.dry_run else progress_status)(f"{'Would update' if args.dry_run else 'Genre'}: {summary_text(path.relative_to(root))}: "
                                   f"{summary_text(old or '(none)')} -> {genre} ({source})")
@@ -8765,6 +8779,7 @@ def refresh_library_genres(model, args, confirm=input, *, root=None):
                                     raise DownloadError("Audio tags changed since classification.")
                                 replace_genre_only(path, genre, original, ffmpeg, ffprobe)
                                 counts["updated"] += 1
+                                operation_file_complete(path, "genre-refresh")
                                 try:
                                     cache.tags(path, lambda: genre_probe_tags(genre_probe(path, ffprobe)))
                                 except (OSError, ValueError, DownloadError, subprocess.SubprocessError):
@@ -11666,7 +11681,7 @@ def clean_resume(config, args, confirm=input):
     try:
         stems = set()
         for name in os.listdir(directory):
-            match = re.fullmatch(r"(download-resume-[a-zA-Z0-9_-]+)(?:\.json|\.work\.jsonl)", name)
+            match = re.fullmatch(r"((?:download|operation)-resume-[a-zA-Z0-9_-]+)(?:\.json|\.work\.jsonl)", name)
             if match:
                 stems.add(match[1])
         for stem in progress_iter(sorted(stems), "Finding resume files"):
@@ -11756,7 +11771,8 @@ class ResumeWork:
 
     LIMIT = 128 * 1024 * 1024
     PHASES = {"phase", "phase-complete", "local-tags", "loose-search", "album-search", "album-detail",
-              "release-choice", "resolved-target", "processed-track", "checked-track"}
+              "release-choice", "resolved-target", "processed-track", "checked-track",
+              "operation-unit", "operation-lookup"}
 
     def __init__(self, path):
         self.path = resume_work_path(path)
@@ -11846,6 +11862,240 @@ _RESUME_ROW_FIELDS = frozenset((
     "album_download_title", "completion_track_position", "completion_disc",
     "completion_multidisc", "completion_album_artists",
 ))
+
+
+# Maintenance recipes are not arbitrary commands or executable arguments.
+# They are a fixed operation identifier plus validated, operation-specific inputs.
+_OPERATION_COMMANDS = {
+    "genres": "Refresh genres", "missing-metadata": "Add missing metadata",
+    "tag-cache": "Refresh tag cache", "hardlinks": "Hardlink identical files",
+    "number-tracks": "Number album tracks", "artwork": "",
+    "sync": "Copy music as MP3", "taste-all": "Refresh taste",
+    "taste-limusic": "Refresh Limusic taste",
+    "taste-lastfm-all": "Refresh taste from all my Last.fm tracks",
+    "taste-lastfm-loved": "Refresh taste from all my loved tracks on Last.fm",
+    "taste-lastfm-recent": "Refresh taste from the last {count} Last.fm tracks",
+    "taste-listenbrainz": "Refresh ListenBrainz taste",
+    "taste-listenbrainz-export": "Refresh taste from ListenBrainz export",
+    "taste-listenbrainz-loved": "Refresh taste from all my loved tracks on ListenBrainz",
+    "taste-listenbrainz-hated": "Refresh taste from all my hated tracks on ListenBrainz",
+    "taste-listenbrainz-recent": "Refresh taste from the last {count} ListenBrainz tracks",
+}
+_OPERATION_FLAGS = {"genres": "refresh_genres", "tag-cache": "refresh_tag_cache",
+                    "hardlinks": "hardlink_identical", "number-tracks": "number_album_tracks",
+                    "artwork": "download_artwork", "sync": "sync_mp3"}
+_OPERATION_PATHS = {"source", "destination", "lastfm_file", "listenbrainz_file", "limusic_db", "stats_output"}
+_OPERATION_OPTIONS = {
+    "genres": {"genre_batch_size"}, "missing-metadata": {"genre_batch_size"},
+    "sync": {"source", "destination", "quality", "workers", "require_smb"},
+    "taste-all": {"lastfm_file", "listenbrainz_file", "limusic_db"},
+    "taste-limusic": {"limusic_db"},
+    "taste-lastfm-all": {"lastfm_file"}, "taste-lastfm-loved": {"lastfm_file"},
+    "taste-lastfm-recent": {"lastfm_file", "count"},
+    "taste-listenbrainz-export": {"listenbrainz_file"},
+    "taste-listenbrainz-recent": {"count"},
+    "report": {"lastfm_file", "listenbrainz_file", "limusic_db", "stats_output",
+               "stats_timezone", "period", "source_kind", "report_kind"},
+}
+_operation_resume = threading.local()
+
+
+def operation_resume_work():
+    return getattr(_operation_resume, "work", None)
+
+
+def operation_resume_recipe(kind, args, **extra):
+    options = dict(extra)
+    for name in _OPERATION_OPTIONS.get(kind, set()) - options.keys():
+        value = getattr(args, name, None)
+        if value is not None:
+            options[name] = str(Path(value).expanduser().absolute()) if name in _OPERATION_PATHS else value
+    recipe = {"version": 1, "kind": kind, "options": options}
+    operation_resume_command(recipe)
+    return recipe
+
+
+def operation_resume_command(recipe):
+    """Validate the entire saved schema before reconstructing a known command."""
+    if (not isinstance(recipe, dict) or set(recipe) != {"version", "kind", "options"}
+            or type(recipe["version"]) is not int or recipe["version"] != 1
+            or not isinstance(recipe["kind"], str) or not isinstance(recipe["options"], dict)):
+        raise DownloadError("Invalid operation resume recipe.")
+    kind, options = recipe["kind"], recipe["options"]
+    if kind not in _OPERATION_COMMANDS and kind != "report":
+        raise DownloadError("Unknown resumable operation.")
+    if not set(options) <= _OPERATION_OPTIONS.get(kind, set()):
+        raise DownloadError("Unsupported operation resume option.")
+    ranges = {"genre_batch_size": (1, 128), "quality": (0, 9), "workers": (1, 1024),
+              "count": (1, 1000 if kind == "taste-listenbrainz-recent" else 100000)}
+    for name, value in options.items():
+        if name in _OPERATION_PATHS:
+            if not isinstance(value, str) or not 1 <= len(value) <= 4096 or not value.isprintable() or not Path(value).is_absolute():
+                raise DownloadError("Invalid saved operation path.")
+        elif name in ranges:
+            low, high = ranges[name]
+            if type(value) is not int or not low <= value <= high:
+                raise DownloadError("Invalid saved operation numeric option.")
+        elif name == "require_smb":
+            if type(value) is not bool:
+                raise DownloadError("Invalid saved sync mount requirement.")
+        elif not isinstance(value, str) or not 1 <= len(value) <= 150 or not value.isprintable():
+            raise DownloadError("Invalid saved report option.")
+    if kind == "sync" and "destination" not in options:
+        raise DownloadError("Resume sync requires its original destination.")
+    if kind == "report":
+        report_kind, source, period = (options.get(key) for key in ("report_kind", "source_kind", "period"))
+        if report_kind == "taste-cloud" and source is None and period is None:
+            return "Export taste tag cloud"
+        if report_kind == "overview" and source is None and period is None:
+            return "Rebuild stats overview"
+        formats = {"weekly": r"[0-9]{4}-W[0-9]{2}", "monthly": r"[0-9]{4}-[0-9]{2}", "yearly": r"[0-9]{4}"}
+        if report_kind not in formats or source not in ("lastfm", "limusic", "listenbrainz"):
+            raise DownloadError("Invalid saved report scope.")
+        if report_kind == "monthly" and period == "all":
+            return f"Export monthly stats from {source} for all months"
+        if not isinstance(period, str) or not re.fullmatch(formats[report_kind], period):
+            raise DownloadError("Invalid saved report period.")
+        return f"Export {report_kind} stats for {period} from {source}"
+    command = _OPERATION_COMMANDS[kind]
+    if "{count}" in command:
+        if "count" not in options:
+            raise DownloadError("Missing saved history count.")
+        command = command.format(count=options["count"])
+    return command
+
+
+def operation_resume_identity(path, config):
+    import stat
+    try:
+        path = Path(path)
+        if path.parent.resolve() != Path(config).resolve() or not re.fullmatch(r"operation-resume-[a-zA-Z0-9_-]+\.json", path.name):
+            return None
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+            return None
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    except (OSError, ValueError):
+        return None
+
+
+def read_operation_resume(path, config):
+    import json
+    identity = operation_resume_identity(path, config)
+    if identity is None or identity[2] > 65536:
+        raise DownloadError("Unsafe or oversized operation resume recipe.")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != identity:
+                raise ValueError
+            recipe = json.loads(stream.read(65537))
+        operation_resume_command(recipe)
+        if operation_resume_identity(path, config) != identity:
+            raise ValueError
+        return recipe, identity
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        raise DownloadError("Invalid or changed operation resume recipe.") from None
+
+
+def find_operation_resumes(config):
+    found = []
+    for path in Path(config).glob("operation-resume-*.json"):
+        try:
+            recipe, identity = read_operation_resume(path, config)
+            found.append((identity[3], path, recipe))
+        except DownloadError:
+            continue
+    return sorted(found, reverse=True)
+
+
+def write_operation_resume(config, recipe):
+    import json
+    operation_resume_command(recipe)
+    fd, name = tempfile.mkstemp(prefix=".operation-resume-", suffix=".json", dir=config)
+    temporary = Path(name)
+    path = temporary.with_name(temporary.name[1:])
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(recipe, stream, ensure_ascii=True, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)
+        temporary.unlink()
+        directory = os.open(config, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return path
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def run_resumable_operation(config, recipe, args, callback, *, path=None):
+    """Retain incomplete recipes and their journal; replay only validated operations."""
+    if recipe is None or args.dry_run or operation_resume_work() is not None:
+        return callback()
+    config = Path(config)
+    try:
+        with resume_cleanup_lock(config):
+            resumed = path is not None
+            if path is None:
+                path = write_operation_resume(config, recipe)
+            saved, identity = read_operation_resume(path, config)
+            if saved != recipe:
+                raise DownloadError("Operation resume recipe changed before replay.")
+            with ResumeWork(path) as work:
+                if operation_resume_identity(path, config) != identity:
+                    raise DownloadError("Operation resume recipe changed before its journal could be locked.")
+                _operation_resume.work = work
+                _operation_resume.cancelled = False
+                status_print("info", f"{'Resuming operation' if resumed else 'Operation checkpoint'}: {path}", file=sys.stderr)
+                try:
+                    code = callback()
+                    if (code is None or code == 0) and not (resumed and _operation_resume.cancelled):
+                        if operation_resume_identity(path, config) != identity:
+                            raise DownloadError("Operation recipe changed during execution; retained.")
+                        Path(path).unlink()
+                        work.path.unlink(missing_ok=True)
+                        directory = os.open(config, os.O_RDONLY | os.O_DIRECTORY)
+                        try:
+                            os.fsync(directory)
+                        finally:
+                            os.close(directory)
+                    else:
+                        status_print("info", "Operation checkpoint retained; use --resume to continue.", file=sys.stderr)
+                    return code
+                finally:
+                    _operation_resume.work = None
+                    _operation_resume.cancelled = False
+    except OSError:
+        raise DownloadError("Cannot safely create, open or retire operation resume state.") from None
+
+
+def operation_resume_stamp(path):
+    import stat
+    info = Path(path).lstat()
+    if not stat.S_ISREG(info.st_mode) or Path(path).is_symlink():
+        raise DownloadError("Unsafe operation resume file.")
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def operation_file_done(path, stage):
+    work = operation_resume_work()
+    if work is None:
+        return False
+    try:
+        return work.get("operation-unit", [stage, str(Path(path).absolute())]) == operation_resume_stamp(path)
+    except (OSError, DownloadError):
+        return False
+
+
+def operation_file_complete(path, stage):
+    work = operation_resume_work()
+    if work is not None:
+        work.put("operation-unit", [stage, str(Path(path).absolute())], operation_resume_stamp(path))
 
 
 def resume_music_data(value, depth=0):
