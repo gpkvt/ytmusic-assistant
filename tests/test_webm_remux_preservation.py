@@ -1,4 +1,4 @@
-"""Matroska/WebM remux verification must ignore known muxer identifiers only."""
+"""Matroska/WebM remux verification must prove muxer bookkeeping provenance."""
 import copy
 import re
 import shutil
@@ -62,19 +62,18 @@ def test_youtube_muxer_is_bookkeeping_but_other_encoder_tags_are_protected():
     assert dl.genre_preservation_difference(before, after) == "format tag encoder"
 
 
-def youtube_muxer_header(data, version):
+def youtube_muxer_header(data, version, muxer=b"google/video-file"):
     """Replace synthetic Info elements without shifting offsets or audio."""
     def element(identifier, payload):
         assert len(payload) < 127
         return identifier + bytes([0x80 + len(payload)]) + payload
 
     muxing, writing = b"\x4d\x80", b"\x57\x41"
-    google = b"google/video-file"
     old = element(muxing, version) + element(writing, version)
-    writer_size = 2 * len(version) - len(google)
+    writer_size = 2 * len(version) - len(muxer)
     if writer_size < 1 or data.count(old) != 1:
         pytest.skip("Synthetic muxer header uses an unexpected layout")
-    new = element(muxing, google) + element(writing, b"x" * writer_size)
+    new = element(muxing, muxer) + element(writing, b"x" * writer_size)
     assert len(old) == len(new)
     data = data.replace(old, new)
     # Some FFmpeg versions also write a global ENCODER SimpleTag.
@@ -87,7 +86,7 @@ def youtube_muxer_header(data, version):
     return data
 
 
-@pytest.mark.parametrize("source_muxer", ["older-lavf", "youtube"])
+@pytest.mark.parametrize("source_muxer", ["older-lavf", "youtube", "unlisted"])
 @pytest.mark.parametrize("repair", ["missing", "genre"])
 def test_real_webm_remux_with_older_or_youtube_muxer_header(tmp_path, source_muxer, repair):
     ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
@@ -106,9 +105,10 @@ def test_real_webm_remux_with_older_or_youtube_muxer_header(tmp_path, source_mux
     if match is None:
         pytest.skip("Muxer header does not expose a version")
     version = match.group()
-    if source_muxer == "youtube":
-        path.write_bytes(youtube_muxer_header(original_bytes, version))
-        expected_encoder = "google/video-file"
+    if source_muxer in ("youtube", "unlisted"):
+        muxer = b"google/video-file" if source_muxer == "youtube" else b"DifferentMuxer"
+        path.write_bytes(youtube_muxer_header(original_bytes, version, muxer))
+        expected_encoder = muxer.decode()
     else:
         old = version[:4] + (b"0" if version[4:5] != b"0" else b"1") + version[5:]
         path.write_bytes(original_bytes.replace(version, old))
@@ -124,7 +124,50 @@ def test_real_webm_remux_with_older_or_youtube_muxer_header(tmp_path, source_mux
                                         cache=cache, stamp=cache.stamp(path))
     verified = dl.genre_probe(path, ffprobe)
     assert dl.genre_probe_tags(verified)["genre"] == "Rock"
-    assert dl.genre_preservation_difference(original, verified) == ""
+    assert dl.matroska_muxing_app(path) == verified["format"]["tags"]["ENCODER"]
+    # The original raw provenance was verified before publication; only
+    # the newly published file remains here. Check all non-encoder fields.
+    normalized = copy.deepcopy(original)
+    normalized["format"]["tags"]["ENCODER"] = verified["format"]["tags"]["ENCODER"]
+    assert dl.genre_preservation_difference(normalized, verified) == ""
     assert dl.genre_stream_hash(path, ffmpeg) == original_hash
     assert not list(tmp_path.glob(".ytmusic-metadata-*"))
     assert not list(tmp_path.glob(".ytmusic-genre-*"))
+
+
+def ebml(ident, payload):
+    width = max(1, (ident.bit_length() + 7) // 8)
+    size_width = next(i for i in range(1, 9) if len(payload) < (1 << (7 * i)) - 1)
+    return (ident.to_bytes(width, "big") +
+            ((1 << (7 * size_width)) | len(payload)).to_bytes(size_width, "big") +
+            payload)
+
+
+def test_muxer_provenance_distinguishes_explicit_encoder_credit(tmp_path):
+    header = ebml(0x1A45DFA3, ebml(0x4282, b"webm"))
+    muxer = b"DifferentMuxer"
+    info = ebml(0x1549A966, ebml(0x4D80, muxer))
+    simple = ebml(0x67C8, ebml(0x45A3, b"ENCODER") + ebml(0x4487, muxer))
+    global_tag = ebml(0x1254C367, ebml(0x7373, ebml(0x63C0, b"") + simple))
+    stream_tag = ebml(0x1254C367, ebml(0x7373,
+        ebml(0x63C0, ebml(0x63C5, b"\x01")) + simple))
+    path = tmp_path / "source.webm"
+    path.write_bytes(header + ebml(0x18538067, info + stream_tag))
+    assert dl.matroska_muxing_app(path) == muxer.decode()
+    before = fixture()
+    before["format"]["tags"]["ENCODER"] = muxer.decode()
+    assert dl.genre_preservation_difference(before, fixture(), original_path=path) == ""
+    path.write_bytes(header + ebml(0x18538067, info + global_tag))
+    assert dl.matroska_muxing_app(path) is None
+    assert dl.genre_preservation_difference(before, fixture(), original_path=path) == "format tag encoder"
+    path.write_bytes(header + ebml(0x18538067, info)[:-1])
+    assert dl.matroska_muxing_app(path) is None
+
+
+def test_muxer_provenance_keeps_unknown_segment_size_and_ignores_media_bytes(tmp_path):
+    header = ebml(0x1A45DFA3, ebml(0x4282, b"webm"))
+    info = ebml(0x1549A966, ebml(0x4D80, b"DifferentMuxer"))
+    cluster = ebml(0x1F43B675, b"\x4d\x80\x85bogus")
+    path = tmp_path / "source.webm"
+    path.write_bytes(header + b"\x18\x53\x80\x67\xff" + info + cluster)
+    assert dl.matroska_muxing_app(path) == "DifferentMuxer"
