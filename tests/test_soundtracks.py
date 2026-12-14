@@ -259,7 +259,7 @@ def test_soundtrack_playlist_rechecks_album(assistant):
     ("steam", "steam_collections_file", "sharedconfig.vdf"),
     ("letterboxd", "letterboxd_file", "letterboxd.zip"),
 ])
-def test_favorites_shortcut_prompts_for_explicit_source(assistant, monkeypatch, tmp_path, service, option, filename):
+def test_favorites_shortcut_prompts_for_explicit_source(assistant, monkeypatch, tmp_path, capsys, service, option, filename):
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     args = SimpleNamespace(json=False)
     confirm = Mock(return_value=str(tmp_path / filename))
@@ -268,9 +268,15 @@ def test_favorites_shortcut_prompts_for_explicit_source(assistant, monkeypatch, 
     assert getattr(selected, option) == tmp_path / filename
     assert not hasattr(args, option)
     confirm.assert_called_once()
+    diagnostic = capsys.readouterr().err
+    assert (assistant.STEAM_CLOUD_URL if service == "steam" else assistant.LETTERBOXD_EXPORT_URL) in diagnostic
+    if service == "steam":
+        assert "sharedconfig.vdf" in diagnostic
+        assert assistant.STEAM_KEY_URL in diagnostic
     confirm.reset_mock()
     assert assistant.soundtrack_source_args(plan, selected, confirm) is selected
     confirm.assert_not_called()
+    assert capsys.readouterr().err == ""
 
 
 @pytest.mark.parametrize(("service", "option"), [
@@ -285,7 +291,9 @@ def test_favorites_missing_source_fails_before_auth_and_model(assistant, monkeyp
                                      "--auth", str(tmp_path / "missing.json"),
                                      f"get my {service} favs"])
     assert assistant.main() == 1
-    assert option in capsys.readouterr().err
+    diagnostic = capsys.readouterr().err
+    assert option in diagnostic
+    assert (assistant.STEAM_CLOUD_URL if service == "steam" else assistant.LETTERBOXD_EXPORT_URL) in diagnostic
     model.assert_not_called()
 
 
@@ -315,3 +323,15 @@ def test_get_shortcut_routes_to_soundtracks_not_ai(assistant, monkeypatch, tmp_p
     assistant.execute(yt, model, f"get my {service} favs", args)
     assert handler.call_args.args[:3] == (yt, model, ("download", service, "favorites", None))
     fallback.assert_not_called()
+
+
+@pytest.mark.parametrize("service", ["steam", "letterboxd"])
+def test_json_favorites_source_guidance_without_prompt(assistant, monkeypatch, capsys, service):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    confirm = Mock(side_effect=AssertionError("JSON must not prompt"))
+    plan = assistant.soundtrack_plan(f"get my {service} favs")
+    with pytest.raises(assistant.AssistantError, match="Supply --"):
+        assistant.soundtrack_source_args(plan, SimpleNamespace(json=True), confirm)
+    diagnostic = capsys.readouterr().err
+    assert (assistant.STEAM_CLOUD_URL if service == "steam" else assistant.LETTERBOXD_EXPORT_URL) in diagnostic
+    confirm.assert_not_called()
