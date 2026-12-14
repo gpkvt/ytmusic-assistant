@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reserve a fixed maximum of sixteen visible rows for the shared stdout/stderr pane, including prompts and final frames, with full scrollback and adaptive small-terminal layout.
+
 - Offer a unified numbered resume chooser for all valid download and maintenance checkpoints on interactive startup and `--resume`, retaining noninteractive newest-checkpoint behavior.
 
 - Add optional live GPU utilization to the header and a horizontal separator between active workers and the message pane. Parallelize missing-metadata staging, remux and verification with bounded CPU-scaled workers, retaining serialized verified publication and SQLite updates.
