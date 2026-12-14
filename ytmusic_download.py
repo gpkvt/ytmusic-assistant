@@ -8576,7 +8576,7 @@ def refresh_tag_cache(args, *, root=None, config=None):
 
 
 def genre_preservation_signature(data, ignored=("genre",)):
-    # Compare visible non-genre tags, chapter metadata and stream properties.
+    # Compare unaffected visible tags, chapter metadata and stream properties.
     # Duration tags in Matroska are muxer-generated and may be reformatted.
     def tags(item, *, stream=False):
         return {k.casefold(): v for k, v in item.get("tags", {}).items()
@@ -8865,16 +8865,21 @@ def metadata_from_match(row, album, current):
     expected = {"title": text(row.get("title")), "artist": "; ".join(credits(row)),
                 "album": text(release_title)}
     if not isinstance(album, dict) or norm(album.get("title")) != norm(release_title):
-        return expected, {}
+        return {}, {}
     tracks = album.get("tracks")
     if not isinstance(tracks, list):
-        return expected, {}
+        return {}, {}
     found = [(index, track) for index, track in enumerate(tracks, 1)
              if isinstance(track, dict) and track.get("videoId") == row.get("videoId")]
     if len(found) != 1:
-        return expected, {}
+        return {}, {}
     index, track = found[0]
     if norm(track.get("title")) != norm(row.get("title")):
+        return {}, {}
+    album_artists = set(map(norm, credits(album)))
+    old_album_artist = current.get("album_artist", "")
+    if (not MusicMetadataTagger.missing(old_album_artist) and album_artists
+            and not metadata_credit_set(old_album_artist).issubset(album_artists)):
         return {}, {}
     year = text(album.get("year"))
     old_year = current.get("date", "")[:4]
@@ -8882,15 +8887,15 @@ def metadata_from_match(row, album, current):
         return {}, {}
     # Do not infer disc positions. Only use the index when there is no
     # multi-disc indication in the returned release and every row is valid.
-    number = track_tag_number(track.get("trackNumber"))
-    disc = track_tag_number(track.get("discNumber"))
+    number, _ = track_tag_number(track.get("trackNumber"))
+    disc, _ = track_tag_number(track.get("discNumber"))
     if number is None and all(isinstance(t, dict) for t in tracks):
-        discs = {track_tag_number(t.get("discNumber")) for t in tracks}
+        discs = {track_tag_number(t.get("discNumber"))[0] for t in tracks}
         if discs <= {None, 1}:
             number = index
-    if number is not None and track_tag_number(current.get("track")) not in (None, number):
+    if number is not None and track_tag_number(current.get("track"))[0] not in (None, number):
         return {}, {}
-    if disc is not None and track_tag_number(current.get("disc")) not in (None, disc):
+    if disc is not None and track_tag_number(current.get("disc"))[0] not in (None, disc):
         return {}, {}
     expected.update(album_artist="; ".join(dict.fromkeys(credits(album))),
                     genre=text(track.get("genre") or row.get("genre") or album.get("genre")),
@@ -9048,6 +9053,8 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
                     entry["failed"] = True
                     continue
                 entry["expected"], entry["context"] = metadata_from_match(entry["row"], album, entry["tags"])
+                if not entry["expected"]:
+                    counts["unmatched"] += 1
         Progress.start_phase(phases[4])
         # Existing source precedence and batched fallback, without a cache
         # write before approval; existing genre tags are never reclassified.
