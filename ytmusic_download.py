@@ -505,6 +505,7 @@ class Progress:
         self.session_reviewing_history = False
         self.session_exit_code = None
         self.result_summary = ""
+        self.result_code = None
         self.collection_snapshot = None
         self.taste_snapshot = None
         self.stats_refreshed_at = None
@@ -565,12 +566,21 @@ class Progress:
             cls._operation = overall
         try:
             yield
+        except BaseException:
+            if overall.result_code is None:
+                overall.result_code = 1
+            raise
         finally:
             with cls._lock:
                 if previous is None:
                     cls.stop_keys()
                 elif cls._session_root is not None:
                     previous.diagnostic_offset = overall.diagnostic_offset
+                    # An interactive shell command owns a separate operation.
+                    # Retain its summary until the next command starts.
+                    previous.result_summary = overall.result_summary
+                    previous.result_code = overall.result_code
+                    previous.started = overall.started
                 cls._operation = previous
 
     @classmethod
@@ -1631,8 +1641,9 @@ class Progress:
         """The overall footer is the sole final-status presentation."""
         overall = Progress._operation
         root = Progress._session_root
-        if root is not None and root.session_exit_code is not None:
-            code = root.session_exit_code
+        code = (root.session_exit_code if root is not None and root.session_exit_code is not None
+                else overall.result_code if root is not None else None)
+        if code is not None:
             title = "Completed" if code == 0 else "Interrupted" if code == 130 else "Exited"
             # Retain the overall elapsed timer and phase/count information
             # while reserving a complete, unambiguous exit indicator.
@@ -2561,6 +2572,16 @@ def command_summary(message):
             if terminal_cells(overall.result_summary) + 35 <= root.terminal_width():
                 return
     print(message)
+
+
+def complete_command_result(code):
+    """Mark a finished interactive shell command, without ending its session."""
+    with Progress._lock:
+        if Progress._session_root is not None and Progress._operation is not None:
+            overall = Progress._operation
+            overall.result_code = code if isinstance(code, int) else 0
+            if not overall.result_summary:
+                overall.result_summary = "Command completed" if not overall.result_code else "Command incomplete"
 
 
 def record_json_result(kind, data):
@@ -7572,6 +7593,7 @@ def save_taste_profiles(config, profiles, *, preview=False):
     for source, scope, count, summary in profiles:
         print(f"{'Preview' if preview else 'Saved'} taste: {source} / {scope}: "
               f"{summary['music_entries']:,} music entries; {summary['distinct_artists']:,} artists.")
+    command_summary(f"Taste: {len(profiles):,} {'planned' if preview else 'saved'} profiles")
     record_json_result("taste_profiles", {"preview": preview, "profiles": [
         {"source": source, "scope": scope, "requested_count": count, "summary": summary}
         for source, scope, count, summary in profiles]})
@@ -13348,7 +13370,8 @@ def clean_resume(config, args, confirm=input):
     plans = []
 
     def report(cancelled=False):
-        command_summary("Resume cleanup: " + " | ".join(f"{key}: {value}" for key, value in counts.items()))
+        command_summary("Resume cleanup: " + " | ".join(f"{key}: {value}" for key, value in counts.items())
+                        + (" | preview" if args.dry_run else " | cancelled" if cancelled else ""))
         record_json_result("resume_cleanup", dict(counts, preview=args.dry_run, cancelled=cancelled))
         if counts["failed"] or counts["skipped"]:
             raise DownloadError("Resume cleanup incomplete; unsafe, busy or changed entries were retained.")
