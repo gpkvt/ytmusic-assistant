@@ -140,3 +140,47 @@ def test_dispatch_bypasses_playlist_model(monkeypatch):
     assistant["execute"](yt, model, "Add missing metadata", args)
     repair.assert_called_once()
     model.ask.assert_not_called()
+
+
+@pytest.mark.parametrize("relative,tags,expected", [
+    ("Artist/Album/Track.webm", {}, {"title": "Track", "artist": "Artist", "album": "Album"}),
+    ("Artist/Album/01-03 - Track.webm", {}, {"title": "Track", "artist": "Artist", "album": "Album"}),
+    ("Playlist/Track.webm", {}, {"title": "Track"}),
+    ("Track.webm", {}, {"title": "Track"}),
+    ("Artist/Singles/Track.webm", {}, {"title": "Track", "artist": "Artist"}),
+    ("Various Artists/Compilation/Track.webm", {}, {"title": "Track", "album": "Compilation"}),
+    ("Artist/Album/Track.webm", {"title": "Existing", "artist": "Actual", "album": "Album"}, {}),
+    ("Artist/Album/Track.webm", {"album": "Different"}, {"title": "Track"}),
+])
+def test_filesystem_metadata_first(tmp_path, relative, tags, expected):
+    assert music.metadata_from_path(tmp_path, tmp_path / relative, tags) == expected
+
+
+def test_sanitized_filesystem_names_match_catalogue(tmp_path):
+    path = tmp_path / "Artist" / "Album_" / "Track_.webm"
+    local = music.metadata_from_path(tmp_path, path, {})
+    row = candidate(title="Track?", album={"id": "MPREb_release", "name": "Album?"})
+    yt = Mock()
+    yt.search.return_value = [row]
+    assert music.metadata_search_match(yt, dict(path=path, tags={}, effective=local,
+                                               local=local, duration=180)) == row
+
+
+def test_filesystem_only_repair_does_not_query_catalogue(library, monkeypatch, capsys):
+    root, config, path, tags, original, yt = library
+    folder = root / "Artist" / "Album"
+    folder.mkdir(parents=True)
+    path.rename(folder / path.name)
+    tags.pop("title")
+    tags.pop("artist")
+    tags.pop("album")
+    tags["date"] = "2020"
+    music.add_missing_library_metadata(yt, Mock(), SimpleNamespace(dry_run=True, yes=False),
+                                       root=root, config=config)
+    yt.search.assert_not_called()
+    yt.get_album.assert_not_called()
+    output = capsys.readouterr().out
+    assert "filesystem_fields: 3" in output
+    assert "title=Track [filesystem]" in output
+    assert "artist=Artist [filesystem]" in output
+    assert "album=Album [filesystem]" in output
