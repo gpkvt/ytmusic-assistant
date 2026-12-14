@@ -9576,7 +9576,7 @@ def playlist_cleanup_saved_plan(work, root):
         if not isinstance(value, str) or not value or "\x00" in value:
             raise DownloadError("Invalid saved playlist cleanup path.")
         relative = Path(value)
-        if (relative.is_absolute() or str(relative) != value
+        if (not relative.parts or relative.is_absolute() or str(relative) != value
                 or any(part in (".", "..") for part in relative.parts)):
             raise DownloadError("Unsafe saved playlist cleanup path.")
         return root / relative
@@ -9730,16 +9730,23 @@ def cleanup_local_playlists(args, confirm=input, *, root=None):
     if not valid:
         return report()
 
-    verify_root()
-    backup_dir = Path(tempfile.mkdtemp(prefix=".ytmusic-playlist-cleanup-", dir=root.parent))
-    backup_root = backup_dir / "playlists"
-    backup_root.mkdir(mode=0o700)
-    for directory in (backup_dir, backup_dir.parent):
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+    try:
+        verify_root()
+        backup_dir = Path(tempfile.mkdtemp(prefix=".ytmusic-playlist-cleanup-", dir=root.parent))
+        backup_root = backup_dir / "playlists"
+        backup_root.mkdir(mode=0o700)
+        for directory in (backup_dir, backup_dir.parent):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except (OSError, DownloadError) as exc:
+        counts["failed"] += 1
+        status_print("failure", "Cannot prepare recoverable playlist backups; no playlists changed: "
+                     + progress_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__),
+                     file=sys.stderr)
+        return report()
     print("Recoverable original playlists: " + progress_text(backup_root))
 
     Progress.start_phase("Updating local playlists")
@@ -9748,7 +9755,8 @@ def cleanup_local_playlists(args, confirm=input, *, root=None):
         try:
             # Recheck missing references immediately before publication.
             revalidate(path)
-            backup_and_update_delete_playlist(root, path, plan[:3], backup_root)
+            backup_and_update_delete_playlist(root, path, plan[:3], backup_root,
+                                              before_publish=lambda: revalidate(path))
             counts["playlists_updated"] += 1
             counts["entries_removed"] += len(plan[3])
             for entry in plan[3]:
@@ -9949,7 +9957,7 @@ def delete_artist_approved_paths(work, root, artist):
     return approved
 
 
-def backup_and_update_delete_playlist(root, path, plan, backup_root):
+def backup_and_update_delete_playlist(root, path, plan, backup_root, *, before_publish=None):
     state, payload, raw = plan
     if payload is None:
         return
@@ -9983,6 +9991,8 @@ def backup_and_update_delete_playlist(root, path, plan, backup_root):
                 os.fchown(stream.fileno(), -1, state[5])
             os.fchmod(stream.fileno(), state[4])
             os.fsync(stream.fileno())
+        if before_publish is not None:
+            before_publish()
         if delete_playlist_state(root, path) != state:
             raise DownloadError("Playlist changed while updating; audio retained.")
         os.replace(temporary, path)

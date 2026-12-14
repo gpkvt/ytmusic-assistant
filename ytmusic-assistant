@@ -3597,8 +3597,8 @@ def restore_operation_args(args, recipe):
     if not resume_recipe_compatible(args, recipe):
         raise AssistantError("Resume cannot be combined with unrelated operation options.")
     if recipe["kind"] in {"artist-delete", "playlist-delete", "playlist-cleanup"} and args.dry_run:
-        raise AssistantError("Use --resume for the original approved deletion scope; "
-                             "use the original deletion command with --dry-run for a fresh read-only preview.")
+        raise AssistantError("Use --resume for the original approved scope; "
+                             "use the original command with --dry-run for a fresh read-only preview.")
     if recipe["kind"] == "orphans" and "orphan_auth" in recipe["options"]:
         saved = Path(recipe["options"]["orphan_auth"])
         supplied = getattr(args, "auth", None)

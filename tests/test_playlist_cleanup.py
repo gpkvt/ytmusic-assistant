@@ -59,6 +59,25 @@ def test_restored_audio_after_confirmation_is_retained(tmp_path):
     assert not list(tmp_path.glob(".ytmusic-playlist-cleanup-*"))
 
 
+def test_audio_restored_during_publication_is_retained(tmp_path, monkeypatch):
+    root = tmp_path / "Music"
+    root.mkdir()
+    manifest = root / "Mix.m3u"
+    manifest.write_text("missing.webm\n")
+    publish = dl.backup_and_update_delete_playlist
+
+    def restore_before_publish(root, path, plan, backup, *, before_publish=None):
+        def restore():
+            (root / "missing.webm").write_bytes(b"restored")
+            before_publish()
+        publish(root, path, plan, backup, before_publish=restore)
+
+    monkeypatch.setattr(dl, "backup_and_update_delete_playlist", restore_before_publish)
+    assert dl.cleanup_local_playlists(options(), root=root) == 1
+    assert manifest.read_text() == "missing.webm\n"
+    assert (root / "missing.webm").read_bytes() == b"restored"
+
+
 def test_linked_manifest_and_declined_cleanup_are_retained(tmp_path):
     root = tmp_path / "Music"
     root.mkdir()
@@ -98,10 +117,10 @@ def test_resume_cannot_add_newly_missing_entries_or_playlists(tmp_path, monkeypa
     monkeypatch.setattr(dl, "operation_resume_work", lambda: work)
     publish = dl.backup_and_update_delete_playlist
 
-    def fail_second(root, path, plan, backup):
+    def fail_second(root, path, plan, backup, **kwargs):
         if path == second:
             raise OSError("test interrupted publication")
-        publish(root, path, plan, backup)
+        publish(root, path, plan, backup, **kwargs)
 
     monkeypatch.setattr(dl, "backup_and_update_delete_playlist", fail_second)
     assert dl.cleanup_local_playlists(options(), root=root) == 1
