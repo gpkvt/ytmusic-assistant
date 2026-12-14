@@ -30,7 +30,7 @@ from ytmusic_reports import report_plan, export_report
 from ytmusic_download import listenbrainz_plan, refresh_listenbrainz_taste, limusic_database_path
 from ytmusic_download import collect_taste_profiles, check_taste_cancelled, save_taste_profiles
 from ytmusic_download import progress_print as print, progress_input as input, status_print
-from ytmusic_download import record_json_result, cache_json_value, command_summary
+from ytmusic_download import record_json_result, cache_json_value, command_summary, complete_command_result
 from ytmusic_download import api, DownloadError, credits as catalogue_credits, valid_id, row_id
 
 class AssistantError(Exception):
@@ -3947,8 +3947,9 @@ def _run_main_impl(args, parser):
                             recipe = maintenance_resume_recipe(args, command)
                             if recipe is not None and not resume_recipe_compatible(args, recipe):
                                 recipe = None
-                            run_resumable_operation(CONFIG, recipe, args,
+                            code = run_resumable_operation(CONFIG, recipe, args,
                                 lambda: execute(yt,model,command,args))
+                            complete_command_result(code)
                 except EOFError: break
                 except AssistantError as e: status_print("failure", f'Error: {e}',file=sys.stderr)
         return 0
