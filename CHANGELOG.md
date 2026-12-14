@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Restore the colored genre, artist, song and album tag clouds in the live and final dashboards by removing daily listening rows from the terminal and prioritizing tag categories over extra prose and consumption details. Preserve cached listening history and reports.
+
 - Retain per-phase measured peak throughput, interrupted/incomplete state and duration-share bars in the final benchmark panel.
 
 - Preserve the live cached collection and taste dashboard at command completion, replacing only the graph with the overall result and full per-phase wall-clock benchmarks, followed by the unified syslog transcript. Preserve every benchmark row in terminal scrollback.

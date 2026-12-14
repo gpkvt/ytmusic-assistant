@@ -1413,20 +1413,18 @@ class Progress:
                 prose.append(part)
                 remaining = remaining[len(part):].lstrip()
         # Reserve diagnostics, the phase and its active item, and the footer.
-        # Show daily listening dates before optional tag rows and details.
+        # Prioritize the taste cloud over additional prose and service details.
         limit = max_rows if max_rows is not None else height - self.diagnostic_capacity(height) - 4 - self.application_header_rows(height)
         consumption = self.consumption_lines(taste.get("consumption", ()), width)
         tags = self.taste_tag_lines(taste.get("tags", ()), width)
-        daily = self.daily_listen_lines(taste.get("daily", ()))
         # Select rows by importance, then keep each section together. Blank
         # separators use only spare space, never displacing a statistic.
-        priorities = [(0, lines), (1, consumption[:3]), (2, daily[:1]),
-                      (3, prose[:1]), (2, daily[1:]), (3, prose[1:]),
-                      (4, tags), (1, consumption[3:])]
+        priorities = [(0, lines), (1, consumption[:3]), (2, prose[:1]),
+                      (3, tags), (2, prose[1:]), (1, consumption[3:])]
         selected = [(section, line) for section, rows in priorities for line in rows][:max(0, limit)]
         spare = max(0, limit - len(selected))
         result = []
-        for section in range(5):
+        for section in range(4):
             group = [line for key, line in selected if key == section]
             if not group:
                 continue
@@ -1488,12 +1486,6 @@ class Progress:
             if line:
                 lines.append(prefix + line)
         return lines
-
-    def daily_listen_lines(self, rows):
-        """One observed date per row; missing evidence is never rendered as zero."""
-        return [f"Daily UTC {day}: FM {counts.get('Last.fm', '-')} | "
-                f"LB {counts.get('ListenBrainz', '-')} | LM {counts.get('Limusic', '-')}"
-                for day, counts in rows]
 
     @staticmethod
     def rate_plot_scale(samples):
