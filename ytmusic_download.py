@@ -566,9 +566,9 @@ class Progress:
             cls._operation = overall
         try:
             yield
-        except BaseException:
+        except BaseException as exc:
             if overall.result_code is None:
-                overall.result_code = 1
+                overall.result_code = 130 if isinstance(exc, KeyboardInterrupt) else 1
             raise
         finally:
             with cls._lock:
@@ -628,6 +628,14 @@ class Progress:
                     with cls._lock:
                         root.session_status = "done" if code == 0 else "interrupted" if code == 130 else "stopped"
                         root.session_exit_code = code
+                        overall = cls._operation
+                        if overall.result_code is not None:
+                            # Exiting the shell is distinct from its last command.
+                            overall.result_summary = "Interactive session finished"
+                        elif not overall.result_summary:
+                            overall.result_summary = ("Command completed" if code == 0 else
+                                                      "Command interrupted" if code == 130 else
+                                                      "Command incomplete")
                         root.item = ""
                         root.rows = ()
                         root.activities.clear()
@@ -8530,6 +8538,7 @@ def inspect_database(request, config, *, limit=25, offset=0):
         return
     if human:
         print(format_status_report(payload))
+        command_summary(f"Cached {selected} status displayed")
     else:
         # Native inspector commands must emit one JSON document, even in
         # the interactive shell. Archive prior human output before writing it.
@@ -9600,7 +9609,10 @@ def delete_local_playlist(name, args, confirm=input, *, root=None, config=None):
     status_print("info", "Quarantine: " + progress_text(quarantine), file=sys.stderr)
     # The same move primitive verifies regular owned single-link paths and
     # stamps; its checks are not audio-format dependent.
-    orphan_move(root, path, state[0], quarantine)
+    try:
+        orphan_move(root, path, state[0], quarantine)
+    except (OSError, ValueError, DownloadError) as exc:
+        raise DownloadError("Playlist quarantine failed; inspect the original and quarantine before retrying.") from exc
     return report(1, quarantine=quarantine)
 
 
@@ -12234,13 +12246,13 @@ def benchmark_genres(model, args, *, root=None):
     best = select_genre_batch(results)
     print(f"Fastest measured batch size: {fastest[0]} ({base[1]/fastest[1]:.2f}x baseline throughput).")
     if best is not None:
-        print(f"Recommended batch size: {best[0]} ({base[1]/best[1]:.2f}x baseline throughput; "
-              f"{best[2]}/{len(jobs)} classified, {best[4]} row retries).")
+        command_summary(f"Recommended batch size: {best[0]} ({base[1]/best[1]:.2f}x baseline throughput; "
+                        f"{best[2]}/{len(jobs)} classified, {best[4]} row retries).")
         print(f"ytmusic-assistant --refresh-genres --genre-batch-size {best[0]}")
         if best != fastest:
             print("The fastest measured size had lower classification coverage or more row retries than batch 4.")
     else:
-        print("No batch met the coverage and retry requirements with a nonempty classification; retain the default of 4.")
+        command_summary("No batch met coverage/retry requirements; retain default batch size 4.")
     print("Exact vs 4: identical normalized genre strings, including order; Set vs 4 ignores genre order.")
     print("Primary vs 4: first genre matches. Two empty results count as agreement in all three columns.")
     print("Catalogue: at least one shared tag with an available cached album reference; not an accuracy score.")
@@ -12765,8 +12777,9 @@ def migrate_playlist(request, args, confirm, *, root=None):
                 except OSError:
                     break
                 parent = parent.parent
-        print(f"Migration complete: {moved} moved, {retained} originals retained, "
-              f"{len(entries)} playlist entries. Playlist: {destination}")
+        command_summary(f"Migration complete: {moved} moved, {retained} originals retained, "
+                        f"{len(entries)} playlist entries.")
+        print(f"Playlist: {destination}")
     except (OSError, UnicodeError, ValueError) as exc:
         raise DownloadError(f"Migration stopped ({type(exc).__name__}); inspect the source and destination before retrying.") from None
 
