@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 
-from ytmusic_download import (Progress, progress_text, status_print, application_version,
+from ytmusic_download import (Progress, TerminalArgumentParser, progress_text, status_print, application_version,
                               progress_print as print, progress_input as input, record_json_result)
 
 DEFAULT_WORKERS = 4
@@ -512,7 +512,7 @@ def copy_request(command):
 
 @Progress.operation()
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, epilog=f"sync_mp3.py {application_version()}")
+    parser = TerminalArgumentParser(description=__doc__, epilog=f"sync_mp3.py {application_version()}")
     parser.add_argument("--version", action="version", version=f"sync_mp3.py {application_version()}")
     add_copy_options(parser, standalone=True)
     parser.add_argument("--host", default="fritz.box", help="FRITZ!Box SMB hostname or IP")
