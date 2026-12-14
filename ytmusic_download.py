@@ -8788,7 +8788,7 @@ METADATA_ALIASES = {
 def missing_metadata_request(command):
     return bool(re.fullmatch(
         r"\s*(?:add|fill(?:\s+in)?|complete)\s+(?:all\s+)?missing\s+"
-        r"(?:audio\s+)?(?:metadata|tags)(?:\s+(?:in|for)\s+(?:my\s+)?(?:music|library))?\s*[.!]?\s*",
+        r"(?:audio\s+)?(?:metadata|tags)(?:\s+(?:in|for)\s+(?:my\s+)?(?:music|library))?\s*[.!:]?\s*",
         command, re.I))
 
 
@@ -8919,6 +8919,14 @@ def replace_missing_metadata(path, updates, original, ffmpeg, ffprobe, *, cache,
     before = genre_refresh_stat(path)
     if missing_metadata_updates(genre_probe_tags(original), updates) != updates:
         raise DownloadError("Existing metadata must not be overwritten.")
+    # A placeholder at format level can hide a valid stream tag, or vice
+    # versa. Refuse an update if any raw spelling carries a valid value.
+    for source in [original.get("format", {}), *original.get("streams", [])]:
+        tags = {key.casefold(): str(value) for key, value in source.get("tags", {}).items()}
+        for key in updates:
+            if any(not MusicMetadataTagger.missing(tags.get(alias))
+                   for alias in (key, *METADATA_ALIASES.get(key, ()))):
+                raise DownloadError("Existing metadata must not be overwritten.")
     fd, name = tempfile.mkstemp(prefix=".ytmusic-metadata-", suffix=path.suffix, dir=path.parent)
     os.close(fd)
     temporary = Path(name)
