@@ -8718,49 +8718,48 @@ def rename_album_tracks(args, confirm=input, *, root=None, config=None):
     def scan_playlists(*, report=False):
         result = {}
         protected = set()
-        for directory, dirs, names in os.walk(root, followlinks=False, onerror=scan_error):
-            base = Path(directory)
-            # Hidden playlists can still refer to the audio; inspect them too.
-            dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink())
-            for name in sorted(names):
-                path = base / name
-                if path.suffix.lower() not in (".m3u", ".m3u8"):
-                    continue
-                progress_note(path.relative_to(root))
-                try:
-                    original, writable, mode, resolved = playlist_state(path)
-                    references = set()
-                    blocked = set()
-                    payload = rename_playlist_payload(path, mapping, read_path=resolved,
-                                                       references=references, blocked=blocked)
-                    if not writable:
-                        # Inspect linked/read-only playlists without altering their topology.
-                        blocked.update(references)
-                        if resolved != path:
-                            # Relative paths may also be interpreted from the symlink target.
-                            target_refs = set()
-                            rename_playlist_payload(resolved, mapping, read_path=resolved,
-                                                    references=target_refs, blocked=blocked)
-                            blocked.update(target_refs)
-                        payload = None
-                    if playlist_state(path)[0] != original:
-                        raise DownloadError("Playlist changed during scan.")
-                    if blocked and report:
-                        status_print("warning", f"Warning: retaining {len(blocked):,} referenced tracks for "
-                              f"{progress_text(path.relative_to(root))} (linked, non-owned or aliased references).")
-                    protected.update(blocked)
-                    result[path] = (original, mode, payload)
-                except (OSError, UnicodeError, ValueError, RuntimeError, DownloadError) as exc:
-                    if isinstance(exc, DownloadError):
-                        reason = str(exc)
-                    elif isinstance(exc, UnicodeError):
-                        reason = "Unsupported playlist text encoding."
-                    elif isinstance(exc, OSError):
-                        reason = exc.strerror or type(exc).__name__
-                    else:
-                        reason = type(exc).__name__
-                    raise DownloadError(f"Cannot safely inspect playlist {progress_text(path.relative_to(root))}: "
-                                        f"{progress_text(reason)} Originals retained.") from exc
+
+        def inspect(path):
+            try:
+                original, writable, mode, resolved = playlist_state(path)
+                references = set()
+                blocked = set()
+                payload = rename_playlist_payload(path, mapping, read_path=resolved,
+                                                   references=references, blocked=blocked)
+                if not writable:
+                    # Inspect linked/read-only playlists without altering their topology.
+                    blocked.update(references)
+                    if resolved != path:
+                        # Relative paths may also be interpreted from the symlink target.
+                        target_refs = set()
+                        rename_playlist_payload(resolved, mapping, read_path=resolved,
+                                                references=target_refs, blocked=blocked)
+                        blocked.update(target_refs)
+                    payload = None
+                if playlist_state(path)[0] != original:
+                    raise DownloadError("Playlist changed during scan.")
+                return (original, mode, payload), blocked
+            except (OSError, UnicodeError, ValueError, RuntimeError, DownloadError) as exc:
+                if isinstance(exc, DownloadError):
+                    reason = str(exc)
+                elif isinstance(exc, UnicodeError):
+                    reason = "Unsupported playlist text encoding."
+                elif isinstance(exc, OSError):
+                    reason = exc.strerror or type(exc).__name__
+                else:
+                    reason = type(exc).__name__
+                raise DownloadError(f"Cannot safely inspect playlist {progress_text(path.relative_to(root))}: "
+                                    f"{progress_text(reason)} Originals retained.") from exc
+
+        # No worker changes mapping, the playlists or another worker's sets.
+        for path, (state, blocked) in parallel_results(
+                local_playlist_paths(root, scan_error), "Checking local playlist references",
+                inspect, lambda path: path.relative_to(root), stack_items=True):
+            if blocked and report:
+                status_print("warning", f"Warning: retaining {len(blocked):,} referenced tracks for "
+                             f"{progress_text(path.relative_to(root))} (linked, non-owned or aliased references).")
+            protected.update(blocked)
+            result[path] = state
         return result, protected
 
     result = {"planned": len(mapping), "renamed": 0, "playlists_updated": 0,
@@ -8890,6 +8889,17 @@ def orphan_audio_stamp(root, path):
     return AudioTagCache.stamp(path)
 
 
+def local_playlist_paths(root, onerror):
+    """Include hidden manifests and symlinked playlist files, not linked directories."""
+    for directory, dirs, names in os.walk(root, followlinks=False, onerror=onerror):
+        base = Path(directory)
+        dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink())
+        for name in sorted(names):
+            path = base / name
+            if path.suffix.casefold() in {".m3u", ".m3u8"}:
+                yield path
+
+
 def orphan_playlist_references(root, paths):
     """Read all local M3U/M3U8 manifests without modifying any of them."""
     import stat
@@ -8900,30 +8910,29 @@ def orphan_playlist_references(root, paths):
     def scan_error(_):
         raise DownloadError("Cannot completely scan local playlists; no files moved.")
 
-    with Progress("Checking local playlist references"):
-        for directory, dirs, names in os.walk(root, followlinks=False, onerror=scan_error):
-            base = Path(directory)
-            dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink())
-            for name in sorted(names):
-                manifest = base / name
-                if manifest.suffix.casefold() not in {".m3u", ".m3u8"}:
-                    continue
-                progress_note(manifest.relative_to(root))
-                try:
-                    actual = manifest.resolve(strict=True)
-                    if not actual.is_relative_to(root) or not stat.S_ISREG(actual.lstat().st_mode):
-                        raise DownloadError("Unsafe playlist.")
-                    before = (operation_resume_stamp(actual), manifest.lstat().st_ino,
-                              manifest.lstat().st_ctime_ns)
-                    rename_playlist_payload(manifest, mapping, read_path=actual,
-                                            references=protected, blocked=protected)
-                    if (manifest.resolve(strict=True) != actual or
-                            before != (operation_resume_stamp(actual), manifest.lstat().st_ino,
-                                       manifest.lstat().st_ctime_ns)):
-                        raise DownloadError("Playlist changed during reading.")
-                except (OSError, ValueError, UnicodeError, RuntimeError, DownloadError):
-                    raise DownloadError("Cannot safely inspect playlist: " +
-                                        progress_text(manifest.relative_to(root))) from None
+    def inspect(manifest):
+        references = set()
+        try:
+            actual = manifest.resolve(strict=True)
+            if not actual.is_relative_to(root) or not stat.S_ISREG(actual.lstat().st_mode):
+                raise DownloadError("Unsafe playlist.")
+            before = (operation_resume_stamp(actual), manifest.lstat().st_ino,
+                      manifest.lstat().st_ctime_ns)
+            rename_playlist_payload(manifest, mapping, read_path=actual,
+                                    references=references, blocked=references)
+            if (manifest.resolve(strict=True) != actual or
+                    before != (operation_resume_stamp(actual), manifest.lstat().st_ino,
+                               manifest.lstat().st_ctime_ns)):
+                raise DownloadError("Playlist changed during reading.")
+        except (OSError, ValueError, UnicodeError, RuntimeError, DownloadError):
+            raise DownloadError("Cannot safely inspect playlist: " +
+                                progress_text(manifest.relative_to(root))) from None
+        return references
+
+    for _, references in parallel_results(
+            local_playlist_paths(root, scan_error), "Checking local playlist references",
+            inspect, lambda path: path.relative_to(root), stack_items=True):
+        protected.update(references)
     return protected
 
 
@@ -11863,25 +11872,31 @@ def hardlink_library(args, confirm=input, *, root=None):
     Progress.plan_phases(("Scanning directories", "Checking duplicate-size groups") if args.dry_run else
                          ("Scanning directories", "Checking duplicate-size groups", "Applying hardlinks"))
     Progress.start_phase("Scanning directories")
-    for directory, dirs, names in progress_iter(os.walk(root, followlinks=False, onerror=scan_error),
-                                                "Scanning directories", lambda row: Path(row[0]).relative_to(root)):
-        base = Path(directory)
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
-        for name in sorted(names):
-            if name.startswith(".") or name.casefold().endswith((".part", ".ytdl", ".tmp", ".temp", ".partial")):
-                skipped += 1
-                continue
-            path = base / name
-            progress_note(path.relative_to(root))
-            try:
-                info = path.lstat()
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or not info.st_size:
+    def paths():
+        nonlocal skipped
+        for directory, dirs, names in os.walk(root, followlinks=False, onerror=scan_error):
+            base = Path(directory)
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
+            for name in sorted(names):
+                if name.startswith(".") or name.casefold().endswith((".part", ".ytdl", ".tmp", ".temp", ".partial")):
                     skipped += 1
                     continue
-                scanned += 1
-                sizes[info.st_dev, info.st_size].append((path, info))
-            except OSError as exc:
-                failures.append((path, type(exc).__name__))
+                yield base / name
+
+    def inspect(path):
+        info = path.lstat()
+        return info if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size else None
+
+    for path, info in parallel_results(paths(), "Scanning directories", inspect,
+                                       lambda path: path.relative_to(root),
+                                       capture_errors=True, stack_items=True):
+        if isinstance(info, Exception):
+            failures.append((path, type(info).__name__))
+        elif info is None:
+            skipped += 1
+        else:
+            scanned += 1
+            sizes[info.st_dev, info.st_size].append((path, info))
     status_print("info", f"Hardlink scan: {scanned} files; {skipped} skipped. Comparing duplicate sizes.", file=sys.stderr, flush=True)
 
     plan = []
