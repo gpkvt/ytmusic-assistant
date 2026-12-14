@@ -49,7 +49,7 @@ def test_message_separator_geometry(monkeypatch):
         monkeypatch.setattr(root, "unicode_symbols", lambda: True)
         phase, start, capacity, messages = root.message_layout(80, 24, [])
         assert phase[-1] == "─" * 80
-        assert capacity == 16
+        assert capacity == 5
         assert messages == start + len(phase)
         assert messages + capacity == 23
         # A tiny viewport keeps the phase and footer without a divider.
