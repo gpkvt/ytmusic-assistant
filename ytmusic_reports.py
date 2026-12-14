@@ -16,7 +16,7 @@ import stat
 import tempfile
 import fcntl
 
-from ytmusic_download import (DownloadError, Progress, progress_print as print, status_print,
+from ytmusic_download import (command_summary, DownloadError, Progress, progress_print as print, status_print,
                               inspect_connection, limusic_database_path, limusic_music_metadata,
                               validate_limusic_schema, norm, taste_genre_lookup, progress_text,
                               record_json_result, listenbrainz_export_events, listenbrainz_window,
@@ -1026,8 +1026,9 @@ def export_all_months(config, args, zone, zone_name, source, live_events):
                             "coverage_limited": comparison_limited})
             progress.advance()
     counts = Counter(item["status"] for item in results)
-    print(f"{source_name} monthly reports: {counts['saved']} saved, {counts['preview']} planned, "
-          f"{counts['skipped-existing']} existing skipped; {progress_text(directory)}")
+    command_summary(f"{source_name} monthly reports: {counts['saved']} saved, {counts['preview']} planned, "
+                    f"{counts['skipped-existing']} existing skipped")
+    print("Report directory: " + progress_text(directory))
     Progress.start_phase("Update index")
     overview = None if args.dry_run else refresh_overview(directory)
     record_json_result("listening_reports", {"source": source_name, "period_type": "monthly",
