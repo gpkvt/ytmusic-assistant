@@ -9802,8 +9802,8 @@ def instrumental_track_key(tags, *, instrumental=False):
         return None
     # Do not silently substitute another explicitly marked alternative.
     if (re.search(r"\b(?:karaoke|tribute|cover version)\b", norm(artist))
-            or re.search(r"\b(?:karaoke|tribute|instrumental)\b", norm(tags.get("album")))
-            and not instrumental
+            or (not instrumental and re.search(r"\b(?:karaoke|tribute|instrumental)\b",
+                                               norm(tags.get("album"))))
             or re.search(r"(?:\(|\[|\s[-–—]\s)(?:instrumental|karaoke|live|remix|demo|acoustic)"
                          r"\b", title, re.I)):
         return None
@@ -9888,7 +9888,7 @@ def saved_instrumental_playlist_plan(work, root):
 
     if not isinstance(saved, list):
         raise DownloadError("Invalid saved instrumental replacement plan.")
-    result = {}
+    result, known_pairs = {}, {}
     for row in saved:
         if (not isinstance(row, list) or len(row) != 4
                 or not isinstance(row[2], str) or not re.fullmatch(r"[a-f0-9]{64}", row[2])
@@ -9905,7 +9905,10 @@ def saved_instrumental_playlist_plan(work, root):
             old_stamp, new_stamp = stamp(pair[2]), stamp(pair[3])
             if old == target or old in pairs or old_stamp[:2] == new_stamp[:2]:
                 raise DownloadError("Unsafe saved instrumental replacement pair.")
-            pairs[old] = (target, old_stamp, new_stamp)
+            value = (target, old_stamp, new_stamp)
+            if old in known_pairs and known_pairs[old] != value:
+                raise DownloadError("Conflicting saved instrumental replacement pair.")
+            known_pairs[old] = pairs[old] = value
         result[manifest] = (stamp(row[1]), row[2], pairs)
     return result
 
