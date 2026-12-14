@@ -2822,7 +2822,8 @@ def execute_lastfm(yt, model, plan, args, confirm):
 
 def soundtrack_plan(command):
     shortcut = re.fullmatch(
-        r"(get|download|list|show) (?:my )?(steam|letterboxd) (?:favs|favorites|favourites)",
+        r"(get|download|list|show)\s+(?:soundtracks?\s+(?:of|from|for)\s+)?"
+        r"(?:my\s+)?(steam|letterboxd)\s+(?:favs|favorites|favourites)(?:\s+soundtracks?)?",
         command.strip(), re.I)
     if shortcut:
         verb, service = (value.lower() for value in shortcut.groups())

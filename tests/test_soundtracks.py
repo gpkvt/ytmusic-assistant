@@ -19,10 +19,18 @@ from test_playlist_verification import assistant
     ("Download Steam favourites", ("download", "steam", "favorites", None)),
     ("Show my Letterboxd favorites", ("list", "letterboxd", "favorites", None)),
     ("List my Steam favs", ("list", "steam", "favorites", None)),
+    ("download my letterboxd favs soundtracks", ("download", "letterboxd", "favorites", None)),
+    ("Download my Steam favorites soundtrack", ("download", "steam", "favorites", None)),
+    ("Download soundtracks of my Steam favs", ("download", "steam", "favorites", None)),
+    ("Get soundtracks from Letterboxd favourites", ("download", "letterboxd", "favorites", None)),
+    ("Show soundtracks for my Letterboxd favorites", ("list", "letterboxd", "favorites", None)),
+    ("List my Steam favs soundtracks", ("list", "steam", "favorites", None)),
+    ("  DOWNLOAD  MY  LETTERBOXD  FAVS  SOUNDTRACKS  ", ("download", "letterboxd", "favorites", None)),
 ])
 def test_command_parser(assistant, command, expected):
     assert assistant.soundtrack_plan(command) == expected
     assert assistant.soundtrack_plan("Download album Showbiz by Muse") is None
+    assert assistant.soundtrack_plan("Download my Steam favs soundtracks by Muse") is None
 
 
 def test_letterboxd_zip_only_reads_selected_member(assistant, tmp_path):
@@ -284,14 +292,15 @@ def test_favorites_shortcut_prompts_for_explicit_source(assistant, monkeypatch, 
     ("steam", "--steam-file"),
     ("letterboxd", "--letterboxd-file"),
 ])
-def test_favorites_missing_source_fails_before_auth_and_model(assistant, monkeypatch, tmp_path, capsys, service, option):
+@pytest.mark.parametrize("template", ["get my {service} favs", "download my {service} favs soundtracks"])
+def test_favorites_missing_source_fails_before_auth_and_model(assistant, monkeypatch, tmp_path, capsys, service, option, template):
     monkeypatch.setattr(assistant, "steam_local_collection_file", lambda: None)
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     model = Mock(side_effect=AssertionError("must not initialize AI"))
     monkeypatch.setattr(assistant, "Model", model)
     monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--no-progress",
                                      "--auth", str(tmp_path / "missing.json"),
-                                     f"get my {service} favs"])
+                                     template.format(service=service)])
     assert assistant.main() == 1
     diagnostic = capsys.readouterr().err
     assert option in diagnostic
@@ -314,7 +323,9 @@ def test_shortcut_list_before_authentication(assistant, monkeypatch, tmp_path, c
 
 
 @pytest.mark.parametrize("service", ["steam", "letterboxd"])
-def test_get_shortcut_routes_to_soundtracks_not_ai(assistant, monkeypatch, tmp_path, service):
+@pytest.mark.parametrize("template", ["get my {service} favs", "download my {service} favs soundtracks",
+                                      "download soundtracks of my {service} favs"])
+def test_get_shortcut_routes_to_soundtracks_not_ai(assistant, monkeypatch, tmp_path, service, template):
     handler = Mock()
     monkeypatch.setattr(assistant, "execute_soundtracks", handler)
     fallback = Mock(side_effect=AssertionError("must not invoke AI planning"))
@@ -322,7 +333,7 @@ def test_get_shortcut_routes_to_soundtracks_not_ai(assistant, monkeypatch, tmp_p
     args = SimpleNamespace(steam_file=tmp_path / "favorites.csv",
                            letterboxd_file=tmp_path / "favorites.csv", dry_run=True)
     yt, model = Mock(), Mock()
-    assistant.execute(yt, model, f"get my {service} favs", args)
+    assistant.execute(yt, model, template.format(service=service), args)
     assert handler.call_args.args[:3] == (yt, model, ("download", service, "favorites", None))
     fallback.assert_not_called()
 
