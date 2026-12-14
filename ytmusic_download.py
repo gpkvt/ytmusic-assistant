@@ -1641,25 +1641,38 @@ class Progress:
                                     levels[max(0, min(8, value - row * 8))] for value in values))
         return headers + plot
 
+    def dashboard_budget(self, height, *, final=False):
+        """Share the live dashboard row budget with the permanent report."""
+        divider = int(Progress._session_root is not None
+                      and (final or Progress._session_root.session_exit_code is None)
+                      and Progress._operation.prompt_question is None)
+        if Progress._session_root is not None:
+            reserve = self.STDOUT_ROWS + 4
+            return max(0, min(self.DASHBOARD_ROWS - 1,
+                              height - reserve - 2 - self.application_header_rows(height) - divider))
+        return max(0, height - self.diagnostic_capacity(height) - 5
+                   - self.application_header_rows(height))
+
+    def dashboard_collection_lines(self, width, height, budget):
+        """Use identical statistics, clipping and priorities in both reports."""
+        if self.GRAPH_STYLE == "off":
+            display_width = width
+        elif budget <= 2:
+            return []
+        elif width >= 112:
+            display_width = max(60, width // 2)
+        else:
+            display_width = width
+            graph_size = 2 + min(self.RATE_GRAPH_ROWS, max(0, budget - 2))
+            budget = max(0, budget - graph_size - 1)
+        return self.collection_lines(width, height, display_width=display_width, max_rows=budget)
+
     def dashboard_layout(self, width, height):
         """Render an open dashboard; return plot coordinates beside the divider."""
         if (Progress._operation is None or height < self.COLLECTION_MIN_HEIGHT
                 or width < self.COLLECTION_MIN_WIDTH):
             return [], None, 0, 0
-        # Reserve diagnostics, footer, phase header, active item, separator,
-        # and one bottom rule. A stacked divider uses one more content row.
-        divider = int(Progress._session_root is not None
-                      and Progress._session_root.session_exit_code is None
-                      and Progress._operation.prompt_question is None)
-        session = Progress._session_root is not None
-        if session:
-            reserve = self.STDOUT_ROWS + 4
-            budget = max(0, min(self.DASHBOARD_ROWS - 1,
-                                height - reserve - 2 - self.application_header_rows(height) - divider))
-        else:
-            # Standalone library scopes keep their established compact layout.
-            budget = max(0, height - self.diagnostic_capacity(height) - 5
-                         - self.application_header_rows(height))
+        budget = self.dashboard_budget(height)
         graph_enabled = self.GRAPH_STYLE != "off"
         header_rows = 2 if graph_enabled else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
@@ -1680,16 +1693,13 @@ class Progress:
 
         if graph_enabled and budget <= header_rows:
             return [], None, 0, 0
+        collection = self.dashboard_collection_lines(width, height, budget)
         if not graph_budget:
-            collection = self.collection_lines(width, height, display_width=width, max_rows=budget)
             if not collection:
                 return [], None, 0, 0
             return [cell(line, width) for line in collection] + [h * width], None, 0, 0
 
         graph_height = min(plot_rows, max(0, budget - header_rows))
-        graph_size = header_rows + graph_height
-        collection_budget = budget if wide else max(0, budget - graph_size - 1)
-        collection = self.collection_lines(width, height, display_width=left_width, max_rows=collection_budget)
         if graph_enabled and self.GRAPH_ALIGN and wide and collection:
             graph_height = min(max(1, len(collection) - header_rows), budget - header_rows)
 
@@ -1817,26 +1827,9 @@ class Progress:
         return progress_width(overall.prefix(width, status=self.session_status,
                                              active_rate=self.rate_text()), width)
 
-    def final_collection_lines(self, width):
-        """Only the three cached collection totals in the permanent report."""
-        overall = Progress._operation
-        # A final report is useful even on a short terminal. Reuse the same
-        # read-only snapshot and refresh cadence; never scan or request music.
-        if (overall.stats_refreshed_at is None
-                or time.monotonic() - overall.stats_refreshed_at >= self.STATS_REFRESH_SECONDS):
-            collection = collection_progress_snapshot()
-            if collection is not None:
-                overall.collection_snapshot = collection
-            overall.stats_refreshed_at = time.monotonic()
-        stats = overall.collection_snapshot or {}
-        fields = (("Songs", "song_title_credit_pairs"),
-                  ("Albums", "album_credit_title_year_groups"),
-                  ("Artists", "artist_names"))
-        lines = ["Music collection (cached)"]
-        for label, key in fields:
-            value = stats.get(key)
-            lines.append(f"{label}: {value:,}" if value is not None else f"{label}: unavailable")
-        return [part for line in lines for part in wrap_report_rows(line, width)]
+    def final_collection_lines(self, width, height):
+        """Retain the live cached collection dashboard, not a reduced total."""
+        return self.dashboard_collection_lines(width, height, self.dashboard_budget(height, final=True))
 
     def final_summary_lines(self, width):
         """Keep the complete result and an intact exit indicator at normal widths."""
@@ -1869,9 +1862,9 @@ class Progress:
         """Replace the graph with the final status; no live work or stderr pane."""
         overall = Progress._operation
         width = max(2, width)
-        wide = width >= 112
+        collection = self.final_collection_lines(width, height)
+        wide = bool(collection) and width >= 112 and self.GRAPH_STYLE != "off"
         left_width = max(60, width // 2) if wide else width
-        collection = self.final_collection_lines(left_width)
         offset = left_width + 3 if wide else 0
         summary_width = width - offset
         summary = self.final_summary_lines(summary_width)
@@ -1897,7 +1890,8 @@ class Progress:
                          + horizontal * (summary_width + 1), "rule"))
         else:
             rows.extend((cell(line, width), "stats") for line in collection)
-            rows.append((horizontal * width, "rule"))
+            if collection:
+                rows.append((horizontal * width, "rule"))
             rows.extend((cell(line, width), kind) for line, kind in right_rows)
             rows.append((horizontal * width, "rule"))
         return rows, offset
@@ -1919,7 +1913,7 @@ class Progress:
                         + self.styled_line(right, overall=True, width=width - offset))
             elif kind == "header":
                 line = self.styled_line(line, app_header=True, width=width)
-            elif kind == "stats":
+            elif kind in ("stats", "benchmark"):
                 line = self.styled_line(line, tag_width=offset - 3 if offset else width)
             sys.stdout.write(line + "\n")
         sys.stdout.flush()
