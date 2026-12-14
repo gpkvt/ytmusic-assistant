@@ -654,3 +654,19 @@ ytmusic-assistant 'Playlist cleanup'
 ```
 
 `Clean up local playlists` is an alias. Use `--yes` for noninteractive confirmation, `--json` for structured counts and `--resume` for an interrupted managed cleanup. Only missing in-library path occurrences and provably dangling in-library links are removed (including adjacent EXTINF metadata). Surviving hardlinks, existing audio, valid repeats, remote URLs, outside-library paths and linked or non-owned manifests are retained. Linux hardlinks do not expire. Original playlists are backed up in a private sibling directory next to the music directory; no audio or external player database is changed. Ensure the library and any storage it references are mounted before running cleanup.
+
+### Replace instrumental versions in local playlists
+
+Preview exact local replacement candidates:
+
+```bash
+ytmusic-assistant 'Replace instrumental versions' --dry-run
+```
+
+Apply approved replacements:
+
+```bash
+ytmusic-assistant 'Replace instrumental versions'
+```
+
+The command matches embedded titles such as `Song (Instrumental)` to `Song` by exact normalized performer credits and title, preferring the same album and skipping distinct ambiguous matches. It rewrites local M3U/M3U8 references only, preserving both audio files and unrelated entries, and removes stale adjacent EXTINF metadata from replaced entries. Original playlists are backed up. Existing normal versions are required; unavailable versions are reported, not automatically downloaded. Metadata does not establish that a recording contains vocals. Supports `--yes`, `--json`, `--resume` and Zsh completion; remote playlists and external player databases are unchanged.
