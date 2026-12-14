@@ -260,6 +260,7 @@ def test_soundtrack_playlist_rechecks_album(assistant):
     ("letterboxd", "letterboxd_file", "letterboxd.zip"),
 ])
 def test_favorites_shortcut_prompts_for_explicit_source(assistant, monkeypatch, tmp_path, capsys, service, option, filename):
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     args = SimpleNamespace(json=False)
     confirm = Mock(return_value=str(tmp_path / filename))
@@ -284,6 +285,7 @@ def test_favorites_shortcut_prompts_for_explicit_source(assistant, monkeypatch, 
     ("letterboxd", "--letterboxd-file"),
 ])
 def test_favorites_missing_source_fails_before_auth_and_model(assistant, monkeypatch, tmp_path, capsys, service, option):
+    monkeypatch.setattr(assistant, "steam_local_collection_file", lambda: None)
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     model = Mock(side_effect=AssertionError("must not initialize AI"))
     monkeypatch.setattr(assistant, "Model", model)
@@ -327,6 +329,7 @@ def test_get_shortcut_routes_to_soundtracks_not_ai(assistant, monkeypatch, tmp_p
 
 @pytest.mark.parametrize("service", ["steam", "letterboxd"])
 def test_json_favorites_source_guidance_without_prompt(assistant, monkeypatch, capsys, service):
+    monkeypatch.setattr(assistant, "steam_local_collection_file", lambda: None)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     confirm = Mock(side_effect=AssertionError("JSON must not prompt"))
     plan = assistant.soundtrack_plan(f"get my {service} favs")
@@ -335,3 +338,61 @@ def test_json_favorites_source_guidance_without_prompt(assistant, monkeypatch, c
     diagnostic = capsys.readouterr().err
     assert (assistant.STEAM_CLOUD_URL if service == "steam" else assistant.LETTERBOXD_EXPORT_URL) in diagnostic
     confirm.assert_not_called()
+
+
+def _steam_namespace(added, removed=(), *, key="favorite", label="Favorites", **fields):
+    value = {"id": key, "name": label, "added": added, "removed": list(removed), **fields}
+    name = "user-collections." + key
+    return [name, {"key": name, "value": json.dumps(value)}]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_configured_steam_favorites_detected_without_prompt(assistant, monkeypatch, tmp_path, capsys, legacy):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path)
+    config = tmp_path / "steam.json"
+    config.write_text(json.dumps({"steamid": str(76561197960265728 + 123), "api_key": "a" * 32}))
+    config.chmod(0o600)
+    root = tmp_path / ".local/share/Steam/userdata"
+    relative = "7/remote/sharedconfig.vdf" if legacy else "config/cloudstorage/cloud-storage-namespace-1.json"
+    source = root / "123" / relative
+    source.parent.mkdir(parents=True)
+    source.write_text(
+        '"UserRoamingConfigStore" { "Software" { "Valve" { "Steam" { "apps" { "42" { "tags" { "0" "favorite" } } } } } } }'
+        if legacy else json.dumps([_steam_namespace([42, 43], [43]), _steam_namespace([99], key="hidden")]))
+    other = root / "456" / relative
+    other.parent.mkdir(parents=True)
+    other.write_text("not the configured account")
+    monkeypatch.setattr(assistant, "steam_owned_games", Mock(return_value={"response": {"game_count": 2, "games": [
+        {"appid": 42, "name": "Favorite"}, {"appid": 99, "name": "Not favorite"}]}}))
+    confirm = Mock(side_effect=AssertionError("must not prompt"))
+    plan = assistant.soundtrack_plan("list my steam favs")
+    args = SimpleNamespace(json=True)
+    selected = assistant.soundtrack_source_args(plan, args, confirm)
+    assert selected.steam_collections_file == source
+    assert not hasattr(args, "steam_collections_file")
+    assert assistant.steam_games(None, "favorites", None, collections=source) == [("Favorite", "", "42")]
+    confirm.assert_not_called()
+    assert "local" in capsys.readouterr().err
+    explicit = SimpleNamespace(steam_file=tmp_path / "favorites.csv")
+    assert assistant.soundtrack_source_args(plan, explicit, confirm) is explicit
+
+
+@pytest.mark.parametrize("data", [
+    [_steam_namespace([True])],
+    [_steam_namespace([42], filterSpec={})],
+    [_steam_namespace([42]), _steam_namespace([43])],
+    [_steam_namespace([42], key="uc-other", label="Favorites")],
+    [["user-collections.favorite", {"key": "user-collections.favorite", "is_deleted": True}]],
+])
+def test_invalid_or_unavailable_modern_steam_collection(assistant, tmp_path, data):
+    source = tmp_path / "collections.json"
+    source.write_text(json.dumps(data))
+    with pytest.raises(assistant.AssistantError):
+        assistant.steam_collection_ids(source)
+
+
+def test_modern_steam_collection_explicit_custom_name(assistant, tmp_path):
+    source = tmp_path / "collections.json"
+    source.write_text(json.dumps([_steam_namespace([7]), _steam_namespace([42, 43], [43], key="uc-one", label="Scores")]))
+    assert assistant.steam_collection_ids(source, "scores") == {"42"}

@@ -2865,13 +2865,52 @@ STEAM_CLOUD_URL = "https://store.steampowered.com/account/remotestorage"
 STEAM_KEY_URL = "https://steamcommunity.com/dev/apikey"
 
 
+def steam_local_collection_file():
+    """Find only the explicitly configured account's local Steam collection cache."""
+    try:
+        steamid, _ = steam_credentials()
+    except AssistantError:
+        return None
+    account_id = int(steamid) - 76561197960265728
+    if not 1 <= account_id <= 4294967295:
+        return None
+    home = Path.home()
+    roots = (home / ".local/share/Steam", home / ".steam/steam", home / ".steam/root",
+             home / ".steam/debian-installation",
+             home / ".var/app/com.valvesoftware.Steam/.local/share/Steam")
+    relative_paths = ("config/cloudstorage/cloud-storage-namespace-1.json",
+                      "7/remote/sharedconfig.vdf")
+    for relative in relative_paths:
+        candidates = set()
+        for root in roots:
+            try:
+                root = root.resolve(strict=True)
+                account = root / "userdata" / str(account_id)
+                candidate = account / relative
+                # Steam root aliases are normal; never follow account or file aliases.
+                if (candidate.resolve(strict=True) != candidate or not candidate.is_file()
+                        or candidate.stat().st_uid != os.getuid()):
+                    continue
+                candidates.add(candidate)
+            except (OSError, RuntimeError):
+                continue
+        if len(candidates) > 1:
+            status_print("warning", "Multiple local Steam collection caches for this account; select one explicitly.",
+                         file=sys.stderr)
+            return None
+        if candidates:
+            return candidates.pop()
+    return None
+
+
 def soundtrack_source_help(service):
     if service == "letterboxd":
         return (f"Sign in and download your account ZIP: {LETTERBOXD_EXPORT_URL}",
                 "Use the ZIP directly; a username alone cannot retrieve favorites through an authorized API.")
     return (f"Sign in to Steam Cloud: {STEAM_CLOUD_URL}",
-            "Download sharedconfig.vdf from account configuration if available, or select the local "
-            "Steam userdata/<accountID>/7/remote/sharedconfig.vdf (legacy collection format).",
+            "Open Steam and sync your library, then retry with your configured SteamID64.",
+            "Select the local Steam userdata/<accountID>/config/cloudstorage/cloud-storage-namespace-1.json "
+            "or legacy 7/remote/sharedconfig.vdf (also available from Steam Cloud if present).",
             "If unavailable, use a selected Name,AppID favorites CSV. A username or owned-games list "
             "does not identify library favorites.",
             f"To resolve collection AppIDs without a local game snapshot, configure steam.json "
@@ -2879,7 +2918,7 @@ def soundtrack_source_help(service):
 
 
 def soundtrack_source_args(plan, args, confirm=input):
-    """Require an explicitly selected source before authentication or inference."""
+    """Resolve the configured Steam account or an explicit source before inference."""
     _, service, mode, *_ = plan
     if service == "letterboxd":
         if getattr(args, "letterboxd_file", None) is not None:
@@ -2892,10 +2931,18 @@ def soundtrack_source_args(plan, args, confirm=input):
         if getattr(args, "steam_collections_file", None) is not None or (
                 path is not None and Path(path).suffix.casefold() == ".csv"):
             return args
+        detected = steam_local_collection_file()
+        if detected is not None:
+            selected = argparse.Namespace(**vars(args))
+            selected.steam_collections_file = detected
+            kind = "modern JSON" if detected.suffix == ".json" else "legacy VDF"
+            status_print("info", f"Using configured Steam account's local {kind} collection cache; may lag Steam Cloud.",
+                         file=sys.stderr)
+            return selected
         option = "--steam-collections-file" if path is not None else "--steam-file or --steam-collections-file"
-        prompt = ("Path to your Steam sharedconfig.vdf" if path is not None else
-                  "Path to your Steam favorites CSV or sharedconfig.vdf")
-        allowed_suffixes = (".vdf",) if path is not None else (".csv", ".vdf")
+        prompt = ("Path to your Steam collection JSON or sharedconfig.vdf" if path is not None else
+                  "Path to your Steam collection JSON, sharedconfig.vdf or favorites CSV")
+        allowed_suffixes = (".json", ".vdf") if path is not None else (".csv", ".json", ".vdf")
     else:
         return args
     for guidance in soundtrack_source_help(service):
@@ -2916,7 +2963,7 @@ def soundtrack_source_args(plan, args, confirm=input):
     selected = argparse.Namespace(**vars(args))
     if service == "letterboxd":
         selected.letterboxd_file = path
-    elif path.suffix.casefold() == ".vdf":
+    elif path.suffix.casefold() in (".vdf", ".json"):
         selected.steam_collections_file = path
     else:
         selected.steam_file = path
@@ -3070,10 +3117,7 @@ def letterboxd_films(path, mode, threshold):
     return list(result.values())
 
 
-@timed_progress("Fetching Steam owned games")
-def steam_owned_games():
-    from urllib.parse import urlencode
-    from urllib.request import HTTPRedirectHandler
+def steam_credentials():
     import stat
 
     try:
@@ -3092,6 +3136,15 @@ def steam_owned_games():
     except (OSError, ValueError, TypeError, KeyError):
         raise AssistantError("Configure a private steam.json (mode 600) with steamid and api_key "
                              f"({STEAM_KEY_URL}), or use --steam-file with a game metadata snapshot.") from None
+    return steamid, key
+
+
+@timed_progress("Fetching Steam owned games")
+def steam_owned_games():
+    from urllib.parse import urlencode
+    from urllib.request import HTTPRedirectHandler
+
+    steamid, key = steam_credentials()
 
     class NoRedirect(HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
@@ -3127,9 +3180,69 @@ def steam_game_rows(payload):
         raise AssistantError("Malformed or inaccessible Steam owned-games response.") from None
 
 
+def steam_json_collection_ids(raw, name):
+    """Project static membership from Steam's local cloud-storage namespace."""
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError
+            result[key] = value
+        return result
+
+    try:
+        rows = json.loads(raw, object_pairs_hook=unique_object)
+        if not isinstance(rows, list) or len(rows) > 100000:
+            raise ValueError
+        matches = []
+        seen = set()
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str):
+                raise ValueError
+            key, entry = row
+            if not key.startswith("user-collections."):
+                continue
+            if key in seen or not isinstance(entry, dict) or entry.get("key") != key:
+                raise ValueError
+            seen.add(key)
+            deleted = entry.get("is_deleted", False)
+            if type(deleted) is not bool:
+                raise ValueError
+            if deleted:
+                continue
+            if name.casefold() == "favorite" and key != "user-collections.favorite":
+                continue
+            if not isinstance(entry.get("value"), str):
+                raise ValueError
+            value = json.loads(entry["value"], object_pairs_hook=unique_object)
+            if not isinstance(value, dict) or value.get("id") != key.removeprefix("user-collections."):
+                raise ValueError
+            label = value.get("name")
+            if name.casefold() != "favorite" and (not isinstance(label, str) or label.casefold() != name.casefold()):
+                continue
+            matches.append(value)
+        if len(matches) != 1:
+            raise AssistantError("Steam collection not found or ambiguous in local JSON cache; sync Steam or select an explicit source.")
+        value = matches[0]
+        if value.get("filterSpec") is not None:
+            raise AssistantError("Dynamic Steam collections cannot be resolved from a local snapshot.")
+        def appids(key):
+            entries = value.get(key)
+            if not isinstance(entries, list) or len(entries) > 10000:
+                raise ValueError
+            if any(type(appid) is not int or not 1 <= appid <= 4294967295 for appid in entries):
+                raise ValueError
+            return {str(appid) for appid in entries}
+        return appids("added") - appids("removed")
+    except (ValueError, TypeError, RecursionError, UnicodeError):
+        raise AssistantError("Invalid or unsupported Steam collection JSON; sync Steam or select an explicit source.") from None
+
+
 def steam_collection_ids(path, name="favorite"):
-    """Read the legacy Steam sharedconfig.vdf collection tags from a selected local file."""
+    """Read static collections from modern JSON or legacy Steam KeyValues."""
     raw = soundtrack_read(path)
+    if Path(path).suffix.casefold() == ".json":
+        return steam_json_collection_ids(raw, name)
     try:
         source = raw.decode("utf-8-sig")
     except UnicodeError:
@@ -3515,7 +3628,7 @@ def _main(*, json_output=False):
     parser.add_argument('--stats-output', type=Path, help='Explicit HTML report file, or directory for all-month reports or overview (default: private config stats directory)')
     parser.add_argument('--letterboxd-file', type=Path, help='Letterboxd export ZIP, directory or selected film CSV')
     parser.add_argument('--steam-file', type=Path, help='Selected Steam game CSV or owned-games API JSON snapshot')
-    parser.add_argument('--steam-collections-file', type=Path, help='Explicit local Steam sharedconfig.vdf for favorite collection tags')
+    parser.add_argument('--steam-collections-file', type=Path, help='Explicit Steam collection JSON or legacy sharedconfig.vdf (otherwise detect configured account)')
     parser.add_argument('--steam-collection', help='Exact Steam collection tag (default: favorite); requires --steam-collections-file')
     parser.add_argument('--db-limit', type=int, default=None, metavar='N', help='Rows per local database browse/search page (1–200; default 25)')
     parser.add_argument('--db-offset', type=int, default=None, metavar='N', help='Skip N matching database rows (default 0)')
