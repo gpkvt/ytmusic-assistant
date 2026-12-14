@@ -2231,7 +2231,12 @@ def progress_print(*args, **kwargs):
         # output preserve ordinary print semantics and stream destinations.
         if Progress._current is not None:
             kwargs.setdefault("flush", True)
-        message = " ".join(map(str, args))
+        raw_stderr = None
+        if stream is sys.stderr:
+            capture = io.StringIO()
+            builtins.print(*args, sep=kwargs.get("sep"), end=kwargs.get("end"), file=capture)
+            raw_stderr = capture.getvalue()
+        message = raw_stderr if raw_stderr is not None else " ".join(map(str, args))
         plain = re.sub(r"\x1b\[[0-9;]*m", "", message)
         severity = diagnostic_status(plain)
         if not recorded:
@@ -2245,11 +2250,9 @@ def progress_print(*args, **kwargs):
         if diagnostic is not None and stream is sys.stderr:
             # Keep machine-readable diagnostic text independent of presentation.
             diagnostic(*args, sep=kwargs.get("sep"), end=kwargs.get("end"))
-        if stream is sys.stderr:
-            capture = io.StringIO()
-            builtins.print(*args, sep=kwargs.get("sep"), end=kwargs.get("end"), file=capture)
+        if raw_stderr is not None:
             args = ("".join(prefix_diagnostic_line(line, stream, default="info")
-                            for line in capture.getvalue().splitlines(keepends=True)),)
+                            for line in raw_stderr.splitlines(keepends=True)),)
             kwargs["end"] = ""
         elif (severity and len(args) == 1 and isinstance(args[0], str)
               and stream.isatty() and not hasattr(sys.stdout, "record_result")):
