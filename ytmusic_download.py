@@ -6631,6 +6631,7 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
     def probe(path):
         return genre_probe_tags(genre_probe(path, ffprobe))
 
+    operation_work = operation_resume_work()
     if not isinstance(cache, AudioTagCache) or threading.current_thread() is not threading.main_thread():
         for path in progress_iter(paths, title, label):
             try:
@@ -6665,6 +6666,8 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
                         if cached is None and resume_work is not None:
                             cached = resume_scan_tags(resume_work, stamp)
                             restored = cached is not None
+                        if cached is None and operation_work is not None:
+                            cached = operation_saved_tags(operation_work, stamp)
                         key = stamp
                         if cached is not None:
                             future = None
@@ -6704,6 +6707,8 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
                             tags = None
                     if error is None and resume_work is not None and not restored:
                         save_resume_scan_tags(resume_work, stamp, tags)
+                    if error is None and operation_work is not None:
+                        operation_save_tags(operation_work, stamp, tags)
                     progress.advance()
                     yield path, tags, error
             finally:
@@ -9113,8 +9118,9 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
                 entry["duration"] = result
                 ready.append(entry)
         Progress.start_phase(phases[2])
-        for entry, row in catalogue_results(yt, ready, phases[2], metadata_search_match,
-                                            lambda e: e["path"].relative_to(root), capture_errors=True):
+        for entry, row in operation_catalogue_results(yt, ready, phases[2], metadata_search_match,
+                                            lambda e: e["path"].relative_to(root), "metadata-match",
+                                            lambda e: [list(e["stamp"]), str(e["path"].relative_to(root)), e["effective"]]):
             if isinstance(row, Exception):
                 fail(entry["path"], row)
             elif row is None:
@@ -9123,8 +9129,8 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
                 entry["row"] = row
         Progress.start_phase(phases[3])
         ids = sorted({entry["row"]["album"]["id"] for entry in entries if entry["row"]})
-        albums = dict(catalogue_results(yt, ids, phases[3], lambda client, ident: api(client.get_album, ident),
-                                       capture_errors=True))
+        albums = dict(operation_catalogue_results(yt, ids, phases[3], lambda client, ident: api(client.get_album, ident),
+                                       str, "metadata-release", lambda ident: ident))
         for entry in entries:
             if entry["row"]:
                 album = albums[entry["row"]["album"]["id"]]
@@ -11858,7 +11864,7 @@ class ResumeWork:
 _RESUME_ROW_FIELDS = frozenset((
     "title", "name", "id", "videoId", "browseId", "playlistId", "type", "year",
     "isAvailable", "duration", "duration_seconds", "durationSeconds", "lengthSeconds",
-    "discNumber", "genre", "composer", "author", "artists", "album", "tracks",
+    "discNumber", "trackNumber", "genre", "composer", "author", "artists", "album", "tracks",
     "album_download_title", "completion_track_position", "completion_disc",
     "completion_multidisc", "completion_album_artists",
 ))
@@ -12072,6 +12078,61 @@ def run_resumable_operation(config, recipe, args, callback, *, path=None):
                     _operation_resume.cancelled = False
     except OSError:
         raise DownloadError("Cannot safely create, open or retire operation resume state.") from None
+
+
+# Only actual, bounded musical tags can be retained in the temporary journal.
+# If a file also contains unknown tags, do not pretend a projection is its
+# complete tag set: fall back to the ordinary fresh probe.
+_OPERATION_TAG_FIELDS = frozenset(("title", "artist", "album", "album_artist", "albumartist",
+    "genre", "date", "year", "date_released", "track", "tracknumber", "part_number", "disc",
+    "discnumber", "disc_number", "composer", "encoder", "duration", "language",
+    "musicbrainz_albumid", "musicbrainz_artistid", "musicbrainz_albumartistid",
+    "musicbrainz_trackid", "musicbrainz_releasegroupid"))
+
+
+def operation_tags_valid(tags):
+    return (isinstance(tags, dict) and set(tags) <= _OPERATION_TAG_FIELDS
+            and all(isinstance(value, str) and len(value) <= 4096 for value in tags.values()))
+
+
+def operation_saved_tags(work, stamp):
+    value = work.get("operation-lookup", ["audio-tags", list(stamp)])
+    return value if operation_tags_valid(value) else None
+
+
+def operation_save_tags(work, stamp, tags):
+    if operation_tags_valid(tags):
+        work.put("operation-lookup", ["audio-tags", list(stamp)], tags)
+
+
+def operation_catalogue_results(yt, items, title, function, label, stage, key):
+    """Reuse completed positive musical lookups on the owning thread."""
+    work = operation_resume_work()
+    if work is None:
+        yield from catalogue_results(yt, items, title, function, label, capture_errors=True)
+        return
+    items = list(items)
+    def saved(item):
+        value = work.get("operation-lookup", [stage, key(item)])
+        return value if isinstance(value, dict) and value and value == resume_music_data(value) else None
+    missing = [item for item in items if saved(item) is None]
+    if len(missing) != len(items):
+        status_print("info", f"{title}: restored {len(items) - len(missing):,} saved lookups.")
+    live = iter(catalogue_results(yt, missing, title, function, label, capture_errors=True,
+                                  restored=len(items) - len(missing)))
+    try:
+        for item in items:
+            value = saved(item)
+            if value is None:
+                _, value = next(live)
+                if isinstance(value, dict) and value:
+                    projected = resume_music_data(value)
+                    if projected:
+                        work.put("operation-lookup", [stage, key(item)], projected)
+            yield item, value
+        next(live, None)
+    finally:
+        live.close()
 
 
 def operation_resume_stamp(path):
