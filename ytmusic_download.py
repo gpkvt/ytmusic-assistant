@@ -9647,16 +9647,19 @@ def delete_artist_songs(artist, args, confirm=input, *, root=None, config=None):
         paths = local_audio_paths(root, onerror=scan_error)
     else:
         paths = []
-        for path, stamp in approved.items():
+        def approved_identity(path):
             try:
-                current = orphan_audio_stamp(root, path)
-                if current != stamp:
-                    raise DownloadError("Changed approved audio.")
-                paths.append(path)
+                return "present" if orphan_audio_stamp(root, path) == approved[path] else "changed"
             except FileNotFoundError:
-                counts["absent"] += 1
+                return "absent"
             except (OSError, ValueError, DownloadError):
-                counts["changed"] += 1
+                return "changed"
+        for path, state in parallel_results(approved, "Revalidating saved scope", approved_identity,
+                                            lambda p: p.relative_to(root), stack_items=True):
+            if state == "present":
+                paths.append(path)
+            else:
+                counts[state] += 1
     with AudioTagCache(root=root, config=config, preview=True) as cache:
         for path, tags, error in iter_audio_tags(cache, paths, ffprobe, phases[0],
                                                  lambda p: p.relative_to(root)):
@@ -9697,7 +9700,9 @@ def delete_artist_songs(artist, args, confirm=input, *, root=None, config=None):
         print(f"  {progress_text(path.relative_to(root))} | {stamp[2]:,} bytes")
     print(f"{len(candidates):,} files; {counts['candidate_bytes']:,} bytes; "
           f"{sum(row[1] is not None for row in playlists.values()):,} local playlists to update; "
-          f"{counts['protected']:,} protected.")
+          f"{counts['protected']:,} protected; {counts['unsafe']:,} unsafe; "
+          f"{counts['unreadable']:,} unreadable.")
+    print("Remote playlists, external player databases, and non-audio artwork are not changed.")
     if args.dry_run or not candidates:
         return report()
     if not getattr(args, "yes", False) and confirm(
@@ -9722,8 +9727,8 @@ def delete_artist_songs(artist, args, confirm=input, *, root=None, config=None):
                                        stack_items=True):
         if valid is not True:
             counts["changed"] += 1
-    if counts["changed"] or counts["unreadable"]:
-        status_print("warning", "Changed or unreadable audio; no playlist or audio changes made.",
+    if counts["changed"] or (approved is not None and counts["unreadable"]):
+        status_print("warning", "Changed or unreadable approved audio; no playlist or audio changes made.",
                      file=sys.stderr)
         return report()
     if delete_artist_playlist_plan(root, candidates) != (playlists, set()):
@@ -9735,6 +9740,13 @@ def delete_artist_songs(artist, args, confirm=input, *, root=None, config=None):
     backup_root = quarantine / "playlists"
     audio_root.mkdir(mode=0o700)
     backup_root.mkdir(mode=0o700)
+    # Ensure the recovery directory itself survives a crash before any edit.
+    for directory in (quarantine, quarantine.parent):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     # Reject cross-device candidates before editing any playlists.
     if any(stamp[0] != audio_root.stat().st_dev for stamp, _ in candidates.values()):
         raise DownloadError("Cannot quarantine across filesystems; no playlists changed.")
