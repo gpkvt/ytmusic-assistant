@@ -1350,7 +1350,7 @@ def verify_write(yt, pid, ids, *, created=False):
     actual_ids = set(actual)
     verified = sum(v in actual_ids for v in expected)
     operation = 'created tracks' if created else 'additions'
-    print(f'Verified {verified} of {len(expected)} {operation}.')
+    command_summary(f'Verified {verified} of {len(expected)} {operation}.')
     if created and actual != expected:
         raise AssistantError('Created playlist contents or ordering differ from the request; inspect the playlist before retrying.')
     if verified != len(expected):
@@ -1383,7 +1383,7 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
                     i += 1
                 title = f'{base[:140]} ({i})'
             else:
-                status_print("info", 'Cancelled.'); return
+                command_summary('Cancelled; no changes made.'); return
     existing = []
     if target:
         title = target['title']
@@ -1439,17 +1439,17 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
     for t in selected:
         print('  '+label(t))
     if not selected or args.dry_run:
-        print('No changes made.'); return
+        command_summary(f'{len(selected)} tracks selected; no changes made.'); return
     question = 'Add these tracks? [y/N] ' if target else 'Create this unlisted playlist? [y/N] '
     if not args.yes and confirm(question).strip().lower() not in ('y','yes'):
-        status_print("info", 'Cancelled.'); return
+        command_summary('Cancelled; no changes made.'); return
     if target:
         latest = yt.get_playlist(pid,limit=None)
         if latest.get('isEditable') is False:
             raise AssistantError('Playlist is no longer editable.')
         ids = [t['videoId'] for t in dynamic_music_candidates(selected, latest['tracks'], context=locals())]
         if not ids:
-            print('All tracks already present.'); return
+            command_summary('All tracks already present.'); return
         result = yt.add_playlist_items(pid,ids,duplicates=False)
         if (result.get('status') if isinstance(result,dict) else result) != 'STATUS_SUCCEEDED':
             raise AssistantError('Write not confirmed; inspect existing playlist before retrying.')
@@ -1974,10 +1974,10 @@ def write_import_tracks(yt, title, selected, args, confirm, *, pid, old_ids, pri
     for t in selected: print('  '+progress_text(label(t)))
     for m in missing: print('  Unmatched: '+progress_text(m))
     if not selected or args.dry_run:
-        print('No changes made.'); return
+        command_summary(f'{len(selected)} tracks selected; no changes made.'); return
     question = 'Merge these tracks into the existing playlist? [y/N] ' if pid else f'Create this {visibility} playlist with matched tracks only? [y/N] '
     if not args.yes and confirm(question).strip().lower() not in ('y','yes'):
-        status_print("info", 'Cancelled.'); return
+        command_summary('Cancelled; no changes made.'); return
     current_pid, current_tracks = import_destination(yt, title, private=private)
     if current_pid != pid or [t.get('videoId') for t in current_tracks] != old_ids:
         raise AssistantError('Destination changed since preview; rerun the import. Nothing written.')
@@ -2007,7 +2007,7 @@ def write_import_tracks(yt, title, selected, args, confirm, *, pid, old_ids, pri
         expected = Counter(v for v in old_ids + ids if v is not None)
         if expected - actual_counts:
             raise AssistantError('Merge contents could not be verified; inspect the destination before retrying.')
-        print(f'Verified merge of {len(ids)} tracks into {title}.')
+        command_summary(f'Verified merge of {len(ids)} tracks into {title}.')
     else:
         verify_write(yt, new_id, ids, created=True)
 
@@ -2090,7 +2090,7 @@ def search_catalogue(yt, query, result_filter=None):
         print(f'{index:>3}. [{item["type"]}] {title}{suffix}')
         if "url" in item:
             print("     " + item["url"])
-    print(f"Results: {len(results)} (catalogue candidates, not an exhaustive listing)")
+    command_summary(f"Results: {len(results)} (catalogue candidates, not an exhaustive listing)")
     if skipped:
         status_print("warning", f"Skipped {skipped} malformed or unlabelled search result(s).", file=sys.stderr)
     record_json_result("catalogue_search", {"query": query, "filter": result_filter,
@@ -2278,9 +2278,9 @@ def execute(yt, model, command, args, confirm=input):
     status_print("success", f"Selected {len(selected)} of {count-present} requested new tracks:")
     for t in selected: print('  '+label(t))
     if not selected or args.dry_run or plan['action']=='recommend':
-        print('No changes made.'); return
+        command_summary(f'{len(selected)} tracks selected; no changes made.'); return
     if not args.yes and confirm('Add these tracks? [y/N] ').strip().lower() not in ('y','yes'):
-        status_print("info", 'Cancelled.'); return
+        command_summary('Cancelled; no changes made.'); return
     # Re-read immediately before writing, in case the playlist changed.
     latest = yt.get_playlist(pid,limit=None)['tracks']
     selected = [t for t in selected if not (any(exact_song(t, title, artist) for title in titles) and any(exact_song(old, t['title'], artist) for old in latest))]
@@ -2294,7 +2294,7 @@ def execute(yt, model, command, args, confirm=input):
         ]
     selected = dynamic_music_candidates(selected, latest, artist, context=locals())
     if not selected:
-        print('All selected tracks already present.'); return
+        command_summary('All selected tracks already present.'); return
     try:
         result = yt.add_playlist_items(pid,[t['videoId'] for t in selected],duplicates=False)
     except TypeError as e:
@@ -2304,7 +2304,7 @@ def execute(yt, model, command, args, confirm=input):
         raise AssistantError('YouTube Music did not confirm success; inspect the playlist before retrying.')
     after = {t.get('videoId') for t in yt.get_playlist(pid,limit=None)['tracks']}
     verified = [t for t in selected if t['videoId'] in after]
-    print(f'Verified {len(verified)} of {len(selected)} additions.')
+    command_summary(f'Verified {len(verified)} of {len(selected)} additions.')
     if len(verified)!=len(selected):
         raise AssistantError('Some additions could not be verified; inspect playlist before retrying.')
 
@@ -2503,6 +2503,8 @@ def refresh_all_taste(args):
                 raise
 
     outcomes = [completed[service] for service, _ in services]
+    counts = Counter(row["status"] for row in outcomes)
+    command_summary("Taste refresh: " + " | ".join(f"{count} {status}" for status, count in sorted(counts.items())))
     record_json_result("taste_refresh", {"preview": preview, "services": outcomes})
     if any(row["status"] == "failed" for row in outcomes):
         raise AssistantError("Some taste refreshes failed; successful snapshots were retained.")
