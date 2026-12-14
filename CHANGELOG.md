@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Accept Steam most-played soundtrack requests in either word order with an optional count (default 25), routing them directly to the configured API or an explicit source snapshot.
+
 - Route favorites commands with an explicit soundtrack suffix or soundtrack-of/from/for prefix directly to the Steam and Letterboxd soundtrack handler, rather than AI download planning.
 
 - Automatically detect the configured Steam account's local favorites collection cache (modern JSON or legacy VDF), join static membership with authorized game metadata, and retain explicit file fallback without prompting when detection succeeds.

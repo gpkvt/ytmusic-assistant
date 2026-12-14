@@ -13,6 +13,12 @@ from test_playlist_verification import assistant
     ("Download soundtracks of my favourite movies on Letterboxd", ("download", "letterboxd", "favorites", None)),
     ("List soundtracks of movies rated at least 4 stars on Letterboxd", ("list", "letterboxd", "rated", 4)),
     ("Download soundtracks of my 25 most played Steam games", ("download", "steam", "most-played", 25)),
+    ("download soundtracks of my steam most played games", ("download", "steam", "most-played", 25)),
+    ("Download soundtracks of my most played Steam games", ("download", "steam", "most-played", 25)),
+    ("Download soundtracks of my Steam 10 most played games", ("download", "steam", "most-played", 10)),
+    ("List soundtracks of my 10 most-played Steam games", ("list", "steam", "most-played", 10)),
+    ("List soundtracks of my Steam most played games", ("list", "steam", "most-played", 25)),
+    ('Create a playlist from soundtracks of my Steam most played games as "Scores"', ("create", "steam", "most-played", 25, "Scores")),
     ("List soundtracks of my owned Steam games", ("list", "steam", "owned", None)),
     ("get my steam favs", ("download", "steam", "favorites", None)),
     ("get my letterboxd favs", ("download", "letterboxd", "favorites", None)),
@@ -431,3 +437,39 @@ def test_steam_cache_prefers_modern_and_rejects_ambiguous_sources(assistant, mon
     modern.unlink()
     modern.symlink_to(legacy)
     assert assistant.steam_local_collection_file() == legacy
+
+
+@pytest.mark.parametrize("count", ["0", "10001", "9" * 5000])
+def test_most_played_invalid_count(assistant, count):
+    with pytest.raises(assistant.AssistantError, match="between 1 and 10000"):
+        assistant.soundtrack_plan(f"Download soundtracks of my Steam {count} most played games")
+
+
+def test_steam_most_played_default_routes_without_ai_or_source_prompt(assistant, monkeypatch):
+    handler = Mock()
+    monkeypatch.setattr(assistant, "execute_soundtracks", handler)
+    fallback = Mock(side_effect=AssertionError("must not invoke AI planning"))
+    monkeypatch.setattr(assistant, "_execute_without_download", fallback)
+    args = SimpleNamespace(dry_run=True)
+    yt, model = Mock(), Mock()
+    assistant.execute(yt, model, "download soundtracks of my steam most played games", args)
+    assert handler.call_args.args[:3] == (yt, model, ("download", "steam", "most-played", 25))
+    fallback.assert_not_called()
+
+
+def test_most_played_default_api_listing(assistant, monkeypatch, tmp_path, capsys):
+    games = [{"appid": n, "name": f"Game {n}", "playtime_forever": n} for n in range(1, 31)]
+    games.append({"appid": 31, "name": "Unplayed game", "playtime_forever": 0})
+    api = Mock(return_value={"response": {"game_count": len(games), "games": games}})
+    monkeypatch.setattr(assistant, "steam_owned_games", api)
+    monkeypatch.setattr(assistant, "Model", Mock(side_effect=AssertionError("must not initialize AI")))
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--no-progress",
+                                     "--auth", str(tmp_path / "missing.json"),
+                                     "List soundtracks of my Steam most played games"])
+    assert assistant.main() == 0
+    api.assert_called_once()
+    output = capsys.readouterr().out
+    assert "Game 30 [Steam AppID 30]" in output
+    assert "Game 6 [Steam AppID 6]" in output
+    assert "Game 5 [Steam AppID 5]" not in output
+    assert "Unplayed game" not in output

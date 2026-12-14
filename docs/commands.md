@@ -478,6 +478,12 @@ ytmusic-assistant 'List soundtracks of my owned Steam games'
 ytmusic-assistant --dry-run 'Download soundtracks of my 25 most played Steam games'
 ```
 
+Without a number, select up to 25 games ranked by positive recorded playtime. Both `Steam most played games` and `most played Steam games` are accepted.
+
+```bash
+ytmusic-assistant 'download soundtracks of my steam most played games'
+```
+
 #### Use an owned-games JSON snapshot instead of live Steam access
 
 ```bash
