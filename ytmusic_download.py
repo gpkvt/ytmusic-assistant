@@ -8810,7 +8810,10 @@ def orphan_song_key(title, credits):
 
 
 def orphan_local_identity(tags):
-    return orphan_song_key(tags.get("title", ""), tags.get("artist", "").split(";"))
+    title, artist = tags.get("title", ""), tags.get("artist", "")
+    if MusicMetadataTagger.missing(title) or MusicMetadataTagger.missing(artist):
+        return None
+    return orphan_song_key(title, artist.split(";"))
 
 
 def orphan_album_evidence(root, path, tags):
@@ -9042,7 +9045,7 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         raise DownloadError("Orphan cleanup requires ffprobe.")
-    counts = Counter()
+    counts = Counter(dict(scanned=0, unreadable=0, unsafe=0, uncertain_metadata=0))
     entries = {}
     identities = Counter()
     limusic_path = getattr(args, "limusic_db", None)
@@ -9133,7 +9136,7 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
         record_json_result("orphan_cleanup", result)
         return int(bool(counts["failed"] or counts["changed"] or counts["unreadable"]))
 
-    print("Orphan cleanup preview (quarantine only; album and playlist references protected unless explicitly disliked and unreferenced):")
+    print("Orphan cleanup preview (quarantine only; album tracks require explicit dislike; playlist entries and loved tracks are protected):")
     for path, _, stamp, reasons in candidates:
         print(f"  {progress_text(path.relative_to(root))} | {', '.join(reasons)} | {stamp[2]:,} bytes")
     print(f"Candidates: {len(candidates):,} | {counts['candidate_bytes']:,} bytes")
@@ -9168,15 +9171,26 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
             verified.append(entry)
     if not verified:
         return report()
+    # Expensive audio probes are finished. Re-read local references before
+    # publishing; do not rely on the pre-confirmation playlist snapshot.
+    latest_paths = orphan_playlist_references(root, [row[0] for row in verified])
+    lp, lk, latest_disliked, latest_loved, _ = orphan_limusic_evidence(limusic_path)
+    protected_paths |= latest_paths | lp
+    protected_keys |= lk
+    loved |= latest_loved
     # New private directory outside the active music tree. Same-device rename
     # is atomic; a mount mismatch fails rather than copying and deleting.
     quarantine = Path(tempfile.mkdtemp(prefix=".ytmusic-orphans-", dir=root.parent))
     status_print("info", "Quarantine: " + progress_text(quarantine), file=sys.stderr)
     Progress.start_phase("Quarantining audio")
     with Progress("Quarantining audio", len(verified), track_overall=True) as progress:
-        for path, _, stamp, _ in verified:
+        for path, tags, stamp, _ in verified:
             progress.note(path.relative_to(root))
             try:
+                if not orphan_reasons(root, path, tags, identities, protected_paths,
+                                      protected_keys, bd, latest_disliked, loved):
+                    counts["changed"] += 1
+                    continue
                 orphan_move(root, path, stamp, quarantine)
                 counts["moved"] += 1
             except (OSError, ValueError, DownloadError) as exc:
