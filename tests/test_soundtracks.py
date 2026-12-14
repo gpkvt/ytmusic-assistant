@@ -22,6 +22,13 @@ from test_playlist_verification import assistant
     ("List soundtracks of my owned Steam games", ("list", "steam", "owned", None)),
     ("get my steam favs", ("download", "steam", "favorites", None)),
     ("get my letterboxd favs", ("download", "letterboxd", "favorites", None)),
+    ("get my letterboxd likes", ("download", "letterboxd", "liked", None)),
+    ("download my Letterboxd liked films soundtracks", ("download", "letterboxd", "liked", None)),
+    ("List soundtracks of my Letterboxd likes", ("list", "letterboxd", "liked", None)),
+    ("Get my Letterboxd favs and likes", ("download", "letterboxd", "favorites-and-liked", None)),
+    ("Show my Letterboxd likes and favourites", ("list", "letterboxd", "favorites-and-liked", None)),
+    ("Download soundtracks of my favorite and liked movies on Letterboxd", ("download", "letterboxd", "favorites-and-liked", None)),
+    ('Create a playlist from soundtracks of my liked and favourite films on Letterboxd as "Scores"', ("create", "letterboxd", "favorites-and-liked", None, "Scores")),
     ("Download Steam favourites", ("download", "steam", "favorites", None)),
     ("Show my Letterboxd favorites", ("list", "letterboxd", "favorites", None)),
     ("List my Steam favs", ("list", "steam", "favorites", None)),
@@ -36,6 +43,7 @@ from test_playlist_verification import assistant
 def test_command_parser(assistant, command, expected):
     assert assistant.soundtrack_plan(command) == expected
     assert assistant.soundtrack_plan("Download album Showbiz by Muse") is None
+    assert assistant.soundtrack_plan("Get my Steam likes") is None
     assert assistant.soundtrack_plan("Download my Steam favs soundtracks by Muse") is None
 
 
@@ -473,3 +481,57 @@ def test_most_played_default_api_listing(assistant, monkeypatch, tmp_path, capsy
     assert "Game 6 [Steam AppID 6]" in output
     assert "Game 5 [Steam AppID 5]" not in output
     assert "Unplayed game" not in output
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_letterboxd_combined_likes_and_pinned(assistant, tmp_path, directory):
+    members = {
+        "profile.csv": 'Favorite Films\n"https://boxd.it/a,https://boxd.it/b"\n',
+        "watched.csv": "Name,Year,Letterboxd URI\nPinned,2001,https://boxd.it/a\nShared,2002,https://boxd.it/b\nWatched only,2000,https://boxd.it/z\n",
+        "likes/films.csv": "Name,Year,Letterboxd URI\nShared,2002,https://boxd.it/b\nLiked only,2003,https://boxd.it/c\nShared,2010,https://boxd.it/d\nLiked only,2003,https://boxd.it/c\n",
+        "ratings.csv": "Name,Year,Rating\nRated only,2004,5\n",
+    }
+    if directory:
+        source = tmp_path
+        for member, data in members.items():
+            path = source / member
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(data)
+    else:
+        source = tmp_path / "export.zip"
+        with zipfile.ZipFile(source, "w") as archive:
+            for member, data in members.items():
+                archive.writestr(member, data)
+    assert assistant.letterboxd_films(source, "favorites", None) == [
+        ("Pinned", "2001", ""), ("Shared", "2002", "")]
+    assert assistant.letterboxd_films(source, "liked", None) == [
+        ("Shared", "2002", ""), ("Liked only", "2003", ""), ("Shared", "2010", "")]
+    assert assistant.letterboxd_films(source, "favorites-and-liked", None) == [
+        ("Pinned", "2001", ""), ("Shared", "2002", ""), ("Liked only", "2003", ""), ("Shared", "2010", "")]
+
+
+@pytest.mark.parametrize(("scope", "mode"), [("likes", "liked"), ("favs and likes", "favorites-and-liked")])
+def test_letterboxd_likes_direct_dispatch(assistant, monkeypatch, tmp_path, scope, mode):
+    handler = Mock()
+    monkeypatch.setattr(assistant, "execute_soundtracks", handler)
+    fallback = Mock(side_effect=AssertionError("must not invoke AI planning"))
+    monkeypatch.setattr(assistant, "_execute_without_download", fallback)
+    args = SimpleNamespace(letterboxd_file=tmp_path / "export.zip", dry_run=True)
+    yt, model = Mock(), Mock()
+    assistant.execute(yt, model, f"download my letterboxd {scope} soundtracks", args)
+    assert handler.call_args.args[:3] == (yt, model, ("download", "letterboxd", mode, None))
+    fallback.assert_not_called()
+
+
+def test_letterboxd_likes_list_without_auth(assistant, monkeypatch, tmp_path, capsys):
+    source = tmp_path / "export.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("likes/films.csv", "Name,Year\nLiked only,2003\n")
+    model = Mock(side_effect=AssertionError("must not initialize AI"))
+    monkeypatch.setattr(assistant, "Model", model)
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--no-progress",
+                                     "--auth", str(tmp_path / "missing.json"),
+                                     "--letterboxd-file", str(source), "list my letterboxd likes"])
+    assert assistant.main() == 0
+    assert "Liked only (2003)" in capsys.readouterr().out
+    model.assert_not_called()
