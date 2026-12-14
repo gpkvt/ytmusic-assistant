@@ -396,3 +396,27 @@ def test_modern_steam_collection_explicit_custom_name(assistant, tmp_path):
     source = tmp_path / "collections.json"
     source.write_text(json.dumps([_steam_namespace([7]), _steam_namespace([42, 43], [43], key="uc-one", label="Scores")]))
     assert assistant.steam_collection_ids(source, "scores") == {"42"}
+
+
+def test_steam_cache_prefers_modern_and_rejects_ambiguous_sources(assistant, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(assistant, "steam_credentials", lambda: (str(76561197960265728 + 123), "a" * 32))
+    root = tmp_path / ".local/share/Steam"
+    account = root / "userdata/123"
+    modern = account / "config/cloudstorage/cloud-storage-namespace-1.json"
+    legacy = account / "7/remote/sharedconfig.vdf"
+    for path in (modern, legacy):
+        path.parent.mkdir(parents=True)
+        path.write_text("test")
+    alias = tmp_path / ".steam/steam"
+    alias.parent.mkdir()
+    alias.symlink_to(root, target_is_directory=True)
+    assert assistant.steam_local_collection_file() == modern
+    other = tmp_path / ".var/app/com.valvesoftware.Steam/.local/share/Steam/userdata/123/config/cloudstorage/cloud-storage-namespace-1.json"
+    other.parent.mkdir(parents=True)
+    other.write_text("distinct cache")
+    assert assistant.steam_local_collection_file() is None
+    other.unlink()
+    modern.unlink()
+    modern.symlink_to(legacy)
+    assert assistant.steam_local_collection_file() == legacy
