@@ -8857,6 +8857,11 @@ def metadata_search_match(yt, entry):
         title = path.stem
     if not artist and not album:
         return None
+    # Compare path-derived names through the same sanitization used when
+    # downloads were saved; embedded metadata remains an exact comparison.
+    local = entry.get("local", {})
+    def equal_name(key, candidate, value):
+        return norm(clean(candidate)) == norm(value) if key in local else norm(candidate) == norm(value)
     artists = metadata_credit_set(artist)
     results = api(yt.search, " ".join(filter(None, (title, artist, album))), filter="songs", limit=30)
     if not isinstance(results, list):
@@ -8874,11 +8879,15 @@ def metadata_search_match(yt, entry):
         if not valid_id(ident, "album") or not isinstance(release_name, str) or not release_name.strip():
             continue
         candidate_artists = set(map(norm, credits(row)))
-        if norm(row.get("title")) != norm(title) or not candidate_artists:
+        if not equal_name("title", row.get("title"), title) or not candidate_artists:
             continue
-        if artists and not artists.issubset(candidate_artists):
-            continue
-        if album and norm(release_name) != norm(album):
+        if artist:
+            if "artist" in local:
+                if not any(equal_name("artist", name, artist) for name in credits(row)):
+                    continue
+            elif not artists.issubset(candidate_artists):
+                continue
+        if album and not equal_name("album", release_name, album):
             continue
         seconds = expected_audio_duration(row)
         if seconds is None or not math.isfinite(seconds) or seconds <= 0 or not duration_matches(duration, row):
