@@ -7001,8 +7001,6 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
                                 # tags() rechecks path eligibility and freshness
                                 # before accepting either a hit or a fresh probe.
                                 tags = cache.tags(path, lambda: result, expected_stamp=stamp)
-                            if cache.stamp(path) != stamp:
-                                raise DownloadError("Audio changed while reading tags.")
                         except Exception as exc:
                             error = exc
                             tags = None
@@ -7013,7 +7011,7 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
                     if error is None and operation_work is not None and operation_tags_valid(tags):
                         operation_records.append(("operation-lookup", ["audio-tags", list(stamp)], tags))
                     progress.advance()
-                    results.append((path, tags, error))
+                    results.append((path, stamp, tags, error))
             finally:
                 for future in (*identities, *jobs.values()):
                     future.cancel()
@@ -7024,7 +7022,16 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
                     resume_work.put_many(scan_records)
                 if operation_records:
                     operation_work.put_many(operation_records)
-            yield from results
+            for path, stamp, tags, error in results:
+                if error is None:
+                    try:
+                        # The group may have waited for a slow later probe or
+                        # disk sync. Never expose a row changed in that window.
+                        if cache.stamp(path) != stamp:
+                            raise DownloadError("Audio changed while reading tags.")
+                    except Exception as exc:
+                        tags, error = None, exc
+                yield path, tags, error
 
 
 # Explicit allowlist of the application's own caches and supported tables.
