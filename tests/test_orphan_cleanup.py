@@ -235,3 +235,43 @@ def test_youtube_resume_auth_path_is_validated(tmp_path):
     assert dl.operation_resume_command(recipe) == "Remove orphan files"
     with pytest.raises(dl.DownloadError, match="Invalid saved operation path"):
         dl.operation_resume_recipe("orphans", SimpleNamespace(), orphan_auth="relative.json")
+
+
+def test_youtube_playlist_video_id_protects_incomplete_metadata():
+    rows = [youtube_row("Protected", "abcdefghijk", "DISLIKE"),
+            youtube_row("Loved", "bcdefghijkl", "DISLIKE"),
+            youtube_row("Conflicting title", "cdefghijklm", "DISLIKE")]
+    yt = FakeYoutube(history=rows, library=[youtube_row("Other title", "cdefghijklm")],
+                     liked=[{"videoId": "bcdefghijkl"}],
+                     playlists={"PLexample": [{"videoId": "abcdefghijk"}]})
+    disliked, loved, protected = dl.orphan_youtube_evidence(yt)
+    assert not disliked
+    assert dl.orphan_song_key("Loved", ["Artist"]) in loved
+    assert dl.orphan_song_key("Protected", ["Artist"]) in protected
+
+
+def test_youtube_revalidation_protects_newly_liked_track(tmp_path, monkeypatch):
+    root = tmp_path / "Music"
+    song = root / "Artist" / "Album" / "Song.webm"
+    song.parent.mkdir(parents=True)
+    song.write_bytes(b"audio")
+    tags = {"title": "Song", "artist": "Artist", "album": "Album"}
+    key = dl.orphan_local_identity(tags)
+    monkeypatch.setattr(dl, "iter_audio_tags", lambda *a, **k: iter([(song, tags, None)]))
+    monkeypatch.setattr(dl.shutil, "which", lambda _: "ffprobe")
+    monkeypatch.setattr(dl, "orphan_limusic_evidence", lambda _: (set(), set(), {}, set(), False))
+    monkeypatch.setattr(dl, "orphan_listenbrainz_feedback", lambda _: ({}, set(), False))
+    evidence = iter([({key: {"album"}}, set(), set(), True),
+                     ({}, {key}, {key}, True)])
+    monkeypatch.setattr(dl, "orphan_youtube_feedback", lambda *_: next(evidence))
+    monkeypatch.setattr(dl, "parallel_results",
+                        lambda entries, *a, **k: ((entry, True) for entry in entries))
+    monkeypatch.setattr(dl, "orphan_move", lambda *a: pytest.fail("protected audio moved"))
+    results = {}
+    monkeypatch.setattr(dl, "record_json_result", lambda kind, result: results.update(result))
+    args = SimpleNamespace(dry_run=False, yes=True, limusic_db=None)
+    assert dl.remove_orphan_files(args, root=root, config=tmp_path / "config") == 1
+    assert results["changed"] == 1 and results["moved"] == 0
+    assert results["youtube_music_dislike_candidates"] == 1
+    assert song.exists()
+    assert not list(tmp_path.glob(".ytmusic-orphans-*"))
