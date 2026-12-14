@@ -1135,9 +1135,7 @@ class Progress:
             return stderr_capacity
         capacities = []
         if history.stream_indices[False] and self._stdout_height:
-            active = (Progress._operation.prompt_question is None
-                      and Progress._session_root.session_exit_code is None)
-            capacities.append(max(1, self._stdout_height - int(active)))
+            capacities.append(max(1, self._stdout_capacity))
         if history.stream_indices[True] and stderr_capacity:
             capacities.append(stderr_capacity)
         return min(capacities) if capacities else stderr_capacity
@@ -1481,9 +1479,14 @@ class Progress:
                       and Progress._session_root.session_exit_code is None
                       and Progress._operation.prompt_question is None)
         session = Progress._session_root is not None
-        reserve = self.STDOUT_ROWS + 4 if session else self.diagnostic_capacity(height) + 2
-        budget = max(0, min(self.DASHBOARD_ROWS - 1,
-                            height - reserve - 2 - self.application_header_rows(height) - divider))
+        if session:
+            reserve = self.STDOUT_ROWS + 4
+            budget = max(0, min(self.DASHBOARD_ROWS - 1,
+                                height - reserve - 2 - self.application_header_rows(height) - divider))
+        else:
+            # Standalone library scopes keep their established compact layout.
+            budget = max(0, height - self.diagnostic_capacity(height) - 5
+                         - self.application_header_rows(height))
         graph_enabled = self.GRAPH_STYLE != "off"
         header_rows = 2 if graph_enabled else 0
         plot_rows = self.RATE_GRAPH_ROWS if graph_enabled else 0
@@ -1559,10 +1562,10 @@ class Progress:
     def message_layout(self, width, height, dashboard):
         """Allocate stdout (phase/workers/reports) and flexible stderr separately."""
         overall = Progress._operation
-        first = self.application_header_rows(height) + len(dashboard)
+        session = Progress._session_root is not None
+        first = self.application_header_rows(height) + len(dashboard) + int(bool(dashboard) and not session)
         available = max(0, height - 1 - first)
         prompting = overall.prompt_question is not None
-        session = Progress._session_root is not None
         self._stdout_capacity = 0
         self._stdout_height = 0
         self._stdout_region = None
@@ -1663,6 +1666,8 @@ class Progress:
                                 and Progress._session_root.session_exit_code is None)
                 diagnostic_rows = padding + errors if live_session else errors + padding
                 top = header + collection
+                if collection and Progress._session_root is None:
+                    top.append("")
                 if Progress._session_root is not None and overall.prompt_question is not None and phase:
                     body = phase[:-1] + diagnostic_rows + phase[-1:]
                 elif message_start < phase_start:
@@ -1729,8 +1734,8 @@ class Progress:
             return [progress_width(self.line(width, status=self.session_status), width)]
         prefix = self.prefix(width)
         indent = min(2, max(0, width - 1))
-        # Use the actual viewport, not a fixed worker-row cap. Reserve a
-        # header row so workers never shorten the task-name column.
+        # Use the allocated work region; reserve a header row so workers
+        # never shorten the task-name column.
         capacity = max(1, height) - 1
         if capacity <= 0:
             return [progress_width(prefix, width)]
