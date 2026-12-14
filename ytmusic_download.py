@@ -1,4 +1,5 @@
 
+import argparse
 import os
 import re
 from dataclasses import dataclass, field
@@ -1656,11 +1657,13 @@ class Progress:
                 app_rows = self.application_header_rows(height)
                 _, first_header, reserved, diagnostic_start = (
                     self.message_layout(width, height, dashboard) if footer else ([], 0, 0, 0))
-                if Progress._operation is not None and Progress._operation.prompt_question is not None:
-                    first_header = -1  # Do not style a question as a spinner.
+                if ((Progress._operation is not None and Progress._operation.prompt_question is not None)
+                        or (Progress._session_root is not None and Progress._session_root.session_exit_code is not None)):
+                    first_header = -1  # Neither messages nor input are phase headers.
                 if (footer and Progress._session_root is not None
                         and not Progress._operation.diagnostic_offset
-                        and not Progress._session_root.session_reviewing_history):
+                        and not Progress._session_root.session_reviewing_history
+                        and Progress._session_root.session_exit_code is None):
                     Progress._session_root.spill_session_output(reserved)
                 if graph_start is not None:
                     graph_start += app_rows
@@ -2185,6 +2188,30 @@ def progress_print(*args, **kwargs):
         if root is None or stream is sys.stdout or stream is sys.stderr:
             Progress.clear()
         return builtins.print(*args, **kwargs)
+
+
+class TerminalArgumentParser(argparse.ArgumentParser):
+    """Report CLI syntax errors through the same terminal session as work."""
+
+    def parse_args(self, args=None, namespace=None):
+        argv = list(sys.argv[1:] if args is None else args)
+        options = argv[:argv.index("--")] if "--" in argv else argv
+        self.plain_errors = "--no-progress" in options
+        return super().parse_args(argv, namespace)
+
+    def error(self, message):
+        if Progress._session_root is not None:
+            status_print("failure", f"Error: {message}", file=sys.stderr)
+            raise SystemExit(2)
+        if getattr(self, "plain_errors", False) or not Progress.session_available():
+            return super().error(message)
+
+        def report():
+            progress_print(self.format_usage().rstrip("\n"), file=sys.stderr)
+            status_print("failure", f"Error: {message}", file=sys.stderr)
+            return 2
+
+        raise SystemExit(Progress.run_terminal(report))
 
 
 def record_json_result(kind, data):
