@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix WebM metadata repair and genre refresh for the YouTube `google/video-file` container muxer; keep stream hashes and all unrelated metadata checks.
+
 - Route operational notices, resume restoration, cache fallbacks and downloader/runtime setup to stderr; preserve stdout results and transient phase progress.
 
 - Route restored catalogue lookup announcements to stderr, separately from active phase progress and stdout reports.

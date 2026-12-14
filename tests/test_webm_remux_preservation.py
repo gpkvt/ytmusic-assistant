@@ -1,4 +1,4 @@
-"""Matroska/WebM remux verification must ignore generated muxer versions only."""
+"""Matroska/WebM remux verification must ignore known muxer identifiers only."""
 import copy
 import re
 import shutil
@@ -47,7 +47,49 @@ def test_arbitrary_encoder_and_other_container_metadata_remain_protected():
     assert dl.genre_preservation_difference(before, after) == "format tag encoder"
 
 
-def test_real_webm_remux_with_older_muxer_header(tmp_path):
+def test_youtube_muxer_is_bookkeeping_but_other_encoder_tags_are_protected():
+    before = fixture()
+    before["format"]["tags"]["ENCODER"] = "google/video-file"
+    after = fixture()
+    assert dl.genre_preservation_difference(before, after) == ""
+    before["streams"][0]["tags"]["ENCODER"] = "google/video-file"
+    assert dl.genre_preservation_difference(before, after) == "stream 0 tag encoder"
+    before["streams"] = copy.deepcopy(after["streams"])
+    before["format"]["format_name"] = after["format"]["format_name"] = "mp3"
+    assert dl.genre_preservation_difference(before, after) == "format tag encoder"
+    before["format"]["format_name"] = after["format"]["format_name"] = "matroska,webm"
+    before["format"]["tags"]["ENCODER"] = "google/video-file custom credit"
+    assert dl.genre_preservation_difference(before, after) == "format tag encoder"
+
+
+def youtube_muxer_header(data, version):
+    """Replace synthetic Info elements without shifting offsets or audio."""
+    def element(identifier, payload):
+        assert len(payload) < 127
+        return identifier + bytes([0x80 + len(payload)]) + payload
+
+    muxing, writing = b"\x4d\x80", b"\x57\x41"
+    google = b"google/video-file"
+    old = element(muxing, version) + element(writing, version)
+    writer_size = 2 * len(version) - len(google)
+    if writer_size < 1 or data.count(old) != 1:
+        pytest.skip("Synthetic muxer header uses an unexpected layout")
+    new = element(muxing, google) + element(writing, b"x" * writer_size)
+    assert len(old) == len(new)
+    data = data.replace(old, new)
+    # Some FFmpeg versions also write a global ENCODER SimpleTag.
+    # Replace it with equal-sized EBML Void so ffprobe reads MuxingApp.
+    tag = element(b"\x67\xc8", element(b"\x45\xa3", b"ENCODER") +
+                  element(b"\x44\x87", version))
+    if tag in data:
+        assert data.count(tag) == 1
+        data = data.replace(tag, element(b"\xec", bytes(len(tag) - 2)))
+    return data
+
+
+@pytest.mark.parametrize("source_muxer", ["older-lavf", "youtube"])
+@pytest.mark.parametrize("repair", ["missing", "genre"])
+def test_real_webm_remux_with_older_or_youtube_muxer_header(tmp_path, source_muxer, repair):
     ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if not ffmpeg or not ffprobe:
         pytest.skip("FFmpeg/ffprobe unavailable")
@@ -64,16 +106,25 @@ def test_real_webm_remux_with_older_muxer_header(tmp_path):
     if match is None:
         pytest.skip("Muxer header does not expose a version")
     version = match.group()
-    old = version[:4] + (b"0" if version[4:5] != b"0" else b"1") + version[5:]
-    path.write_bytes(original_bytes.replace(version, old))
+    if source_muxer == "youtube":
+        path.write_bytes(youtube_muxer_header(original_bytes, version))
+        expected_encoder = "google/video-file"
+    else:
+        old = version[:4] + (b"0" if version[4:5] != b"0" else b"1") + version[5:]
+        path.write_bytes(original_bytes.replace(version, old))
+        expected_encoder = old.decode()
     original = dl.genre_probe(path, ffprobe)
-    assert original["format"]["tags"]["ENCODER"] == old.decode()
+    assert {k.casefold(): v for k, v in original["format"]["tags"].items()}["encoder"] == expected_encoder
     original_hash = dl.genre_stream_hash(path, ffmpeg)
-    with dl.AudioTagCache(root=tmp_path, preview=True) as cache:
-        dl.replace_missing_metadata(path, {"genre": "Rock"}, original, ffmpeg, ffprobe,
-                                    cache=cache, stamp=cache.stamp(path))
+    if repair == "genre":
+        dl.replace_genre_only(path, "Rock", original, ffmpeg, ffprobe)
+    else:
+        with dl.AudioTagCache(root=tmp_path, preview=True) as cache:
+            dl.replace_missing_metadata(path, {"genre": "Rock"}, original, ffmpeg, ffprobe,
+                                        cache=cache, stamp=cache.stamp(path))
     verified = dl.genre_probe(path, ffprobe)
     assert dl.genre_probe_tags(verified)["genre"] == "Rock"
     assert dl.genre_preservation_difference(original, verified) == ""
     assert dl.genre_stream_hash(path, ffmpeg) == original_hash
     assert not list(tmp_path.glob(".ytmusic-metadata-*"))
+    assert not list(tmp_path.glob(".ytmusic-genre-*"))
