@@ -6916,16 +6916,23 @@ class AudioTagCache:
 
 
 def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None):
-    """Prefetch independent ffprobe misses, never share the cache connection.
+    """Read independent filesystem identities and uncached tags with CPU workers.
 
-    Yield (path, tags, error) in scan order. All cache lookups, freshness
-    checks, hit/miss accounting and writes stay on the owning thread.
+    The cache and journals remain on the owning thread. Preserve scan order,
+    coalesce same-inode probes within a bounded window, and verify identities
+    before accepting results. Commit completed scan records in bounded groups.
     """
     from concurrent.futures import ThreadPoolExecutor
     from itertools import islice
 
     def probe(path):
         return genre_probe_tags(genre_probe(path, ffprobe))
+
+    def identity(path):
+        absolute = Path(path).absolute()
+        if not cache.eligible(absolute):
+            raise DownloadError("Unsafe or unavailable audio path.")
+        return cache.stamp(absolute)
 
     operation_work = operation_resume_work() if isinstance(cache, AudioTagCache) and cache.preview else None
     if not isinstance(cache, AudioTagCache) or threading.current_thread() is not threading.main_thread():
@@ -6944,19 +6951,21 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
         total = None
     workers = default_worker_count(total)
     iterator = iter(paths)
-    with Progress(title, total) as progress, ThreadPoolExecutor(max_workers=workers) as pool:
+    with Progress(title, total, stack_items=True) as progress, ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
             batch = list(islice(iterator, 2 * workers))
             if not batch:
                 break
-            prepared, jobs = [], {}
+            prepared, jobs, identities = [], {}, []
+            results, scan_records, operation_records = [], [], []
             try:
+                # The filesystem-only preparation is independent even when
+                # every file already has a cached or saved tag record.
                 for path in batch:
+                    identities.append(progress.submit(pool, label(path), identity, path))
+                for path, pending_identity in zip(batch, identities):
                     try:
-                        absolute = Path(path).absolute()
-                        if not cache.eligible(absolute):
-                            raise DownloadError("Unsafe or unavailable audio path.")
-                        stamp = cache.stamp(absolute)
+                        stamp = pending_identity.result()
                         cached = cache.lookup_cached(stamp)
                         restored = False
                         if cached is None and resume_work is not None:
@@ -6964,13 +6973,12 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
                             restored = cached is not None
                         if cached is None and operation_work is not None:
                             cached = operation_saved_tags(operation_work, stamp)
-                        key = stamp
                         if cached is not None:
                             future = None
-                        elif key in jobs:
-                            future = jobs[key]
+                        elif stamp in jobs:
+                            future = jobs[stamp]
                         else:
-                            future = jobs[key] = progress.submit(pool, label(path), probe, path)
+                            future = jobs[stamp] = progress.submit(pool, label(path), probe, path)
                         prepared.append((path, stamp, cached, future, restored, None))
                     except Exception as exc:
                         prepared.append((path, None, None, None, False, exc))
@@ -6980,37 +6988,43 @@ def iter_audio_tags(cache, paths, ffprobe, title, label=str, *, resume_work=None
                     tags = None
                     if error is None:
                         try:
-                            if stamp is not None and (not cache.eligible(path) or cache.stamp(path) != stamp):
-                                raise DownloadError("Audio changed while preparing tags.")
-                            # Wait before rechecking the original identity; tags()
-                            # also checks freshness before publishing its record.
                             result = future.result() if future is not None else cached
-                            if stamp is not None and (not cache.eligible(path) or cache.stamp(path) != stamp):
-                                raise DownloadError("Audio changed while reading tags.")
                             if restored:
                                 # These are only the four fields needed for album
                                 # discovery, not a complete persistent tag-cache row.
+                                if not cache.eligible(path) or cache.stamp(path) != stamp:
+                                    raise DownloadError("Audio changed while reading tags.")
                                 tags = dict(result)
                             else:
                                 if cached is not None:
-                                    # The original stamp is still checked inside tags().
                                     cache.session.setdefault(stamp, cached)
+                                # tags() rechecks path eligibility and freshness
+                                # before accepting either a hit or a fresh probe.
                                 tags = cache.tags(path, lambda: result, expected_stamp=stamp)
-                            if stamp is not None and cache.stamp(path) != stamp:
+                            if cache.stamp(path) != stamp:
                                 raise DownloadError("Audio changed while reading tags.")
                         except Exception as exc:
                             error = exc
                             tags = None
                     if error is None and resume_work is not None and not restored:
-                        save_resume_scan_tags(resume_work, stamp, tags)
-                    if error is None and operation_work is not None:
-                        operation_save_tags(operation_work, stamp, tags)
+                        data = resume_scan_tag_data(tags)
+                        if data is not None:
+                            scan_records.append(("local-tags", list(stamp), data))
+                    if error is None and operation_work is not None and operation_tags_valid(tags):
+                        operation_records.append(("operation-lookup", ["audio-tags", list(stamp)], tags))
                     progress.advance()
-                    yield path, tags, error
+                    results.append((path, tags, error))
             finally:
-                for future in jobs.values():
+                for future in (*identities, *jobs.values()):
                     future.cancel()
                 progress.note("")
+                # Save all accepted records even on cooperative interruption.
+                # A batch is durable before any of its rows reach the caller.
+                if scan_records:
+                    resume_work.put_many(scan_records)
+                if operation_records:
+                    operation_work.put_many(operation_records)
+            yield from results
 
 
 # Explicit allowlist of the application's own caches and supported tables.
@@ -12996,15 +13010,31 @@ class ResumeWork:
         return self.records.get((phase, album_evidence_digest(key)))
 
     def put(self, phase, key, value):
+        self.put_many(((phase, key, value),))
+
+    def put_many(self, records):
+        """Append a bounded completed-work group and synchronize it once."""
         import json
-        digest = album_evidence_digest(key)
-        if (phase, digest) in self.records and self.records[(phase, digest)] == value:
-            return
+
+        pending = {}
+        data = bytearray()
         try:
-            data = (json.dumps([1, phase, digest, value], ensure_ascii=True,
-                               allow_nan=False, separators=(",", ":")) + "\n").encode("ascii")
-            if self.fd is None or self.size + len(data) > self.LIMIT:
-                raise OSError("Resume journal limit exceeded")
+            for phase, key, value in records:
+                digest = album_evidence_digest(key)
+                identity = (phase, digest)
+                previous = pending if identity in pending else self.records
+                if identity in previous and previous[identity] == value:
+                    continue
+                if phase not in self.PHASES:
+                    raise ValueError("Invalid resume journal phase")
+                record = (json.dumps([1, phase, digest, value], ensure_ascii=True,
+                                     allow_nan=False, separators=(",", ":")) + "\n").encode("ascii")
+                if self.fd is None or self.size + len(data) + len(record) > self.LIMIT:
+                    raise OSError("Resume journal limit exceeded")
+                data.extend(record)
+                pending[identity] = value
+            if not data:
+                return
             view = memoryview(data)
             while view:
                 written = os.write(self.fd, view)
@@ -13013,7 +13043,7 @@ class ResumeWork:
                 view = view[written:]
             os.fsync(self.fd)
             self.size += len(data)
-            self.records[(phase, digest)] = value
+            self.records.update(pending)
         except (OSError, TypeError, ValueError, OverflowError):
             raise ResumeWorkError("Cannot save completed phase work; resume recipe and earlier journal records retained.") from None
 
@@ -13445,9 +13475,14 @@ def resume_scan_tags(work, stamp):
     return None
 
 
-def save_resume_scan_tags(work, stamp, tags):
+def resume_scan_tag_data(tags):
     data = {field: tags.get(field, "") for field in _RESUME_SCAN_TAGS}
-    if all(isinstance(value, str) and len(value) <= 4096 for value in data.values()):
+    return data if all(isinstance(value, str) and len(value) <= 4096 for value in data.values()) else None
+
+
+def save_resume_scan_tags(work, stamp, tags):
+    data = resume_scan_tag_data(tags)
+    if data is not None:
         work.put("local-tags", list(stamp), data)
 
 
