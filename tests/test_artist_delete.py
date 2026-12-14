@@ -151,3 +151,42 @@ def test_dispatch_bypasses_model_and_catalogue(monkeypatch):
     assert assistant["execute"](yt, model, "Delete all Example Artist songs", args()) == 0
     delete.assert_called_once()
     assert not yt.mock_calls and not model.mock_calls
+
+
+def test_delete_local_playlist_only_keeps_audio(library):
+    root, config, first, second, other, playlist = library
+    original = playlist.read_bytes()
+    assert dl.delete_playlist_request('Delete playlist "mix"') == "mix"
+    assert dl.delete_local_playlist("mix", args(dry_run=True), root=root, config=config) == 0
+    assert playlist.read_bytes() == original
+    assert not list(root.parent.glob(".ytmusic-deleted-playlist-*"))
+    assert dl.delete_local_playlist("mix", args(), root=root, config=config) == 0
+    assert not playlist.exists() and first.exists() and second.exists() and other.exists()
+    [quarantine] = root.parent.glob(".ytmusic-deleted-playlist-*")
+    assert (quarantine / playlist.name).read_bytes() == original
+
+
+def test_delete_playlist_rejects_ambiguous_names(library):
+    root, config, first, second, other, playlist = library
+    duplicate = first.parent / playlist.name
+    duplicate.write_bytes(playlist.read_bytes())
+    with pytest.raises(dl.DownloadError, match="ambiguous"):
+        dl.delete_local_playlist("mix", args(), root=root, config=config)
+    assert playlist.exists() and duplicate.exists()
+    assert dl.delete_local_playlist(str(duplicate.relative_to(root)), args(), root=root, config=config) == 0
+    assert playlist.exists() and not duplicate.exists() and first.exists()
+
+
+def test_playlist_delete_refuses_linked_or_changed_manifest(library):
+    root, config, first, second, other, playlist = library
+    alias = root / "alias.m3u8"
+    alias.hardlink_to(playlist)
+    with pytest.raises(dl.DownloadError, match="linked"):
+        dl.delete_local_playlist("mix", args(), root=root, config=config)
+    alias.unlink()
+    def confirm(_):
+        playlist.write_bytes(b"Other.webm\n")
+        return "y"
+    with pytest.raises(dl.DownloadError, match="changed"):
+        dl.delete_local_playlist("mix", args(yes=False), confirm, root=root, config=config)
+    assert playlist.exists() and first.exists()
