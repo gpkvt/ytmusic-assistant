@@ -454,6 +454,17 @@ ytmusic-assistant --dry-run --letterboxd-file "$HOME/letterboxd.zip" 'Download s
 ytmusic-assistant --letterboxd-file "$HOME/letterboxd-favorites.csv" 'Download soundtracks of my favourite movies on Letterboxd'
 ```
 
+#### Download or list favorites using short commands
+
+```bash
+ytmusic-assistant 'get my steam favs'
+ytmusic-assistant 'get my letterboxd favs'
+ytmusic-assistant --steam-file "$HOME/steam-favorites.csv" 'get my steam favs'
+ytmusic-assistant --letterboxd-file "$HOME/letterboxd.zip" 'list my letterboxd favs'
+```
+
+`get` and `download` select soundtrack discovery; `list` and `show` list source titles without searching YouTube Music. Use `favs`, `favorites` or `favourites`. If an explicit favorites source is missing, an interactive non-JSON run prompts for the file path (Steam favorites CSV or sharedconfig.vdf; Letterboxd export ZIP, directory or selected CSV). Noninteractive and JSON runs require the corresponding file option. Steam collection tags still need authorized game metadata or a supplied snapshot. Album selection and final confirmation remain unchanged.
+
 #### Choose soundtracks of selected favorite Steam games
 
 ```bash

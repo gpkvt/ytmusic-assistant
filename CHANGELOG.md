@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Route Steam and Letterboxd favorites shorthand commands directly to soundtrack discovery or source listings before local AI planning, with an explicit interactive source-path prompt or actionable file-option error.
+
 - Restore the colored genre, artist, song and album tag clouds in the live and final dashboards by removing daily listening rows from the terminal and prioritizing tag categories over extra prose and consumption details. Preserve cached listening history and reports.
 
 - Retain per-phase measured peak throughput, interrupted/incomplete state and duration-share bars in the final benchmark panel.

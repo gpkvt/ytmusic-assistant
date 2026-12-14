@@ -14,6 +14,11 @@ from test_playlist_verification import assistant
     ("List soundtracks of movies rated at least 4 stars on Letterboxd", ("list", "letterboxd", "rated", 4)),
     ("Download soundtracks of my 25 most played Steam games", ("download", "steam", "most-played", 25)),
     ("List soundtracks of my owned Steam games", ("list", "steam", "owned", None)),
+    ("get my steam favs", ("download", "steam", "favorites", None)),
+    ("get my letterboxd favs", ("download", "letterboxd", "favorites", None)),
+    ("Download Steam favourites", ("download", "steam", "favorites", None)),
+    ("Show my Letterboxd favorites", ("list", "letterboxd", "favorites", None)),
+    ("List my Steam favs", ("list", "steam", "favorites", None)),
 ])
 def test_command_parser(assistant, command, expected):
     assert assistant.soundtrack_plan(command) == expected
@@ -247,3 +252,66 @@ def test_soundtrack_playlist_rechecks_album(assistant):
                                           SimpleNamespace(dry_run=False, yes=True), Mock())
     yt.create_playlist.assert_not_called()
     yt.add_playlist_items.assert_not_called()
+
+
+@pytest.mark.parametrize(("service", "option", "filename"), [
+    ("steam", "steam_file", "favorites.csv"),
+    ("steam", "steam_collections_file", "sharedconfig.vdf"),
+    ("letterboxd", "letterboxd_file", "letterboxd.zip"),
+])
+def test_favorites_shortcut_prompts_for_explicit_source(assistant, monkeypatch, tmp_path, service, option, filename):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    args = SimpleNamespace(json=False)
+    confirm = Mock(return_value=str(tmp_path / filename))
+    plan = assistant.soundtrack_plan(f"get my {service} favs")
+    selected = assistant.soundtrack_source_args(plan, args, confirm)
+    assert getattr(selected, option) == tmp_path / filename
+    assert not hasattr(args, option)
+    confirm.assert_called_once()
+    confirm.reset_mock()
+    assert assistant.soundtrack_source_args(plan, selected, confirm) is selected
+    confirm.assert_not_called()
+
+
+@pytest.mark.parametrize(("service", "option"), [
+    ("steam", "--steam-file"),
+    ("letterboxd", "--letterboxd-file"),
+])
+def test_favorites_missing_source_fails_before_auth_and_model(assistant, monkeypatch, tmp_path, capsys, service, option):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    model = Mock(side_effect=AssertionError("must not initialize AI"))
+    monkeypatch.setattr(assistant, "Model", model)
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--no-progress",
+                                     "--auth", str(tmp_path / "missing.json"),
+                                     f"get my {service} favs"])
+    assert assistant.main() == 1
+    assert option in capsys.readouterr().err
+    model.assert_not_called()
+
+
+@pytest.mark.parametrize(("service", "flag", "filename", "content", "expected"), [
+    ("steam", "--steam-file", "favorites.csv", "Name,AppID\nExample game,42\n", "Example game"),
+    ("letterboxd", "--letterboxd-file", "favorites.csv", "Name,Year\nExample film,2020\n", "Example film"),
+])
+def test_shortcut_list_before_authentication(assistant, monkeypatch, tmp_path, capsys, service, flag, filename, content, expected):
+    source = tmp_path / filename
+    source.write_text(content)
+    monkeypatch.setattr("sys.argv", ["ytmusic-assistant", "--no-progress", flag, str(source),
+                                     "--auth", str(tmp_path / "missing.json"),
+                                     f"list my {service} favs"])
+    assert assistant.main() == 0
+    assert expected in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("service", ["steam", "letterboxd"])
+def test_get_shortcut_routes_to_soundtracks_not_ai(assistant, monkeypatch, tmp_path, service):
+    handler = Mock()
+    monkeypatch.setattr(assistant, "execute_soundtracks", handler)
+    fallback = Mock(side_effect=AssertionError("must not invoke AI planning"))
+    monkeypatch.setattr(assistant, "_execute_without_download", fallback)
+    args = SimpleNamespace(steam_file=tmp_path / "favorites.csv",
+                           letterboxd_file=tmp_path / "favorites.csv", dry_run=True)
+    yt, model = Mock(), Mock()
+    assistant.execute(yt, model, f"get my {service} favs", args)
+    assert handler.call_args.args[:3] == (yt, model, ("download", service, "favorites", None))
+    fallback.assert_not_called()
