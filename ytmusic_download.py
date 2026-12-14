@@ -9266,18 +9266,19 @@ def refresh_tag_cache(args, *, root=None, config=None):
 
 def genre_preservation_signature(data, ignored=("genre",)):
     # Compare unaffected musical tags, chapter metadata and stream properties.
-    # FFmpeg regenerates Matroska/WebM WritingApp (format ENCODER) when
-    # remuxing with a different libavformat version. It is not the stream
-    # encoder or a user-supplied credit. Ignore only recognized Lavf values
-    # for these containers; preserve arbitrary encoder tags and stream tags.
+    # ffprobe exposes Matroska/WebM MuxingApp as the format encoder.
+    # FFmpeg regenerates it when remuxing, including YouTube's
+    # google/video-file header. Ignore only known muxer identifiers;
+    # preserve arbitrary format encoder credits and all stream encoders.
     format_data = data.get("format", {})
     matroska = bool({"matroska", "webm"} & set(format_data.get("format_name", "").split(",")))
 
     def tags(item, *, stream=False):
         result = {k.casefold(): v for k, v in item.get("tags", {}).items()
                   if k.casefold() not in ignored and not (stream and k.casefold() == "duration")}
+        encoder = str(result.get("encoder", ""))
         if (matroska and not stream and
-                re.fullmatch(r"Lavf(?:\d+\.\d+\.\d+)?", str(result.get("encoder", "")))):
+                (encoder == "google/video-file" or re.fullmatch(r"Lavf(?:\d+\.\d+\.\d+)?", encoder))):
             result.pop("encoder")
         return result
     streams = []
