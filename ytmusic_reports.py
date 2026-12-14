@@ -850,7 +850,7 @@ def export_taste_cloud(config, args):
         status_print("info", f"Preview: {len(profiles)} taste profiles; would export {progress_text(output)}.")
     else:
         result["retired_clouds"] = publish_taste_cloud(output, html)
-        status_print("success", f"Saved taste tag cloud: {progress_text(output)}")
+        command_summary(f"Saved taste tag cloud: {progress_text(output)}")
         result["overview"] = refresh_overview(output.parent)
     record_json_result("taste_tag_cloud", result)
 
@@ -919,7 +919,7 @@ def export_report(config, plan, args, live_events):
     Progress.start_phase("Publish report")
     with Progress("Publishing listening report"):
         publish_report(output, html)
-    status_print("success", f"Saved listening report: {progress_text(output)}")
+    command_summary(f"Saved listening report: {progress_text(output)}")
     Progress.start_phase("Update index")
     result["overview"] = refresh_overview(output.parent)
     record_json_result("listening_report", result)
