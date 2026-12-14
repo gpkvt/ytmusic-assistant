@@ -1596,22 +1596,21 @@ class Progress:
             return (phase, first + reserved if messages_first else first,
                     reserved, first if messages_first else first + len(phase))
 
-        final = Progress._session_root.session_exit_code is not None
-        separator = int(not prompting and not final and available >= 3)
+        separator = int(not prompting and available >= 3)
         editor = int(prompting and available > 0)
         # Keep a stderr row whenever possible and reserve at most sixteen
         # stdout rows including active work. All surplus height belongs to stderr.
         body = max(0, available - separator - editor)
         stderr_floor = min(4, max(1, body // 3))
         stdout_height = min(self.STDOUT_ROWS, max(0, body - stderr_floor))
-        if not prompting and not final and available:
+        if not prompting and available:
             stdout_height = max(1, stdout_height)
         reserved = max(0, available - stdout_height - separator - editor)
         self._stdout_height = stdout_height
         # During input, the upper pane shows the preview, not worker activity.
         # During history review, prefer stdout history over transient workers.
         phase = []
-        if not prompting and not final and stdout_height:
+        if not prompting and stdout_height:
             stdout_limit = stdout_height - 1
             if not Progress._session_root.session_reviewing_history:
                 stdout_limit = min(stdout_limit, max(1, stdout_height // 2))
@@ -1632,7 +1631,7 @@ class Progress:
         return phase, first, reserved, first + stdout_height + separator
 
     def overall_line(self, width):
-        """The overall footer is the sole final-status presentation."""
+        """Show live overall progress, or the latest shell command outcome."""
         overall = Progress._operation
         root = Progress._session_root
         code = (root.session_exit_code if root is not None and root.session_exit_code is not None
@@ -1662,19 +1661,40 @@ class Progress:
         return progress_width(overall.prefix(width, status=self.session_status,
                                              active_rate=self.rate_text()), width)
 
+    def final_summary_lines(self, width):
+        """Keep the complete result and an intact exit indicator at normal widths."""
+        overall, root = Progress._operation, Progress._session_root
+        code = root.session_exit_code if root.session_exit_code is not None else overall.result_code
+        code = 0 if code is None else code
+        title = "Completed" if code == 0 else "Interrupted" if code == 130 else "Exited"
+        marker = terminal_status_marker("success" if code == 0 else "failure", self.stream, styled=False)
+        text = marker + " " + (overall.result_summary or overall.title)
+        elapsed = int(max(0, time.monotonic() - overall.started))
+        timer = f"{elapsed // 3600:02}:{elapsed // 60 % 60:02}:{elapsed % 60:02}"
+        tail = f"{timer} | {title} (exit {code})"
+        if terminal_cells(tail) > width:
+            tail = f"{timer} | exit {code}"
+        rows = list(wrap_message_rows(text, width))
+        if terminal_cells(rows[-1] + " | " + tail) <= width:
+            rows[-1] += " | " + tail
+        elif terminal_cells(tail) <= width:
+            rows.append(tail)
+        else:
+            rows.extend(wrap_message_rows(timer, width))
+            rows.extend(wrap_message_rows(f"exit {code}", width))
+        return rows
+
     def final_report_layout(self, width, height):
         """Replace the graph with the final status; no live work or stderr pane."""
         overall = Progress._operation
-        width = max(1, width)
+        width = max(2, width)
         wide = width >= 112
         left_width = max(60, width // 2) if wide else width
         collection = self.collection_lines(width, height, display_width=left_width,
                                            max_rows=self.DASHBOARD_ROWS - 1)
         offset = left_width + 3 if wide and collection else 0
         summary_width = width - offset
-        # The old footer clips long summaries. The final panel can wrap instead.
-        full_width = max(summary_width, terminal_cells(overall.result_summary) + 60)
-        summary = list(wrap_message_rows(self.overall_line(full_width), summary_width))
+        summary = self.final_summary_lines(summary_width)
         horizontal, vertical, junction = ("─", "╎", "┴") if self.unicode_symbols() else ("-", "|", "+")
 
         def cell(line, size):
@@ -1702,6 +1722,7 @@ class Progress:
     def write_final_report(self, width, height):
         """Clear the transient frame, print the compact dashboard, then the full log."""
         Progress.clear()
+        width = max(2, width)
         rows, offset = self.final_report_layout(width, height)
         for line, kind in rows:
             if kind == "summary":
@@ -1734,10 +1755,9 @@ class Progress:
                 header = [self.application_header(width, height, capacity=reserved)] if self.application_header_rows(height) else []
                 padding = [""] * (reserved - len(errors))
                 # Anchor the live transcript to the footer, apart from the
-                # active phase and worker rows. Keep final reports top-aligned.
-                live_session = (Progress._session_root is not None
-                                and Progress._session_root.session_exit_code is None)
-                diagnostic_rows = padding + errors if live_session else errors + padding
+                # active phase and worker rows.
+                diagnostic_rows = (padding + errors if Progress._session_root is not None
+                                   else errors + padding)
                 top = header + collection
                 if collection and Progress._session_root is None:
                     top.append("")
@@ -1750,8 +1770,6 @@ class Progress:
                 return top + body + [self.overall_line(width)]
             if overall is not None and overall.prompt_question is not None:
                 return self.prompt_lines(width, height)
-            if overall is not None and Progress._session_root is not None and Progress._session_root.session_exit_code is not None:
-                return [self.overall_line(width)]
             return self.phase_lines(width, height)
 
     def prompt_lines(self, width, height, *, inline_question=True):
@@ -2587,28 +2605,25 @@ class TerminalArgumentParser(argparse.ArgumentParser):
 
 
 def command_summary(message):
-    """Put the command's final human summary in the shared footer.
-
-    Plain/redirected/JSON output retains the ordinary summary line. Keep
-    long summaries as ordinary output as well when they cannot fit.
-    """
+    """Put the complete human summary in the final panel, or print it in plain mode."""
     with Progress._lock:
         overall, root = Progress._operation, Progress._session_root
         if overall is not None and root is not None:
             overall.result_summary = progress_text(message, width=None)
-            if terminal_cells(overall.result_summary) + 35 <= root.terminal_width():
-                return
+            return
     print(message)
 
 
 def complete_command_result(code):
-    """Mark a finished interactive shell command, without ending its session."""
+    """Finish a shell command's report without ending the interactive session."""
     with Progress._lock:
-        if Progress._session_root is not None and Progress._operation is not None:
-            overall = Progress._operation
+        root, overall = Progress._session_root, Progress._operation
+        if root is not None and overall is not None:
             overall.result_code = code if isinstance(code, int) else 0
             if not overall.result_summary:
                 overall.result_summary = "Command completed" if not overall.result_code else "Command incomplete"
+            root.write_final_report(root.terminal_width(), root.terminal_height())
+            Progress.finish_session_prompt()
 
 
 def record_json_result(kind, data):

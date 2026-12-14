@@ -16,7 +16,6 @@ def session(monkeypatch):
     root = Progress("Ready")
     root.started = time.monotonic()
     root.stream = stderr
-    root.deferred_terminal_output = io.StringIO()
     overall = Progress("Overall progress")
     overall.application_label = "ytmusic-assistant test"
     overall.started = root.started
@@ -149,7 +148,7 @@ def test_repeated_prompt_clears_each_preview_without_losing_history(session):
 
 
 @pytest.mark.parametrize("code,status", [(0, "done"), (1, "stopped"), (130, "interrupted")])
-def test_final_status_is_only_in_footer(session, code, status):
+def test_final_status_is_only_in_summary_panel(session, code, status):
     root, overall, _, _ = session
     progress_print("Result")
     root.session_exit_code = code
@@ -190,6 +189,29 @@ def test_final_summary_replaces_graph_beside_stats_and_wraps(session, monkeypatc
     assert "last item" in output and output.count("exit 1") == 1
     assert lines[-1].endswith(" stdout - Done")
     assert "Avg" not in output and "Peak" not in output
+    assert stderr.getvalue() == ""
+
+
+def test_shell_commands_print_pending_log_once(session):
+    from ytmusic_download import command_summary, complete_command_result
+
+    root, overall, stdout, stderr = session
+    progress_print("first result")
+    command_summary("First command")
+    complete_command_result(0)
+    progress_print("second result", file=sys.stderr)
+    command_summary("Second command")
+    complete_command_result(1)
+    records = [line for line in stdout.getvalue().splitlines() if line.startswith("<")]
+    assert len(records) == 2
+    assert records[0].endswith(" stdout - first result")
+    assert records[1].endswith(" stderr - ⠿ second result")
+    assert stdout.getvalue().count("First command") == 1
+    assert stdout.getvalue().count("Second command") == 1
+    assert stdout.getvalue().count("exit 0") == 1
+    assert stdout.getvalue().count("exit 1") == 1
+    assert len(overall.diagnostics.offsets) == 2
+    assert root.session_exit_code is None
     assert stderr.getvalue() == ""
 
 

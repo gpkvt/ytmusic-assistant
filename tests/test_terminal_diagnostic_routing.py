@@ -1,7 +1,6 @@
 """Regression coverage for permanent diagnostic and transient progress routing."""
 
 import io
-import json
 import sys
 import urllib.error
 import urllib.request
@@ -34,8 +33,8 @@ def test_live_diagnostics_stay_above_footer_without_replacing_current_work(monke
         root = progress("Working")
         root.stream = sys.stderr
         root.item = "Current track"
-        root.deferred_terminal_output = io.StringIO()
-        with monkeypatch.context() as patch:
+        with download.SessionMessageHistory() as history, monkeypatch.context() as patch:
+            progress._operation.diagnostics = history
             patch.setattr(progress, "_current", root)
             patch.setattr(progress, "_session_root", root)
             patch.setattr(root, "terminal_width", lambda: 120)
@@ -60,10 +59,10 @@ def test_live_diagnostics_stay_above_footer_without_replacing_current_work(monke
             assert "MusicBrainz: HTTP 503; using genre fallback." in rows[-3]
             assert "Provider unavailable" in rows[-2]
             assert rows[-1] == "Overall"
-            records = [json.loads(line) for line in root.deferred_terminal_output.getvalue().splitlines()]
+            records = [line for _, line in history.syslog_records()]
             assert len(records) == 3
-            assert all(record[0] is True for record in records)
-        root.deferred_terminal_output.close()
+            assert all(" stderr - " in line for line in records)
+            assert records[1].startswith("<12>1 ")
 
 
 def test_standalone_stderr_info_is_retained_once(capsys):
