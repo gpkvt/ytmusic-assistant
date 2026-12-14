@@ -12994,7 +12994,8 @@ def operation_catalogue_results(yt, items, title, function, label, stage, key):
         return value if usable(value) else None
     missing = [item for item in items if saved(item) is None]
     if len(missing) != len(items):
-        status_print("info", f"{title}: restored {len(items) - len(missing):,} saved lookups.")
+        status_print("info", f"{title}: restored {len(items) - len(missing):,} saved lookups.",
+                     file=sys.stderr)
     live = iter(catalogue_results(yt, missing, title, function, label, capture_errors=True,
                                   restored=len(items) - len(missing)))
     try:
@@ -13309,7 +13310,8 @@ def resume_search_results(yt, items, title, function, label, work, phase, eviden
         return saved if isinstance(saved, list) and saved == resume_music_data(saved) else None
     missing = [item for item in items if cached(item) is None]
     if len(missing) != len(items):
-        status_print("info", f"{title}: restored {len(items) - len(missing):,}/{len(items):,} saved lookups.")
+        status_print("info", f"{title}: restored {len(items) - len(missing):,}/{len(items):,} saved lookups.",
+                     file=sys.stderr)
     live = iter(catalogue_results(yt, missing, title, function, label, capture_errors=True,
                                   restored=len(items) - len(missing)))
     try:
