@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Show official account-export and Steam Cloud download links, legacy collection-file fallback instructions and Steam API key guidance before favorites-source prompts and in noninteractive diagnostics. Explain why username-only favorites retrieval is unavailable.
+
 - Route Steam and Letterboxd favorites shorthand commands directly to soundtrack discovery or source listings before local AI planning, with an explicit interactive source-path prompt or actionable file-option error.
 
 - Restore the colored genre, artist, song and album tag clouds in the live and final dashboards by removing daily listening rows from the terminal and prioritizing tag categories over extra prose and consumption details. Preserve cached listening history and reports.

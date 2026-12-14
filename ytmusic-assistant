@@ -2860,6 +2860,24 @@ def soundtrack_plan(command):
     return result + (title or ("Letterboxd Soundtracks" if result[1] == "letterboxd" else "Steam Soundtracks"),) if action == "create" else result
 
 
+LETTERBOXD_EXPORT_URL = "https://letterboxd.com/user/exportdata/"
+STEAM_CLOUD_URL = "https://store.steampowered.com/account/remotestorage"
+STEAM_KEY_URL = "https://steamcommunity.com/dev/apikey"
+
+
+def soundtrack_source_help(service):
+    if service == "letterboxd":
+        return (f"Sign in and download your account ZIP: {LETTERBOXD_EXPORT_URL}",
+                "Use the ZIP directly; a username alone cannot retrieve favorites through an authorized API.")
+    return (f"Sign in to Steam Cloud: {STEAM_CLOUD_URL}",
+            "Download sharedconfig.vdf from account configuration if available, or select the local "
+            "Steam userdata/<accountID>/7/remote/sharedconfig.vdf (legacy collection format).",
+            "If unavailable, use a selected Name,AppID favorites CSV. A username or owned-games list "
+            "does not identify library favorites.",
+            f"To resolve collection AppIDs without a local game snapshot, configure steam.json "
+            f"with your SteamID64 and an authorized API key: {STEAM_KEY_URL}")
+
+
 def soundtrack_source_args(plan, args, confirm=input):
     """Require an explicitly selected source before authentication or inference."""
     _, service, mode, *_ = plan
@@ -2880,6 +2898,8 @@ def soundtrack_source_args(plan, args, confirm=input):
         allowed_suffixes = (".vdf",) if path is not None else (".csv", ".vdf")
     else:
         return args
+    for guidance in soundtrack_source_help(service):
+        status_print("info", guidance, file=sys.stderr)
     if getattr(args, "json", False) or not sys.stdin.isatty():
         raise AssistantError(f"Supply {option} with the explicitly selected favorites/history source.")
     try:
@@ -3070,7 +3090,8 @@ def steam_owned_games():
         if not isinstance(key, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", key) or not isinstance(steamid, str) or not re.fullmatch(r"[0-9]{17}", steamid):
             raise ValueError
     except (OSError, ValueError, TypeError, KeyError):
-        raise AssistantError("Configure a private steam.json (mode 600) with steamid and api_key, or use --steam-file.") from None
+        raise AssistantError("Configure a private steam.json (mode 600) with steamid and api_key "
+                             f"({STEAM_KEY_URL}), or use --steam-file with a game metadata snapshot.") from None
 
     class NoRedirect(HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
