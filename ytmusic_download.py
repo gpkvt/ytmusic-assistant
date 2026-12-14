@@ -9477,12 +9477,127 @@ def refresh_tag_cache(args, *, root=None, config=None):
             raise DownloadError("Audio tag cache refresh incomplete; audio files were not changed.")
 
 
-def genre_preservation_signature(data, ignored=("genre",)):
+def matroska_muxing_app(path):
+    """Prove the format encoder comes from EBML Info, not an actual tag.
+
+    Read only metadata and element headers, skipping audio by declared sizes.
+    Unknown or malformed structures fail closed; never search raw audio bytes.
+    """
+    budget = 100000
+
+    def vint(handle, limit, identifier=False):
+        first = handle.read(1) if handle.tell() < limit else b""
+        if not first or not first[0]:
+            raise ValueError("Invalid EBML integer")
+        width = 9 - first[0].bit_length()
+        if (identifier and width > 4) or handle.tell() + width - 1 > limit:
+            raise ValueError("Invalid EBML integer width")
+        rest = handle.read(width - 1)
+        if len(rest) != width - 1:
+            raise ValueError("Truncated EBML integer")
+        value = int.from_bytes(first + rest, "big")
+        if identifier:
+            return value
+        value &= (1 << (7 * width)) - 1
+        return None if value == (1 << (7 * width)) - 1 else value
+
+    def elements(handle, start, end, *, root=False):
+        nonlocal budget
+        handle.seek(start)
+        while handle.tell() < end:
+            budget -= 1
+            if budget < 0:
+                raise ValueError("Too many EBML elements")
+            ident = vint(handle, end, identifier=True)
+            size = vint(handle, end)
+            offset = handle.tell()
+            if size is None:
+                if not root or ident != 0x18538067:
+                    raise ValueError("Unknown EBML element size")
+                size = end - offset
+            stop = offset + size
+            if stop > end:
+                raise ValueError("EBML element outside its parent")
+            yield ident, offset, stop
+            handle.seek(stop)
+
+    def text(handle, start, end):
+        if not 0 < end - start <= 4096:
+            raise ValueError("Invalid EBML metadata length")
+        handle.seek(start)
+        value = handle.read(end - start)
+        if len(value) != end - start:
+            raise ValueError("Truncated EBML metadata")
+        return value.decode("utf-8").rstrip("\x00")
+
+    def encoder_tags(handle, start, end):
+        names, values, nested = [], [], []
+        for ident, a, b in elements(handle, start, end):
+            if ident == 0x45A3:
+                names.append(text(handle, a, b))
+            elif ident == 0x4487:
+                values.append((a, b))
+            elif ident == 0x67C8:
+                nested.append((a, b))
+        if len(names) != 1 or nested:
+            raise ValueError("Ambiguous EBML tag structure")
+        if names[0].casefold() == "encoder":
+            if len(values) != 1:
+                raise ValueError("Ambiguous EBML encoder tag")
+            yield text(handle, *values[0])
+
+    try:
+        with Path(path).open("rb") as handle:
+            end = os.fstat(handle.fileno()).st_size
+            muxers, explicit = [], []
+            segments, headers = 0, 0
+            for ident, a, b in elements(handle, 0, end, root=True):
+                if ident == 0x1A45DFA3:  # EBML header
+                    headers += 1
+                if ident != 0x18538067:  # Segment
+                    continue
+                segments += 1
+                for item, x, y in elements(handle, a, b):
+                    if item == 0x1549A966:  # Info
+                        for field, p, q in elements(handle, x, y):
+                            if field == 0x4D80:  # MuxingApp
+                                muxers.append(text(handle, p, q))
+                    elif item == 0x1254C367:  # Tags
+                        for tag, p, q in elements(handle, x, y):
+                            if tag != 0x7373:
+                                continue
+                            scoped, simple = False, []
+                            for field, u, v in elements(handle, p, q):
+                                if field == 0x63C0:  # Targets
+                                    for target, m, n in elements(handle, u, v):
+                                        if target in (0x63C5, 0x63C4, 0x63C6):
+                                            if not 0 < n - m <= 8:
+                                                raise ValueError("Invalid EBML target UID")
+                                            handle.seek(m)
+                                            scoped |= bool(int.from_bytes(handle.read(n - m), "big"))
+                                elif field == 0x67C8:
+                                    simple.append((u, v))
+                            if not scoped:
+                                for u, v in simple:
+                                    explicit.extend(encoder_tags(handle, u, v))
+            if headers != 1 or segments != 1 or len(muxers) != 1 or not muxers[0]:
+                return None
+            # FFmpeg also writes a redundant global encoder tag in some
+            # versions. Accept only its exact recognized muxer-version mirror.
+            muxer = muxers[0]
+            if explicit and (not re.fullmatch(r"Lavf(?:\d+\.\d+\.\d+)?", muxer)
+                             or any(value != muxer for value in explicit)):
+                return None
+            return muxer
+    except (OSError, ValueError):
+        return None
+
+
+def genre_preservation_signature(data, ignored=("genre",), *, muxer_path=None):
     # Compare unaffected musical tags, chapter metadata and stream properties.
     # ffprobe exposes Matroska/WebM MuxingApp as the format encoder.
-    # FFmpeg regenerates it when remuxing, including YouTube's
-    # google/video-file header. Ignore only known muxer identifiers;
-    # preserve arbitrary format encoder credits and all stream encoders.
+    # FFmpeg regenerates it when remuxing. For actual files verify its
+    # EBML origin, preserving actual encoder credits and all stream encoders.
     format_data = data.get("format", {})
     matroska = bool({"matroska", "webm"} & set(format_data.get("format_name", "").split(",")))
 
@@ -9490,9 +9605,13 @@ def genre_preservation_signature(data, ignored=("genre",)):
         result = {k.casefold(): v for k, v in item.get("tags", {}).items()
                   if k.casefold() not in ignored and not (stream and k.casefold() == "duration")}
         encoder = str(result.get("encoder", ""))
-        if (matroska and not stream and
-                (encoder == "google/video-file" or re.fullmatch(r"Lavf(?:\d+\.\d+\.\d+)?", encoder))):
-            result.pop("encoder")
+        if matroska and not stream and encoder:
+            known = encoder == "google/video-file" or re.fullmatch(r"Lavf(?:\d+\.\d+\.\d+)?", encoder)
+            # Probe-only comparisons retain compatibility. For actual files
+            # require raw EBML provenance even for previously known values.
+            if (muxer_path is None and known) or (
+                    muxer_path is not None and matroska_muxing_app(muxer_path) == encoder):
+                result.pop("encoder")
         return result
     streams = []
     for s in data.get("streams", []):
@@ -9503,9 +9622,11 @@ def genre_preservation_signature(data, ignored=("genre",)):
     return tags(format_data), streams, data.get("chapters", [])
 
 
-def genre_preservation_difference(original, verified, ignored=("genre",)):
+def genre_preservation_difference(original, verified, ignored=("genre",), *,
+                                  original_path=None, verified_path=None):
     """Name changed fields without exposing arbitrary embedded tag values."""
-    before, after = (genre_preservation_signature(data, ignored) for data in (original, verified))
+    before = genre_preservation_signature(original, ignored, muxer_path=original_path)
+    after = genre_preservation_signature(verified, ignored, muxer_path=verified_path)
     changed = []
     def keys(left, right):
         return sorted(k for k in left.keys() | right.keys()
@@ -9567,7 +9688,8 @@ def replace_genre_only(path, genre, original, ffmpeg, ffprobe):
         verified = genre_probe(temporary, ffprobe)
         if norm(genre_probe_tags(verified).get("genre")) != norm(genre):
             raise DownloadError("Container did not preserve new genre.")
-        difference = genre_preservation_difference(original, verified)
+        difference = genre_preservation_difference(
+            original, verified, original_path=path, verified_path=temporary)
         if difference:
             raise DownloadError(f"Non-genre metadata or stream properties would change: {difference}.")
         if genre_stream_hash(path, ffmpeg) != genre_stream_hash(temporary, ffmpeg):
@@ -9932,7 +10054,8 @@ def stage_missing_metadata(path, updates, original, ffmpeg, ffprobe, *, cache, s
         if any(norm(actual.get(key)) != norm(value) for key, value in updates.items()):
             raise DownloadError("Container did not preserve new metadata.")
         ignored = {alias for key in updates for alias in (key, *METADATA_ALIASES.get(key, ()))}
-        difference = genre_preservation_difference(original, verified, ignored)
+        difference = genre_preservation_difference(
+            original, verified, ignored, original_path=path, verified_path=temporary)
         if difference:
             raise DownloadError(f"Unrelated metadata or stream properties would change: {difference}.")
         if genre_stream_hash(path, ffmpeg) != genre_stream_hash(temporary, ffmpeg):
