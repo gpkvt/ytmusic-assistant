@@ -12267,7 +12267,10 @@ def resume_choices(config):
             recipe, identity = read_operation_resume(path, config)
         except DownloadError:
             continue
-        choices.append((identity[3], path, recipe, identity, operation_resume_command(recipe)))
+        label = operation_resume_command(recipe) or "Download missing artwork"
+        if recipe["kind"] == "sync":
+            label += " to " + recipe["options"]["destination"]
+        choices.append((identity[3], path, recipe, identity, label))
     return sorted(choices, key=lambda entry: (entry[0], entry[1].name), reverse=True)
 
 
