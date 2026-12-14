@@ -11719,8 +11719,10 @@ def clean_resume(config, args, confirm=input):
                     if fd is not None:
                         os.close(fd)
             os.fsync(directory)
-    except OSError:
-        raise DownloadError("Could not safely lock or synchronize resume cleanup.") from None
+    except (OSError, DownloadError) as exc:
+        counts["failed"] += 1
+        status_print("failure", str(exc) if isinstance(exc, DownloadError) else
+                     "Could not safely lock or synchronize resume cleanup.", file=sys.stderr)
     report()
 
 
