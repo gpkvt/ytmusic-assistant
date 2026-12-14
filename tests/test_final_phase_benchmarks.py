@@ -31,6 +31,8 @@ def operation(monkeypatch):
     )
     monkeypatch.setattr(dl, "collection_progress_snapshot",
                         lambda: overall.collection_snapshot or {})
+    monkeypatch.setattr(dl, "taste_progress_snapshot",
+                        lambda: overall.taste_snapshot or {})
     root = dl.Progress("Ready")
     root.stream = stderr
     monkeypatch.setattr(dl.Progress, "_operation", overall)
