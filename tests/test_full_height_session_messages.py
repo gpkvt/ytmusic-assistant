@@ -107,7 +107,7 @@ def test_message_capacity_respects_viewport(frame, monkeypatch, height):
         assert lines[start:-1] == overall.diagnostics[-capacity:]
 
 
-def test_empty_stdout_stays_reserved_and_final_stderr_fills_remaining_space(frame, monkeypatch):
+def test_empty_stdout_stays_reserved_during_work_but_not_final_report(frame, monkeypatch):
     phase, overall = frame
     monkeypatch.setattr(phase, "dashboard_lines", lambda *args: [])
     overall.diagnostics = []
@@ -118,7 +118,6 @@ def test_empty_stdout_stays_reserved_and_final_stderr_fills_remaining_space(fram
     phase.session_exit_code = 0
     phase.session_status = "done"
     lines = phase.render_lines(120, 40)
-    assert len(lines) == 40
-    assert lines[17:-1] == overall.diagnostics[-22:]
-    assert all(not row for row in lines[1:17])
-    assert "exit 0" in lines[-1]
+    assert len(lines) < 16
+    assert not any("Final " in row for row in lines)
+    assert sum("exit 0" in row for row in lines) == 1

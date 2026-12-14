@@ -87,18 +87,24 @@ def test_prompt_keeps_editor_and_full_question_in_history(session):
     assert root.scroll_diagnostics("home")
 
 
-def test_final_overflow_leaves_original_report_directly_above_footer(session, monkeypatch):
+def test_final_overflow_prints_full_log_below_summary(session, monkeypatch):
     root, overall, stdout, stderr = session
     lines = [f"report line {i}" for i in range(40)]
     progress_print("\n".join(lines))
-    root.spill_session_output(12)
+    progress_print("Error: example", file=sys.stderr)
     root.session_status = "done"
+    root.session_exit_code = 0
     root.thread = SimpleNamespace(join=lambda: None)
-    monkeypatch.setattr(root, "_render", lambda **kwargs: pytest.fail("unexpected final dashboard"))
+    monkeypatch.setattr(root, "_render", lambda **kwargs: pytest.fail("unexpected final live frame"))
     root.__exit__(None)
-    assert stdout.getvalue() == "\n".join(lines) + "\n"
-    assert "Overall progress" in stderr.getvalue()
+    output = stdout.getvalue().splitlines()
+    records = [line for line in output if line.startswith("<")]
+    assert len(records) == 41
+    assert [line.split(" stdout - ", 1)[1] for line in records[:-1]] == lines
+    assert records[-1].startswith("<11>1 ") and " stderr - " in records[-1]
+    assert "Overall progress" in "\n".join(output[:output.index(records[0])])
     assert "report line" not in stderr.getvalue()
+    assert stdout.getvalue().count("exit 0") == 1
 
 
 def test_question_appears_once_and_answer_clears_live_pane(session, monkeypatch):
@@ -149,24 +155,42 @@ def test_final_status_is_only_in_footer(session, code, status):
     root.session_exit_code = code
     root.session_status = status
     rows = root.render_lines(100, 20)
-    assert len(rows) == 20
-    assert rows.count("Result") == 1
+    assert len(rows) < 20
+    assert not any("Result" in row for row in rows)
     assert sum(f"exit {code}" in row for row in rows) == 1
-    assert f"exit {code}" in rows[-1]
-    assert "Overall progress" in rows[-1]
+    assert "Overall progress" in "\n".join(rows)
     assert "Ready" not in "\n".join(rows)
 
 
-def test_fitting_output_is_not_replayed_before_final_frame(session):
+def test_fitting_output_is_written_once_to_final_stdout(session):
     root, overall, stdout, stderr = session
     progress_print("Short report")
     root.session_exit_code = 0
     root.session_status = "done"
     root.thread = SimpleNamespace(join=lambda: None)
     root.__exit__(None)
-    assert stdout.getvalue() == ""
-    assert stderr.getvalue().count("Short report") == 1
-    assert stderr.getvalue().count("exit 0") == 1
+    assert stdout.getvalue().count("Short report") == 1
+    assert stdout.getvalue().count("exit 0") == 1
+    assert "Short report" not in stderr.getvalue()
+    assert "exit 0" not in stderr.getvalue()
+
+
+def test_final_summary_replaces_graph_beside_stats_and_wraps(session, monkeypatch):
+    root, overall, stdout, stderr = session
+    root.session_exit_code = 1
+    root.session_status = "stopped"
+    overall.result_summary = "Detailed result: " + "many items, " * 18 + "last item"
+    monkeypatch.setattr(root, "collection_lines", lambda *args, **kwargs: ["Cached stats", "Artists: 12"])
+    progress_print("Done")
+    root.write_final_report(120, 40)
+    output = stdout.getvalue()
+    lines = output.splitlines()
+    assert "Cached stats" in lines[1] and "Detailed result" in lines[1]
+    assert "Artists: 12" in lines[2]
+    assert "last item" in output and output.count("exit 1") == 1
+    assert lines[-1].endswith(" stdout - Done")
+    assert "Avg" not in output and "Peak" not in output
+    assert stderr.getvalue() == ""
 
 
 def test_nested_completion_is_not_an_application_message(session):

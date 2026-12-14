@@ -101,6 +101,11 @@ class SessionMessageHistory:
         self.offsets = array("Q")
         self.ends = array("Q")
         self.stream_indices = {False: array("Q"), True: array("Q")}
+        # Metadata is recorded at emission, not when the final transcript is printed.
+        self.timestamps = array("d")
+        self.priorities = array("B")
+        self.sources = array("B")
+        self.complete = array("B")
         self.width = 80
 
     def __enter__(self):
@@ -116,14 +121,39 @@ class SessionMessageHistory:
         self.file.seek(self.offsets[index])
         return self.file.readline().decode("utf-8").removesuffix("\n")
 
-    def append(self, line, *, stderr=False):
+    def append(self, line, *, stderr=False, source_stderr=None, severity=None, complete=True):
         self.file.seek(0, os.SEEK_END)
         self.stream_indices[bool(stderr)].append(len(self.offsets))
         self.offsets.append(self.file.tell())
+        self.timestamps.append(time.time())
+        self.priorities.append(session_log_priority(line, severity))
+        self.sources.append(bool(stderr if source_stderr is None else source_stderr))
+        self.complete.append(bool(complete))
         self.file.write((line + "\n").encode("utf-8"))
         count = sum(1 for _ in wrap_message_rows(line, self.width))
         self.ends.append(len(self) + count)
         return count
+
+    def syslog_records(self, start=0):
+        """Yield (next logical index, RFC 5424 record), without wrapping/truncating."""
+        from datetime import datetime, timezone
+
+        index = start
+        while index < len(self.offsets):
+            timestamp = datetime.fromtimestamp(self.timestamps[index], timezone.utc)
+            priority, source = self.priorities[index], self.sources[index]
+            message = self.read_line(index)
+            # Consecutive partial writes on one stream form one log record.
+            while (not self.complete[index] and index + 1 < len(self.offsets)
+                   and self.sources[index + 1] == source):
+                index += 1
+                priority = min(priority, self.priorities[index])
+                message += self.read_line(index)
+            index += 1
+            date = timestamp.isoformat(timespec="microseconds").replace("+00:00", "Z")
+            msgid = "stderr" if source else "stdout"
+            # Facility user (1); use NILVALUE for hostname and structured data.
+            yield index, f"<{priority}>1 {date} - ytmusic-assistant {os.getpid()} {msgid} - {message}"
 
     def resize(self, width, offset=0):
         """Reflow all logical lines; retain the viewed logical line on resize."""
@@ -498,9 +528,7 @@ class Progress:
         self.prompt_cursor = 0
         self.session_status = None
         self.deferred_terminal_output = None
-        self.session_output_rows = 0
-        self.session_archived_rows = 0
-        self.session_archive_offset = 0
+        self.session_log_start = 0
         self.session_message_epoch = 0
         self.session_reviewing_history = False
         self.session_exit_code = None
@@ -615,14 +643,12 @@ class Progress:
             return callback()
         if not cls.session_available():
             return cls.run_plain(callback)
-        with cls.operation(), tempfile.SpooledTemporaryFile(
-                max_size=1024 * 1024, mode="w+t", encoding="utf-8", newline="") as output, SessionMessageHistory() as history:
+        with cls.operation(), SessionMessageHistory() as history:
             with cls("Ready") as root:
                 if root.thread is None:
                     return cls.run_plain(callback)
                 with cls._lock:
                     cls._session_root = root
-                    root.deferred_terminal_output = output
                     cls._operation.diagnostics = history
                 def finish(code):
                     with cls._lock:
@@ -716,7 +742,8 @@ class Progress:
                 max(2, width - 3), overall.diagnostic_offset)
 
     @classmethod
-    def remember_diagnostic(cls, message, *, preserve_spacing=False, stderr=True):
+    def remember_diagnostic(cls, message, *, preserve_spacing=False, stderr=True,
+                            source_stderr=None, severity=None, complete=True):
         """Retain complete session messages, or bounded standalone diagnostics."""
         with cls._lock:
             overall = cls._operation
@@ -737,7 +764,9 @@ class Progress:
                 if not line.strip() and not session:
                     continue
                 if isinstance(overall.diagnostics, SessionMessageHistory):
-                    added = overall.diagnostics.append(line, stderr=stderr)
+                    added = overall.diagnostics.append(
+                        line, stderr=stderr, source_stderr=source_stderr,
+                        severity=severity, complete=complete)
                 else:
                     rows = [line]
                     if session and cls._current is not None:
@@ -770,6 +799,8 @@ class Progress:
     @classmethod
     def deferred_output_owner(cls):
         """Find the phase buffer even inside a nested album or worker scope."""
+        if cls._session_root is not None:
+            return cls._session_root
         current = cls._current
         while current is not None:
             if current.deferred_terminal_output is not None:
@@ -777,70 +808,37 @@ class Progress:
             current = current.parent
         return None
 
-    def spill_session_output(self, capacity):
-        """Scroll newly overflowing complete lines into the real terminal once."""
-        import json
-        with self._lock:
-            output = self.deferred_terminal_output
-            if output is None:
-                return
-            target = max(0, self.session_output_rows - capacity)
-            if target <= self.session_archived_rows:
-                return
-            end = output.tell()
-            offset = self.session_archive_offset
-            rows = self.session_archived_rows
-            ready_offset, ready_rows = offset, rows
-            try:
-                output.seek(offset)
-                # Select only a prefix which has scrolled out of the live pane.
-                # Never leave a partial output line under the next frame.
-                while output.tell() < end:
-                    record = json.loads(output.readline())
-                    if len(record) != 3:
-                        break
-                    _, message, count = record
-                    rows += count
-                    if rows > target:
-                        break
-                    if message.endswith("\n"):
-                        ready_offset, ready_rows = output.tell(), rows
-                if ready_offset == offset:
-                    return
-                Progress.clear()
-                output.seek(offset)
-                while output.tell() < ready_offset:
-                    stderr, message, count = json.loads(output.readline())
-                    stream = sys.stderr if stderr else sys.stdout
-                    stream.write(message)
-                    stream.flush()
-                    # Commit each replayed record, even if a later write fails.
-                    self.session_archive_offset = output.tell()
-                    self.session_archived_rows += count
-                self.session_archived_rows = ready_rows
-            finally:
-                output.seek(end)
+    def flush_session_log(self):
+        """Print each captured logical record once on stdout, including stderr."""
+        history = Progress._operation.diagnostics
+        if not isinstance(history, SessionMessageHistory):
+            return
+        Progress.clear()
+        for next_index, record in history.syslog_records(self.session_log_start):
+            # Incompatible terminal encodings must not lose the rest of the log.
+            encoding = getattr(sys.stdout, "encoding", None)
+            if encoding:
+                record = record.encode(encoding, errors="backslashreplace").decode(encoding)
+            sys.stdout.write(record + "\n")
+            self.session_log_start = next_index
+        sys.stdout.flush()
 
     def flush_deferred_output(self):
-        """Replay remaining original messages once, in their original streams."""
+        """Replay the standalone transfer buffer to its original streams."""
         import json
         with self._lock:
             output = self.deferred_terminal_output
             if output is None or not output.tell():
                 return
-            end = output.tell()
-            if self.session_archive_offset < end:
-                Progress.clear()
-                output.seek(self.session_archive_offset)
-                for record in output:
-                    stderr, message = json.loads(record)[:2]
-                    stream = sys.stderr if stderr else sys.stdout
-                    stream.write(message)
-                    stream.flush()
+            Progress.clear()
+            output.seek(0)
+            for record in output:
+                stderr, message = json.loads(record)[:2]
+                stream = sys.stderr if stderr else sys.stdout
+                stream.write(message)
+                stream.flush()
             output.seek(0)
             output.truncate()
-            self.session_archive_offset = 0
-            self.session_archived_rows = self.session_output_rows
 
     @contextmanager
     def defer_transfer_output(self):
@@ -1633,18 +1631,6 @@ class Progress:
             phase += self.prompt_lines(width, 1, inline_question=not reserved)
         return phase, first, reserved, first + stdout_height + separator
 
-    def session_overflow_capacity(self, stderr_capacity):
-        """Choose the chronological prefix to replay when either pane overflows."""
-        history = Progress._operation.diagnostics
-        if not isinstance(history, SessionMessageHistory):
-            return stderr_capacity
-        cutoff = 0
-        for stderr, capacity in ((False, self._stdout_capacity), (True, stderr_capacity)):
-            page = history.stream_page(stderr, capacity + 1)
-            if len(page) > capacity:
-                cutoff = max(cutoff, page[0][0] + 1)
-        return max(0, len(history) - cutoff)
-
     def overall_line(self, width):
         """The overall footer is the sole final-status presentation."""
         overall = Progress._operation
@@ -1676,10 +1662,68 @@ class Progress:
         return progress_width(overall.prefix(width, status=self.session_status,
                                              active_rate=self.rate_text()), width)
 
+    def final_report_layout(self, width, height):
+        """Replace the graph with the final status; no live work or stderr pane."""
+        overall = Progress._operation
+        width = max(1, width)
+        wide = width >= 112
+        left_width = max(60, width // 2) if wide else width
+        collection = self.collection_lines(width, height, display_width=left_width,
+                                           max_rows=self.DASHBOARD_ROWS - 1)
+        offset = left_width + 3 if wide and collection else 0
+        summary_width = width - offset
+        # The old footer clips long summaries. The final panel can wrap instead.
+        full_width = max(summary_width, terminal_cells(overall.result_summary) + 60)
+        summary = list(wrap_message_rows(self.overall_line(full_width), summary_width))
+        horizontal, vertical, junction = ("─", "╎", "┴") if self.unicode_symbols() else ("-", "|", "+")
+
+        def cell(line, size):
+            line = progress_width(line, size)
+            return line + " " * max(0, size - terminal_cells(line))
+
+        rows = []
+        if self.application_header_rows(height):
+            rows.append((progress_width(overall.application_label, width), "header"))
+        if offset:
+            for index in range(max(len(collection), len(summary))):
+                left = cell(collection[index] if index < len(collection) else "", left_width)
+                right = cell(summary[index] if index < len(summary) else "", summary_width)
+                rows.append((left + " " + vertical + " " + right,
+                             "summary" if index < len(summary) else "stats"))
+            rows.append((horizontal * (left_width + 1) + junction
+                         + horizontal * (summary_width + 1), "rule"))
+        else:
+            rows.extend((cell(line, width), "stats") for line in collection)
+            if collection:
+                rows.append((horizontal * width, "rule"))
+            rows.extend((cell(line, width), "summary") for line in summary)
+        return rows, offset
+
+    def write_final_report(self, width, height):
+        """Clear the transient frame, print the compact dashboard, then the full log."""
+        Progress.clear()
+        rows, offset = self.final_report_layout(width, height)
+        for line, kind in rows:
+            if kind == "summary":
+                left = progress_width(line, offset)
+                right = line[len(left):]
+                line = (self.styled_line(left, tag_width=max(0, offset - 3))
+                        + self.styled_line(right, overall=True, width=width - offset))
+            elif kind == "header":
+                line = self.styled_line(line, app_header=True, width=width)
+            elif kind == "stats":
+                line = self.styled_line(line, tag_width=offset - 3 if offset else width)
+            sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+        self.flush_session_log()
+
     def render_lines(self, width, height):
-        """Fill the viewport so the overall footer never moves between redraws."""
+        """Fill the viewport so the overall footer never moves during work."""
         with self._lock:
             overall = Progress._operation
+            if (overall is not None and Progress._session_root is not None
+                    and Progress._session_root.session_exit_code is not None):
+                return [line for line, _ in self.final_report_layout(width, height)[0]]
             if overall is not None and height >= 2:
                 self.sample_throughput()
                 self.prepare_message_history(width)
@@ -1899,7 +1943,9 @@ class Progress:
 
     def _render(self, *, force=False):
         with self._lock:
-            if Progress._current is not self or (Progress._paused and not force):
+            if (Progress._current is not self or (Progress._paused and not force)
+                    or (Progress._session_root is not None
+                        and Progress._session_root.session_exit_code is not None)):
                 return
             try:
                 width = self.terminal_width()
@@ -1914,11 +1960,6 @@ class Progress:
                 if ((Progress._operation is not None and Progress._operation.prompt_question is not None)
                         or (Progress._session_root is not None and Progress._session_root.session_exit_code is not None)):
                     first_header = -1  # Neither messages nor input are phase headers.
-                if (footer and Progress._session_root is not None
-                        and not Progress._operation.diagnostic_offset
-                        and not Progress._session_root.session_reviewing_history
-                        and Progress._session_root.session_exit_code is None):
-                    Progress._session_root.spill_session_output(self.session_overflow_capacity(reserved))
                 if graph_start is not None:
                     graph_start += app_rows
                 lines = [self.styled_line(line,
@@ -2091,43 +2132,15 @@ class Progress:
             if Progress._current is self:
                 overall = Progress._operation
                 if Progress._session_root is self:
-                    # Restore normal terminal modes, archive full original
-                    # messages once, and leave the final dashboard visible.
+                    # Restore terminal modes before the ordinary final stdout report.
                     Progress.stop_keys()
                     try:
-                        width, height = self.terminal_width(), self.terminal_height()
-                        self.prepare_message_history(width)
-                        _, _, capacity, _ = self.message_layout(
-                            width, height, self.dashboard_lines(width, height))
-                        overflowing = (self.session_archived_rows > 0
-                                       or self.session_message_epoch > 0
-                                       or len(overall.diagnostics) > self.session_overflow_capacity(capacity)
-                                       or height < 2)
-                        if overflowing and overall.result_summary and height >= 2:
-                            # Keep original details in native scrollback and
-                            # leave a clean dashboard and result footer below.
-                            self.flush_deferred_output()
-                            self.session_message_epoch = (len(overall.diagnostics.ends)
-                                if isinstance(overall.diagnostics, SessionMessageHistory)
-                                else len(overall.diagnostics))
-                            overall.diagnostic_offset = 0
-                            self.session_reviewing_history = False
-                            self._render(force=True)
-                        elif overflowing:
-                            # Preserve every original line in native scrollback;
-                            # do not paint another copy over the report tail.
-                            Progress.clear()
-                            self.flush_deferred_output()
-                            self.stream.write(self.styled_line(self.overall_line(width),
-                                                               overall=True, width=width))
-                        else:
-                            # All output is visible in the final frame on the
-                            # shared TTY. Replaying it first would duplicate it.
-                            overall.diagnostic_offset = 0
-                            self.session_reviewing_history = False
-                            self._render(force=True)
-                        self.stream.write("\r\n")
-                        self.stream.flush()
+                        if self.session_exit_code is None:
+                            self.session_exit_code = (130 if exc_type is KeyboardInterrupt
+                                                      else 1 if exc_type else 0)
+                            self.session_status = ("interrupted" if self.session_exit_code == 130
+                                                   else "stopped" if self.session_exit_code else "done")
+                        self.write_final_report(self.terminal_width(), self.terminal_height())
                     finally:
                         self.deferred_terminal_output = None
                         Progress._session_root = None
@@ -2389,6 +2402,20 @@ def diagnostic_status(line):
     return None
 
 
+def session_log_priority(line, severity=None):
+    """RFC 5424 user-facility severity from explicit application evidence."""
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", line).lstrip()
+    if clean.startswith(("× ", "x ")):
+        severity = severity or "failure"
+    elif clean.startswith(("✓ ", "+ ")):
+        severity = severity or "success"
+    elif clean.startswith("! "):
+        severity = severity or "warning"
+    clean = re.sub(r"^(?:⠿|[✓×!+>x])\s+", "", clean)
+    severity = severity or diagnostic_status(clean)
+    return 8 + {"failure": 3, "warning": 4, "success": 5, "info": 6}.get(severity, 6)
+
+
 def terminal_status_marker(status, stream=None, *, styled=True):
     """Style only a trusted status glyph, never captured JSON or redirected logs."""
     if stream is None:
@@ -2432,6 +2459,8 @@ def terminal_failure_marker(stream=None):
 def status_print(status, message, **kwargs):
     """Print a permanent human status line using the existing progress-safe path."""
     stream = kwargs.get("file")
+    if Progress._session_root is not None:
+        kwargs["_session_status"] = status
     if status in ("warning", "failure"):
         label = "Warning" if status == "warning" else "Error"
         message = str(message)
@@ -2468,35 +2497,25 @@ def progress_print(*args, **kwargs):
     with Progress._lock:
         recorded = kwargs.pop("_diagnostic_recorded", False)
         session_diagnostic = kwargs.pop("_session_diagnostic", None)
+        session_status = kwargs.pop("_session_status", None)
         stream = kwargs.get("file") or sys.stdout
         root = Progress._session_root
         if root is not None and (stream is sys.stdout or stream is sys.stderr):
-            # One capture, one history entry per display line, and one original
-            # record for native scrollback. No phase-local output or clear.
+            # Keep one chronological history for the live pager and final log.
             capture = io.StringIO()
             builtins.print(*args, sep=kwargs.get("sep"), end=kwargs.get("end"), file=capture)
             raw = capture.getvalue()
             text = raw if session_diagnostic is None else session_diagnostic
-            raw_lines = raw.splitlines(keepends=True)
             display_lines = text.splitlines(keepends=True)
             if stream is sys.stderr:
                 display_lines = [prefix_diagnostic_line(line, stream, styled=False, default="info")
                                  for line in display_lines]
-                raw_lines = [prefix_diagnostic_line(line, stream, default="info")
-                             for line in raw_lines]
-            elif session_diagnostic is None and stream.isatty():
-                raw_lines = [prefix_diagnostic_line(line, stream) for line in raw_lines]
-            counts = [Progress.remember_diagnostic(
-                line, preserve_spacing=True,
-                stderr=(stream is sys.stderr or bool(session_diagnostic) or bool(diagnostic_status(line))))
-                for line in display_lines]
-            raw = "".join(raw_lines)
-            if len(raw_lines) != len(counts):
-                raw_lines, counts = [raw], [sum(counts)]
-            for line, count in zip(raw_lines, counts):
-                root.deferred_terminal_output.write(json.dumps(
-                    [stream is sys.stderr, line, count], ensure_ascii=True) + "\n")
-                root.session_output_rows += count
+            for index, line in enumerate(display_lines):
+                Progress.remember_diagnostic(
+                    line, preserve_spacing=True,
+                    stderr=(stream is sys.stderr or bool(session_diagnostic) or bool(diagnostic_status(line))),
+                    source_stderr=stream is sys.stderr, severity=session_status,
+                    complete=(index < len(display_lines) - 1 or raw.endswith(("\n", "\r"))))
             return
         # Explicit plain, machine-readable, redirected and standalone library
         # output preserve ordinary print semantics and stream destinations.
@@ -8544,7 +8563,7 @@ def inspect_database(request, config, *, limit=25, offset=0):
         # the interactive shell. Archive prior human output before writing it.
         if Progress._session_root is not None:
             with Progress._lock:
-                Progress._session_root.flush_deferred_output()
+                Progress._session_root.flush_session_log()
                 builtins.print(json.dumps(payload, ensure_ascii=True, default=str, allow_nan=False))
         else:
             print(json.dumps(payload, ensure_ascii=True, default=str, allow_nan=False))

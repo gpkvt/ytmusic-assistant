@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Replace the interactive exit footer/graph and split message panes with the cached statistics plus final overall summary, followed by one complete chronological RFC 5424 stdout transcript including original stderr messages, capture timestamps and severity.
+
 - Add offline replacement of explicitly labelled instrumental entries in local playlists with uniquely matched existing regular recordings, preserving audio and recoverable original playlists.
 
 - Add offline local playlist cleanup of missing audio references and dangling local links, preserving surviving hardlinks, remote entries and all audio; preview, confirm, back up original manifests and resume the approved scope.
