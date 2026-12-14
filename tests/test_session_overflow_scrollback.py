@@ -39,7 +39,7 @@ def test_overflow_replays_only_new_excess_and_preserves_streams(session):
     root, overall, stdout, stderr = session
     progress_print("first\nsecond\n\nfourth")
     progress_print("fifth", file=sys.stderr)
-    assert overall.diagnostics == ["first", "second", "", "fourth", "fifth"]
+    assert overall.diagnostics == ["first", "second", "", "fourth", "⠿ fifth"]
     root.spill_session_output(3)
     assert stdout.getvalue() == "first\nsecond\n"
     assert stderr.getvalue() == ""
@@ -50,10 +50,10 @@ def test_overflow_replays_only_new_excess_and_preserves_streams(session):
     assert stdout.getvalue() == "first\nsecond\n\n"
     root.spill_session_output(1)
     assert stdout.getvalue() == "first\nsecond\n\nfourth\n"
-    assert stderr.getvalue() == "fifth\n"
+    assert stderr.getvalue() == "⠿ fifth\n"
     root.flush_deferred_output()
     assert stdout.getvalue() == "first\nsecond\n\nfourth\nsixth\n"
-    assert stderr.getvalue() == "fifth\n"
+    assert stderr.getvalue() == "⠿ fifth\n"
     root.flush_deferred_output()
     assert stdout.getvalue().count("sixth") == 1
 
@@ -71,7 +71,7 @@ def test_overflow_does_not_split_partial_output_line(session):
 def test_warning_is_recorded_once_and_replayed_once(session):
     root, overall, _, stderr = session
     status_print("warning", "Warning: test", file=sys.stderr)
-    assert overall.diagnostics == ["Warning: test"]
+    assert overall.diagnostics == ["⠿ Warning: test"]
     root.spill_session_output(0)
     output = stderr.getvalue()
     assert "Warning: test" in output
