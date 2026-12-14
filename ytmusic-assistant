@@ -36,42 +36,7 @@ from ytmusic_download import api, DownloadError, credits as catalogue_credits, v
 class AssistantError(Exception):
     pass
 
-def browser_auth_snapshot(auth_text):
-    try:
-        headers = json.loads(auth_text)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(headers, dict):
-        return None
-    lower = {key.casefold(): value for key, value in headers.items()}
-    if not isinstance(lower.get("cookie"), str) or not isinstance(lower.get("authorization"), str):
-        return None
-    if "SAPISIDHASH" not in lower["authorization"]:
-        return None
-    return json.dumps(headers)
-
-
-def configure_catalogue_reads(yt, auth_text, client_type):
-    """Opt in to isolated read-only sessions for existing browser authentication."""
-    auth_text = browser_auth_snapshot(auth_text)
-    if auth_text is None:
-        return
-
-    def factory():
-        from functools import partial
-        from requests import Session
-
-        session = Session()
-        session.request = partial(session.request, timeout=30)
-        try:
-            # Each worker gets its own headers, mutable context and HTTP session.
-            client = client_type(auth_text, requests_session=session)
-        except BaseException:
-            session.close()
-            raise
-        return client, session.close
-
-    yt._assistant_read_factory = factory
+from ytmusic_download import browser_auth_snapshot, configure_catalogue_reads
 
 
 def norm(s):
@@ -3493,7 +3458,7 @@ def _main(*, json_output=False):
     maintenance.add_argument('--complete-all-albums', action='store_true', help='Complete all discoverable local albums; prefer canonical album hardlinks')
     parser.add_argument('--recheck', action='store_true', help='Ignore saved album lookup exclusions; alone, complete all local albums')
     maintenance.add_argument('--complete-albums', type=int, metavar='N', help='Download verified albums with at least N distinct matching local songs in ~/Music')
-    maintenance.add_argument('--remove-orphan-files', action='store_true', help='Preview and quarantine orphan or explicitly disliked unreferenced audio; Limusic ratings are cached only')
+    maintenance.add_argument('--remove-orphan-files', action='store_true', help='Quarantine orphan/disliked unreferenced audio; YouTube Music history/library ratings are partial, Limusic ratings cached only')
     maintenance.add_argument('--number-album-tracks', action='store_true', help='Prefix existing album audio filenames with verified track/disc numbers and update local M3U playlists')
     maintenance.add_argument('--refresh-tag-cache', action='store_true', help='Refresh local SQLite audio tag cache without changing music files')
     maintenance.add_argument('--download-artwork', action='store_true', help='Download missing album covers and artist photos for existing library folders')
@@ -3566,6 +3531,9 @@ def maintenance_resume_recipe(args, command):
                     return None
                 return operation_resume_recipe(kind, args, source=str(
                     (args.source or Path.home() / "Music").expanduser().absolute()))
+            if kind == "orphans" and getattr(args, "auth", None) is not None:
+                return operation_resume_recipe(kind, args, orphan_auth=str(
+                    Path(args.auth).expanduser().absolute()))
             return operation_resume_recipe(kind, args)
     if _missing_metadata_request(command):
         return operation_resume_recipe("missing-metadata", args)
@@ -3618,6 +3586,13 @@ def restore_operation_args(args, recipe):
     from ytmusic_download import _OPERATION_FLAGS, _OPERATION_PATHS, _OPERATION_OPTIONS
     if not resume_recipe_compatible(args, recipe):
         raise AssistantError("Resume cannot be combined with unrelated operation options.")
+    if recipe["kind"] == "orphans" and "orphan_auth" in recipe["options"]:
+        saved = Path(recipe["options"]["orphan_auth"])
+        supplied = getattr(args, "auth", None)
+        if supplied is not None and Path(supplied).expanduser().absolute() not in (
+                (CONFIG / "browser.json").absolute(), saved):
+            raise AssistantError("Resume must use the original YouTube Music auth path.")
+        args.auth = saved
     for name in _OPERATION_OPTIONS.get(recipe["kind"], set()) - {"count", "period", "source_kind", "report_kind", "require_smb"}:
         supplied = getattr(args, name, None)
         if supplied is not None:
