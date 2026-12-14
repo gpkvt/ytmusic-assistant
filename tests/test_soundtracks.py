@@ -290,8 +290,8 @@ def test_favorites_missing_source_fails_before_auth_and_model(assistant, monkeyp
 
 
 @pytest.mark.parametrize(("service", "flag", "filename", "content", "expected"), [
-    ("steam", "--steam-file", "favorites.csv", "Name,AppID\\nExample game,42\\n", "Example game"),
-    ("letterboxd", "--letterboxd-file", "favorites.csv", "Name,Year\\nExample film,2020\\n", "Example film"),
+    ("steam", "--steam-file", "favorites.csv", "Name,AppID\nExample game,42\n", "Example game"),
+    ("letterboxd", "--letterboxd-file", "favorites.csv", "Name,Year\nExample film,2020\n", "Example film"),
 ])
 def test_shortcut_list_before_authentication(assistant, monkeypatch, tmp_path, capsys, service, flag, filename, content, expected):
     source = tmp_path / filename
