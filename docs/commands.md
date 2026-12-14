@@ -22,6 +22,10 @@ ytmusic-assistant --help
 
 Use quotation marks around requests containing spaces or shell-special characters.
 
+## Zsh completion
+
+See [installation and setup](installation.md#zsh-tab-completion) to enable native Zsh completion. Press Tab after `ytmusic-assistant --` to see options, after `ytmusic-assistant --graph-style ` to choose a graph style, or within a quoted request such as `ytmusic-assistant 'Download al` to complete a command template. Paths are completed for path-valued CLI options. Completion never queries the music catalogue or personal library; enter artist, song and playlist names yourself.
+
 ## Command-line options
 
 | Option | Description |

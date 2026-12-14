@@ -40,6 +40,7 @@ def test_dry_run_does_not_create_directories(env):
     assert result.returncode == 0
     assert "Model: small" in result.stdout
     assert "System packages: skipped" in result.stdout
+    assert "Zsh completion:" in result.stdout
     assert not Path(env["HOME"]).exists()
     assert not Path(env["XDG_CONFIG_HOME"]).exists()
 
@@ -61,6 +62,10 @@ def test_install_and_reinstall_preserve_config(tmp_path, env):
     (repo / "ytmusic_download.py").write_text("# mocked application\n")
     (repo / "requirements.txt").write_text("")
     (repo / "ytmusic_reports.py").write_text("# mocked reports\n")
+    (repo / "sync_mp3.py").write_text("# mocked MP3 helper\n")
+    (repo / "completions").mkdir()
+    shutil.copyfile(INSTALLER.parent / "completions/_ytmusic-assistant", repo / "completions/_ytmusic-assistant")
+    env["XDG_DATA_HOME"] = str(tmp_path / "data")
     shutil.copyfile(INSTALLER.parent / "VERSION", repo / "VERSION")
     shutil.copyfile(INSTALLER.parent / "PR_NUMBER", repo / "PR_NUMBER")
     config = Path(env["XDG_CONFIG_HOME"]) / "ytmusic-assistant"
@@ -104,6 +109,9 @@ exec "$TEST_REAL_PYTHON" "$@"
         assert (config.stat().st_mode & 0o777) == 0o700
         launcher = Path(env["HOME"]) / ".local/bin/ytmusic-assistant"
         assert os.access(launcher, os.X_OK)
+        completion = Path(env["XDG_DATA_HOME"]) / "zsh/site-functions/_ytmusic-assistant"
+        assert completion.read_bytes() == (repo / "completions/_ytmusic-assistant").read_bytes()
+        assert not (Path(env["HOME"]) / ".zshrc").exists()
         assert (Path(env["HOME"]) / ".local/share/ytmusic-assistant/VERSION").read_text() == (repo / "VERSION").read_text()
         assert (Path(env["HOME"]) / ".local/share/ytmusic-assistant/PR_NUMBER").read_text() == (repo / "PR_NUMBER").read_text()
 

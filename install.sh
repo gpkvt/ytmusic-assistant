@@ -36,6 +36,7 @@ root=$(cd -- "$(dirname -- "$0")" && pwd)
 app="$HOME/.local/share/ytmusic-assistant"
 config="${XDG_CONFIG_HOME:-$HOME/.config}/ytmusic-assistant"
 userbin="$HOME/.local/bin"
+zsh_completions="${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions"
 python=${PYTHON:-python3}
 jobs=${BUILD_JOBS:-2}
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die 'BUILD_JOBS must be a positive integer'
@@ -177,6 +178,9 @@ if ((dry_run)); then
     printf 'System packages: %s\n' "$( ((skip_system)) && echo skipped || echo APT )"
     printf 'Python: %s; reuse or create virtual environment\n' "$python"
     printf 'Application files: %s\n' "$( ((runtime_only)) && echo unchanged || echo install )"
+    if (( ! runtime_only )); then
+        printf 'Zsh completion: %s\n' "$zsh_completions/_ytmusic-assistant"
+    fi
     printf 'Reuse compatible JavaScript runtime and llama.cpp, or install missing components\nModel: %s\n' "${model_choice:-reuse configured model or download balanced}"
     printf 'Browser setup: %s\n' "$( ((skip_browser)) && echo skipped || echo discover-and-offer-authentication )"
     exit 0
@@ -191,6 +195,9 @@ fi
 for f in ytmusic-assistant ytmusic_download.py ytmusic_reports.py sync_mp3.py requirements.txt VERSION PR_NUMBER; do
     [[ -f "$root/$f" ]] || die "Missing repository file: $f (run from a complete checkout)."
 done
+if (( ! runtime_only )); then
+    [[ -f "$root/completions/_ytmusic-assistant" ]] || die 'Missing Zsh completion (run from a complete checkout).'
+fi
 if (( ! skip_system )); then
     command -v apt-get >/dev/null || die 'Automatic system packages require APT; use --skip-system on other distributions.'
     command -v sudo >/dev/null || die 'sudo is required for APT installation.'
@@ -293,12 +300,16 @@ export PATH="$app/bin:$HOME/.local/bin:$PATH"
 exec "$app/venv/bin/python" "$app/ytmusic-assistant" "$@"
 LAUNCHER
     install -m 755 "$work/launcher" "$userbin/ytmusic-assistant"
+    mkdir -p "$zsh_completions"
+    install -m 644 "$root/completions/_ytmusic-assistant" "$zsh_completions/_ytmusic-assistant"
     "$venv" -m py_compile "$app/ytmusic-assistant" "$app/ytmusic_download.py" "$app/ytmusic_reports.py" "$app/sync_mp3.py"
     "$userbin/ytmusic-assistant" --help >/dev/null
     printf '\nInstallation complete. Model: %s\n' "$model"
     "$userbin/ytmusic-assistant" --version
     printf 'Launcher: %s\n' "$userbin/ytmusic-assistant"
     printf 'If needed, add ~/.local/bin to your shell PATH.\n'
+    printf 'Zsh completion: %s\n' "$zsh_completions/_ytmusic-assistant"
+    printf '%s\n' 'If needed, put fpath=("${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions" $fpath) before compinit in ~/.zshrc.'
 else
     "$venv" "$root/ytmusic-assistant" --help >/dev/null
     printf '\nRuntime setup complete. Model: %s\n' "$model"
