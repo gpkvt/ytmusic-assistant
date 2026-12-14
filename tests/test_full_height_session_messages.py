@@ -37,9 +37,9 @@ def test_session_keeps_fixed_sixteen_row_pane(frame, monkeypatch, dashboard, wor
     monkeypatch.setattr(phase, "dashboard_lines", lambda *args: dashboard)
     monkeypatch.setattr(phase, "dashboard_layout", lambda *args: (dashboard, None, 0, 0))
     lines = phase.render_lines(120, 40)
-    capacity = 16
-    start = 39 - capacity
-    work_start = 1 + len(dashboard) + bool(dashboard)
+    work_start = 1 + len(dashboard)
+    start = work_start + 16 + 1
+    capacity = 39 - start
     assert len(lines) == 40
     assert "Working" in lines[work_start]
     assert all(f"Worker {i}" in lines[work_start + 1 + i] for i in range(workers))
@@ -70,8 +70,9 @@ def test_prompt_keeps_editor_above_footer(frame, monkeypatch, height):
         assert lines[-3] == "Proceed?"
     if height >= 10:
         first = int(height >= 4)
-        capacity = min(16, height - first - 2)
-        assert all(not row for row in lines[first:height - 2 - capacity])
+        stdout_rows = min(16, height - first - 3)
+        capacity = height - first - stdout_rows - 2
+        assert all(not row for row in lines[first:first + stdout_rows])
         assert lines[-2 - capacity:-2] == overall.diagnostics[-capacity:]
         assert lines.count("Proceed?") == 1
 
@@ -94,27 +95,29 @@ def test_message_capacity_respects_viewport(frame, monkeypatch, height):
     lines = phase.render_lines(120, height)
     work, phase_start, capacity, start = phase.message_layout(120, height, [])
     assert len(lines) == height
-    assert 0 <= capacity <= 16
+    assert 0 <= phase._stdout_height <= 16
+    assert capacity >= 0
     assert start + capacity == height - 1
     assert "Working" in lines[phase_start]
     if height >= 21:
-        assert capacity == 16
+        assert phase._stdout_height == 16
+        assert capacity == height - 19
     if capacity:
         assert lines[start:-1] == overall.diagnostics[-capacity:]
 
 
-def test_empty_pane_stays_reserved_and_final_frame_is_capped(frame, monkeypatch):
+def test_empty_stdout_stays_reserved_and_final_stderr_fills_remaining_space(frame, monkeypatch):
     phase, overall = frame
     monkeypatch.setattr(phase, "dashboard_lines", lambda *args: [])
     overall.diagnostics = []
     lines = phase.render_lines(120, 40)
-    assert lines[-18] == "─" * 120
-    assert lines[-17:-1] == [""] * 16
+    assert lines[17] == "─" * 120
+    assert lines[18:-1] == [""] * 21
     overall.diagnostics = [f"Final {i}" for i in range(30)]
     phase.session_exit_code = 0
     phase.session_status = "done"
     lines = phase.render_lines(120, 40)
     assert len(lines) == 40
-    assert lines[-17:-1] == overall.diagnostics[-16:]
-    assert all(not row for row in lines[1:-17])
+    assert lines[17:-1] == overall.diagnostics[-22:]
+    assert all(not row for row in lines[1:17])
     assert "exit 0" in lines[-1]
