@@ -115,7 +115,7 @@ def test_empty_stdout_stays_reserved_during_work_but_not_final_report(frame, mon
     assert lines[17] == "─" * 120
     assert lines[18:-1] == [""] * 21
     overall.diagnostics = [f"Final {i}" for i in range(30)]
-    monkeypatch.setattr(phase, "collection_lines", lambda *args, **kwargs: [])
+    monkeypatch.setattr(phase, "final_collection_lines", lambda *args, **kwargs: ["Music collection (cached)", "Songs: unavailable", "Albums: unavailable", "Artists: unavailable"])
     phase.session_exit_code = 0
     phase.session_status = "done"
     lines = phase.render_lines(120, 40)

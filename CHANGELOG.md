@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Retain per-phase measured peak throughput, interrupted/incomplete state and duration-share bars in the final benchmark panel.
+
+- Keep the completed dashboard to cached Songs, Albums and Artists, the overall result and full per-phase wall-clock benchmarks in the former graph column, followed by the unified syslog transcript. Preserve every benchmark row in terminal scrollback.
+
 - Replace the interactive exit footer/graph and split message panes with the cached statistics plus final overall summary, followed by one complete chronological RFC 5424 stdout transcript including original stderr messages, capture timestamps and severity.
 
 - Add offline replacement of explicitly labelled instrumental entries in local playlists with uniquely matched existing regular recordings, preserving audio and recoverable original playlists.
