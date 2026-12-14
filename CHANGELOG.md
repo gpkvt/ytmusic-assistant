@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep missing-metadata repair previews compact in ordinary runs and resume: show file/field totals rather than per-track metadata lines; retain full dry-run previews and failure diagnostics.
+
 - Fix recurring WebM format encoder preservation failures by verifying the actual EBML MuxingApp origin rather than guessing additional muxer names; retain real encoder tags and stream hashes, with bounded streaming-container inspection.
 
 - Include authenticated YouTube Music history/library dislikes and liked/saved playlist protection in orphan cleanup, with conservative identity matching, refreshed evidence, and retained auth path on resume. Coverage is partial; neutral ratings never imply dislike.

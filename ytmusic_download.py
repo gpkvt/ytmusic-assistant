@@ -10192,6 +10192,7 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
                   unresolved=0, filesystem_fields=0, planned=0, updated=0, failed=0)
     failures = []
     entries, plans = [], []
+    field_counts = {}
     def fail(path, exc):
         counts["failed"] += 1
         failures.append((path.relative_to(root), str(exc) if isinstance(exc, DownloadError) else type(exc).__name__))
@@ -10319,15 +10320,21 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
                 local_fields = {key for key, value in updates.items()
                                 if entry["local"].get(key) == value}
                 counts["filesystem_fields"] += len(local_fields)
-                print(f"{summary_text(entry['path'].relative_to(root))}: " +
-                      "; ".join(f"{key}={summary_text(value)}" +
-                                (" [filesystem]" if key in local_fields else "")
-                                for key, value in updates.items()))
+                for key in updates:
+                    field_counts[key] = field_counts.get(key, 0) + 1
+                if args.dry_run:
+                    print(f"{summary_text(entry['path'].relative_to(root))}: " +
+                          "; ".join(f"{key}={summary_text(value)}" +
+                                    (" [filesystem]" if key in local_fields else "")
+                                    for key, value in updates.items()))
         counts["planned"] = len(plans)
     if args.dry_run or not plans:
         report()
         return
-    print(f"Add missing tags to {len(plans)} files; existing metadata and media streams are preserved.")
+    print(f"Add missing tags to {len(plans):,} files; existing metadata and media streams are preserved.")
+    print("Planned fields: " + " | ".join(f"{key}: {value:,}" for key, value in sorted(field_counts.items()))
+          + f" | filesystem-derived: {counts['filesystem_fields']:,}")
+    print("Use --dry-run to review individual file changes.")
     if not args.yes and confirm("Apply missing metadata? [y/N] ").strip().lower() not in ("y", "yes"):
         report(cancelled=True)
         return
