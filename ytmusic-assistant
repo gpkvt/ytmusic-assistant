@@ -2502,7 +2502,10 @@ def refresh_all_taste(args):
                     evidence = service_evidence(service)
                     if evidence and work.get("operation-unit", ["taste-service", service]) == evidence:
                         completed[service] = {"service": service, "status": "refreshed", "reason": "Restored committed snapshot"}
-                        progress.advance()
+                        with Progress._lock:
+                            progress.completed += 1
+                            progress.restored_completed += 1
+                            Progress.advance_overall(restored=True)
                         status_print("info", f"{service}: restored committed taste snapshot.")
                         continue
                     future = progress.submit(pool, service, read_service, service, refresh)
@@ -3636,7 +3639,7 @@ def restore_operation_args(args, recipe):
 
 def _run_main(args, parser):
     """Select the newest managed download or maintenance recipe, then run normally."""
-    from ytmusic_download import find_resume_files
+    from ytmusic_download import find_resume_files, resume_file_identity
     command = ' '.join(args.command)
     try:
         # Never replace explicit commands or maintenance with an automatic resume.
@@ -3649,7 +3652,8 @@ def _run_main(args, parser):
             if operations:
                 newest_time, path, recipe = operations[0]
                 downloads = find_resume_files(CONFIG)
-                newest_download = max((p.stat().st_mtime_ns for p in downloads), default=-1)
+                newest_download = max((identity[2] for p in downloads
+                                       if (identity := resume_file_identity(p, CONFIG)) is not None), default=-1)
                 if newest_time >= newest_download and (args.resume or (not args.json and sys.stdin.isatty())):
                     restore_operation_args(args, recipe)
                     if args.dry_run:
