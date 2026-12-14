@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'ytmusic-assistant'
 
 from ytmusic_download import open_sqlite_cache, sqlite_write, AudioTagCache, TAG_AUDIO_SUFFIXES, genre_probe, genre_probe_tags, application_version
-from ytmusic_download import Progress, TerminalArgumentParser, progress_iter, progress_note, progress_status, timed_progress, progress_text, catalogue_results
+from ytmusic_download import Progress, TerminalArgumentParser, progress_iter, progress_note, progress_status, timed_progress, progress_text, catalogue_results, default_worker_count
 from ytmusic_download import read_lastfm_config, MusicGenreResolver
 from ytmusic_download import begin_request_metrics, measured_request, finish_request_metrics, provider_request_slot, ProviderDeferred
 from ytmusic_download import refresh_lastfm_taste, refresh_lastfm_loved_taste, refresh_limusic_taste, taste_context
@@ -2458,7 +2458,7 @@ def refresh_all_taste(args):
     Progress.plan_overall(len(services))
     with Progress("Refreshing music taste (3 services)" if not preview else "Previewing music taste (3 services)",
                   len(services), track_overall=True) as progress:
-        with ThreadPoolExecutor(max_workers=len(services)) as pool:
+        with ThreadPoolExecutor(max_workers=default_worker_count(len(services))) as pool:
             futures = {}
             try:
                 for service, refresh in services:

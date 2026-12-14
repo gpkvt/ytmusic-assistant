@@ -17,10 +17,10 @@ import tempfile
 import threading
 
 from ytmusic_download import (Progress, TerminalArgumentParser, progress_text, status_print, application_version,
-                              progress_print as print, progress_input as input, record_json_result)
+                              progress_print as print, progress_input as input, record_json_result, default_worker_count)
 
-DEFAULT_WORKERS = 4
 MAX_WORKERS = 1024
+DEFAULT_WORKERS = default_worker_count(MAX_WORKERS)
 SMB_FILESYSTEMS = {"cifs", "smb3", "fuse.gvfsd-fuse"}
 AT_FDCWD = -100
 RENAME_NOREPLACE = 1
@@ -497,7 +497,7 @@ def add_copy_options(parser, *, standalone=False):
                         help="LAME VBR quality (0 best, 9 smallest; default 2)")
     parser.add_argument("--workers", "-j", type=worker_count,
                         default=DEFAULT_WORKERS if standalone else None, metavar=f"1-{MAX_WORKERS}",
-                        help=f"Parallel conversion/transfer/publication jobs (default {DEFAULT_WORKERS}, "
+                        help=f"Parallel conversion/transfer/publication jobs (default available CPU cores: {DEFAULT_WORKERS}, "
                              f"maximum {MAX_WORKERS}; subject to system resources)")
     if not standalone:
         parser.add_argument("--require-smb", action="store_true",

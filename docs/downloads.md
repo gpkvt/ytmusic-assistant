@@ -307,7 +307,9 @@ Repeat the original download command to continue recovery.
 
 ## Parallel downloads
 
-The downloader starts with at most two simultaneous workers and spaces new transfer or replacement-recording lookup admissions by at least three seconds. yt-dlp also uses one-second extractor-request spacing, a two-second pre-download delay, and at most one retry per configured HTTP, fragment and extractor retry category with a ten-second retry delay.
+Independent local probes, catalogue reads, duplicate-size comparisons, artwork jobs and manifest checks default to the number of logical CPUs available to the process (respecting Linux CPU affinity), bounded by the available work where known. Explicit MP3 sync worker overrides and all provider pacing and per-origin ceilings remain in effect. Dependent writes and phase transitions remain serialized.
+
+The downloader starts with the available CPU core count capped at two simultaneous workers and spaces new transfer or replacement-recording lookup admissions by at least three seconds. yt-dlp also uses one-second extractor-request spacing, a two-second pre-download delay, and at most one retry per configured HTTP, fragment and extractor retry category with a ten-second retry delay.
 
 Enable detailed yt-dlp output and active worker messages with:
 

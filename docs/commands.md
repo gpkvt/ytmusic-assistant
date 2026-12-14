@@ -767,7 +767,7 @@ ytmusic-assistant 'Refresh taste'
 `Refresh Taste status` and `Refresh taste from all services` are aliases. The command
 refreshes Last.fm recent (up to 10,000 scrobbles), loved and all-time profiles,
 ListenBrainz recent (up to ten pages of 1,000 listens) and love/hate feedback, and
-both Limusic time windows. Independent services run concurrently with at most three
+both Limusic time windows. Independent services run concurrently with the available CPU core count, capped at three
 workers; requests within each provider still obey its pacing and cooldowns, and
 completed aggregate snapshots are saved serially. Progress identifies the service,
 current phase, processed count or musical item, and completed service count.
@@ -1151,7 +1151,7 @@ ytmusic-assistant --json --sync-mp3 --destination /media/usb/Music --quality 0 -
 | `--sync-mp3`, `--copy-mp3` | Add missing MP3 files; also accepts the text commands Copy MP3, Sync MP3, Copy music as MP3 and Sync music as MP3 |
 | `--source DIR` | Source directory (default ~/Music) |
 | `--destination DIR` | Required existing destination directory; cannot overlap source |
-| `--workers N`, `-j N` | 1–1024 concurrent jobs, default 4 |
+| `--workers N`, `-j N` | 1–1024 concurrent jobs, default available CPU cores (maximum 1024) |
 | `--quality N` | LAME VBR quality 0–9, default 2 |
 | `--require-smb` | Require an SMB/GVFS destination mount, recommended for NAS synchronization |
 
@@ -1168,4 +1168,4 @@ python3 sync_mp3.py --yes
 python3 sync_mp3.py --workers 1024 --yes
 ```
 
-`--workers` (alias `-j`) accepts 1–1024 concurrent conversion/transfer/publication jobs; the default is 4. Actual concurrency is subject to available system and NAS resources.
+`--workers` (alias `-j`) accepts 1–1024 concurrent conversion/transfer/publication jobs; the default is the number of logical CPU cores available to the process (respecting Linux CPU affinity), capped at 1024. Actual concurrency is subject to available system and NAS resources.
