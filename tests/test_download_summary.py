@@ -1394,7 +1394,7 @@ def test_session_input_restores_terminal_and_does_not_log_answer(monkeypatch, in
             assert dl.progress_input("Continue?") == "qes"
         assert dl.Progress._operation.prompt_question is None
         assert dl.Progress._paused == 0
-        assert dl.Progress._operation.diagnostics == ["Continue?"]
+        assert dl.Progress._operation.diagnostics == ["⠿ Continue?"]
         assert "qes" not in output.getvalue() and "secret" not in output.getvalue()
         assert changed.call_args.args[2] == original
 
