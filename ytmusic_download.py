@@ -8849,7 +8849,7 @@ def metadata_search_match(yt, entry):
         if album and norm(release_name) != norm(album):
             continue
         seconds = expected_audio_duration(row)
-        if seconds is None or not math.isfinite(seconds) or not duration_matches(duration, row):
+        if seconds is None or not math.isfinite(seconds) or seconds <= 0 or not duration_matches(duration, row):
             continue
         matches[(vid, ident)] = row
     return next(iter(matches.values())) if len(matches) == 1 else None
@@ -8997,7 +8997,7 @@ def add_missing_library_metadata(yt, model, args, confirm=input, *, root=None, c
     # All pre-confirmation cache activity is read-only.
     with AudioTagCache(root=root, config=config, preview=True) as scan:
         Progress.start_phase(phases[0])
-        paths = local_audio_paths(root, suffixes=GENRE_AUDIO_SUFFIXES, onerror=scan_error)
+        paths = local_audio_paths(root, suffixes=TAG_AUDIO_SUFFIXES, onerror=scan_error)
         for path, tags, error in iter_audio_tags(scan, paths, ffprobe, phases[0], lambda p: p.relative_to(root)):
             counts["scanned"] += 1
             if error is not None:
