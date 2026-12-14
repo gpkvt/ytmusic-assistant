@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'ytmusic-assistant'
 
 from ytmusic_download import open_sqlite_cache, sqlite_write, AudioTagCache, TAG_AUDIO_SUFFIXES, genre_probe, genre_probe_tags, application_version
-from ytmusic_download import Progress, progress_iter, progress_note, progress_status, timed_progress, progress_text, catalogue_results
+from ytmusic_download import Progress, TerminalArgumentParser, progress_iter, progress_note, progress_status, timed_progress, progress_text, catalogue_results
 from ytmusic_download import read_lastfm_config, MusicGenreResolver
 from ytmusic_download import begin_request_metrics, measured_request, finish_request_metrics, provider_request_slot, ProviderDeferred
 from ytmusic_download import refresh_lastfm_taste, refresh_lastfm_loved_taste, refresh_limusic_taste, taste_context
@@ -3365,14 +3365,6 @@ def capture_json_stdout(output):
                 os.close(saved_fd)
 
 
-class TerminalArgumentParser(argparse.ArgumentParser):
-    def error(self, message):
-        if Progress._session_root is not None:
-            status_print("failure", f"Error: {message}", file=sys.stderr)
-            raise SystemExit(2)
-        return super().error(message)
-
-
 class JsonArgumentParser(argparse.ArgumentParser):
     def error(self, message):
         status_print("failure", f"Error: {message}", file=sys.stderr)
@@ -3493,7 +3485,7 @@ def _main(*, json_output=False):
     except DownloadError:
         inspection = None
     if json_output or (inspection and inspection[0] != "status_view"):
-        return _run_main(args, parser)
+        return Progress.run_plain(lambda: _run_main(args, parser))
     return Progress.run_terminal(lambda: _run_main(args, parser))
 
 
@@ -3515,8 +3507,6 @@ def _run_main(args, parser):
             parser.error('MP3 sync is a standalone local copy operation')
         if args.destination is None:
             parser.error('MP3 sync requires --destination')
-        Progress.enabled = not args.no_progress
-        Progress.configure_options(args)
         return run_sync(args)
     if args.require_smb or any(value is not None for value in
                               (args.source, args.destination, args.quality, args.workers)):
@@ -3525,8 +3515,6 @@ def _run_main(args, parser):
             args.refresh_genres, args.benchmark_genres, args.hardlink_identical,
             args.complete_albums is not None, args.complete_all_albums, args.refresh_tag_cache, args.download_artwork, args.number_album_tracks, args.recheck, args.resume)):
         parser.error("--json requires a single command or maintenance action; use the interactive shell without --json")
-    Progress.enabled = not args.no_progress
-    Progress.configure_options(args)
     if args.recheck and any((args.refresh_genres, args.benchmark_genres, args.hardlink_identical,
                              args.refresh_tag_cache, args.download_artwork, args.number_album_tracks, args.resume)):
         parser.error('--recheck requires album completion')
