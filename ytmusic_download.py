@@ -2199,6 +2199,46 @@ def parallel_results(items, title, function, label=str, *, workers=None, capture
                 future.cancel()
 
 
+def browser_auth_snapshot(auth_text):
+    import json
+
+    try:
+        headers = json.loads(auth_text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(headers, dict):
+        return None
+    lower = {key.casefold(): value for key, value in headers.items()}
+    if not isinstance(lower.get("cookie"), str) or not isinstance(lower.get("authorization"), str):
+        return None
+    if "SAPISIDHASH" not in lower["authorization"]:
+        return None
+    return json.dumps(headers)
+
+
+def configure_catalogue_reads(yt, auth_text, client_type):
+    """Opt in to isolated read-only sessions for existing browser authentication."""
+    auth_text = browser_auth_snapshot(auth_text)
+    if auth_text is None:
+        return
+
+    def factory():
+        from functools import partial
+        from requests import Session
+
+        session = Session()
+        session.request = partial(session.request, timeout=30)
+        try:
+            # Each worker gets its own headers, mutable context and HTTP session.
+            client = client_type(auth_text, requests_session=session)
+        except BaseException:
+            session.close()
+            raise
+        return client, session.close
+
+    yt._assistant_read_factory = factory
+
+
 def catalogue_results(yt, items, title, function, label=str, *, capture_errors=False, restored=0,
                       stack_items=False, phase_rate=False):
     """Run independent read-only catalogue jobs with isolated client sessions.
@@ -8938,6 +8978,15 @@ def orphan_youtube_evidence(yt):
         if rating == "INDIFFERENT":
             neutral.add(key)
         elif rating == "DISLIKE" and not liked and not playlist:
+            # Do not use uploader names or partially parsed credits as
+            # negative evidence for a local musical recording.
+            raw_artists = row.get("artists")
+            if (not isinstance(raw_artists, list) or not raw_artists
+                    or any(not isinstance(artist, dict)
+                           or not isinstance(artist.get("name"), str)
+                           or MusicMetadataTagger.missing(artist["name"])
+                           for artist in raw_artists)):
+                return
             album = row.get("album")
             album = album.get("name") if isinstance(album, dict) else album
             album = norm(album) if isinstance(album, str) and not MusicMetadataTagger.missing(album) else ""
@@ -8961,12 +9010,14 @@ def orphan_youtube_evidence(yt):
             raise DownloadError("Invalid YouTube Music library playlist identity; no files moved.")
         if pid != "LM" and pid not in playlists:
             playlists.append(pid)
-    # A standalone cleanup uses one authenticated client; do not share its
-    # mutable headers or session between threads.
-    with Progress("Checking YouTube Music playlist references", len(playlists)) as progress:
-        for pid in progress.items(playlists):
-            for row in playlist_tracks(api(yt.get_playlist, pid, limit=None)):
-                collect(row, playlist=True)
+    # The shared catalogue reader isolates browser-authenticated clients;
+    # unsupported authentication modes use its serial fallback.
+    for _, tracks in catalogue_results(
+            yt, playlists, "Checking YouTube Music playlist references",
+            lambda client, pid: playlist_tracks(api(client.get_playlist, pid, limit=None)),
+            stack_items=True):
+        for row in tracks:
+            collect(row, playlist=True)
 
     disliked = {
         key: albums for key, albums in negative.items()
@@ -9006,6 +9057,7 @@ def orphan_youtube_feedback(config, auth=None):
         with Session() as session:
             session.request = partial(session.request, timeout=30)
             yt = YTMusic(auth_text, requests_session=session)
+            configure_catalogue_reads(yt, auth_text, YTMusic)
             disliked, loved, protected = orphan_youtube_evidence(yt)
         return disliked, loved, protected, True
     except DownloadError:
