@@ -210,7 +210,7 @@ class Progress:
     _worker = threading.local()
     _operation = None
     _session_root = None
-    ERROR_ROWS = 12
+    ERROR_ROWS = 16
     DIAGNOSTIC_HISTORY_SIZE = 4096
     COLLECTION_MIN_HEIGHT = 32
     COLLECTION_MIN_WIDTH = 72
@@ -1061,7 +1061,7 @@ class Progress:
         return title + " " * (width - terminal_cells(title) - len(hint)) + hint
 
     def diagnostic_capacity(self, height):
-        """Reserve twelve rows where possible, keeping headers and an item."""
+        """Reserve at most sixteen display rows, keeping headers and an item."""
         return min(self.ERROR_ROWS, max(0, height - 3 - self.application_header_rows(height)))
 
     @staticmethod
@@ -1484,7 +1484,7 @@ class Progress:
         return self.dashboard_layout(width, height)[0]
 
     def message_layout(self, width, height, dashboard):
-        """Share spare body rows with session messages; return exact pane geometry."""
+        """Reserve a fixed message pane and return exact viewport coordinates."""
         overall = Progress._operation
         first = self.application_header_rows(height) + len(dashboard) + bool(dashboard)
         available = max(0, height - 1 - first)
@@ -1492,11 +1492,13 @@ class Progress:
         prompting = overall.prompt_question is not None
         session = Progress._session_root is not None
         if session and Progress._session_root.session_exit_code is not None:
-            phase = []
+            reserved = min(self.ERROR_ROWS, available)
+            phase = [""] * (available - reserved)
         elif session and prompting:
             # The question is already in the transcript. Only the editor
             # belongs to the prompt area, except in a one-row body.
             phase = self.prompt_lines(width, 1, inline_question=available == 1) if available else []
+            reserved = min(self.ERROR_ROWS, available - len(phase))
         else:
             separator = session and not prompting and available >= 3
             if separator:
@@ -1506,17 +1508,17 @@ class Progress:
             phase_height = available - reserved - int(separator)
             phase = (self.prompt_lines(width, phase_height) if prompting
                      else self.phase_lines(width, phase_height)) if phase_height else []
+            # Keep unused worker rows blank rather than growing the message
+            # pane. The separator remains at a fixed row above that pane.
+            phase += [""] * (phase_height - len(phase))
             if separator:
                 phase.append(("─" if self.unicode_symbols() else "-") * width)
-            elif not session:
-                phase += [""] * (phase_height - len(phase))
-        if session:
-            reserved = available - len(phase)
-        # In a session, active workers stay at the top and the prompt stays
-        # immediately above the footer. Legacy non-session layouts are unchanged.
+        # During input, position the capped message pane and editor together
+        # at the bottom. The unused rows precede the messages, not the editor.
         messages_first = prompting if session else not dashboard
-        message_start = first if messages_first else first + len(phase)
-        phase_start = first + reserved if messages_first else first
+        spare = max(0, available - reserved - len(phase))
+        message_start = first + spare if messages_first else first + len(phase)
+        phase_start = message_start + reserved if messages_first else first
         return phase, phase_start, reserved, message_start
 
     def overall_line(self, width):
@@ -1557,9 +1559,12 @@ class Progress:
                 live_session = (Progress._session_root is not None
                                 and Progress._session_root.session_exit_code is None)
                 diagnostic_rows = padding + errors if live_session else errors + padding
-                body = diagnostic_rows + phase if message_start < phase_start else phase + diagnostic_rows
-                return header + collection + ([""] if collection else []) + body + [
-                    self.overall_line(width)]
+                top = header + collection + ([""] if collection else [])
+                if message_start < phase_start:
+                    body = [""] * (message_start - len(top)) + diagnostic_rows + phase
+                else:
+                    body = phase + diagnostic_rows
+                return top + body + [self.overall_line(width)]
             if overall is not None and overall.prompt_question is not None:
                 return self.prompt_lines(width, height)
             if overall is not None and Progress._session_root is not None and Progress._session_root.session_exit_code is not None:
