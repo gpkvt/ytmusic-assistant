@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Resolve case-insensitive MP3 synchronization filename conflicts using deterministic disambiguating suffixes, reuse existing destination directory casing, and protect existing case variants during planning and publication.
+
 - Add offline native Zsh tab completion for CLI flags, option values, paths and natural-language request templates, installed by source setup and Debian packages.
 
 - Add explicit recoverable local artist-song and playlist deletion with exact matching, local playlist backups, safe previews and scoped resume.

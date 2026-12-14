@@ -603,10 +603,17 @@ extensions changed to `.mp3`. Existing nonempty regular destination files are
 skipped, not updated or checked for audio integrity. A native MP3 is copied
 without transcoding; other supported audio is encoded using LAME VBR quality
 2 by default (common tags and attached pictures are mapped). Sidecar images,
-playlists and hidden files are not copied. Ambiguous source extensions or
-case-insensitive output collisions are reported instead of silently choosing a
-file, except that a unique native MP3 wins over other encodings of the exact
-same output path. Originals and existing destination files are never deleted.
+playlists and hidden files are not copied. Ambiguous sources with different audio formats at the exact same output path
+are still reported, unless a native MP3 is available. Case-only filename or
+extension variants receive distinct deterministic `[case-…]` filename suffixes
+where needed. Existing exact-case destinations are preferred for an unambiguous
+source; a single existing case-insensitive match is skipped for non-conflicting
+sources. Case-only directory aliases share one destination directory, using the
+existing spelling or a deterministic planned spelling. If several existing
+entries already differ only by case, the affected path is reported as ambiguous
+rather than overwritten. Suffixes are stable for an unchanged source tree;
+changing the collision group can change its planned names, but never deletes
+existing files. Originals and existing destination files are never deleted.
 New files are staged and checked before a no-clobber move. A disconnected
 share, interrupted transfer or full drive may leave a hidden staging file;
 a later run skips staging files and can retry the missing MP3.

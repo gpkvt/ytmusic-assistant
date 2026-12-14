@@ -418,3 +418,117 @@ def test_generic_copy_local_directory(tmp_path, monkeypatch):
     (source / "song.mp3").write_bytes(b"changed")
     assert sync_mp3.run_sync(args) == 0
     assert (target / "song.mp3").read_bytes() == b"synthetic audio"
+
+
+def test_casefold_conflicts_get_stable_distinct_outputs(tmp_path):
+    source, root = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    root.mkdir()
+    for name in ("Song.flac", "song.webm", "SONG.opus", "Other.mp3"):
+        (source / name).write_bytes(name.encode())
+    pending, skipped, failures = sync_mp3.plan(source, root)
+    assert not failures and skipped == 0 and len(pending) == 4
+    outputs = {path.name: target.name for path, target in pending}
+    assert len({name.casefold() for name in outputs.values()}) == 4
+    assert sum("[case-" in name for name in outputs.values()) == 2
+    assert outputs["Other.mp3"] == "Other.mp3"
+    assert {path.name: target.name for path, target in sync_mp3.plan(source, root)[0]} == outputs
+    for path, target in pending:
+        target.write_bytes(path.read_bytes())
+    assert sync_mp3.plan(source, root) == ([], 4, [])
+    assert {target.name: target.read_bytes() for _, target in pending} == {
+        name: source_name.encode() for source_name, name in outputs.items()}
+
+
+def test_existing_case_variant_is_not_overwritten(tmp_path):
+    source, root = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    root.mkdir()
+    (source / "Title.flac").write_bytes(b"first")
+    (source / "title.webm").write_bytes(b"second")
+    existing = root / "title.mp3"
+    existing.write_bytes(b"preserved")
+    pending, skipped, failures = sync_mp3.plan(source, root)
+    assert not failures and skipped == 1 and len(pending) == 1
+    path, target = pending[0]
+    assert path.name == "Title.flac"
+    assert "[case-" in target.name
+    assert existing.read_bytes() == b"preserved"
+    target.write_bytes(b"first")
+    assert sync_mp3.plan(source, root) == ([], 2, [])
+
+
+def test_casefold_directory_alias_and_existing_file(tmp_path):
+    source, root = tmp_path / "source", tmp_path / "target"
+    (source / "Artist" / "Album").mkdir(parents=True)
+    (source / "artist" / "album").mkdir(parents=True)
+    (root / "ARTIST" / "ALBUM").mkdir(parents=True)
+    (source / "Artist" / "Album" / "Existing.flac").write_bytes(b"source")
+    (source / "artist" / "album" / "New.webm").write_bytes(b"new")
+    (root / "ARTIST" / "ALBUM" / "EXISTING.MP3").write_bytes(b"preserved")
+    pending, skipped, failures = sync_mp3.plan(source, root)
+    assert not failures and skipped == 1
+    assert pending == [(source / "artist" / "album" / "New.webm",
+                        root / "ARTIST" / "ALBUM" / "New.mp3")]
+
+
+def test_extension_case_variants_remain_distinct(tmp_path):
+    source, root = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    root.mkdir()
+    (source / "Track.MP3").write_bytes(b"one")
+    (source / "Track.mp3").write_bytes(b"two")
+    pending, skipped, failures = sync_mp3.plan(source, root)
+    assert not failures and skipped == 0 and len(pending) == 2
+    assert len({target.name.casefold() for _, target in pending}) == 2
+    assert all("[case-" in target.name for _, target in pending)
+    for path, target in pending:
+        target.write_bytes(path.read_bytes())
+    assert sync_mp3.plan(source, root) == ([], 2, [])
+
+
+def test_casefold_transfer_rechecks_new_existing_file(tmp_path, monkeypatch):
+    source = tmp_path / "song.flac"
+    root = tmp_path / "destination"
+    root.mkdir()
+    target = root / "Song.mp3"
+    other_case = root / "SONG.MP3"
+
+    def convert(source, output, quality):
+        output.write_bytes(b"new")
+        other_case.write_bytes(b"existing")
+
+    monkeypatch.setattr(sync_mp3, "mounted_identity", lambda root: (1, 2))
+    monkeypatch.setattr(sync_mp3, "convert", convert)
+    assert not sync_mp3.transfer(source, target, root, (1, 2), 2)
+    assert other_case.read_bytes() == b"existing"
+    assert list(root.iterdir()) == [other_case]
+
+
+def test_casefold_conflict_reserves_natural_output_names(tmp_path):
+    source, root = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    root.mkdir()
+    (source / "A.flac").write_bytes(b"one")
+    (source / "a.webm").write_bytes(b"two")
+    relative = sync_mp3.conflict_relative(sync_mp3.Path("a.mp3"), sync_mp3.Path("a.webm"), set())
+    (source / relative).write_bytes(b"third")
+    pending, skipped, failures = sync_mp3.plan(source, root)
+    assert not failures and skipped == 0 and len(pending) == 3
+    assert len({target.name.casefold() for _, target in pending}) == 3
+    assert any(path.name == relative.name and target.name == relative.name
+               for path, target in pending)
+
+
+def test_ambiguous_casefold_destination_is_preserved(tmp_path):
+    source, root = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    root.mkdir()
+    (source / "Track.flac").write_bytes(b"audio")
+    (root / "TRACK.MP3").write_bytes(b"one")
+    (root / "track.mp3").write_bytes(b"two")
+    pending, skipped, failures = sync_mp3.plan(source, root)
+    assert not pending and skipped == 0
+    assert len(failures) == 1 and "Ambiguous case-insensitive destination" in failures[0]
+    assert (root / "TRACK.MP3").read_bytes() == b"one"
+    assert (root / "track.mp3").read_bytes() == b"two"

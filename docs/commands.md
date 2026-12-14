@@ -1184,7 +1184,7 @@ Normal confirmation, `--yes`, `--dry-run`, progress options and `--json` apply. 
 ## Standalone FRITZ!NAS sync
 
 From the repository checkout, run `python3 sync_mp3.py --help` for all options.
-Mount the NAS first; see [FRITZ!NAS MP3 sync](library.md#fritznas-mp3-sync) for setup, all options and examples.
+Case-only MP3 filename conflicts are disambiguated with deterministic suffixes; existing files are preserved. Ambiguous existing destination aliases and unresolved mixed-format source conflicts are reported. Mount the NAS first; see [FRITZ!NAS MP3 sync](library.md#fritznas-mp3-sync) for setup, all options and examples.
 
 ```bash
 python3 sync_mp3.py --dry-run

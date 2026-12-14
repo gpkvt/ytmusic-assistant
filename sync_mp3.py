@@ -6,6 +6,7 @@ from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecut
 import ctypes
 import errno
 from functools import lru_cache
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -195,31 +196,84 @@ def current_identity(root, identity):
     return mounted_identity(root)
 
 
-def check_directory(root, parent, create=False):
-    """Reject symlinked or non-directory components; never create the drive root."""
+def casefold_child(parent, name, cache=None):
+    """Find an existing child by casefold, even on a case-sensitive filesystem."""
+    if cache is None:
+        # The hot transfer path can use the native lookup first, including
+        # on case-insensitive SMB. Planning uses actual directory spellings.
+        exact = parent / name
+        try:
+            exact.lstat()
+            return exact
+        except FileNotFoundError:
+            pass
+    if cache is not None and parent in cache:
+        names = cache[parent]
+    else:
+        names = defaultdict(list)
+        try:
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    names[entry.name.casefold()].append(entry.name)
+        except FileNotFoundError:
+            pass
+        if cache is not None:
+            cache[parent] = names
+    matches = names.get(name.casefold(), [])
+    if len(matches) > 1:
+        raise RuntimeError(f"Ambiguous case-insensitive destination: {parent / name}")
+    return parent / matches[0] if matches else None
+
+
+def check_directory(root, parent, create=False, *, cache=None, planned=None):
+    """Resolve existing casing, reject unsafe components, and never create the root."""
     current = root
     for part in parent.relative_to(root).parts:
-        current = current / part
-        try:
-            mode = current.lstat().st_mode
-        except FileNotFoundError:
+        child = casefold_child(current, part, cache)
+        if child is None:
+            child = current / part
+            if planned is not None:
+                key = str(child.relative_to(root)).casefold()
+                child = planned.setdefault(key, child)
             if not create:
-                return
-            current.mkdir(exist_ok=True)
-            mode = current.lstat().st_mode
-        if not stat.S_ISDIR(mode):
-            raise RuntimeError(f"Unsafe destination directory: {current}")
+                current = child
+                continue
+            child.mkdir(exist_ok=True)
+        if not stat.S_ISDIR(child.lstat().st_mode):
+            raise RuntimeError(f"Unsafe destination directory: {child}")
+        current = child
+    return current
 
 
-def existing(root, target):
-    check_directory(root, target.parent)
-    try:
-        info = target.lstat()
-    except FileNotFoundError:
+def existing(root, target, *, cache=None, planned=None):
+    parent = check_directory(root, target.parent, cache=cache, planned=planned)
+    match = casefold_child(parent, target.name, cache)
+    if match is None:
         return False
+    info = match.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
-        raise RuntimeError(f"Unsafe or empty existing destination: {target}")
+        raise RuntimeError(f"Unsafe or empty existing destination: {match}")
     return True
+
+
+def conflict_relative(relative, source_relative, reserved):
+    """Allocate a stable portable filename without colliding with natural names."""
+    digest = hashlib.sha256(os.fsencode(str(source_relative))).hexdigest()[:16]
+    attempt = 0
+    while True:
+        marker = f" [case-{digest}]" if not attempt else f" [case-{digest}-{attempt}]"
+        suffix = marker + ".mp3"
+        stem = relative.stem
+        # FAT/SMB and ordinary Linux filesystems commonly limit components
+        # to 255 bytes or characters. Do not split a Unicode code point.
+        while len(os.fsencode(stem + suffix)) > 255:
+            stem = stem[:-1]
+        candidate = relative.with_name(stem + suffix)
+        key = str(candidate).casefold()
+        if key not in reserved:
+            reserved.add(key)
+            return candidate
+        attempt += 1
 
 
 def scan(source):
@@ -252,24 +306,63 @@ def plan(source, root):
     pending, failures = [], []
     skipped = 0
     groups = scan(source)
+    # Reserve every natural output name before assigning disambiguated ones.
+    # Cache only this read-only planning pass; workers recheck the filesystem.
+    reserved = set(groups)
+    cache, planned_dirs = {}, {}
     Progress.start_phase("Checking destination")
     with Progress("Checking destination", len(groups)) as progress:
         for _, group in sorted(groups.items()):
             progress.note(group[0][1])
             try:
-                # A native MP3 wins over an alternate encoding of the same path.
-                if len({relative for _, relative in group}) != 1:
-                    raise RuntimeError(f"Case-insensitive path collision: {group[0][1]}")
-                native = [entry for entry in group if entry[0].suffix.lower() == ".mp3"]
-                choices = native or group
-                if len(choices) != 1:
-                    raise RuntimeError(f"Multiple sources for {group[0][1]}")
-                path, relative = choices[0]
-                target = root / relative
-                if existing(root, target):
-                    skipped += 1
-                else:
-                    pending.append((path, target))
+                exact = defaultdict(list)
+                for path, relative in group:
+                    exact[relative].append((path, relative))
+                candidates = []
+                for relative, entries in sorted(exact.items(), key=lambda item: str(item[0])):
+                    # Prefer native MP3 over alternate encodings of the exact
+                    # same path, but retain case-only variants of one format.
+                    native = [entry for entry in entries if entry[0].suffix.lower() == ".mp3"]
+                    choices = native or entries
+                    if len({path.suffix.casefold() for path, _ in choices}) > 1:
+                        failures.append(f"Multiple sources for {relative}")
+                        continue
+                    candidates.extend(choices)
+                if not candidates:
+                    continue
+                candidates.sort(key=lambda entry: (str(entry[1]), str(entry[0].relative_to(source))))
+                colliding = len(exact) > 1 or len(candidates) > 1
+                parent = check_directory(root, root / candidates[0][1].parent,
+                                         cache=cache, planned=planned_dirs)
+                natural = casefold_child(parent, candidates[0][1].name, cache)
+                plain = candidates[0] if not colliding else None
+                if colliding:
+                    if natural is not None:
+                        # Keep an existing exact-case spelling for at most one
+                        # source; never guess between several source variants.
+                        matches = [entry for entry in candidates
+                                   if entry[1] == natural.relative_to(root)]
+                        if not matches:
+                            matches = [entry for entry in candidates
+                                       if entry[1].name == natural.name]
+                        if len(matches) == 1:
+                            plain = matches[0]
+                    elif len(exact) == len(candidates):
+                        # A stable winner retains its original name when the
+                        # competing natural names have distinct spellings.
+                        plain = candidates[0]
+                for entry in candidates:
+                    path, relative = entry
+                    try:
+                        if entry != plain:
+                            relative = conflict_relative(relative, path.relative_to(source), reserved)
+                        target = parent / relative.name
+                        if existing(root, target, cache=cache, planned=planned_dirs):
+                            skipped += 1
+                        else:
+                            pending.append((path, target))
+                    except (OSError, RuntimeError) as error:
+                        failures.append(str(error))
             except (OSError, RuntimeError) as error:
                 failures.append(str(error))
             finally:
@@ -345,7 +438,7 @@ def transfer(source, target, root, identity, quality, stop=None, progress=None):
         # check_directory still rejects symlinks and non-directory components.
         require_running(stop)
         require_mount(root, identity)
-        check_directory(root, target.parent, create=True)
+        target = check_directory(root, target.parent, create=True) / target.name
         if existing(root, target):
             return False
         fd, name = tempfile.mkstemp(prefix=".ytmusic-sync-", suffix=".part",
