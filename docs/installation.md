@@ -23,6 +23,19 @@ A Google account with access to YouTube Music is required for authenticated play
 
 YouTube Music Premium is not required for basic functionality. Some audio formats and catalogue content may require an eligible Premium account.
 
+## Zsh tab completion
+
+Source installs and updates place `_ytmusic-assistant` in `${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions`. Add the following to `~/.zshrc` before its existing `compinit` invocation (or add both lines if you do not already initialize completion):
+
+```zsh
+fpath=("${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions" $fpath)
+autoload -Uz compinit && compinit
+```
+
+Debian packages install the completion in `/usr/share/zsh/vendor-completions`, normally already on `fpath`. Restart Zsh after installation. If an existing completion cache does not discover it, remove that cache or run `compinit -D` in the current shell.
+
+The installer does not change shell configuration or require Zsh to be installed. Completion uses static command templates and native Zsh option, choice and file/directory completion; it does not start the assistant, read its account credentials or call external services. For music requests, complete a quoted request prefix and then add any required title, artist, playlist or other argument yourself.
+
 ## Installation
 
 ### Debian package (versioned releases)

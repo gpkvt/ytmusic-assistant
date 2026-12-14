@@ -46,7 +46,8 @@ def test_release_artifacts(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     for name in ("VERSION", "PR_NUMBER", "README.md", "AGENTS.md", "CHANGELOG.md", "Makefile",
-                 "install.sh", "ytmusic-assistant", "ytmusic_download.py", "ytmusic_reports.py", "requirements.txt",
+                 "install.sh", "ytmusic-assistant", "ytmusic_download.py", "ytmusic_reports.py", "sync_mp3.py", "requirements.txt",
+                 "completions/_ytmusic-assistant",
                  "requirements-docs.txt", "mkdocs.yml", ".gitignore",
                  "docs/index.md", "scripts/build-release.sh", ".github/workflows/release.yml",
                  "tests/test_release.py"):
@@ -73,6 +74,8 @@ def test_release_artifacts(tmp_path):
     share = extracted / "usr/share/ytmusic-assistant"
     assert (share / "VERSION").read_text().strip() == version
     assert (extracted / "usr/bin/ytmusic-assistant-setup").is_file()
+    completion = extracted / "usr/share/zsh/vendor-completions/_ytmusic-assistant"
+    assert completion.read_bytes() == (ROOT / "completions/_ytmusic-assistant").read_bytes()
     pr = (ROOT / "PR_NUMBER").read_text().strip()
     assert (share / "PR_NUMBER").read_text().strip() == pr
     assert run(sys.executable, str(share / "ytmusic-assistant"), "--version").stdout.strip() == "ytmusic-assistant " + version + "+pr." + pr
@@ -80,6 +83,7 @@ def test_release_artifacts(tmp_path):
         names = tar.getnames()
         assert f"ytmusic-assistant-{version}/VERSION" in names
         assert f"ytmusic-assistant-{version}/PR_NUMBER" in names
+        assert f"ytmusic-assistant-{version}/completions/_ytmusic-assistant" in names
         assert not any(name.endswith("/browser.json") for name in names)
     run("bash", "-c", "cd dist && sha256sum -c SHA256SUMS")
     (repo / "VERSION").write_text("invalid\n")
