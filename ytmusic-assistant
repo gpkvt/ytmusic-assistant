@@ -3485,7 +3485,7 @@ def _main(*, json_output=False):
     add_copy_options(parser)
     maintenance = parser.add_mutually_exclusive_group()
     maintenance.add_argument('--sync-mp3', '--copy-mp3', action='store_true', help='Copy missing local audio as MP3 to --destination; no authentication or inference')
-    maintenance.add_argument('--resume', action='store_true', help='Resume the newest saved download or maintenance checkpoint (normal confirmation applies)')
+    maintenance.add_argument('--resume', action='store_true', help='Choose a saved download or maintenance checkpoint (noninteractive: newest; normal confirmation applies)')
     maintenance.add_argument('--clean-resume', action='store_true', help='Discard managed download and maintenance resume files and journals after confirmation; preserve audio and manual retry files')
     maintenance.add_argument('--refresh-genres', action='store_true', help='Refresh genre tags only in ~/Music recursively; no downloads or playlist changes')
     maintenance.add_argument('--benchmark-genres', action='store_true', help='Compare local genre inference batch sizes 4, 8, 16, 32, 64 and 128 without audio/cache changes')
@@ -3638,8 +3638,9 @@ def restore_operation_args(args, recipe):
 
 
 def _run_main(args, parser):
-    """Select the newest managed download or maintenance recipe, then run normally."""
-    from ytmusic_download import find_resume_files, resume_file_identity
+    """Choose one managed download or maintenance recipe, then run normally."""
+    from ytmusic_download import choose_resume
+    import shlex
     command = ' '.join(args.command)
     try:
         # Never replace explicit commands or maintenance with an automatic resume.
@@ -3647,19 +3648,37 @@ def _run_main(args, parser):
             "sync_mp3", "refresh_genres", "benchmark_genres", "hardlink_identical",
             "complete_all_albums", "refresh_tag_cache", "download_artwork",
             "number_album_tracks", "recheck", "clean_resume")) or args.complete_albums is not None
-        if not maintenance and not command and (args.resume or not args.no_resume_notice):
-            operations = find_operation_resumes(CONFIG)
-            if operations:
-                newest_time, path, recipe = operations[0]
-                downloads = find_resume_files(CONFIG)
-                newest_download = max((identity[2] for p in downloads
-                                       if (identity := resume_file_identity(p, CONFIG)) is not None), default=-1)
-                if newest_time >= newest_download and (args.resume or (not args.json and sys.stdin.isatty())):
+        if args.resume and (maintenance or command):
+            parser.error('--resume cannot be combined with another music request or maintenance action')
+        interactive = sys.stdin.isatty()
+        auto_resume = not maintenance and not command and not args.no_resume_notice and not args.json and interactive
+        if args.resume or auto_resume:
+            explicit = args.resume
+            choice, found = choose_resume(CONFIG, interactive=interactive, confirm=input)
+            if choice is not None:
+                _, path, recipe, identity, _ = choice
+                if recipe is not None:
                     restore_operation_args(args, recipe)
                     if args.dry_run:
                         status_print("info", f"Previewing saved operation: {path}", file=sys.stderr)
                     return run_resumable_operation(CONFIG, recipe, args,
                         lambda: _run_main_impl(args, parser), path=path)
+                args.resume = False
+                args.no_resume_notice = True
+                args._selected_resume_identity = identity
+                args.command = ["Download retry file " + shlex.quote(str(path))]
+                status_print("info", f"Selected checkpoint: {progress_text(path)}. Normal download confirmation applies.",
+                             file=sys.stderr)
+                return _run_main_impl(args, parser)
+            if explicit:
+                if not found:
+                    raise AssistantError("No saved download or maintenance resume checkpoint found.")
+                status_print("info", "Resume cancelled; checkpoints retained.", file=sys.stderr)
+                return 0
+            if found:
+                # A cancelled automatic selection proceeds to the ordinary
+                # shell without asking again or discarding any saved work.
+                args.no_resume_notice = True
         if not args.clean_resume and not _clean_resume_request(command) and not args.no_resume_notice:
             operations = find_operation_resumes(CONFIG)
             if operations:
@@ -3744,27 +3763,12 @@ def _run_main_impl(args, parser):
         parser.error('--resume cannot be combined with another music request')
     begin_request_metrics(not args.dry_run and not args.benchmark_genres)
     try:
-        if args.resume or not args.no_resume_notice:
+        if not args.no_resume_notice:
             from ytmusic_download import find_resume_files
-            import shlex
             checkpoints = find_resume_files(CONFIG)
-            if args.resume:
-                if not checkpoints:
-                    raise AssistantError("No saved download resume checkpoint found.")
-                args.command = ["Download retry file " + shlex.quote(str(checkpoints[0]))]
-            elif checkpoints:
-                # A normal interactive launch continues the newest saved
-                # download, but explicit commands and maintenance win.
-                auto_resume = (not args.command and not args.json and sys.stdin.isatty()
-                               and not any((args.refresh_genres, args.benchmark_genres,
-                                            args.hardlink_identical, args.refresh_tag_cache,
-                                            args.download_artwork, args.number_album_tracks)))
-                if auto_resume:
-                    args.command = ["Download retry file " + shlex.quote(str(checkpoints[0]))]
-                action = ("Loading checkpoint; normal download confirmation applies."
-                          if auto_resume else "Use --resume to continue.")
+            if checkpoints:
                 status_print("info", f"Found {len(checkpoints)} download resume checkpoint(s); newest: "
-                             f"{progress_text(checkpoints[0])}. {action}", file=sys.stderr)
+                             f"{progress_text(checkpoints[0])}. Use --resume to choose.", file=sys.stderr)
         command = ' '.join(args.command)
         if _missing_metadata_request(command) and (
                 any(getattr(args, name, False) for name in (

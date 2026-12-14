@@ -12236,6 +12236,83 @@ def find_operation_resumes(config):
     return sorted(found, reverse=True)
 
 
+def resume_choices(config):
+    """Discover validated automatic recipes across both families, newest first."""
+    from types import SimpleNamespace
+    choices = []
+    for path in find_resume_files(config):
+        identity = resume_file_identity(path, config)
+        if identity is None:
+            continue
+        options = SimpleNamespace()
+        try:
+            targets, fmt = read_retry_file(path, options, automatic=True)
+        except DownloadError:
+            continue
+        if resume_file_identity(path, config) != identity:
+            continue
+        if options.resume_minimum is not None:
+            scope = ("Complete all albums" if options.resume_canonical else
+                     f"Download albums with at least {options.resume_minimum} local songs")
+        else:
+            tracks = sum(len(target.get("track_ids", [])) for target in targets)
+            scope = f"Download: {len(targets):,} target(s)"
+            if tracks:
+                scope += f", {tracks:,} saved track ID(s)"
+            if options.resume_canonical:
+                scope += ", canonical albums"
+        choices.append((identity[2], path, None, identity, f"{scope} [{fmt}]"))
+    for _, path, _ in find_operation_resumes(config):
+        try:
+            recipe, identity = read_operation_resume(path, config)
+        except DownloadError:
+            continue
+        label = operation_resume_command(recipe) or "Download missing artwork"
+        if recipe["kind"] == "sync":
+            label += " to " + recipe["options"]["destination"]
+        choices.append((identity[3], path, recipe, identity, label))
+    return sorted(choices, key=lambda entry: (entry[0], entry[1].name), reverse=True)
+
+
+def choose_resume(config, *, interactive, confirm=input):
+    """List every usable recipe before an interactive selection; do not modify any."""
+    from datetime import datetime
+    choices = resume_choices(config)
+    if not choices:
+        return None, False
+    if interactive:
+        status_print("info", f"Found {len(choices)} resume checkpoint(s); select one:", file=sys.stderr)
+        for number, (modified, path, _, _, label) in enumerate(choices, 1):
+            timestamp = datetime.fromtimestamp(modified / 1_000_000_000).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+            print(f"{number:>{len(str(len(choices)))}}. {timestamp} | {label} | {path.name}",
+                  file=sys.stderr)
+        while True:
+            try:
+                answer = confirm("Resume checkpoint number [1 = newest, 0 = cancel]: ").strip()
+            except EOFError:
+                return None, True
+            if answer == "0":
+                return None, True
+            if not answer:
+                number = 1
+            elif re.fullmatch(r"[0-9]+", answer) and len(answer) <= len(str(len(choices))):
+                number = int(answer)
+            else:
+                number = -1
+            if 1 <= number <= len(choices):
+                choice = choices[number - 1]
+                break
+            status_print("warning", "Enter a listed checkpoint number or 0 to cancel.", file=sys.stderr)
+    else:
+        choice = choices[0]
+    _, path, recipe, identity, _ = choice
+    current = (operation_resume_identity(path, config) if recipe is not None
+               else resume_file_identity(path, config))
+    if current != identity:
+        raise DownloadError("Selected resume checkpoint changed or disappeared; select again.")
+    return choice, True
+
+
 def write_operation_resume(config, recipe):
     import json
     operation_resume_command(recipe)
@@ -13740,7 +13817,12 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         if targets_override is not None:
             raise DownloadError('Retry file cannot be combined with explicit targets.')
         managed = re.fullmatch(r"download-resume-[a-zA-Z0-9_-]+\.json", Path(retry_file).name)
+        chosen_identity = getattr(args, "_selected_resume_identity", None)
+        if chosen_identity is not None and resume_file_identity(retry_file, config) != chosen_identity:
+            raise DownloadError("Selected resume checkpoint changed or disappeared; select again.")
         selected_targets, fmt = read_retry_file(retry_file, args, automatic=bool(managed))
+        if chosen_identity is not None and resume_file_identity(retry_file, config) != chosen_identity:
+            raise DownloadError("Selected resume checkpoint changed while reading; select again.")
     else:
         selected_targets = targets_override
         fmt = setting(config, 'download-format', 'original').lower()

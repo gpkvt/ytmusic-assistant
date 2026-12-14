@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Offer a unified numbered resume chooser for all valid download and maintenance checkpoints on interactive startup and `--resume`, retaining noninteractive newest-checkpoint behavior.
+
 - Add optional live GPU utilization to the header and a horizontal separator between active workers and the message pane. Parallelize missing-metadata staging, remux and verification with bounded CPU-scaled workers, retaining serialized verified publication and SQLite updates.
 
 - Display live system load averages in the application header and prefix unmarked application stderr lines with the informational dot rectangle while retaining existing status markers and unstyled structured capture.
