@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Route restored catalogue lookup announcements to stderr, separately from active phase progress and stdout reports.
+
 - Fix false metadata-repair and genre-refresh verification failures caused by regenerated WebM/Matroska libavformat version tags; retain media hashes and unrelated tag checks, and identify actual mismatching fields.
 
 - Add Remove orphan files / --remove-orphan-files with a reasoned preview, local playlist protection, explicit ListenBrainz and cached Limusic feedback, recoverable quarantine, and scoped resume.
