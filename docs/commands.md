@@ -1236,3 +1236,19 @@ The preview lists paths, reasons and byte sizes. Confirmation (or `--yes`) moves
 WebM/Matroska metadata and genre repairs allow FFmpeg to regenerate a container-level encoder only when its EBML `MuxingApp` origin can be verified in the original and staged files (including recognized redundant muxer-version tags). This works for previously unrecognized muxer identifiers without treating arbitrary encoder credits as bookkeeping. Ambiguous or malformed container metadata remains protected. Other encoder credits, musical tags, stream properties and chapters remain protected; media stream hashes must still match. A failed preservation check now identifies the differing field names without printing embedded values, and leaves the original audio unchanged.
 
 The interactive terminal uses a shared final-result footer for compact command summaries, with elapsed time and exit code. Additional reports and diagnostics remain in stdout and stderr. The cached dashboard remains visible after a confirmed operation, with earlier messages preserved in scrollback. Plain and JSON output remain non-interactive.
+
+### Clean up stale local playlist entries
+
+Preview missing local references in all M3U/M3U8 playlists under `~/Music`:
+
+```bash
+ytmusic-assistant 'Playlist cleanup' --dry-run
+```
+
+Remove the previewed missing entries after confirmation:
+
+```bash
+ytmusic-assistant 'Playlist cleanup'
+```
+
+`Clean up local playlists` is an alias. Use `--yes` for noninteractive confirmation, `--json` for structured counts and `--resume` for an interrupted managed cleanup. Only missing in-library path occurrences and provably dangling in-library links are removed (including adjacent EXTINF metadata). Surviving hardlinks, existing audio, valid repeats, remote URLs, outside-library paths and linked or non-owned manifests are retained. Linux hardlinks do not expire. Original playlists are backed up in a private sibling directory next to the music directory; no audio or external player database is changed. Ensure the library and any storage it references are mounted before running cleanup.

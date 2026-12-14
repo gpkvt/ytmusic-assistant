@@ -8595,7 +8595,8 @@ def numbered_track_stem(path, tags, multidisc, width_total=None):
 
 
 def rename_playlist_payload(path, mapping, *, read_path=None, references=None, blocked=None,
-                            remove=False, original_out=None):
+                            remove=False, original_out=None, missing_root=None,
+                            approved_missing=None, removed_out=None):
     """Inspect exact local paths; preserve encoding, comments, repetitions and line endings."""
     from urllib.parse import unquote, urlsplit
 
@@ -8645,6 +8646,19 @@ def rename_playlist_payload(path, mapping, *, read_path=None, references=None, b
         if not value or "\x00" in value:
             raise DownloadError("Invalid local playlist entry.")
         candidate = Path(os.path.abspath(path.parent / value))
+        if missing_root is not None:
+            # Cleanup does not interpret remote/out-of-library paths as missing.
+            # Only remove the exact entries established absent on this filesystem.
+            if (approved_missing is not None and candidate not in approved_missing
+                    or not stale_local_playlist_entry(missing_root, path.parent / value, candidate)):
+                continue
+            if removed_out is not None:
+                removed_out.append(candidate)
+            lines[index] = ""
+            if index and lines[index - 1].lstrip().upper().startswith("#EXTINF:"):
+                lines[index - 1] = ""
+            changed = True
+            continue
         target = mapping.get(candidate)
         # A symlink alias into the library must not be silently broken, even
         # when lexical '..' normalization hides a symlink component.
@@ -9523,6 +9537,236 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
 
 
 
+def playlist_cleanup_request(command):
+    """Recognize explicit filesystem-only playlist cleanup."""
+    return bool(re.fullmatch(
+        r"\s*(?:playlist\s+cleanup|clean(?:up|\s+up)?\s+(?:all\s+)?(?:local\s+)?playlists)\s*[.!]?\s*",
+        command or "", re.I))
+
+
+def stale_local_playlist_entry(root, entry, candidate):
+    """Only prove absence of a local path, not unavailability of remote content."""
+    if not candidate.is_relative_to(root) or candidate == root:
+        return False
+    # Reject redirected parents, outside targets and ambiguous aliases.
+    if entry.parent.resolve() != candidate.parent:
+        return False
+    resolved = entry.resolve()
+    if not resolved.is_relative_to(root):
+        return False
+    if resolved != candidate and not candidate.is_symlink():
+        return False
+    try:
+        entry.stat()
+    except FileNotFoundError:
+        # ENOENT is evidence of absence; permission errors and other failures
+        # are not. A surviving hardlink has a regular inode and is not stale.
+        return True
+    except NotADirectoryError:
+        return False
+    return False
+
+
+def playlist_cleanup_saved_plan(work, root):
+    saved = work.get("operation-unit", ["playlist-cleanup-plan"]) if work else None
+    if saved is None:
+        return None
+
+    def relative_path(value):
+        if not isinstance(value, str) or not value or "\x00" in value:
+            raise DownloadError("Invalid saved playlist cleanup path.")
+        relative = Path(value)
+        if (not relative.parts or relative.is_absolute() or str(relative) != value
+                or any(part in (".", "..") for part in relative.parts)):
+            raise DownloadError("Unsafe saved playlist cleanup path.")
+        return root / relative
+
+    if not isinstance(saved, list):
+        raise DownloadError("Invalid saved playlist cleanup plan.")
+    result = {}
+    for row in saved:
+        if (not isinstance(row, list) or len(row) != 4
+                or not isinstance(row[1], list) or len(row[1]) != 5
+                or any(type(value) is not int for value in row[1])
+                or not isinstance(row[2], list) or not row[2]
+                or not isinstance(row[3], str) or not re.fullmatch(r"[a-f0-9]{64}", row[3])):
+            raise DownloadError("Invalid saved playlist cleanup entry.")
+        path = relative_path(row[0])
+        if path.suffix.casefold() not in {".m3u", ".m3u8"} or path in result:
+            raise DownloadError("Unsafe saved playlist cleanup manifest.")
+        result[path] = (tuple(row[1]), {relative_path(p) for p in row[2]}, row[3])
+    return result
+
+
+@timed_progress("Cleaning local playlists")
+def cleanup_local_playlists(args, confirm=input, *, root=None):
+    """Remove only proven missing local entries; never change audio files."""
+    import hashlib
+
+    root = Path(root if root is not None else Path.home() / "Music").absolute()
+    if not root.is_dir() or root.is_symlink() or root.resolve() != root:
+        raise DownloadError("Music directory missing or a symbolic link.")
+    root_info = root.stat()
+    root_identity = (root_info.st_dev, root_info.st_ino)
+
+    def verify_root():
+        info = root.stat()
+        if root.resolve(strict=True) != root or (info.st_dev, info.st_ino) != root_identity:
+            raise DownloadError("Music directory changed; playlists retained.")
+
+    def digest(raw):
+        return hashlib.sha256(raw).hexdigest()
+
+    work = operation_resume_work()
+    approved = playlist_cleanup_saved_plan(work, root)
+    counts = dict(scanned=0, candidates=0, entries_missing=0, playlists_updated=0,
+                  entries_removed=0, already_updated=0, unsafe=0, failed=0)
+    backup_root = None
+
+    def report(cancelled=False):
+        command_summary(f"Playlist cleanup: {counts['entries_removed']:,} removed; "
+                        f"{counts['playlists_updated']:,} playlists updated; "
+                        f"{counts['entries_missing']:,} missing; {counts['already_updated']:,} already updated; "
+                        f"{counts['unsafe']:,} unsafe; {counts['failed']:,} failed"
+                        + ("; cancelled" if cancelled else ""))
+        record_json_result("playlist_cleanup", dict(counts, dry_run=bool(args.dry_run),
+                           cancelled=cancelled, backup=str(backup_root) if backup_root else None))
+        return int(not cancelled and bool(counts["failed"]))
+
+    def inspect(path, scope=None):
+        verify_root()
+        state = delete_playlist_state(root, path)
+        if not state[3] or state[0] != state[1]:
+            if scope is not None:
+                raise DownloadError("Approved playlist is no longer writable.")
+            return "unsafe", None
+        raw, removed = [], []
+        payload = rename_playlist_payload(path, {}, read_path=state[2], original_out=raw,
+                                           missing_root=root,
+                                           approved_missing=scope[1] if scope is not None else None,
+                                           removed_out=removed)
+        if delete_playlist_state(root, path) != state:
+            raise DownloadError("Playlist changed during reading.")
+        if scope is not None:
+            if digest(raw[0]) == scope[2]:
+                return "completed", None
+            if state[0] != scope[0] or payload is None or digest(payload) != scope[2]:
+                raise DownloadError("Approved playlist or missing entries changed; retained.")
+        return "planned", (state, payload, raw[0], tuple(removed)) if payload is not None else None
+
+    def scan_error(_):
+        raise DownloadError("Cannot completely scan local playlists; no changes made.")
+
+    def failure(path, exc):
+        counts["failed"] += 1
+        status_print("failure", f"{progress_text(path.relative_to(root))}: "
+                     + progress_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__),
+                     file=sys.stderr)
+
+    phases = ("Checking local playlists", "Previewing playlist cleanup")
+    Progress.plan_phases(phases if args.dry_run else phases + (
+        "Revalidating missing entries", "Updating local playlists"))
+    Progress.start_phase(phases[0])
+    plans = {}
+    paths = approved if approved is not None else local_playlist_paths(root, scan_error)
+    for path, result in parallel_results(paths, phases[0],
+            lambda p: inspect(p, approved[p] if approved is not None else None),
+            lambda p: p.relative_to(root), capture_errors=True, stack_items=True):
+        counts["scanned"] += 1
+        if isinstance(result, Exception):
+            failure(path, result)
+            continue
+        status, plan = result
+        if status == "unsafe":
+            counts["unsafe"] += 1
+            status_print("warning", "Linked or non-owned playlist retained: " +
+                         progress_text(path.relative_to(root)), file=sys.stderr)
+        elif status == "completed":
+            counts["already_updated"] += 1
+        elif plan is not None:
+            plans[path] = plan
+
+    Progress.start_phase(phases[1])
+    counts["candidates"] = len(plans)
+    counts["entries_missing"] = sum(len(plan[3]) for plan in plans.values())
+    print("Local playlist cleanup (audio files and remote playlists are unchanged):")
+    for path, plan in plans.items():
+        print(f"  {progress_text(path.relative_to(root))}: {len(plan[3]):,} missing entries")
+        for entry in plan[3]:
+            print("    " + progress_text(entry.relative_to(root)))
+    if args.dry_run or not plans:
+        return report()
+    if not getattr(args, "yes", False) and confirm(
+            "Remove these missing entries from local playlists? [y/N] "
+            ).strip().lower() not in ("y", "yes"):
+        return report(cancelled=True)
+
+    # Freeze exact paths, manifest stamps and the expected rewritten bytes
+    # before any changes. Replays cannot add newly missing entries or playlists.
+    if approved is None:
+        saved = [[str(path.relative_to(root)), list(plan[0][0]),
+                  sorted({str(entry.relative_to(root)) for entry in plan[3]}), digest(plan[1])]
+                 for path, plan in plans.items()]
+        if work is not None:
+            work.put("operation-unit", ["playlist-cleanup-plan"], saved)
+
+    Progress.start_phase("Revalidating missing entries")
+    def revalidate(path):
+        original = plans[path]
+        scope = (original[0][0], set(original[3]), digest(original[1]))
+        status, plan = inspect(path, scope)
+        if status != "planned" or plan != original:
+            raise DownloadError("Playlist or missing entries changed since preview; retained.")
+        return True
+
+    valid = []
+    for path, result in parallel_results(plans, "Revalidating missing entries", revalidate,
+                                          lambda p: p.relative_to(root), capture_errors=True,
+                                          stack_items=True):
+        if result is True:
+            valid.append(path)
+        else:
+            failure(path, result)
+    if not valid:
+        return report()
+
+    try:
+        verify_root()
+        backup_dir = Path(tempfile.mkdtemp(prefix=".ytmusic-playlist-cleanup-", dir=root.parent))
+        backup_root = backup_dir / "playlists"
+        backup_root.mkdir(mode=0o700)
+        for directory in (backup_dir, backup_dir.parent):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except (OSError, DownloadError) as exc:
+        counts["failed"] += 1
+        status_print("failure", "Cannot prepare recoverable playlist backups; no playlists changed: "
+                     + progress_text(str(exc) if isinstance(exc, DownloadError) else type(exc).__name__),
+                     file=sys.stderr)
+        return report()
+    print("Recoverable original playlists: " + progress_text(backup_root))
+
+    Progress.start_phase("Updating local playlists")
+    for path in progress_iter(valid, "Updating local playlists", lambda p: p.relative_to(root)):
+        plan = plans[path]
+        try:
+            # Recheck missing references immediately before publication.
+            revalidate(path)
+            backup_and_update_delete_playlist(root, path, plan[:3], backup_root,
+                                              before_publish=lambda: revalidate(path))
+            counts["playlists_updated"] += 1
+            counts["entries_removed"] += len(plan[3])
+            for entry in plan[3]:
+                print(f"Removed: {progress_text(path.relative_to(root))} | "
+                      + progress_text(entry.relative_to(root)))
+        except (OSError, ValueError, UnicodeError, RuntimeError, DownloadError) as exc:
+            failure(path, exc)
+    return report()
+
+
 def delete_playlist_request(command):
     """Select a uniquely named local M3U/M3U8; never infer a remote deletion."""
     match = re.fullmatch(r"\s*(?:delete|remove)\s+(?:local\s+)?playlist\s+(.+?)\s*", command or "", re.I)
@@ -9713,7 +9957,7 @@ def delete_artist_approved_paths(work, root, artist):
     return approved
 
 
-def backup_and_update_delete_playlist(root, path, plan, backup_root):
+def backup_and_update_delete_playlist(root, path, plan, backup_root, *, before_publish=None):
     state, payload, raw = plan
     if payload is None:
         return
@@ -9747,6 +9991,8 @@ def backup_and_update_delete_playlist(root, path, plan, backup_root):
                 os.fchown(stream.fileno(), -1, state[5])
             os.fchmod(stream.fileno(), state[4])
             os.fsync(stream.fileno())
+        if before_publish is not None:
+            before_publish()
         if delete_playlist_state(root, path) != state:
             raise DownloadError("Playlist changed while updating; audio retained.")
         os.replace(temporary, path)
@@ -13606,6 +13852,7 @@ _OPERATION_COMMANDS = {
     "number-tracks": "Number album tracks", "artwork": "",
     "orphans": "Remove orphan files", "artist-delete": "Delete all songs by {artist}",
     "playlist-delete": "Delete local playlist {playlist}",
+    "playlist-cleanup": "Playlist cleanup",
     "sync": "Copy music as MP3", "taste-all": "Refresh taste",
     "taste-limusic": "Refresh Limusic taste",
     "taste-lastfm-all": "Refresh taste from all my Last.fm tracks",
@@ -13865,7 +14112,7 @@ def run_resumable_operation(config, recipe, args, callback, *, path=None):
         return callback()
     config = Path(config)
     try:
-        destructive = recipe["kind"] in {"orphans", "artist-delete", "playlist-delete"}
+        destructive = recipe["kind"] in {"orphans", "artist-delete", "playlist-delete", "playlist-cleanup"}
         if destructive:
             config.mkdir(mode=0o700, parents=True, exist_ok=True)
         with resume_cleanup_lock(config, exclusive=destructive):
