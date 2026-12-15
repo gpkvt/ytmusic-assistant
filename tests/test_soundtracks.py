@@ -624,3 +624,53 @@ def test_short_soundtracks_filtered_before_selection(assistant, monkeypatch, cap
     output = capsys.readouterr().out
     assert "Film OST" not in output
     assert "Film Score" in output and "5 available tracks" in output
+
+
+@pytest.mark.parametrize(("album", "artist", "rank"), [
+    ("Film (Original Motion Picture Soundtrack)", "Composer", (True, False, False)),
+    ("Film (OST) [Deluxe Edition] [2024 Remastered]", "Composer", (True, True, True)),
+    ("Film (Original Score) (Deluxe Edition)", "Composer", (False, True, False)),
+    ("Film (Original Soundtrack) (German Version)", "Composer", None),
+    ("Film (Original Soundtrack) [French]", "Composer", None),
+    ("Film (Original Soundtrack) Japanese Edition", "Composer", None),
+    ("Film (Original Soundtrack) (Version française)", "Composer", None),
+    ("Film (Original Soundtrack) - Español", "Composer", None),
+    ("Film (Original Soundtrack) (Orchestral Version)", "Composer", None),
+    ("Film (Original Soundtrack)", "London Philharmonic Orchestra", None),
+])
+def test_soundtrack_edition_rank(assistant, album, artist, rank):
+    assert assistant.soundtrack_edition_rank("Film", album, [artist]) == rank
+
+
+def test_soundtrack_edition_labels_do_not_match_source_title(assistant):
+    assert assistant.soundtrack_edition_rank("The English Patient",
+                                             "The English Patient (Original Soundtrack)",
+                                             ["Composer"]) == (True, False, False)
+    assert assistant.soundtrack_edition_rank("Orchestra",
+                                             "Orchestra (Original Soundtrack)",
+                                             ["Composer"]) == (True, False, False)
+
+
+@pytest.mark.parametrize(("albums", "expected"), [
+    ([("Original Score (Deluxe Remastered)", 8), ("Original Soundtrack", 6)], [1]),
+    ([("Original Soundtrack (Remastered)", 6), ("Original Soundtrack (Deluxe)", 6)], [1]),
+    ([("Original Soundtrack (Deluxe)", 9), ("Original Soundtrack (Deluxe Remastered)", 5)], [1]),
+    ([("Original Soundtrack (Deluxe Remastered)", 4), ("Original Score", 6)], [1]),
+    ([("Original Soundtrack (German Version)", 6), ("Original Score", 6)], [1]),
+    ([("Original Soundtrack (Orchestral Version)", 6), ("Original Score", 6)], [1]),
+    ([("Original Soundtrack (Deluxe)", 5), ("Original Soundtrack (Deluxe)", 8)], [0, 1]),
+    ([("Original Soundtrack (French Version)", 8), ("Original Score (Orchestral Version)", 8)], []),
+])
+def test_soundtrack_best_edition_tier(assistant, albums, expected):
+    yt = Mock()
+    rows = [{"title": f"Film ({name})", "browseId": f"MPRE_edition{i}"}
+            for i, (name, count) in enumerate(albums)]
+    yt.search.return_value = rows
+    details = {row["browseId"]: {
+        "title": row["title"], "artists": [{"name": "Composer"}],
+        "tracks": [{"videoId": f"track{j:06d}"} for j in range(count)],
+    } for row, (_, count) in zip(rows, albums)}
+    yt.get_album.side_effect = details.__getitem__
+    results = assistant.soundtrack_candidates(yt, "Film", "")
+    assert [row["id"] for row in results] == [f"MPRE_edition{i}" for i in expected]
+    assert all("_edition_rank" not in row for row in results)
