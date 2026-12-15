@@ -3402,6 +3402,42 @@ def soundtrack_title_matches(title, album):
         suffix)) and not re.search(r"\b(?:tribute|covers?|karaoke|inspired by|reimagined|remix(?:es)?)\b", suffix)
 
 
+MIN_SOUNDTRACK_TRACKS = 5
+_SOUNDTRACK_LANGUAGE = (
+    r"(?:english|german|deutsch|french|français|française|spanish|español|"
+    r"italian|italiano|portuguese|português|brazilian portuguese|japanese|"
+    r"korean|chinese|mandarin|cantonese|russian|polish|dutch|swedish|norwegian|"
+    r"danish|finnish|hindi|tamil|telugu|turkish|arabic|hebrew|thai|indonesian|"
+    r"vietnamese|czech|hungarian|greek|ukrainian|romanian|catalan|"
+    r"日本語|中文|한국어|русский)"
+)
+_SOUNDTRACK_ORCHESTRA = r"\b(?:orchestra(?:l|s)?|philharmonic)\b"
+
+
+def soundtrack_edition_rank(title, album, artist_credits):
+    """Return a preference tuple, or None for excluded editions.
+
+    Examine edition markers after the source title, not words in the film/game
+    name itself. Only explicit catalogue labels are evidence of an edition.
+    """
+    suffix = norm(album)[len(norm(title)):]
+    if re.search(_SOUNDTRACK_ORCHESTRA, suffix) or any(
+            re.search(_SOUNDTRACK_ORCHESTRA, norm(artist)) for artist in artist_credits):
+        return None
+    language = _SOUNDTRACK_LANGUAGE
+    if (re.search(r"\b(?:dubbed|dub|localized|localised|language specific|language edition|language version)\b", suffix)
+            or re.search(rf"(?<!\w){language}[\s-]+(?:language|version|edition|ver\.?|dub|soundtrack|score)\b", suffix)
+            or re.search(rf"\b(?:in|version|edition|dubbed in)\s+{language}(?!\w)", suffix)
+            or re.search(rf"[\[(]\s*{language}\s*[\])]", suffix)
+            or re.search(rf"(?:[-–—:/]\s*|\s){language}\s*[\])]*$", suffix)):
+        return None
+    return (
+        bool(re.search(r"\b(?:original (?:motion picture |film |game |video game )?soundtrack|ost)\b", suffix)),
+        bool(re.search(r"\bdeluxe\b", suffix)),
+        bool(re.search(r"\b(?:re[\s-]?master(?:ed|ing)?)\b", suffix)),
+    )
+
+
 @timed_progress("Searching soundtrack albums")
 def soundtrack_candidates(yt, title, year):
     from ytmusic_download import api, valid_id, credits
@@ -3425,13 +3461,25 @@ def soundtrack_candidates(yt, title, year):
             data = api(yt.get_album, ident)
             if not isinstance(data, dict) or not soundtrack_title_matches(title, data.get("title")) or not credits(data):
                 continue
+            rank = soundtrack_edition_rank(title, data["title"], credits(data))
+            if rank is None:
+                continue
             tracks = data.get("tracks")
-            if not isinstance(tracks, list) or not any(isinstance(track, dict) and valid_id(track.get("videoId"), "song") and track.get("isAvailable") is not False for track in tracks):
+            if not isinstance(tracks, list):
+                continue
+            available = {track["videoId"] for track in tracks
+                         if isinstance(track, dict) and valid_id(track.get("videoId"), "song")
+                         and track.get("isAvailable") is not False}
+            if len(available) < MIN_SOUNDTRACK_TRACKS:
                 continue
             results[ident] = {"kind": "album", "id": ident, "title": data["title"],
                               "artist": ", ".join(credits(data)), "year": str(data.get("year") or ""),
-                              "track_count": len(tracks)}
-    return list(results.values())
+                              "track_count": len(available), "_edition_rank": rank}
+    if not results:
+        return []
+    best = max(item["_edition_rank"] for item in results.values())
+    return [{key: value for key, value in item.items() if key != "_edition_rank"}
+            for item in results.values() if item["_edition_rank"] == best]
 
 
 @timed_progress("Processing soundtrack request")
@@ -3456,11 +3504,11 @@ def execute_soundtracks(yt, model, plan, args, confirm):
         candidates = soundtrack_candidates(yt, title, year)
         if not candidates:
             missing += 1
-            print("  No matching soundtrack album found.")
+            print(f"  No eligible soundtrack album with at least {MIN_SOUNDTRACK_TRACKS} available tracks found.")
             continue
         for number, item in enumerate(candidates, 1):
             print(f"  {number}. {progress_text(item['title'])} — {progress_text(item['artist'])}"
-                  f" ({progress_text(item['year'] or 'year unknown')}; {item['track_count']} tracks)")
+                  f" ({progress_text(item['year'] or 'year unknown')}; {item['track_count']} available tracks)")
         if args.dry_run:
             continue
         if action == "download" and len(candidates) == 1:

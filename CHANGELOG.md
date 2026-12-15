@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Omit soundtrack album candidates with fewer than five distinct catalogue tracks with valid available video IDs before selection, for both Steam and Letterboxd. Exclude labelled language-specific and orchestral editions and retain the best Original Soundtrack/OST, Deluxe, Remastered preference tier; preserve manual selection for ties.
+
 - Automatically select the sole eligible soundtrack album for Steam and Letterboxd downloads without an extra choice prompt; retain multiple-candidate choices, final confirmation and explicit playlist selection.
 
 - Support direct Letterboxd liked-film and combined pinned-favorites/likes soundtrack commands, deduplicating the combined selection by normalized film title and year while preserving distinct years.

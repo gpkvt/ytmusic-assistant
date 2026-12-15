@@ -108,7 +108,8 @@ def test_catalogue_rechecks_album_details(assistant):
         {"title": "Film OST", "browseId": "MPRE_wrong"},
         {"title": "Film II OST", "browseId": "MPRE_sequel"},
     ]
-    good = {"title": "Film OST", "artists": [{"name": "Composer"}], "tracks": [{"videoId": "abcdefghijk"}]}
+    good = {"title": "Film OST", "artists": [{"name": "Composer"}],
+            "tracks": [{"videoId": f"track{i:06d}"} for i in range(5)]}
     yt.get_album.side_effect = lambda ident: good if ident == "MPRE_good" else dict(good, title="Wrong OST")
     assert [row["id"] for row in assistant.soundtrack_candidates(yt, "Film", "2020")] == ["MPRE_good"]
 
@@ -577,3 +578,99 @@ def test_cancel_after_automatic_selection_never_downloads(assistant, monkeypatch
                                   SimpleNamespace(dry_run=False, yes=True), confirm)
     confirm.assert_called_once()
     handler.assert_not_called()
+
+
+@pytest.mark.parametrize("count", [0, 1, 4, 5, 6])
+def test_soundtrack_minimum_distinct_available_tracks(assistant, count):
+    yt = Mock()
+    yt.search.return_value = [{"title": "Film OST", "browseId": "MPRE_candidate"}]
+    tracks = [{"videoId": f"track{i:06d}"} for i in range(count)]
+    tracks += [{"videoId": "track999999", "isAvailable": False},
+               {"videoId": "invalid"}, {"title": "Missing ID"}, None]
+    if count:
+        tracks += [tracks[0]] * 5
+    yt.get_album.return_value = {"title": "Film OST", "artists": [{"name": "Composer"}], "tracks": tracks}
+    results = assistant.soundtrack_candidates(yt, "Film", "")
+    if count < 5:
+        assert results == []
+    else:
+        assert len(results) == 1
+        assert results[0]["track_count"] == count
+
+
+@pytest.mark.parametrize("service", ["steam", "letterboxd"])
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_short_soundtracks_filtered_before_selection(assistant, monkeypatch, capsys, service, dry_run):
+    entries = [("Film", "", "")]
+    monkeypatch.setattr(assistant, "letterboxd_films", lambda *args: entries)
+    monkeypatch.setattr(assistant, "steam_games", lambda *args, **kwargs: entries)
+    yt = Mock()
+    yt.search.return_value = [{"title": "Film OST", "browseId": "MPRE_short"},
+                             {"title": "Film Score", "browseId": "MPRE_full"}]
+    yt.get_album.side_effect = lambda ident: {
+        "title": "Film OST" if ident == "MPRE_short" else "Film Score",
+        "artists": [{"name": "Composer"}],
+        "tracks": [{"videoId": f"track{i:06d}"} for i in range(4 if ident == "MPRE_short" else 5)]}
+    handler = Mock()
+    monkeypatch.setattr(assistant, "_download_audio", handler)
+    confirm = Mock(side_effect=AssertionError("must not prompt for one eligible candidate"))
+    args = SimpleNamespace(dry_run=dry_run, yes=False)
+    assistant.execute_soundtracks(yt, Mock(), ("download", service, "favorites", None), args, confirm)
+    confirm.assert_not_called()
+    if dry_run:
+        handler.assert_not_called()
+    else:
+        assert handler.call_args.kwargs["targets_override"] == [{"kind": "album", "id": "MPRE_full"}]
+    output = capsys.readouterr().out
+    assert "Film OST" not in output
+    assert "Film Score" in output and "5 available tracks" in output
+
+
+@pytest.mark.parametrize(("album", "artist", "rank"), [
+    ("Film (Original Motion Picture Soundtrack)", "Composer", (True, False, False)),
+    ("Film (OST) [Deluxe Edition] [2024 Remastered]", "Composer", (True, True, True)),
+    ("Film (Original Score) (Deluxe Edition)", "Composer", (False, True, False)),
+    ("Film (Original Soundtrack) (German Version)", "Composer", None),
+    ("Film (Original Soundtrack) [French]", "Composer", None),
+    ("Film (Original Soundtrack) Japanese Edition", "Composer", None),
+    ("Film (Original Soundtrack) (Version française)", "Composer", None),
+    ("Film (Original Soundtrack) - Español", "Composer", None),
+    ("Film (Original Soundtrack) (Orchestral Version)", "Composer", None),
+    ("Film (Original Soundtrack)", "London Philharmonic Orchestra", None),
+])
+def test_soundtrack_edition_rank(assistant, album, artist, rank):
+    assert assistant.soundtrack_edition_rank("Film", album, [artist]) == rank
+
+
+def test_soundtrack_edition_labels_do_not_match_source_title(assistant):
+    assert assistant.soundtrack_edition_rank("The English Patient",
+                                             "The English Patient (Original Soundtrack)",
+                                             ["Composer"]) == (True, False, False)
+    assert assistant.soundtrack_edition_rank("Orchestra",
+                                             "Orchestra (Original Soundtrack)",
+                                             ["Composer"]) == (True, False, False)
+
+
+@pytest.mark.parametrize(("albums", "expected"), [
+    ([("Original Score (Deluxe Remastered)", 8), ("Original Soundtrack", 6)], [1]),
+    ([("Original Soundtrack (Remastered)", 6), ("Original Soundtrack (Deluxe)", 6)], [1]),
+    ([("Original Soundtrack (Deluxe)", 9), ("Original Soundtrack (Deluxe Remastered)", 5)], [1]),
+    ([("Original Soundtrack (Deluxe Remastered)", 4), ("Original Score", 6)], [1]),
+    ([("Original Soundtrack (German Version)", 6), ("Original Score", 6)], [1]),
+    ([("Original Soundtrack (Orchestral Version)", 6), ("Original Score", 6)], [1]),
+    ([("Original Soundtrack (Deluxe)", 5), ("Original Soundtrack (Deluxe)", 8)], [0, 1]),
+    ([("Original Soundtrack (French Version)", 8), ("Original Score (Orchestral Version)", 8)], []),
+])
+def test_soundtrack_best_edition_tier(assistant, albums, expected):
+    yt = Mock()
+    rows = [{"title": f"Film ({name})", "browseId": f"MPRE_edition{i}"}
+            for i, (name, count) in enumerate(albums)]
+    yt.search.return_value = rows
+    details = {row["browseId"]: {
+        "title": row["title"], "artists": [{"name": "Composer"}],
+        "tracks": [{"videoId": f"track{j:06d}"} for j in range(count)],
+    } for row, (_, count) in zip(rows, albums)}
+    yt.get_album.side_effect = details.__getitem__
+    results = assistant.soundtrack_candidates(yt, "Film", "")
+    assert [row["id"] for row in results] == [f"MPRE_edition{i}" for i in expected]
+    assert all("_edition_rank" not in row for row in results)
