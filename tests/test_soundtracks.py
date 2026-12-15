@@ -717,3 +717,20 @@ def test_portal_alias_search_uses_appid(assistant):
                                  "tracks": [{"videoId": f"track{i:06d}"} for i in range(10)]}
     assert [row["id"] for row in assistant.soundtrack_candidates(yt, "Portal 2", "", "steam", "620")] == ["MPRE_portal"]
     assert assistant.soundtrack_candidates(yt, "Portal 2", "", "steam", "621") == []
+
+
+def test_soundtrack_generic_credit_uses_explicit_album_artist_or_labels_uncertainty(assistant):
+    yt = Mock()
+    yt.search.return_value = [{"title": "Game OST", "browseId": "MPRE_credit"}]
+    details = {"title": "Game OST", "artists": [{"name": "Music"}],
+               "tracks": [{"videoId": f"track{i:06d}", "artists": [{"name": "Track artist"}]}
+                          for i in range(5)]}
+    yt.get_album.return_value = details
+    assert assistant.soundtrack_candidates(yt, "Game", "", "steam", "42")[0]["artist"] == "Music (unverified catalogue credit)"
+    details["albumArtist"] = {"name": "Actual album artist"}
+    assert assistant.soundtrack_candidates(yt, "Game", "", "steam", "42")[0]["artist"] == "Actual album artist"
+
+
+def test_reverse_soundtrack_title_preserves_edition_exclusions(assistant):
+    assert assistant.soundtrack_title_matches("Game", "Orchestral versions (Game OST)", "steam")
+    assert assistant.soundtrack_edition_rank("Game", "Orchestral versions (Game OST)", ["Composer"], "steam") is None

@@ -3393,7 +3393,7 @@ _SOUNDTRACK_MARKER = (
     r"music from (?:the )?(?:motion picture|film|game))(?=$|[\s)\]:–—-])"
 )
 _SOUNDTRACK_UNOFFICIAL = r"\b(?:tribute|covers?|karaoke|inspired by|reimagined|remix(?:es)?)\b"
-_SOUNDTRACK_PART = r"(?:radio|vol(?:ume)?\.?\s*\d+|part\s*\d+|disc\s*\d+|episode\s*\d+)"
+_SOUNDTRACK_PART = r"(?:radio|vol(?:ume)?\.?\s*\d+|part\s*\d+|disc\s*\d+)"
 
 
 def soundtrack_suffix(title, album, service="", appid=""):
@@ -3433,7 +3433,7 @@ def soundtrack_suffix(title, album, service="", appid=""):
     # Alternative album name with an explicit parenthesized source and marker.
     match = re.search(rf"[\[(]{re.escape(base)}[\s:–—-]+({_SOUNDTRACK_MARKER})", value)
     if match and match.start() > 0:
-        return value[match.start()+1+len(base):].lstrip(" :–—-")
+        return value[:match.start()].strip() + " " + value[match.start()+1+len(base):].lstrip(" :–—-")
     return None
 
 
@@ -3442,16 +3442,12 @@ def soundtrack_title_matches(title, album, service="", appid=""):
     suffix = soundtrack_suffix(title, album, service, appid)
     if suffix is None:
         return False
-    # Inspect the entire non-source portion, including alternative-title prefixes.
-    value = norm(album)
-    base = norm(title)
-    edition = value.replace(base, "", 1) if base in value else value
-    if re.search(_SOUNDTRACK_UNOFFICIAL, edition):
+    if re.search(_SOUNDTRACK_UNOFFICIAL, suffix):
         return False
     if service == "steam" and re.search(
-            r"\b(?:documentary|motion picture|film soundtrack|film score|movie soundtrack|tv series|television)\b", edition):
+            r"\b(?:documentary|motion picture|(?:film|movie) (?:soundtrack|score|music)|music from (?:the )?film|tv series|television)\b", suffix):
         return False
-    if service == "letterboxd" and re.search(r"\b(?:video game|game soundtrack|game score)\b", edition):
+    if service == "letterboxd" and re.search(r"\b(?:video game|game soundtrack|game score|game music)\b", suffix):
         return False
     return True
 
@@ -3494,13 +3490,29 @@ def soundtrack_edition_rank(title, album, artist_credits, service="", appid=""):
     )
 
 
+def soundtrack_explicit_album_artists(data):
+    """Use only explicit album-level credits, never infer from track artists."""
+    for field in ("albumArtist", "albumArtists", "mainArtist"):
+        values = data.get(field)
+        if not isinstance(values, list):
+            values = [values]
+        names = [value.get("name") or value.get("title") if isinstance(value, dict) else value
+                 for value in values]
+        names = list(dict.fromkeys(name for name in names if isinstance(name, str) and name.strip()
+                                   and norm(name) not in {"music", "unknown", "unknown artist", "n/a"}))
+        if names:
+            return names
+    return []
+
+
 @timed_progress("Searching soundtrack albums")
 def soundtrack_candidates(yt, title, year, service="", appid=""):
     from collections import Counter
     from ytmusic_download import api, valid_id, credits
 
     results = {}
-    inspected = set()
+    inspected = {}
+    search_rejected = set()
     rejected = Counter()
     queries = [f"{title} original soundtrack", f"{title} original score",
                f"{title} OST", f"{title} {'game' if service == 'steam' else 'film'} soundtrack"]
@@ -3518,41 +3530,50 @@ def soundtrack_candidates(yt, title, year, service="", appid=""):
             ident = row.get("browseId")
             if not valid_id(ident, "album") or not ident.startswith("MPRE") or ident in inspected:
                 continue
-            if row.get("isAvailable") is False:
+            if row.get("isAvailable") is False or not soundtrack_title_matches(title, row.get("title"), service, appid):
+                search_rejected.add(ident)
                 continue
-            if not soundtrack_title_matches(title, row.get("title"), service, appid):
-                continue
-            inspected.add(ident)
-            data = api(yt.get_album, ident)
-            if (not isinstance(data, dict) or data.get("isAvailable") is False
-                    or not soundtrack_title_matches(title, data.get("title"), service, appid)):
-                rejected["album identity/availability"] += 1
-                continue
-            names = credits(data)
-            if not names:
-                rejected["missing album credits"] += 1
-                continue
-            rank = soundtrack_edition_rank(title, data["title"], names, service, appid)
-            if rank is None:
-                rejected["excluded edition"] += 1
-                continue
-            tracks = data.get("tracks")
-            if not isinstance(tracks, list):
-                rejected["missing track list"] += 1
-                continue
-            available = {track["videoId"] for track in tracks
-                         if isinstance(track, dict) and valid_id(track.get("videoId"), "song")
-                         and track.get("isAvailable") is not False}
-            if len(available) < MIN_SOUNDTRACK_TRACKS:
-                rejected["fewer than five available tracks"] += 1
-                continue
-            suffix = soundtrack_suffix(title, data["title"], service, appid)
-            short = (norm(str(data.get("type") or row.get("type") or "")) in {"ep", "single"}
-                     or bool(re.search(r"\b(?:ep|sampler|single)\b", suffix)))
-            results[ident] = {"kind": "album", "id": ident, "title": data["title"],
-                              "artist": ", ".join(names), "year": str(data.get("year") or ""),
-                              "track_count": len(available), "_edition_rank": rank,
-                              "_tracks": available, "_short": short}
+            inspected[ident] = row
+    rejected["search title/media or availability mismatch"] = len(search_rejected - inspected.keys())
+    for ident, data in catalogue_results(yt, inspected, "Checking soundtrack album details",
+                                        lambda client, ident: api(client.get_album, ident),
+                                        label=lambda ident: inspected[ident]["title"]):
+        row = inspected[ident]
+        if (not isinstance(data, dict) or data.get("isAvailable") is False
+                or not soundtrack_title_matches(title, data.get("title"), service, appid)):
+            rejected["album identity/availability"] += 1
+            continue
+        names = credits(data)
+        explicit_names = soundtrack_explicit_album_artists(data)
+        if not names and not explicit_names:
+            rejected["missing album credits"] += 1
+            continue
+        rank = soundtrack_edition_rank(title, data["title"], names + explicit_names, service, appid)
+        if rank is None:
+            rejected["excluded edition"] += 1
+            continue
+        tracks = data.get("tracks")
+        if not isinstance(tracks, list):
+            rejected["missing track list"] += 1
+            continue
+        available = {track["videoId"] for track in tracks
+                     if isinstance(track, dict) and valid_id(track.get("videoId"), "song")
+                     and track.get("isAvailable") is not False}
+        if len(available) < MIN_SOUNDTRACK_TRACKS:
+            rejected["fewer than five available tracks"] += 1
+            continue
+        display_names = explicit_names or names
+        generic = all(norm(name) in {"music", "unknown", "unknown artist", "n/a"} for name in display_names)
+        artist = ", ".join(display_names)
+        if generic:
+            artist += " (unverified catalogue credit)"
+        suffix = soundtrack_suffix(title, data["title"], service, appid)
+        short = (norm(str(data.get("type") or row.get("type") or "")) in {"ep", "single"}
+                 or bool(re.search(r"\b(?:ep|sampler|single)\b", suffix)))
+        results[ident] = {"kind": "album", "id": ident, "title": data["title"],
+                          "artist": artist, "year": str(data.get("year") or ""),
+                          "track_count": len(available), "_edition_rank": rank,
+                          "_tracks": available, "_short": short}
     # Drop only explicitly short releases with positive same-catalogue-track
     # containment in a non-short release. Do not collapse distinct volumes.
     for ident, item in list(results.items()):
