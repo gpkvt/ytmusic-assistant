@@ -3402,10 +3402,10 @@ def soundtrack_title_matches(title, album):
         suffix)) and not re.search(r"\b(?:tribute|covers?|karaoke|inspired by|reimagined|remix(?:es)?)\b", suffix)
 
 
-@timed_progress("Searching soundtrack albums")
 MIN_SOUNDTRACK_TRACKS = 5
 
 
+@timed_progress("Searching soundtrack albums")
 def soundtrack_candidates(yt, title, year):
     from ytmusic_download import api, valid_id, credits
 
