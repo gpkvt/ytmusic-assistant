@@ -3505,6 +3505,16 @@ def soundtrack_explicit_album_artists(data):
     return []
 
 
+def soundtrack_album_artist_label(data):
+    from ytmusic_download import credits
+
+    names = soundtrack_explicit_album_artists(data) or credits(data)
+    artist = ", ".join(names)
+    if names and all(norm(name) in {"music", "unknown", "unknown artist", "n/a"} for name in names):
+        artist += " (unverified catalogue credit)"
+    return artist
+
+
 @timed_progress("Searching soundtrack albums")
 def soundtrack_candidates(yt, title, year, service="", appid=""):
     from collections import Counter
@@ -3562,11 +3572,7 @@ def soundtrack_candidates(yt, title, year, service="", appid=""):
         if len(available) < MIN_SOUNDTRACK_TRACKS:
             rejected["fewer than five available tracks"] += 1
             continue
-        display_names = explicit_names or names
-        generic = all(norm(name) in {"music", "unknown", "unknown artist", "n/a"} for name in display_names)
-        artist = ", ".join(display_names)
-        if generic:
-            artist += " (unverified catalogue credit)"
+        artist = soundtrack_album_artist_label(data)
         suffix = soundtrack_suffix(title, data["title"], service, appid)
         short = (norm(str(data.get("type") or row.get("type") or "")) in {"ep", "single"}
                  or bool(re.search(r"\b(?:ep|sampler|single)\b", suffix)))
@@ -3675,7 +3681,7 @@ def import_soundtrack_albums(yt, title, albums, args, confirm):
                                          lambda row: row["title"]):
         ident = album["id"]
         if (not isinstance(data, dict) or norm(data.get("title") or "") != norm(album["title"])
-                or norm(", ".join(credits(data))) != norm(album["artist"])
+                or norm(soundtrack_album_artist_label(data)) != norm(album["artist"])
                 or not isinstance(data.get("tracks"), list)):
             raise AssistantError("Selected soundtrack changed since discovery; nothing written.")
         for row in data["tracks"]:
@@ -3690,7 +3696,7 @@ def import_soundtrack_albums(yt, title, albums, args, confirm):
                 continue
             seen.add(vid)
             selected.append({"videoId": vid, "title": row["title"],
-                             "artists": [{"name": credit} for credit in credits(row) or credits(data)]})
+                             "artists": [{"name": credit} for credit in credits(row) or soundtrack_explicit_album_artists(data) or credits(data)]})
     return write_import_tracks(yt, title, selected, args, confirm, pid=pid, old_ids=old_ids,
                                private=True, preserve_repeats=False, duplicates=duplicates,
                                missing=missing, source_count=source_count)
