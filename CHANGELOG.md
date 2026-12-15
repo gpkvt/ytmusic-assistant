@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Improve Steam and Letterboxd soundtrack discovery with additional bounded queries, media-specific title validation, radio/volume qualifiers, an AppID-scoped publisher-documented Portal 2 alias, contained EP/sampler filtering and aggregate rejection/eligibility diagnostics.
+
 - Omit soundtrack album candidates with fewer than five distinct catalogue tracks with valid available video IDs before selection, for both Steam and Letterboxd. Exclude labelled language-specific and orchestral editions and retain the best Original Soundtrack/OST, Deluxe, Remastered preference tier; preserve manual selection for ties.
 
 - Automatically select the sole eligible soundtrack album for Steam and Letterboxd downloads without an extra choice prompt; retain multiple-candidate choices, final confirmation and explicit playlist selection.

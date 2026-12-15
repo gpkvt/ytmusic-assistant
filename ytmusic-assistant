@@ -3384,22 +3384,76 @@ def steam_games(path, mode, count, *, collections=None, collection="favorite"):
     return [entry[:3] for entry in entries]
 
 
-def soundtrack_title_matches(title, album):
-    """Conservative title/marker match, not proof of film/game identity."""
-    if not isinstance(album, str):
-        return False
+# Explicit, publisher-documented aliases keyed by source identity, not guesses.
+# https://www.thinkwithportals.com/blog.php?id=5527
+_SOUNDTRACK_STEAM_ALIASES = {("620", "portal 2"): ("songs to test by",)}
+_SOUNDTRACK_MARKER = (
+    r"(?:(?:the )?original (?:motion picture |film |game |video game )?(?:soundtrack|score|music)|"
+    r"(?:official |motion picture |film |game |video game )?(?:soundtrack|score)|ost|"
+    r"music from (?:the )?(?:motion picture|film|game))(?=$|[\s)\]:–—-])"
+)
+_SOUNDTRACK_UNOFFICIAL = r"\b(?:tribute|covers?|karaoke|inspired by|reimagined|remix(?:es)?)\b"
+_SOUNDTRACK_PART = r"(?:radio|vol(?:ume)?\.?\s*\d+|part\s*\d+|disc\s*\d+|episode\s*\d+)"
+
+
+def soundtrack_suffix(title, album, service="", appid=""):
+    """Match a source title or documented alias and return its edition text.
+
+    Require a soundtrack marker at a title boundary, except for an explicit
+    publisher alias. Do not treat arbitrary sequel/subtitle words as editions.
+    """
+    if not isinstance(album, str) or not isinstance(title, str) or not title.strip():
+        return None
     value, base = norm(album), norm(title)
-    if not value.startswith(base) or len(value) == len(base):
+    aliases = _SOUNDTRACK_STEAM_ALIASES.get((str(appid), base), ()) if service == "steam" else ()
+    for name in (base, *aliases):
+        if not value.startswith(name):
+            continue
+        rest = value[len(name):]
+        if rest and rest[0] not in " ([:–—-":
+            continue
+        suffix = rest.lstrip(" ([:–—-")
+        # A known alias can also follow the source title.
+        alias_match = name in aliases
+        for alias in aliases:
+            if suffix == alias or (suffix.startswith(alias) and suffix[len(alias):len(alias)+1] in (" ", "(", ":", "-", "–", "—")):
+                suffix = suffix[len(alias):].lstrip(" ([:–—-")
+                alias_match = True
+                break
+        if alias_match:
+            if not suffix or re.match(_SOUNDTRACK_MARKER, suffix) or re.match(
+                    r"(?:vol(?:ume)?\.?\s*\d+|deluxe|remastered|complete)(?=$|[\s)\]:–—-])", suffix):
+                return suffix
+        if re.match(_SOUNDTRACK_MARKER, suffix):
+            return suffix
+        # Examples: "Game Radio, Vol. 1 (Original Soundtrack)".
+        part = re.match(rf"{_SOUNDTRACK_PART}(?:[\s,–—-]+{_SOUNDTRACK_PART})*[\s,(:\[–—-]+", suffix)
+        if part and re.match(_SOUNDTRACK_MARKER, suffix[part.end():]):
+            return suffix
+    # Alternative album name with an explicit parenthesized source and marker.
+    match = re.search(rf"[\[(]{re.escape(base)}[\s:–—-]+({_SOUNDTRACK_MARKER})", value)
+    if match and match.start() > 0:
+        return value[match.start()+1+len(base):].lstrip(" :–—-")
+    return None
+
+
+def soundtrack_title_matches(title, album, service="", appid=""):
+    """Conservative title/marker match, not proof of film/game identity."""
+    suffix = soundtrack_suffix(title, album, service, appid)
+    if suffix is None:
         return False
-    suffix = value[len(base):]
-    if suffix[0] not in " ([:–—-":
+    # Inspect the entire non-source portion, including alternative-title prefixes.
+    value = norm(album)
+    base = norm(title)
+    edition = value.replace(base, "", 1) if base in value else value
+    if re.search(_SOUNDTRACK_UNOFFICIAL, edition):
         return False
-    suffix = suffix.lstrip(" ([:–—-")
-    return bool(re.match(
-        r"(?:(?:the )?original (?:motion picture |film |game |video game )?(?:soundtrack|score|music)|"
-        r"(?:official |motion picture |film |game |video game )?(?:soundtrack|score)|ost|"
-        r"music from (?:the )?(?:motion picture|film|game))(?=$|[\s)\]:–—-])",
-        suffix)) and not re.search(r"\b(?:tribute|covers?|karaoke|inspired by|reimagined|remix(?:es)?)\b", suffix)
+    if service == "steam" and re.search(
+            r"\b(?:documentary|motion picture|film soundtrack|film score|movie soundtrack|tv series|television)\b", edition):
+        return False
+    if service == "letterboxd" and re.search(r"\b(?:video game|game soundtrack|game score)\b", edition):
+        return False
+    return True
 
 
 MIN_SOUNDTRACK_TRACKS = 5
@@ -3414,13 +3468,15 @@ _SOUNDTRACK_LANGUAGE = (
 _SOUNDTRACK_ORCHESTRA = r"\b(?:orchestra(?:l|s)?|philharmonic)\b"
 
 
-def soundtrack_edition_rank(title, album, artist_credits):
+def soundtrack_edition_rank(title, album, artist_credits, service="", appid=""):
     """Return a preference tuple, or None for excluded editions.
 
     Examine edition markers after the source title, not words in the film/game
     name itself. Only explicit catalogue labels are evidence of an edition.
     """
-    suffix = norm(album)[len(norm(title)):]
+    suffix = soundtrack_suffix(title, album, service, appid)
+    if suffix is None:
+        return None
     if re.search(_SOUNDTRACK_ORCHESTRA, suffix) or any(
             re.search(_SOUNDTRACK_ORCHESTRA, norm(artist)) for artist in artist_credits):
         return None
@@ -3439,47 +3495,82 @@ def soundtrack_edition_rank(title, album, artist_credits):
 
 
 @timed_progress("Searching soundtrack albums")
-def soundtrack_candidates(yt, title, year):
+def soundtrack_candidates(yt, title, year, service="", appid=""):
+    from collections import Counter
     from ytmusic_download import api, valid_id, credits
 
     results = {}
     inspected = set()
-    queries = [f"{title} original soundtrack", f"{title} original score"]
+    rejected = Counter()
+    queries = [f"{title} original soundtrack", f"{title} original score",
+               f"{title} OST", f"{title} {'game' if service == 'steam' else 'film'} soundtrack"]
     if year:
         queries.insert(0, f"{title} {year} soundtrack")
+    if service == "steam":
+        queries.extend(f"{title} {alias}" for alias in _SOUNDTRACK_STEAM_ALIASES.get((str(appid), norm(title)), ()))
     for query, rows in catalogue_results(yt, queries, "Searching soundtrack albums",
                                          lambda client, query: api(client.search, query, filter="albums", limit=30)):
         if not isinstance(rows, list):
             raise AssistantError("Malformed soundtrack catalogue search response.")
         for row in rows:
-            if not isinstance(row, dict) or row.get("isAvailable") is False or not soundtrack_title_matches(title, row.get("title")):
+            if not isinstance(row, dict):
                 continue
             ident = row.get("browseId")
             if not valid_id(ident, "album") or not ident.startswith("MPRE") or ident in inspected:
                 continue
+            if row.get("isAvailable") is False:
+                continue
+            if not soundtrack_title_matches(title, row.get("title"), service, appid):
+                continue
             inspected.add(ident)
             data = api(yt.get_album, ident)
-            if not isinstance(data, dict) or not soundtrack_title_matches(title, data.get("title")) or not credits(data):
+            if (not isinstance(data, dict) or data.get("isAvailable") is False
+                    or not soundtrack_title_matches(title, data.get("title"), service, appid)):
+                rejected["album identity/availability"] += 1
                 continue
-            rank = soundtrack_edition_rank(title, data["title"], credits(data))
+            names = credits(data)
+            if not names:
+                rejected["missing album credits"] += 1
+                continue
+            rank = soundtrack_edition_rank(title, data["title"], names, service, appid)
             if rank is None:
+                rejected["excluded edition"] += 1
                 continue
             tracks = data.get("tracks")
             if not isinstance(tracks, list):
+                rejected["missing track list"] += 1
                 continue
             available = {track["videoId"] for track in tracks
                          if isinstance(track, dict) and valid_id(track.get("videoId"), "song")
                          and track.get("isAvailable") is not False}
             if len(available) < MIN_SOUNDTRACK_TRACKS:
+                rejected["fewer than five available tracks"] += 1
                 continue
+            suffix = soundtrack_suffix(title, data["title"], service, appid)
+            short = (norm(str(data.get("type") or row.get("type") or "")) in {"ep", "single"}
+                     or bool(re.search(r"\b(?:ep|sampler|single)\b", suffix)))
             results[ident] = {"kind": "album", "id": ident, "title": data["title"],
-                              "artist": ", ".join(credits(data)), "year": str(data.get("year") or ""),
-                              "track_count": len(available), "_edition_rank": rank}
-    if not results:
-        return []
-    best = max(item["_edition_rank"] for item in results.values())
-    return [{key: value for key, value in item.items() if key != "_edition_rank"}
-            for item in results.values() if item["_edition_rank"] == best]
+                              "artist": ", ".join(names), "year": str(data.get("year") or ""),
+                              "track_count": len(available), "_edition_rank": rank,
+                              "_tracks": available, "_short": short}
+    # Drop only explicitly short releases with positive same-catalogue-track
+    # containment in a non-short release. Do not collapse distinct volumes.
+    for ident, item in list(results.items()):
+        if item["_short"] and any(
+                other_id != ident and not other["_short"]
+                and item["_tracks"] < other["_tracks"]
+                for other_id, other in results.items()):
+            del results[ident]
+            rejected["EP/sampler contained in full album"] += 1
+    if results:
+        best = max(item["_edition_rank"] for item in results.values())
+        rejected["lower preference edition"] += sum(item["_edition_rank"] != best for item in results.values())
+        results = {ident: item for ident, item in results.items() if item["_edition_rank"] == best}
+    if any(rejected.values()):
+        print("  Catalogue exclusions: " + "; ".join(
+            f"{reason}: {count}" for reason, count in rejected.items() if count))
+    return [{key: value for key, value in item.items() if not key.startswith("_")}
+            for item in results.values()]
 
 
 @timed_progress("Processing soundtrack request")
@@ -3496,16 +3587,18 @@ def execute_soundtracks(yt, model, plan, args, confirm):
         return
     selected = {}
     missing = 0
+    eligible = set()
     for title, year, appid in progress_iter(entries, "Listing source titles" if action == "list" else "Resolving soundtracks", lambda entry: entry[0]):
         source = progress_text(title + (f" ({year})" if year else "") + (f" [Steam AppID {appid}]" if appid else ""))
         print(source)
         if action == "list":
             continue
-        candidates = soundtrack_candidates(yt, title, year)
+        candidates = soundtrack_candidates(yt, title, year, service, appid)
         if not candidates:
             missing += 1
             print(f"  No eligible soundtrack album with at least {MIN_SOUNDTRACK_TRACKS} available tracks found.")
             continue
+        eligible.update(item['id'] for item in candidates)
         for number, item in enumerate(candidates, 1):
             print(f"  {number}. {progress_text(item['title'])} — {progress_text(item['artist'])}"
                   f" ({progress_text(item['year'] or 'year unknown')}; {item['track_count']} available tracks)")
@@ -3533,7 +3626,8 @@ def execute_soundtracks(yt, model, plan, args, confirm):
     if action == "list":
         command_summary(f"Total source titles: {len(entries)}")
         return
-    print(f"Soundtrack discovery: {len(entries)} source titles; {missing} unmatched; {len(selected)} selected albums.")
+    print(f"Soundtrack discovery: {len(entries)} source titles; {missing} unmatched; "
+          f"{len(eligible)} eligible albums; {len(selected)} selected albums.")
     if args.dry_run:
         print("Preview only; a non-preview download automatically selects sole eligible candidates and prompts for competing candidates. No downloads or changes.")
         return
