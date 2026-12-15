@@ -3403,6 +3403,9 @@ def soundtrack_title_matches(title, album):
 
 
 @timed_progress("Searching soundtrack albums")
+MIN_SOUNDTRACK_TRACKS = 5
+
+
 def soundtrack_candidates(yt, title, year):
     from ytmusic_download import api, valid_id, credits
 
@@ -3426,11 +3429,16 @@ def soundtrack_candidates(yt, title, year):
             if not isinstance(data, dict) or not soundtrack_title_matches(title, data.get("title")) or not credits(data):
                 continue
             tracks = data.get("tracks")
-            if not isinstance(tracks, list) or not any(isinstance(track, dict) and valid_id(track.get("videoId"), "song") and track.get("isAvailable") is not False for track in tracks):
+            if not isinstance(tracks, list):
+                continue
+            available = {track["videoId"] for track in tracks
+                         if isinstance(track, dict) and valid_id(track.get("videoId"), "song")
+                         and track.get("isAvailable") is not False}
+            if len(available) < MIN_SOUNDTRACK_TRACKS:
                 continue
             results[ident] = {"kind": "album", "id": ident, "title": data["title"],
                               "artist": ", ".join(credits(data)), "year": str(data.get("year") or ""),
-                              "track_count": len(tracks)}
+                              "track_count": len(available)}
     return list(results.values())
 
 
@@ -3456,11 +3464,11 @@ def execute_soundtracks(yt, model, plan, args, confirm):
         candidates = soundtrack_candidates(yt, title, year)
         if not candidates:
             missing += 1
-            print("  No matching soundtrack album found.")
+            print(f"  No matching soundtrack album with at least {MIN_SOUNDTRACK_TRACKS} available tracks found.")
             continue
         for number, item in enumerate(candidates, 1):
             print(f"  {number}. {progress_text(item['title'])} — {progress_text(item['artist'])}"
-                  f" ({progress_text(item['year'] or 'year unknown')}; {item['track_count']} tracks)")
+                  f" ({progress_text(item['year'] or 'year unknown')}; {item['track_count']} available tracks)")
         if args.dry_run:
             continue
         if action == "download" and len(candidates) == 1:

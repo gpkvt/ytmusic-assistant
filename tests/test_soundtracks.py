@@ -108,7 +108,8 @@ def test_catalogue_rechecks_album_details(assistant):
         {"title": "Film OST", "browseId": "MPRE_wrong"},
         {"title": "Film II OST", "browseId": "MPRE_sequel"},
     ]
-    good = {"title": "Film OST", "artists": [{"name": "Composer"}], "tracks": [{"videoId": "abcdefghijk"}]}
+    good = {"title": "Film OST", "artists": [{"name": "Composer"}],
+            "tracks": [{"videoId": f"track{i:06d}"} for i in range(5)]}
     yt.get_album.side_effect = lambda ident: good if ident == "MPRE_good" else dict(good, title="Wrong OST")
     assert [row["id"] for row in assistant.soundtrack_candidates(yt, "Film", "2020")] == ["MPRE_good"]
 
@@ -577,3 +578,49 @@ def test_cancel_after_automatic_selection_never_downloads(assistant, monkeypatch
                                   SimpleNamespace(dry_run=False, yes=True), confirm)
     confirm.assert_called_once()
     handler.assert_not_called()
+
+
+@pytest.mark.parametrize("count", [0, 1, 4, 5, 6])
+def test_soundtrack_minimum_distinct_available_tracks(assistant, count):
+    yt = Mock()
+    yt.search.return_value = [{"title": "Film OST", "browseId": "MPRE_candidate"}]
+    tracks = [{"videoId": f"track{i:06d}"} for i in range(count)]
+    tracks += [{"videoId": "track999999", "isAvailable": False},
+               {"videoId": "invalid"}, {"title": "Missing ID"}, None]
+    if count:
+        tracks += [tracks[0]] * 5
+    yt.get_album.return_value = {"title": "Film OST", "artists": [{"name": "Composer"}], "tracks": tracks}
+    results = assistant.soundtrack_candidates(yt, "Film", "")
+    if count < 5:
+        assert results == []
+    else:
+        assert len(results) == 1
+        assert results[0]["track_count"] == count
+
+
+@pytest.mark.parametrize("service", ["steam", "letterboxd"])
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_short_soundtracks_filtered_before_selection(assistant, monkeypatch, capsys, service, dry_run):
+    entries = [("Film", "", "")]
+    monkeypatch.setattr(assistant, "letterboxd_films", lambda *args: entries)
+    monkeypatch.setattr(assistant, "steam_games", lambda *args, **kwargs: entries)
+    yt = Mock()
+    yt.search.return_value = [{"title": "Film OST", "browseId": "MPRE_short"},
+                             {"title": "Film Score", "browseId": "MPRE_full"}]
+    yt.get_album.side_effect = lambda ident: {
+        "title": "Film OST" if ident == "MPRE_short" else "Film Score",
+        "artists": [{"name": "Composer"}],
+        "tracks": [{"videoId": f"track{i:06d}"} for i in range(4 if ident == "MPRE_short" else 5)]}
+    handler = Mock()
+    monkeypatch.setattr(assistant, "_download_audio", handler)
+    confirm = Mock(side_effect=AssertionError("must not prompt for one eligible candidate"))
+    args = SimpleNamespace(dry_run=dry_run, yes=False)
+    assistant.execute_soundtracks(yt, Mock(), ("download", service, "favorites", None), args, confirm)
+    confirm.assert_not_called()
+    if dry_run:
+        handler.assert_not_called()
+    else:
+        assert handler.call_args.kwargs["targets_override"] == [{"kind": "album", "id": "MPRE_full"}]
+    output = capsys.readouterr().out
+    assert "Film OST" not in output
+    assert "Film Score" in output and "5 available tracks" in output
