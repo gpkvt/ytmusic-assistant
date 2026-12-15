@@ -734,3 +734,22 @@ def test_soundtrack_generic_credit_uses_explicit_album_artist_or_labels_uncertai
 def test_reverse_soundtrack_title_preserves_edition_exclusions(assistant):
     assert assistant.soundtrack_title_matches("Game", "Orchestral versions (Game OST)", "steam")
     assert assistant.soundtrack_edition_rank("Game", "Orchestral versions (Game OST)", ["Composer"], "steam") is None
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_soundtrack_playlist_rechecks_generic_and_explicit_credits(assistant, explicit):
+    yt = Mock()
+    yt.get_library_playlists.return_value = []
+    yt.search.return_value = [{"title": "Film OST", "browseId": "MPRE_credit"}]
+    details = {"title": "Film OST", "artists": [{"name": "Music"}],
+               "tracks": [{"videoId": f"track{i:06d}", "title": f"Theme {i}"} for i in range(5)]}
+    if explicit:
+        details["albumArtist"] = {"name": "Album artist"}
+    yt.get_album.return_value = details
+    albums = assistant.soundtrack_candidates(yt, "Film", "", "letterboxd")
+    yt.create_playlist.return_value = "PLsynthetic"
+    yt.get_playlist.return_value = {"tracks": details["tracks"]}
+    assistant.import_soundtrack_albums(yt, "Scores", albums,
+                                      SimpleNamespace(dry_run=False, yes=True), Mock())
+    yt.create_playlist.assert_called_once_with("Scores", "", privacy_status="PRIVATE",
+                                               video_ids=[row["videoId"] for row in details["tracks"]])
