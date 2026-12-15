@@ -547,7 +547,7 @@ def test_single_soundtrack_download_selection(assistant, monkeypatch, capsys, se
     monkeypatch.setattr(assistant, "letterboxd_films", lambda *args: entries)
     monkeypatch.setattr(assistant, "steam_games", lambda *args, **kwargs: entries)
     candidate = {"id": "MPRE_one", "title": "Film OST", "artist": "Composer", "year": "2020", "track_count": 10}
-    monkeypatch.setattr(assistant, "soundtrack_candidates", lambda yt, title, year: [] if title == "Missing" else [candidate])
+    monkeypatch.setattr(assistant, "soundtrack_candidates", lambda yt, title, year, *args: [] if title == "Missing" else [candidate])
     handler = Mock()
     monkeypatch.setattr(assistant, "_download_audio", handler)
     confirm = Mock(side_effect=AssertionError("must not prompt for one eligible album"))
@@ -570,7 +570,7 @@ def test_cancel_after_automatic_selection_never_downloads(assistant, monkeypatch
     second = dict(first, id="MPRE_two", title="Second OST")
     third = dict(second, id="MPRE_three", title="Second Score")
     monkeypatch.setattr(assistant, "soundtrack_candidates",
-                        lambda yt, title, year: [first] if title == "First" else [second, third])
+                        lambda yt, title, year, *args: [first] if title == "First" else [second, third])
     handler = Mock()
     monkeypatch.setattr(assistant, "_download_audio", handler)
     confirm = Mock(return_value="q")
@@ -674,3 +674,82 @@ def test_soundtrack_best_edition_tier(assistant, albums, expected):
     results = assistant.soundtrack_candidates(yt, "Film", "")
     assert [row["id"] for row in results] == [f"MPRE_edition{i}" for i in expected]
     assert all("_edition_rank" not in row for row in results)
+
+
+@pytest.mark.parametrize(("title", "album", "service", "appid", "matches"), [
+    ("The Forest", 'The Forest (Original Soundtrack from the BR-Documentary "Der Nationalpark Bayerischer Wald")', "steam", "242760", False),
+    ("Cyberpunk 2077", "Cyberpunk 2077 Radio, Vol. 1 (Original Soundtrack)", "steam", "1091500", True),
+    ("Film", "Film II Original Soundtrack", "letterboxd", "", False),
+    ("Film", "Film (Original Game Soundtrack)", "letterboxd", "", False),
+    ("Portal 2", "Portal 2: Songs to Test By", "steam", "620", True),
+    ("Portal 2", "Songs to Test By", "steam", "620", True),
+    ("Portal 2", "Songs to Test By", "steam", "999", False),
+    ("Portal 2", "Songs to Test By (Portal 2 Soundtrack)", "steam", "620", True),
+    ("Portal 2", "Portal 2: Songs to Test By Covers", "steam", "620", False),
+])
+def test_soundtrack_source_identity(assistant, title, album, service, appid, matches):
+    assert assistant.soundtrack_title_matches(title, album, service, appid) == matches
+
+
+def test_soundtrack_full_album_only_excludes_contained_short_release(assistant, capsys):
+    yt = Mock()
+    names = ["Original Score", "Original Score EP", "Original Score (Sampler)", "Original Score (Vol. 2)"]
+    rows = [{"title": f"Game ({name})", "browseId": f"MPRE_part{i}"} for i, name in enumerate(names)]
+    yt.search.return_value = rows
+    details = {}
+    for i, row in enumerate(rows):
+        ids = range(10) if i == 0 else range(5) if i == 1 else range(20, 25) if i == 2 else range(30, 40)
+        details[row["browseId"]] = {"title": row["title"], "artists": [{"name": "Composer"}],
+                                   "tracks": [{"videoId": f"track{j:06d}"} for j in ids]}
+    yt.get_album.side_effect = details.__getitem__
+    candidates = assistant.soundtrack_candidates(yt, "Game", "", "steam", "123")
+    assert [row["id"] for row in candidates] == ["MPRE_part0", "MPRE_part2", "MPRE_part3"]
+    assert "EP/sampler contained in full album: 1" in capsys.readouterr().out
+
+
+def test_portal_alias_search_uses_appid(assistant):
+    yt = Mock()
+    yt.search.side_effect = lambda query, **kw: (
+        [{"title": "Portal 2: Songs to Test By", "browseId": "MPRE_portal"}]
+        if "songs to test by" in query else [])
+    yt.get_album.return_value = {"title": "Portal 2: Songs to Test By",
+                                 "artists": [{"name": "Composer"}],
+                                 "tracks": [{"videoId": f"track{i:06d}"} for i in range(10)]}
+    assert [row["id"] for row in assistant.soundtrack_candidates(yt, "Portal 2", "", "steam", "620")] == ["MPRE_portal"]
+    assert assistant.soundtrack_candidates(yt, "Portal 2", "", "steam", "621") == []
+
+
+def test_soundtrack_generic_credit_uses_explicit_album_artist_or_labels_uncertainty(assistant):
+    yt = Mock()
+    yt.search.return_value = [{"title": "Game OST", "browseId": "MPRE_credit"}]
+    details = {"title": "Game OST", "artists": [{"name": "Music"}],
+               "tracks": [{"videoId": f"track{i:06d}", "artists": [{"name": "Track artist"}]}
+                          for i in range(5)]}
+    yt.get_album.return_value = details
+    assert assistant.soundtrack_candidates(yt, "Game", "", "steam", "42")[0]["artist"] == "Music (unverified catalogue credit)"
+    details["albumArtist"] = {"name": "Actual album artist"}
+    assert assistant.soundtrack_candidates(yt, "Game", "", "steam", "42")[0]["artist"] == "Actual album artist"
+
+
+def test_reverse_soundtrack_title_preserves_edition_exclusions(assistant):
+    assert assistant.soundtrack_title_matches("Game", "Orchestral versions (Game OST)", "steam")
+    assert assistant.soundtrack_edition_rank("Game", "Orchestral versions (Game OST)", ["Composer"], "steam") is None
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_soundtrack_playlist_rechecks_generic_and_explicit_credits(assistant, explicit):
+    yt = Mock()
+    yt.get_library_playlists.return_value = []
+    yt.search.return_value = [{"title": "Film OST", "browseId": "MPRE_credit"}]
+    details = {"title": "Film OST", "artists": [{"name": "Music"}],
+               "tracks": [{"videoId": f"track{i:06d}", "title": f"Theme {i}"} for i in range(5)]}
+    if explicit:
+        details["albumArtist"] = {"name": "Album artist"}
+    yt.get_album.return_value = details
+    albums = assistant.soundtrack_candidates(yt, "Film", "", "letterboxd")
+    yt.create_playlist.return_value = "PLsynthetic"
+    yt.get_playlist.return_value = {"tracks": details["tracks"]}
+    assistant.import_soundtrack_albums(yt, "Scores", albums,
+                                      SimpleNamespace(dry_run=False, yes=True), Mock())
+    yt.create_playlist.assert_called_once_with("Scores", "", privacy_status="PRIVATE",
+                                               video_ids=[row["videoId"] for row in details["tracks"]])
