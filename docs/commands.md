@@ -839,6 +839,8 @@ ytmusic-assistant 'Refresh taste from all my loved tracks on Last.fm'
 ytmusic-assistant 'Refresh Limusic taste'
 ```
 
+Limusic refresh (standalone or combined) reads explicit cached `DISLIKE` ratings from the read-only playback database and saves a separate bounded song-only negative preference profile, even when empty. Repeated plays do not increase dislike weight; conflicting cached `LIKE` evidence for the same normalized song excludes it from the negative profile. These are potentially stale playback-time ratings, not a complete current account dislike list. No rating changes or account requests occur. The status and taste cloud label feedback separately from plays.
+
 The live loved-track refresh also scans full available Last.fm history to rank all loved songs by observed scrobbles and refresh the all-time profile in the same operation. The standalone all-time and recent commands remain separate; CSV imports do not make live requests.
 
 ```bash
@@ -1106,7 +1108,7 @@ Refresh the loved/recent and Limusic taste profiles using the commands above, th
 ytmusic-assistant --dry-run 'Create a Top 30 Alternative Rock playlist'
 ```
 
-The local model uses cached taste hints, with explicit Last.fm loved tracks prioritized over playback evidence. Explicit source and theme constraints still apply. No new history request occurs during curation.
+The local model uses cached taste hints, with explicit Last.fm loved tracks prioritized over playback evidence. ListenBrainz hated tracks and Limusic cached disliked songs are negative song-only hints for optional recommendations. Explicit source and theme constraints still apply. No new history request occurs during curation.
 
 ### Calendar listening reports
 
