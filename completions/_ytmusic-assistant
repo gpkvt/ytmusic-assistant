@@ -26,7 +26,7 @@ _ytmusic_assistant_requests() {
         'Inspect databases' 'Inspect database' 'Browse database' 'Search database'
         'Catalog status' 'Technical status' 'Music status' 'Taste status'
         'Show Catalog status' 'Show Technical status' 'Show Music status' 'Show Taste status'
-        'Refresh taste' 'Refresh Limusic taste' 'Refresh ListenBrainz taste'
+        'Refresh taste' 'Refresh Limusic taste' 'Refresh taste from Limusic' 'Refresh ListenBrainz taste' 'Refresh taste from ListenBrainz'
         'Refresh taste from all my Last.fm tracks'
         'Refresh taste from all my loved tracks on Last.fm'
         'Refresh taste from all my loved tracks on ListenBrainz'
