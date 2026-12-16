@@ -4012,6 +4012,217 @@ def restore_operation_args(args, recipe):
     return args
 
 
+# Curated offline templates. A trailing space requests the missing argument;
+# flag-only entries are routed through the same validated startup dispatcher.
+COMMAND_PICKER = (
+    ("Catalogue search", (
+        ("Search catalogue", "Search for ", "Search query"),
+        ("Search songs", "Search songs for ", "Song query"),
+        ("Search albums", "Search albums for ", "Album query"),
+        ("Search artists", "Search artists for ", "Artist query"),
+        ("Search videos", "Search videos for ", "Video query"),
+        ("Search playlists", "Search playlists for ", "Playlist query"),
+    )),
+    ("Downloads", (
+        ("Download song", "Download song ", "Song title by artist"),
+        ("Download album", "Download album ", "Album title by artist"),
+        ("Download multiple albums", "Download albums ", "Album titles by artist"),
+        ("Download all albums by artist", "Download all albums by ", "Artist"),
+        ("Download complete discography", "Download the complete discography of ", "Artist"),
+        ("Download playlist", "Download playlist ", "Playlist name or link"),
+        ("Download liked songs", "Download all my liked songs", ""),
+        ("Download from URL", "Download ", "YouTube Music URL"),
+        ("Download Last.fm loved tracks", "Download all my liked songs on Last.fm", ""),
+        ("Download recent Last.fm tracks", "Download the last ", "Count followed by Last.fm tracks (e.g. 25 Last.fm tracks)"),
+        ("Retry saved download", "Download retry file ", "Retry file path"),
+    )),
+    ("Playlists and recommendations", (
+        ("List playlists", "List all playlists", ""),
+        ("Create playlist", "Create a playlist with ", "Theme and optional song count"),
+        ("Create from liked songs", "Create a playlist using only my liked songs", ""),
+        ("Add songs to playlist", "Add ", "Songs, artist or style and destination playlist"),
+        ("Recommend songs", "Recommend ", "Count and playlist or style"),
+        ("Import local playlist or CSV", "Import ", 'Quoted source path, optionally as "Destination"'),
+        ("Import Spotify playlist", "Import Spotify playlist ", "URL or quoted playlist name"),
+        ("Import private Spotify playlist", "Import private Spotify playlist ", "URL or quoted playlist name"),
+        ("List Spotify export playlists", "List playlists from ", "Quoted export path"),
+        ("Import all Spotify export playlists", "Import all playlists from ", "Quoted export path"),
+        ("Create from Last.fm loved tracks", "Create a playlist from my loved tracks on Last.fm", ""),
+        ("Create from recent Last.fm tracks", "Create a playlist based on the last ", "Count followed by Last.fm tracks and optional destination"),
+    )),
+    ("Steam and Letterboxd soundtracks", (
+        ("Download Steam favorites", "Get my Steam favs", ""),
+        ("List Steam favorites", "List my Steam favs", ""),
+        ("List owned Steam games", "List soundtracks of my owned Steam games", ""),
+        ("Download most-played Steam games", "Download soundtracks of my Steam most played games", ""),
+        ("Download Letterboxd favorites", "Get my Letterboxd favs", ""),
+        ("Download Letterboxd liked films", "Get my Letterboxd likes", ""),
+        ("Download Letterboxd favorites and likes", "Get my Letterboxd favs and likes", ""),
+        ("List Letterboxd favorites", "List my Letterboxd favs", ""),
+        ("List Letterboxd likes", "List my Letterboxd likes", ""),
+        ("List Letterboxd favorites and likes", "List my Letterboxd favs and likes", ""),
+        ("Create Steam soundtrack playlist", "Create a playlist from soundtracks of my favorite Steam games", ""),
+        ("Create Letterboxd soundtrack playlist", "Create a playlist from soundtracks of my favorite movies on Letterboxd", ""),
+    )),
+    ("Library maintenance", (
+        ("Add missing metadata", "Add missing metadata", ""),
+        ("Refresh genres", "Refresh genres", ""),
+        ("Refresh audio tag cache", "Refresh audio tag cache", ""),
+        ("Download missing artwork", "--download-artwork", ""),
+        ("Complete all albums", "Complete all albums", ""),
+        ("Complete albums with a minimum song count", "--complete-albums", "Minimum distinct local songs"),
+        ("Recheck excluded album candidates", "--recheck", ""),
+        ("Number album tracks", "Rename album tracks", ""),
+        ("Hardlink identical audio files", "Hardlink all identical files in ~/Music", ""),
+        ("Migrate latest playlist", "Migrate latest playlist", ""),
+        ("Migrate named playlist", "Migrate playlist ", "Playlist name"),
+        ("Replace instrumental versions", "Replace instrumental versions", ""),
+    )),
+    ("Cleanup and deletion", (
+        ("Clean stale playlist entries", "Playlist cleanup", ""),
+        ("Quarantine orphan files", "Remove orphan files", ""),
+        ("Quarantine songs by artist", "Delete all songs by ", "Artist"),
+        ("Quarantine local playlist", "Delete local playlist ", "Playlist name"),
+        ("Clean saved resume checkpoints", "Clean resume", ""),
+    )),
+    ("Musical taste", (
+        ("Refresh all configured sources", "Refresh taste", ""),
+        ("Refresh Limusic taste", "Refresh Limusic taste", ""),
+        ("Refresh ListenBrainz taste", "Refresh ListenBrainz taste", ""),
+        ("Refresh Last.fm full history", "Refresh taste from all my Last.fm tracks", ""),
+        ("Refresh Last.fm loved tracks", "Refresh taste from all my loved tracks on Last.fm", ""),
+        ("Refresh ListenBrainz loved tracks", "Refresh taste from all my loved tracks on ListenBrainz", ""),
+        ("Refresh ListenBrainz hated tracks", "Refresh taste from all my hated tracks on ListenBrainz", ""),
+        ("Import ListenBrainz history ZIP", "Refresh taste from ListenBrainz export", ""),
+        ("Show taste status", "Show Taste status", ""),
+        ("Export taste tag cloud", "Export taste tag cloud", ""),
+    )),
+    ("Listening reports", (
+        ("Weekly report", "Export weekly stats website ", "Optional period and source (e.g. for 2026-W48 from Last.fm, or from Limusic)"),
+        ("Monthly report", "Export monthly stats website ", "Optional period and source (e.g. for 2026-11 from Limusic)"),
+        ("Yearly report", "Export yearly stats website ", "Optional year and source (e.g. for 2026 from Last.fm)"),
+        ("All months from Last.fm", "Export monthly stats website from Last.fm for all months", ""),
+        ("All months from Limusic", "Export monthly stats website from Limusic for all months", ""),
+        ("All months from ListenBrainz", "Export monthly stats website from ListenBrainz for all months", ""),
+        ("Rebuild reports overview", "Export stats overview website", ""),
+    )),
+    ("Status, databases and tools", (
+        ("Show music status", "Show Music status", ""),
+        ("Show catalogue status", "Show Catalog status", ""),
+        ("Show technical status", "Show Technical status", ""),
+        ("Inspect databases", "Inspect databases", ""),
+        ("Browse database", "Browse database ", "Table name"),
+        ("Search database", "Search database ", "Table and search expression"),
+        ("List Last.fm loved tracks", "List all my loved tracks on Last.fm", ""),
+        ("Cache Last.fm loved tracks", "Cache all my loved tracks on Last.fm", ""),
+        ("Benchmark genre inference", "--benchmark-genres", ""),
+        ("Copy music as MP3", "--sync-mp3", "Existing destination directory"),
+        ("Resume saved operation", "--resume", ""),
+    )),
+)
+
+
+def picker_number(answer, count):
+    if re.fullmatch(r"[0-9]+", answer):
+        if len(answer) <= len(str(count)):
+            value = int(answer)
+            if 0 <= value <= count:
+                return value
+        return -1
+    return None
+
+
+def picker_selection(args):
+    """Return a fresh namespace for a choice; never execute or mutate startup options."""
+    category = None
+    while True:
+        if category is None:
+            print("Command picker")
+            for number, (label, _) in enumerate(COMMAND_PICKER, 1):
+                print(f"{number:2}. {label}")
+            print(" 0. Exit")
+            answer = input("Select category or type a music request: ").strip()
+            count = len(COMMAND_PICKER)
+        else:
+            title, entries = COMMAND_PICKER[category]
+            print(title)
+            for number, (label, _, _) in enumerate(entries, 1):
+                print(f"{number:2}. {label}")
+            print(" 0. Back")
+            answer = input("Select command or type a music request: ").strip()
+            count = len(entries)
+        if answer.casefold() in ("quit", "exit", "q"):
+            return None
+        if not answer:
+            continue
+        number = picker_number(answer, count)
+        if number == -1:
+            status_print("warning", "Enter a listed number or a music request.", file=sys.stderr)
+            continue
+        if number == 0:
+            if category is None:
+                return None
+            category = None
+            continue
+        if number is not None and category is None:
+            category = number - 1
+            continue
+        selected = argparse.Namespace(**vars(args))
+        selected.no_resume_notice = True
+        if number is None:
+            selected.command = [answer]
+            return selected
+        _, request, prompt = entries[number - 1]
+        if request == "--complete-albums":
+            value = input(prompt + " (blank = back): ").strip()
+            if not value:
+                continue
+            if not re.fullmatch(r"[0-9]{1,6}", value) or not 1 <= int(value) <= 999999:
+                status_print("warning", "Enter a positive integer up to 999999.", file=sys.stderr)
+                continue
+            selected.complete_albums = int(value)
+        elif request == "--sync-mp3":
+            if selected.destination is None:
+                value = input(prompt + " (blank = back): ").strip()
+                if not value:
+                    continue
+                selected.destination = Path(value).expanduser()
+            selected.sync_mp3 = True
+        elif request.startswith("--"):
+            # Only static, allowlisted flag entries can reach this branch.
+            flag = {"--download-artwork": "download_artwork", "--recheck": "recheck",
+                    "--benchmark-genres": "benchmark_genres", "--resume": "resume"}[request]
+            setattr(selected, flag, True)
+        else:
+            if prompt:
+                value = input(prompt + " (blank = back): ").strip()
+                if not value:
+                    continue
+                request += value
+            selected.command = [request]
+        return selected
+
+
+def run_command_picker(args, parser):
+    """Run selections as ordinary commands inside the existing terminal session."""
+    while True:
+        try:
+            selected = picker_selection(args)
+        except EOFError:
+            return 0
+        if selected is None:
+            return 0
+        with Progress.operation(reset=True):
+            try:
+                code = _run_main(selected, parser)
+            except SystemExit as exc:
+                # A bad option combination should not close the interactive shell.
+                code = exc.code if isinstance(exc.code, int) else 1
+            complete_command_result(code)
+        if code == 130:
+            return 130
+
+
 def _run_main(args, parser):
     """Choose one managed download or maintenance recipe, then run normally."""
     from ytmusic_download import choose_resume
@@ -4054,6 +4265,8 @@ def _run_main(args, parser):
                 # A cancelled automatic selection proceeds to the ordinary
                 # shell without asking again or discarding any saved work.
                 args.no_resume_notice = True
+        if interactive and not maintenance and not command and not args.resume and not args.json:
+            return run_command_picker(args, parser)
         if not args.clean_resume and not _clean_resume_request(command) and not args.no_resume_notice:
             operations = find_operation_resumes(CONFIG)
             if operations:
