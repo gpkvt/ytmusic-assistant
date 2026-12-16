@@ -329,6 +329,31 @@ def test_overall_song_identity_and_membership_and_missing_categories():
     assert reports.taste_cloud_info(html) == 4
 
 
+def test_artist_dislikes_are_soft_capped_nonstacking_and_only_affect_artists():
+    positive = summary()
+    positive["top_artists"] = [{"name": "Artist A", "count": 10},
+                               {"name": "Artist B", "count": 9},
+                               {"name": "Artist C", "count": 8}]
+    limusic = {"music_entries": 12, "distinct_disliked_artist_songs": True,
+               "top_artists": [{"name": "artist a", "count": 6},
+                               {"name": "Artist B", "count": 1},
+                               {"name": "Negative only", "count": 5}]}
+    listenbrainz = {"music_entries": 4, "distinct_disliked_artist_songs": True,
+                    "top_artists": [{"name": "ARTIST A", "count": 3},
+                                    {"name": "Artist B", "count": 1}]}
+    source = profile("lastfm-live", "all-time", positive)
+    profiles = [source, profile("limusic", "hated", limusic),
+                profile("listenbrainz", "hated", listenbrainz)]
+    adjusted, _ = reports.overall_taste_clouds(profiles)
+    original, _ = reports.overall_taste_clouds([source])
+    assert adjusted["top_artists"][0] == [
+        ("Artist B", 85.5), ("Artist C", 80.0), ("Artist A", 75.0)]
+    assert all(adjusted[key] == original[key] for key in ("top_songs", "top_albums", "top_genres"))
+    assert adjusted["top_artists"][1] == ("Last.fm",)
+    assert "Soft artist penalties" in reports.render_taste_cloud(profiles)
+    assert reports.overall_taste_clouds(list(reversed(profiles)))[0] == adjusted
+
+
 def test_overall_hated_only_and_empty_profiles():
     profiles = [profile("listenbrainz", "hated"), profile("limusic", "all-time", {"music_entries": 0})]
     combined, sources = reports.overall_taste_clouds(profiles)
