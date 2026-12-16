@@ -9,7 +9,7 @@ _ytmusic_assistant_requests() {
         'List all playlists' 'Show my playlists' 'Create a playlist'
         'Recommend' 'Add' 'Import' 'Import Spotify playlist' 'Import private Spotify playlist'
         'Import all playlists from' 'List playlists from' 'Convert local playlist' 'Migrate playlist'
-        'Add all local playlists to YouTube Music' 'Add local playlist' 'Import all local playlists'
+        'Add all local playlists to YouTube Music' 'Add local playlist' 'Import all local playlists' 'Sync playlists bidirectionally with YouTube Music'
         'Download song' 'Download album' 'Download albums' 'Download all albums by'
         'Download all releases by' 'Download the complete discography of' 'Download artist'
         'Download playlist' 'Download all my liked songs' 'Download retry file' 'Complete all albums'
