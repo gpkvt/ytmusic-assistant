@@ -66,9 +66,12 @@ def test_discovery_excludes_generated_album_manifests(assistant, tmp_path):
     root = tmp_path / "Music"
     audio, album, mix = library(root)
     legacy = manifest(root, "Artist/Album/ytmusic-assistant.m3u8", "./Song.webm\n")
-    assert assistant.discover_library_playlists(root, ("all", None)) == ([mix], 2)
-    assert assistant.discover_library_playlists(root, ("single", "Artist/Album/Album.m3u")) == ([album], 0)
-    assert assistant.discover_library_playlists(root, ("single", "mix")) == ([mix], 0)
+    assert set(assistant.discover_library_playlists(root, ("all", None))) == {mix, album, legacy}
+    assert assistant.discover_library_playlists(root, ("single", "Artist/Album/Album.m3u")) == [album]
+    assert assistant.discover_library_playlists(root, ("single", "mix")) == [mix]
+    assert assistant.read_library_playlist(album, root, None, classify=True)[2] == "album"
+    assert assistant.read_library_playlist(legacy, root, None, classify=True)[2] == "album"
+    assert assistant.read_library_playlist(mix, root, None, classify=True)[2] == "playlist"
 
 
 @pytest.mark.parametrize("existing", [0, 1, 2])
@@ -203,3 +206,74 @@ def test_source_changed_during_confirmation_blocks_writes(assistant, monkeypatch
                                            approve, root=root)
     yt.create_playlist.assert_not_called()
     yt.add_playlist_items.assert_not_called()
+
+
+def test_collection_marker_overrides_extension_and_layout(assistant, tmp_path):
+    import ytmusic_download as dl
+    root = tmp_path / "Music"
+    audio, album, mix = library(root)
+    album.write_text("#EXTM3U\n" + dl.COLLECTION_TYPE_PREFIX + "playlist\n./Song.webm\n")
+    mix.write_text("#EXTM3U\n" + dl.COLLECTION_TYPE_PREFIX + "album\n../Artist/Album/Song.webm\n")
+    assert assistant.read_library_playlist(album, root, None, classify=True)[2] == "playlist"
+    assert assistant.read_library_playlist(mix, root, None, classify=True)[2] == "album"
+    mix.write_text(dl.COLLECTION_TYPE_PREFIX + "album\n" + dl.COLLECTION_TYPE_PREFIX + "playlist\n")
+    assert assistant.read_library_playlist(mix, root, None, classify=True)[2] == "ambiguous"
+
+
+def test_legacy_metadata_and_cross_folder_evidence(assistant, monkeypatch, tmp_path):
+    root = tmp_path / "Music"
+    audio, album, mix = library(root)
+    renamed = audio.parent.with_name("Renamed")
+    audio.parent.rename(renamed)
+    audio = renamed / audio.name
+    album = renamed / album.name
+    probe = Mock(return_value={"streams": [{"codec_type": "audio"}],
+                               "format": {"tags": {"title": "Song", "artist": "Artist", "album": "Album"}}})
+    monkeypatch.setattr(assistant, "genre_probe", probe)
+    assert assistant.read_library_playlist(album, root, "ffprobe", classify=True)[2] == "album"
+    custom = manifest(root, "Artist/Renamed/Unclear.m3u", "./Song.webm\n")
+    assert assistant.read_library_playlist(custom, root, "ffprobe", classify=True)[2] == "ambiguous"
+    custom = manifest(root, "Artist/Collections/Mix.m3u", "../Renamed/Song.webm\n")
+    assert assistant.read_library_playlist(custom, root, "ffprobe", classify=True)[2] == "playlist"
+
+
+def test_bulk_reports_ambiguous_and_does_not_import_albums(assistant, monkeypatch, tmp_path):
+    root = tmp_path / "Music"
+    library(root)
+    manifest(root, "Artist/Album/Unclear.m3u", "./Song.webm\n")
+    monkeypatch.setattr(assistant.shutil, "which", lambda _: None)
+    yt = catalogue()
+    record = Mock()
+    monkeypatch.setattr(assistant, "record_json_result", record)
+    assistant.import_library_playlists(yt, ("all", None), SimpleNamespace(dry_run=True, yes=False),
+                                       Mock(), root=root)
+    result = record.call_args.args[1]
+    assert result["playlists"] == 1
+    assert result["album_manifests_skipped"] == 1
+    assert result["ambiguous_manifests_skipped"] == 1
+    yt.create_playlist.assert_not_called()
+
+
+def test_named_album_is_not_converted_implicitly(assistant, tmp_path):
+    root = tmp_path / "Music"
+    library(root)
+    yt = catalogue()
+    with pytest.raises(assistant.AssistantError, match="album or ambiguous"):
+        assistant.import_library_playlists(yt, ("single", "Artist/Album/Album.m3u"),
+                                           SimpleNamespace(dry_run=False, yes=True), Mock(), root=root)
+    yt.get_library_playlists.assert_not_called()
+    yt.create_playlist.assert_not_called()
+
+
+def test_generated_collection_markers(assistant, monkeypatch, tmp_path):
+    import ytmusic_download as dl
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / "Music"
+    audio, album, mix = library(root)
+    dl.write_album_m3u(audio.parent, "Album", [audio])
+    assert assistant.read_library_playlist(album, root, None, classify=True)[2] == "album"
+    dl.write_music_playlist("Mix", [audio])
+    assert assistant.read_library_playlist(mix, root, None, classify=True)[2] == "playlist"
+    dedicated = root / "Mix"
+    dl.write_album_m3u(dedicated, "Mix", [audio], collection_type="playlist")
+    assert assistant.read_library_playlist(dedicated / "Mix.m3u", root, None, classify=True)[2] == "playlist"
