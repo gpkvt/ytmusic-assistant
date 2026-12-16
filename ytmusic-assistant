@@ -27,7 +27,7 @@ from ytmusic_download import read_lastfm_config, MusicGenreResolver
 from ytmusic_download import begin_request_metrics, measured_request, finish_request_metrics, provider_request_slot, ProviderDeferred
 from ytmusic_download import refresh_lastfm_taste, refresh_lastfm_loved_taste, refresh_limusic_taste, taste_context
 from ytmusic_reports import report_plan, export_report
-from ytmusic_download import listenbrainz_plan, refresh_listenbrainz_taste, limusic_database_path
+from ytmusic_download import listenbrainz_plan, refresh_listenbrainz_taste, limusic_database_path, limusic_taste_request
 from ytmusic_download import collect_taste_profiles, check_taste_cancelled, save_taste_profiles
 from ytmusic_download import progress_print as print, progress_input as input, status_print
 from ytmusic_download import record_json_result, cache_json_value, command_summary, complete_command_result
@@ -2892,7 +2892,7 @@ def execute(yt, model, command, args, confirm=input):
         return create_playlist(yt,model,command,(title.strip(),theme.strip(),count),args,confirm,liked=source=='likes',append=raw['action']!='create')
     plan = validate_plan(raw)
     if plan['action']=='unsupported':
-        raise AssistantError('Supported: catalogue searches (Search for QUERY), library maintenance (Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME), adding, recommending, listing, creating, and importing playlists.')
+        raise AssistantError('Supported: catalogue searches (Search for QUERY), taste refreshes (Refresh taste, Refresh Limusic taste, Refresh ListenBrainz taste), library maintenance (Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME), adding, recommending, listing, creating, and importing playlists.')
     if plan['action']=='list':
         return list_library_playlists(yt)
     playlists = yt.get_library_playlists(limit=None)
@@ -4674,7 +4674,7 @@ def maintenance_resume_recipe(args, command):
         return operation_resume_recipe("missing-metadata", args)
     if all_taste_request(command):
         return operation_resume_recipe("taste-all", args)
-    if re.fullmatch(r"refresh\s+limusic\s+taste", command.strip(), re.I):
+    if limusic_taste_request(command):
         return operation_resume_recipe("taste-limusic", args)
     listen = listenbrainz_plan(command)
     if listen:
@@ -5216,6 +5216,7 @@ def _run_main_impl(args, parser):
         if all_taste_request(command):
             refresh_all_taste(args)
             return 0
+        limusic_taste = limusic_taste_request(command)
         report = report_plan(command)
         listenbrainz = listenbrainz_plan(command)
         if args.listenbrainz_file is not None and not (listenbrainz or (report and report[2] == "listenbrainz")):
@@ -5244,7 +5245,6 @@ def _run_main_impl(args, parser):
             return 0
         if args.stats_timezone is not None or args.stats_output is not None:
             raise AssistantError("--stats-timezone and --stats-output require a listening report command.")
-        limusic_taste = bool(re.fullmatch(r"refresh\s+limusic\s+taste", command.strip(), re.I))
         if args.limusic_db is not None and not limusic_taste:
             raise AssistantError("--limusic-db requires Refresh Limusic taste.")
         if limusic_taste:
@@ -5441,7 +5441,7 @@ def execute(yt, model, command, args, confirm=input):
         report = report_plan(command)
         if report:
             return export_report(CONFIG, report, args, lambda start, end: iter_lastfm_live("all", window=(start, end)))
-        if re.fullmatch(r'refresh\s+limusic\s+taste', command.strip(), re.I):
+        if limusic_taste_request(command):
             return refresh_limusic_taste(CONFIG, getattr(args, 'limusic_db', None), preview=args.dry_run)
         soundtrack = soundtrack_plan(command)
         if soundtrack:

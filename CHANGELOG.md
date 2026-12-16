@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Consolidate deterministic Limusic taste command recognition across startup, resume and execution; accept source-last phrasing, quoted input and punctuation for Limusic and ListenBrainz, and report unsupported Limusic taste refresh syntax before starting inference.
+
 - Explain the failing YouTube Music feedback endpoint and allow explicitly scoped Limusic/ListenBrainz dislike cleanup without live YouTube Music protections, with warnings and preserved resume scope.
 
 - Add explicit dislike-only local quarantine for Limusic and ListenBrainz together or separately, and partial YouTube Music feedback, with known playlist/positive feedback protection, read-only previews and scoped resume.

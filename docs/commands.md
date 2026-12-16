@@ -875,6 +875,12 @@ ytmusic-assistant 'Refresh taste from all my loved tracks on Last.fm'
 ytmusic-assistant 'Refresh Limusic taste'
 ```
 
+The equivalent source-last syntax also bypasses local inference:
+
+```sh
+ytmusic-assistant 'Refresh taste from Limusic'
+```
+
 Limusic refresh (standalone or combined) reads explicit cached `DISLIKE` ratings from the read-only playback database and saves a separate bounded negative preference profile, even when empty. Repeated plays do not increase dislike weight; conflicting cached `LIKE` evidence for the same normalized song excludes it from the negative profile. These are potentially stale playback-time ratings, not a complete current account dislike list. No rating changes or account requests occur. The status and taste cloud label feedback separately from plays.
 
 The live loved-track refresh also scans full available Last.fm history to rank all loved songs by observed scrobbles and refresh the all-time profile in the same operation. The standalone all-time and recent commands remain separate; CSV imports do not make live requests.
@@ -897,6 +903,7 @@ ListenBrainz live refresh reads `listenbrainz.json` with optional environment ov
 
 ```bash
 ytmusic-assistant 'Refresh ListenBrainz taste'
+ytmusic-assistant 'Refresh taste from ListenBrainz'
 ytmusic-assistant 'Refresh taste from the last 500 ListenBrainz tracks'
 ytmusic-assistant 'Refresh taste from all my loved tracks on ListenBrainz'
 ytmusic-assistant 'Refresh taste from all my hated tracks on ListenBrainz'
