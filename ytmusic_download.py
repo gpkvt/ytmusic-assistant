@@ -7719,7 +7719,7 @@ def taste_context(config):
                     group = "lastfm_" + scope.replace("-", "_")
                 elif source == "listenbrainz" and scope in ("recent", "loved", "hated", "export-history"):
                     group = "listenbrainz_" + scope.replace("-", "_")
-                elif source == "limusic" and scope in ("all-time", "last-30-days"):
+                elif source == "limusic" and scope in ("all-time", "last-30-days", "hated"):
                     group = "limusic_" + scope.replace("-", "_")
                 else:
                     continue
@@ -7732,7 +7732,7 @@ def taste_context(config):
                     profile = {}
                     for category, maximum in (("top_artists", 10), ("top_songs", 10),
                                               ("top_albums", 6), ("top_genres", 6)):
-                        if group == "listenbrainz_hated" and category != "top_songs":
+                        if group in ("listenbrainz_hated", "limusic_hated") and category != "top_songs":
                             continue
                         items = summary.get(category)
                         if not isinstance(items, list):
@@ -7765,7 +7765,7 @@ def taste_context(config):
     except (OSError, sqlite3.Error, DownloadError):
         print("Taste profile unavailable; continuing without personal hints.", file=sys.stderr)
         return {}
-    return {key: profiles[key] for key in ("lastfm_loved", "listenbrainz_loved", "listenbrainz_hated",
+    return {key: profiles[key] for key in ("lastfm_loved", "listenbrainz_loved", "listenbrainz_hated", "limusic_hated",
             "limusic_last_30_days", "lastfm_recent", "listenbrainz_recent", "lastfm_all_time",
             "listenbrainz_export_history", "limusic_all_time") if key in profiles}
 
@@ -8303,6 +8303,57 @@ def limusic_taste_entries(db, since, now):
     return entries, events, seconds, skipped
 
 
+def limusic_dislike_summary(db):
+    """Aggregate explicit cached playback-time dislikes, never infer current ratings."""
+    import json
+
+    disliked, liked = {}, set()
+    feedback = missing = 0
+    with Progress("Reading Limusic cached dislikes") as progress:
+        for index, row in enumerate(db.execute(
+                "SELECT video_id, song_json FROM listen_songs ORDER BY video_id LIMIT 100001")):
+            check_taste_cancelled()
+            if index >= 100000:
+                raise DownloadError("Limusic feedback exceeds the 100000-song safety limit.")
+            progress.advance()
+            if not valid_id(row["video_id"], "song"):
+                continue
+            try:
+                rating = json.loads(row["song_json"]).get("rating")
+                if not isinstance(rating, str) or rating.casefold() not in ("like", "dislike"):
+                    continue
+            except (ValueError, TypeError, AttributeError):
+                continue
+            negative = rating.casefold() == "dislike"
+            feedback += int(negative)
+            try:
+                metadata = limusic_music_metadata(row["song_json"])
+                if metadata is None:
+                    raise ValueError
+                title, credits, album = metadata
+                key = taste_song_key(title, credits)
+                if not all(key):
+                    raise ValueError
+            except (ValueError, KeyError, TypeError, AttributeError):
+                missing += int(negative)
+                continue
+            if negative:
+                disliked.setdefault(key, (title, credits, album, 1, None))
+            else:
+                liked.add(key)
+
+    # A name-based identity with conflicting positive evidence is not a
+    # reliable negative hint. Keep membership independent of play counts.
+    entries = [entry for key, entry in sorted(disliked.items()) if key not in liked]
+    summary = summarize_taste(entries, lambda credits, album: ())
+    for category in ("top_artists", "top_albums", "top_genres"):
+        summary[category] = []
+    summary.update(feedback_entries=feedback, feedback_without_metadata=missing,
+                   conflicting_feedback=len(disliked.keys() & liked),
+                   cached_playback_ratings=True)
+    return summary
+
+
 def limusic_daily_summary(db, cutoff):
     """Read seven recent UTC days in the existing explicit read-only refresh."""
     daily = DailyListening(cutoff)
@@ -8355,6 +8406,7 @@ def refresh_limusic_taste(config, path=None, *, preview=False):
                 if scope == "last-30-days":
                     summary.update(limusic_daily_summary(db, now))
                 profiles.append(("limusic", scope, None, summary))
+            profiles.append(("limusic", "hated", None, limusic_dislike_summary(db)))
     except (OSError, sqlite3.Error) as exc:
         raise DownloadError(f"Cannot read Limusic listening statistics ({type(exc).__name__}).") from None
     save_taste_profiles(config, profiles, preview=preview)
@@ -8528,7 +8580,8 @@ def format_status_report(payload):
                 lastfm = profile["source"] in ("lastfm-live", "lastfm-csv")
                 listenbrainz = profile["source"] == "listenbrainz"
                 loved = (lastfm or listenbrainz) and profile["scope"] == "loved"
-                hated = listenbrainz and profile["scope"] == "hated"
+                cached_dislikes = profile["source"] == "limusic" and profile["scope"] == "hated"
+                hated = (listenbrainz or cached_dislikes) and profile["scope"] == "hated"
                 listens = listenbrainz and profile["scope"] in ("recent", "export-history")
                 scrobbles = lastfm and profile["scope"] in ("all-time", "recent")
                 ranked_loved = loved and isinstance(data.get("loved_history_entries"), int)
@@ -8541,8 +8594,11 @@ def format_status_report(payload):
                         metric("Loved songs without observed plays", number(data.get("loved_songs_without_observed_scrobbles")))
                         lines.append("  Zero observed scrobbles does not establish that a song was never played.")
                 elif hated:
-                    metric("Count basis", "Hated-track entries, not plays")
+                    metric("Count basis", "Cached disliked songs, not plays" if cached_dislikes else "Hated-track entries, not plays")
                     lines.append("  Negative feedback applies to songs, not entire artists or genres.")
+                    if cached_dislikes:
+                        lines.append("  Playback-time ratings may be stale or incomplete; not a current dislike list.")
+                        metric("Conflicting song identities excluded", number(data.get("conflicting_feedback")))
                 elif listens:
                     metric("Count basis", "Listens in imported sample")
                     if profile["scope"] == "export-history":
@@ -8551,7 +8607,7 @@ def format_status_report(payload):
                         lines.append("  Bounded live sample (at most ten pages); final unresolved second excluded. Not full history.")
                 elif scrobbles:
                     metric("Count basis", "Scrobbles in imported history")
-                if listenbrainz and (loved or hated):
+                if (listenbrainz and (loved or hated)) or cached_dislikes:
                     metric("Feedback entries", number(data.get("feedback_entries")))
                     metric("Feedback without metadata", number(data.get("feedback_without_metadata")))
                 metric("Music entries", number(data["music_entries"]))
@@ -8576,6 +8632,8 @@ def format_status_report(payload):
                     metric("Refreshed (UTC)", "n/a")
                 coverage("Known genre coverage", data["genre_coverage"])
                 for key in ("top_artists", "top_songs", "top_albums", "top_genres"):
+                    if cached_dislikes and key != "top_songs":
+                        continue
                     label = key.replace("_", " ").capitalize()
                     if loved:
                         if key == "top_songs":
@@ -8583,7 +8641,7 @@ def format_status_report(payload):
                         else:
                             label += " (loved-track entries)"
                     elif hated:
-                        label += " (hated-track entries)"
+                        label += " (cached dislikes)" if cached_dislikes else " (hated-track entries)"
                     elif listens:
                         label += " (listens)"
                     elif scrobbles:
