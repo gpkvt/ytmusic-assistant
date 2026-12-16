@@ -7920,10 +7920,33 @@ def refresh_lastfm_loved_taste(config, loved_tracks, history, *, preview=False):
     save_taste_profiles(config, profiles, preview=preview)
 
 
+def taste_refresh_text(command):
+    """Normalize explicit source-refresh syntax, not arbitrary playlist names."""
+    text = " ".join(unicodedata.normalize("NFKC", command or "").split())
+    text = text.rstrip(".!").rstrip()
+    if len(text) >= 2 and (text[0], text[-1]) in {
+            ("'", "'"), ('"', '"'), ("‘", "’"), ("“", "”")}:
+        text = text[1:-1].strip().rstrip(".!").rstrip()
+    return text
+
+
+def limusic_taste_request(command):
+    """Use one deterministic Limusic recognizer for dispatch and resume."""
+    text = taste_refresh_text(command)
+    if re.fullmatch(r"refresh\s+(?:(?:my\s+)?limusic\s+taste|"
+                    r"(?:my\s+)?taste\s+from\s+(?:my\s+)?limusic)", text, re.I):
+        return True
+    if (re.match(r"refresh\b", text, re.I) and re.search(r"\blimusic\b", text, re.I)
+            and re.search(r"\btaste\b", text, re.I)):
+        raise DownloadError("Use Refresh Limusic taste or Refresh taste from Limusic.")
+    return False
+
+
 def listenbrainz_plan(command):
     """Recognize explicit taste refreshes without inference or account login."""
-    text = command.strip().rstrip(".!")
-    if re.fullmatch(r"refresh\s+listenbrainz\s+taste", text, re.I):
+    text = taste_refresh_text(command)
+    if re.fullmatch(r"refresh\s+(?:(?:my\s+)?listenbrainz\s+taste|"
+                    r"(?:my\s+)?taste\s+from\s+(?:my\s+)?listenbrainz)", text, re.I):
         return "combined", 1000
     if re.fullmatch(r"refresh taste from (?:my )?listenbrainz export", text, re.I):
         return "export-history", None
