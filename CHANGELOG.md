@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add explicit dislike-only local quarantine for Limusic and ListenBrainz together or separately, and partial YouTube Music feedback, with known playlist/positive feedback protection, read-only previews and scoped resume.
+
 - Add an offline section 1 manual with command examples, install it alongside Zsh completion via source installs and updates, and include both in release packages.
 
 - Add additive bidirectional local/YouTube Music playlist synchronization with occurrence-aware merging, album exclusion, verified downloads, manifest backups, previews and structured outcomes.

@@ -4538,7 +4538,7 @@ def _main(*, json_output=False):
     parser = (JsonArgumentParser if json_output else TerminalArgumentParser)(
         description=__doc__, epilog=f"ytmusic-assistant {application_version()}")
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
-    parser.add_argument('command', nargs='*', help='Music request (omit on a terminal to open the command picker), including Search for QUERY, Get my Steam favs, Get my Letterboxd favs, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Playlist cleanup, Replace instrumental versions, Add all local playlists to YouTube Music, Sync playlists bidirectionally with YouTube Music and Clean resume, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
+    parser.add_argument('command', nargs='*', help='Music request (omit on a terminal to open the command picker), including Search for QUERY, Get my Steam favs, Get my Letterboxd favs, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Remove disliked songs, Playlist cleanup, Replace instrumental versions, Add all local playlists to YouTube Music, Sync playlists bidirectionally with YouTube Music and Clean resume, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
@@ -4656,6 +4656,10 @@ def maintenance_resume_recipe(args, command):
                 return operation_resume_recipe(kind, args, orphan_auth=str(
                     Path(args.auth).expanduser().absolute()))
             return operation_resume_recipe(kind, args)
+    dislike_source = _disliked_cleanup_source(command)
+    if dislike_source and not getattr(args, "remove_orphan_files", False):
+        extra = {"orphan_auth": str(Path(args.auth).expanduser().absolute())} if getattr(args, "auth", None) is not None else {}
+        return operation_resume_recipe(f"disliked-{dislike_source}", args, **extra)
     artist = _delete_artist_request(command)
     if artist is not None:
         return operation_resume_recipe("artist-delete", args, artist=artist)
@@ -4717,10 +4721,10 @@ def restore_operation_args(args, recipe):
     from ytmusic_download import _OPERATION_FLAGS, _OPERATION_PATHS, _OPERATION_OPTIONS
     if not resume_recipe_compatible(args, recipe):
         raise AssistantError("Resume cannot be combined with unrelated operation options.")
-    if recipe["kind"] in {"artist-delete", "playlist-delete", "playlist-cleanup", "instrumental-replacement"} and args.dry_run:
+    if (recipe["kind"].startswith("disliked-") or recipe["kind"] in {"artist-delete", "playlist-delete", "playlist-cleanup", "instrumental-replacement"}) and args.dry_run:
         raise AssistantError("Use --resume for the original approved scope; "
                              "use the original command with --dry-run for a fresh read-only preview.")
-    if recipe["kind"] == "orphans" and "orphan_auth" in recipe["options"]:
+    if (recipe["kind"] == "orphans" or recipe["kind"].startswith("disliked-")) and "orphan_auth" in recipe["options"]:
         saved = Path(recipe["options"]["orphan_auth"])
         supplied = getattr(args, "auth", None)
         if supplied is not None and Path(supplied).expanduser().absolute() not in (
@@ -4821,6 +4825,10 @@ COMMAND_PICKER = (
     ("Cleanup and deletion", (
         ("Clean stale playlist entries", "Playlist cleanup", ""),
         ("Quarantine orphan files", "Remove orphan files", ""),
+        ("Quarantine disliked songs (Limusic or ListenBrainz)", "Remove disliked songs", ""),
+        ("Quarantine Limusic dislikes", "Remove disliked songs from Limusic", ""),
+        ("Quarantine ListenBrainz dislikes", "Remove disliked songs from ListenBrainz", ""),
+        ("Quarantine YouTube Music dislikes", "Remove disliked songs from YouTube Music", ""),
         ("Quarantine songs by artist", "Delete all songs by ", "Artist"),
         ("Quarantine local playlist", "Delete local playlist ", "Playlist name"),
         ("Clean saved resume checkpoints", "Clean resume", ""),
@@ -5091,8 +5099,10 @@ def _run_main_impl(args, parser):
             return _cleanup_local_playlists(args, input)
         return (_delete_artist_songs(artist, args, input, config=CONFIG) if artist is not None
                 else _delete_local_playlist(playlist, args, input, config=CONFIG))
-    if getattr(args, "remove_orphan_files", False) or _orphan_cleanup_request(command):
-        if ((command and not _orphan_cleanup_request(command))
+    dislike_source = _disliked_cleanup_source(command)
+    if getattr(args, "remove_orphan_files", False) or _orphan_cleanup_request(command) or dislike_source:
+        if ((command and not _orphan_cleanup_request(command) and not dislike_source)
+                or (dislike_source and getattr(args, "remove_orphan_files", False))
                 or any(getattr(args, name, False) for name in (
                     "resume", "clean_resume", "sync_mp3", "refresh_genres", "benchmark_genres",
                     "hardlink_identical", "complete_all_albums", "refresh_tag_cache",
@@ -5103,7 +5113,9 @@ def _run_main_impl(args, parser):
                     "db_offset", "lastfm_file", "listenbrainz_file", "stats_timezone", "stats_output",
                     "letterboxd_file", "steam_file", "steam_collections_file", "steam_collection",
                     "genre_batch_size"))):
-            parser.error("Orphan cleanup is a standalone local maintenance operation.")
+            parser.error("Orphan and disliked song cleanup are standalone local maintenance operations.")
+        if dislike_source:
+            return _remove_orphan_files(args, input, config=CONFIG, dislike_source=dislike_source)
         return _remove_orphan_files(args, input, config=CONFIG)
     if args.clean_resume or _clean_resume_request(command):
         if ((args.clean_resume and command and not _clean_resume_request(command))
@@ -5370,6 +5382,7 @@ from ytmusic_download import migrate_playlist as _migrate_playlist
 from ytmusic_download import clean_resume_request as _clean_resume_request
 from ytmusic_download import clean_resume as _clean_resume
 from ytmusic_download import orphan_cleanup_request as _orphan_cleanup_request
+from ytmusic_download import disliked_cleanup_source as _disliked_cleanup_source
 from ytmusic_download import remove_orphan_files as _remove_orphan_files
 from ytmusic_download import delete_artist_request as _delete_artist_request
 from ytmusic_download import delete_artist_songs as _delete_artist_songs
@@ -5404,6 +5417,9 @@ def execute(yt, model, command, args, confirm=input):
     try:
         if _clean_resume_request(command):
             return _clean_resume(CONFIG, args, confirm)
+        dislike_source = _disliked_cleanup_source(command)
+        if dislike_source:
+            return _remove_orphan_files(args, confirm, config=CONFIG, dislike_source=dislike_source)
         if _orphan_cleanup_request(command):
             return _remove_orphan_files(args, confirm, config=CONFIG)
         if _playlist_cleanup_request(command):

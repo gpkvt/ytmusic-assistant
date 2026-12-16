@@ -1276,6 +1276,28 @@ ytmusic-assistant 'Delete playlist "Playlist name"'
 
 If several local manifests share a title, specify the exact library-relative filename. The manifest is retained in `~/.ytmusic-deleted-playlist-*`. Neither command modifies YouTube Music, Spotify, Last.fm, ListenBrainz or Limusic databases/playlists. Stop external library writers first. Both accept `--yes` and `--json`; approved deletion scope is preserved on `--resume`. Use the original command with `--dry-run` for a fresh read-only preview.
 
+### Remove disliked songs
+
+Preview tracks explicitly disliked in either Limusic or ListenBrainz:
+
+```sh
+ytmusic-assistant 'Remove disliked songs' --dry-run
+```
+
+```sh
+ytmusic-assistant 'Remove disliked songs from Limusic'
+```
+
+```sh
+ytmusic-assistant 'Remove disliked songs from ListenBrainz'
+```
+
+```sh
+ytmusic-assistant 'Remove disliked songs from YouTube Music' --dry-run
+```
+
+Only explicit, unambiguous title/performer matches with compatible album evidence qualify, not ordinary orphan files or artist penalties. The default uses either Limusic or ListenBrainz; the optional source restricts negative evidence. Known positive feedback and playlist references from all configured sources protect files, including local album manifests; referenced tracks and multiply linked files remain untouched. Limusic ratings are cached at playback, not current complete feedback, and YouTube Music history/library ratings have partial coverage. Last.fm does not expose a supported dislike collection. The command uses the same recoverable quarantine, confirmation, revalidation, private auth and database options, and exclusive scoped resume as orphan cleanup. No playlists, feedback or external player databases are changed. `--json` exposes `disliked_cleanup` counts and the selected source. Use `--dry-run` before moving files.
+
 ### Remove orphan files
 
 ```sh

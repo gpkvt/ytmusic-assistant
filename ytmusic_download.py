@@ -9270,6 +9270,18 @@ def orphan_cleanup_request(command):
                              command or "", re.I))
 
 
+def disliked_cleanup_source(command):
+    """Recognize explicit dislike-only cleanup, optionally restricted to one provider."""
+    match = re.fullmatch(
+        r"\s*(?:remove|delete|quarantine)\s+disliked\s+(?:songs|tracks)"
+        r"(?:\s+from\s+(limusic|listenbrainz|youtube\s+music|limusic\s+or\s+listenbrainz))?\s*[.!]?\s*",
+        command or "", re.I)
+    if not match:
+        return None
+    source = " ".join((match.group(1) or "").lower().split())
+    return {"": "both", "limusic or listenbrainz": "both", "youtube music": "youtube"}.get(source, source)
+
+
 def orphan_song_key(title, credits):
     """Use exact normalized name evidence, never fuzzy matching or guessed credits."""
     key = taste_song_key(title, credits)
@@ -9608,13 +9620,13 @@ def orphan_limusic_evidence(path=None):
 
 
 def orphan_reasons(root, path, tags, counts, protected_paths, protected_keys,
-                   lb_disliked, limusic_disliked, loved, youtube_disliked=None):
+                   lb_disliked, limusic_disliked, loved, youtube_disliked=None, *, dislike_source=None):
     """Protection takes precedence over every cleanup reason."""
     key = orphan_local_identity(tags)
     if key is None or path in protected_paths or key in protected_keys or key in loved:
         return ()
     reasons = []
-    if not orphan_album_evidence(root, path, tags):
+    if dislike_source is None and not orphan_album_evidence(root, path, tags):
         reasons.append("no-album-or-playlist")
     # Match explicit dislikes only to an unambiguous local title/credit pair.
     # For files with a known album require agreement on the release as well.
@@ -9622,9 +9634,17 @@ def orphan_reasons(root, path, tags, counts, protected_paths, protected_keys,
     if MusicMetadataTagger.missing(tags.get("album")):
         album = ""
     if counts[key] == 1:
-        for reason, source in (("listenbrainz-dislike", lb_disliked),
-                               ("limusic-cached-dislike", limusic_disliked)):
-            if key in source and (not album or album in source[key]):
+        # A plausible album directory is release evidence even if the tag is absent.
+        if dislike_source is not None and not album and orphan_album_evidence(root, path, tags):
+            parts = path.relative_to(root).parts
+            if len(parts) != 3:
+                return ()
+            album = norm(parts[1])
+        for provider, reason, source in (("listenbrainz", "listenbrainz-dislike", lb_disliked),
+                                          ("limusic", "limusic-cached-dislike", limusic_disliked)):
+            if (dislike_source in (None, "both", provider) and key in source
+                    and (dislike_source is None or len(source[key] - {""}) <= 1)
+                    and (not album or album in source[key])):
                 reasons.append(reason)
         # When tags are incomplete, a plausible album folder is still
         # release evidence: do not match a dislike from another edition.
@@ -9635,7 +9655,7 @@ def orphan_reasons(root, path, tags, counts, protected_paths, protected_keys,
                 youtube_album = norm(parts[1])
             else:
                 return tuple(reasons)
-        if (youtube_disliked and key in youtube_disliked
+        if (dislike_source in (None, "youtube") and youtube_disliked and key in youtube_disliked
                 and (not youtube_album or youtube_album in youtube_disliked[key])):
             reasons.append("youtube-music-dislike")
     return tuple(reasons)
@@ -9669,8 +9689,8 @@ def orphan_move(root, path, stamp, quarantine):
 
 
 @timed_progress("Removing orphan files")
-def remove_orphan_files(args, confirm=input, *, root=None, config=None):
-    """Preview and quarantine orphaned/disliked audio; never unlink audio."""
+def remove_orphan_files(args, confirm=input, *, root=None, config=None, dislike_source=None):
+    """Preview and quarantine orphaned or explicitly disliked audio; never unlink audio."""
     from collections import Counter
 
     root = Path(root if root is not None else Path.home() / "Music").absolute()
@@ -9690,10 +9710,11 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
     def scan_error(_):
         raise DownloadError("Cannot completely scan music directory; no files moved.")
 
+    preview_phase = "Previewing disliked songs" if dislike_source else "Previewing orphan files"
     Progress.plan_phases(("Reading local audio", "Checking playlist and feedback evidence",
-                          "Previewing orphan files") if args.dry_run else
+                          preview_phase) if args.dry_run else
                          ("Reading local audio", "Checking playlist and feedback evidence",
-                          "Previewing orphan files", "Revalidating candidates", "Quarantining audio"))
+                          preview_phase, "Revalidating candidates", "Quarantining audio"))
     Progress.start_phase("Reading local audio")
     with AudioTagCache(root=root, config=config, preview=True) as cache:
         for path, tags, error in iter_audio_tags(
@@ -9737,6 +9758,10 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
     else:
         status_print("warning", "Limusic dislike evidence is cached at playback, not a current complete rating list.",
                      file=sys.stderr)
+    if dislike_source and not {
+            "both": lm_available or lb_available, "limusic": lm_available,
+            "listenbrainz": lb_available, "youtube": yt_available}[dislike_source]:
+        raise DownloadError("No selected dislike feedback source is available; no files moved.")
     work = operation_resume_work()
     approved = work.get("operation-unit", ["orphan-quarantine-plan"]) if work is not None else None
     approved_paths = None
@@ -9753,13 +9778,14 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
             if relative.is_absolute() or any(part in ("..", ".") or part.startswith(".") for part in relative.parts):
                 raise DownloadError("Unsafe saved orphan cleanup path.")
             approved_paths[root / relative] = tuple(record[1])
-    Progress.start_phase("Previewing orphan files")
+    Progress.start_phase(preview_phase)
     candidates = []
     for path, (tags, stamp) in entries.items():
         if approved_paths is not None and approved_paths.get(path) != stamp:
             continue
         reasons = orphan_reasons(root, path, tags, identities, protected_paths,
-                                 protected_keys, bd, ld, loved, yd)
+                                 protected_keys, bd, ld, loved, yd,
+                                 dislike_source=dislike_source)
         if reasons:
             candidates.append((path, tags, stamp, reasons))
     counts["candidates"] = len(candidates)
@@ -9775,15 +9801,23 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
                       youtube_music_disliked_identities=youtube_disliked_identities,
                       youtube_music_dislike_candidates=sum("youtube-music-dislike" in row[3] for row in candidates),
                       quarantine=str(quarantine) if quarantine else None)
-        command_summary(f"Orphan cleanup: {counts['candidates']:,} candidate(s), "
+        label = "Disliked song cleanup" if dislike_source else "Orphan cleanup"
+        if dislike_source:
+            result["dislike_source"] = dislike_source
+            result["listenbrainz_dislike_candidates"] = sum("listenbrainz-dislike" in row[3] for row in candidates)
+            result["limusic_dislike_candidates"] = sum("limusic-cached-dislike" in row[3] for row in candidates)
+        command_summary(f"{label}: {counts['candidates']:,} candidate(s), "
               f"{counts['moved']:,} quarantined, {counts['changed']:,} changed/protected, "
               f"{counts['failed']:,} failed.")
         if quarantine:
             print("Recoverable files: " + progress_text(quarantine))
-        record_json_result("orphan_cleanup", result)
+        record_json_result("disliked_cleanup" if dislike_source else "orphan_cleanup", result)
         return int(bool(counts["failed"] or counts["changed"] or counts["unreadable"]))
 
-    print("Orphan cleanup preview (quarantine only; album tracks require explicit dislike; playlist entries and loved tracks are protected):")
+    if dislike_source:
+        print("Disliked song cleanup preview (quarantine only; explicit matching dislikes required; known playlist entries and loved tracks protected):")
+    else:
+        print("Orphan cleanup preview (quarantine only; album tracks require explicit dislike; playlist entries and loved tracks are protected):")
     for path, _, stamp, reasons in candidates:
         print(f"  {progress_text(path.relative_to(root))} | {', '.join(reasons)} | {stamp[2]:,} bytes")
     print(f"Candidates: {len(candidates):,} | {counts['candidate_bytes']:,} bytes")
@@ -9813,7 +9847,8 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
                                            lambda entry: entry[0].relative_to(root), capture_errors=True):
         path, tags, stamp, reasons = entry
         if (result is not True or not orphan_reasons(root, path, tags, identities,
-                protected_paths, protected_keys, bd, ld, loved, yd)):
+                protected_paths, protected_keys, bd, ld, loved, yd,
+                dislike_source=dislike_source)):
             counts["changed"] += 1
             status_print("warning", "Retained changed or newly protected file: " +
                          progress_text(path.relative_to(root)), file=sys.stderr)
@@ -9838,11 +9873,14 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None):
             progress.note(path.relative_to(root))
             try:
                 if not orphan_reasons(root, path, tags, identities, protected_paths,
-                                      protected_keys, bd, latest_disliked, loved, yd):
+                                      protected_keys, bd, latest_disliked, loved, yd,
+                                      dislike_source=dislike_source):
                     counts["changed"] += 1
                     continue
                 orphan_move(root, path, stamp, quarantine)
                 counts["moved"] += 1
+                if dislike_source:
+                    print("Quarantined: " + progress_text(path.relative_to(root)))
             except (OSError, ValueError, DownloadError) as exc:
                 counts["failed"] += 1
                 status_print("failure", f"Retained {progress_text(path.relative_to(root))} ({type(exc).__name__}).",
@@ -14516,6 +14554,10 @@ _OPERATION_COMMANDS = {
     "tag-cache": "Refresh tag cache", "hardlinks": "Hardlink identical files",
     "number-tracks": "Number album tracks", "artwork": "",
     "orphans": "Remove orphan files", "artist-delete": "Delete all songs by {artist}",
+    "disliked-both": "Remove disliked songs",
+    "disliked-limusic": "Remove disliked songs from Limusic",
+    "disliked-listenbrainz": "Remove disliked songs from ListenBrainz",
+    "disliked-youtube": "Remove disliked songs from YouTube Music",
     "playlist-delete": "Delete local playlist {playlist}",
     "playlist-cleanup": "Playlist cleanup",
     "instrumental-replacement": "Replace instrumental versions",
@@ -14540,6 +14582,8 @@ _OPERATION_OPTIONS = {
     "sync": {"source", "destination", "quality", "workers", "require_smb"},
     "taste-all": {"lastfm_file", "listenbrainz_file", "limusic_db"},
     "taste-limusic": {"limusic_db"}, "orphans": {"limusic_db", "orphan_auth"},
+    **{f"disliked-{source}": {"limusic_db", "orphan_auth"}
+       for source in ("both", "limusic", "listenbrainz", "youtube")},
     "artist-delete": {"artist"}, "playlist-delete": {"playlist"},
     "taste-lastfm-all": {"lastfm_file"}, "taste-lastfm-loved": {"lastfm_file"},
     "taste-lastfm-recent": {"lastfm_file", "count"},
@@ -14778,8 +14822,9 @@ def run_resumable_operation(config, recipe, args, callback, *, path=None):
         return callback()
     config = Path(config)
     try:
-        destructive = recipe["kind"] in {"orphans", "artist-delete", "playlist-delete", "playlist-cleanup",
-                                          "instrumental-replacement"}
+        destructive = (recipe["kind"].startswith("disliked-") or
+                       recipe["kind"] in {"orphans", "artist-delete", "playlist-delete", "playlist-cleanup",
+                                          "instrumental-replacement"})
         if destructive:
             config.mkdir(mode=0o700, parents=True, exist_ok=True)
         with resume_cleanup_lock(config, exclusive=destructive):
