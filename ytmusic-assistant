@@ -4172,6 +4172,7 @@ def picker_selection(args):
             category = number - 1
             continue
         selected = argparse.Namespace(**vars(args))
+        selected.command = []
         selected.no_resume_notice = True
         if number is None:
             selected.command = [answer]
