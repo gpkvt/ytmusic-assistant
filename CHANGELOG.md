@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use distinct disliked songs from Limusic and ListenBrainz as soft artist penalties (5% per song, capped at 25%, strongest source only) in local recommendation hints and overall taste rankings. Preserve positive source counts, song/album/genre scores and explicit requests; show separate artist penalties in status and HTML.
+
 - Include explicit cached Limusic dislikes in musical taste as a separate song-only negative preference profile, with status and taste cloud reporting, conflict handling and recommendation hints; playback-time ratings may be stale or incomplete.
 
 - Improve Steam and Letterboxd soundtrack discovery with additional bounded queries, media-specific title validation, radio/volume qualifiers, an AppID-scoped publisher-documented Portal 2 alias, contained EP/sampler filtering and aggregate rejection/eligibility diagnostics, explicit album-level credit handling and bounded parallel detail checks.
