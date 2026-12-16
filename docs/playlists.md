@@ -119,6 +119,14 @@ CSV imports accept comma, semicolon or tab delimiters. M3U/M3U8 imports use exte
 
 The importer matches catalogue track titles and artist credits, reports unmatched entries and previews the planned creation or merge. Live Spotify and ordinary file imports filter duplicates; Spotify Account data imports preserve intentional repeated occurrences. Spotify imports preserve privacy: private, collaborative and unknown-visibility sources produce private YouTube Music playlists; public non-collaborative Spotify sources and ordinary M3U/M3U8/CSV imports remain unlisted by default for new destinations. `Import private Spotify playlist ...` explicitly requests a private destination even for a public source. If a uniquely named editable destination already exists, imports merge into it instead of overwriting or renaming it. Existing tracks and visibility are preserved. Private-source imports can merge into private or unlisted destinations, but not public or unknown-visibility destinations. `--dry-run` previews matches without creating or modifying a playlist. Imports do not require AI inference.
 
+#### Bidirectional playlist synchronization
+
+```bash
+ytmusic-assistant --dry-run 'Sync playlists bidirectionally with YouTube Music'
+```
+
+Synchronize uniquely named local M3U/M3U8 playlists and editable YouTube Music library playlists additively. Each side retains its existing order and occurrences; missing occurrences are appended, not deleted or reordered. Albums, ambiguous collections, system/read-only playlists, unsafe names and unresolved local recordings are excluded. Existing local manifest bytes are backed up in a private sibling directory before atomic updates; new local playlists are marked and created without overwriting existing files. Missing online tracks use the ordinary song downloader and its checkpoints, with fresh metadata and file checks before publication. Matching is metadata-based, not proof of recording identity. Use --dry-run for a read-only preview, --yes to approve, and --json for counts. If interrupted, resume incomplete audio downloads, inspect any uncertain online writes, then rerun the sync to recompute differences. No automatic replay of remote mutations, deletion propagation, audio upload, or cross-service writes. Spotify and other integrations retain their existing read-only import/history workflows.
+
 #### Add local library playlists to YouTube Music
 
 ```bash

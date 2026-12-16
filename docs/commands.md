@@ -353,6 +353,18 @@ ytmusic-assistant 'Add local playlist "Playlists/My Mix.m3u8" to YouTube Music'
 
 `Import all local playlists` and `Sync local playlists` are additive aliases. The bulk command discovers M3U/M3U8 files under `~/Music`, classifying explicitly marked albums and playlists first, then using legacy folder, path and embedded album evidence. Albums and ambiguous manifests are skipped and counted separately; use an explicit file import if you intentionally want to convert one into a playlist. See [local library playlist imports](playlists.md#add-local-library-playlists-to-youtube-music) for matching, preview, privacy and limitations. Use `--yes` for supported confirmations and `--json` for verified import counts. The interactive command picker includes both selections.
 
+#### Bidirectional playlist synchronization
+
+```bash
+ytmusic-assistant --dry-run 'Sync playlists bidirectionally with YouTube Music'
+```
+
+```bash
+ytmusic-assistant 'Sync playlists bidirectionally with YouTube Music'
+```
+
+Synchronize uniquely named local M3U/M3U8 playlists and editable YouTube Music library playlists additively. Each side retains its existing order and occurrences; missing occurrences are appended, not deleted or reordered. Albums, ambiguous collections, system/read-only playlists, unsafe names and unresolved local recordings are excluded. Existing local manifest bytes are backed up in a private sibling directory before atomic updates; new local playlists are marked and created without overwriting existing files. Missing online tracks use the ordinary song downloader and its checkpoints, with fresh metadata and file checks before publication. Matching is metadata-based, not proof of recording identity. Use --dry-run for a read-only preview, --yes to approve, and --json for counts. If interrupted, resume incomplete audio downloads, inspect any uncertain online writes, then rerun the sync to recompute differences. No automatic replay of remote mutations, deletion propagation, audio upload, or cross-service writes. Spotify and other integrations retain their existing read-only import/history workflows.
+
 #### Local playlists (use real file paths)
 
 ```bash

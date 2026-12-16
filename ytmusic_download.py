@@ -16233,7 +16233,7 @@ def print_album_plan(plans):
 
 
 @timed_progress("Preparing downloads")
-def download(yt, model, command, args, confirm, config, *, targets_override=None):
+def download(yt, model, command, args, confirm, config, *, targets_override=None, audio_results=None):
     from contextlib import ExitStack
     with ExitStack() as stack:
         if not args.dry_run:
@@ -16241,11 +16241,13 @@ def download(yt, model, command, args, confirm, config, *, targets_override=None
                 stack.enter_context(resume_cleanup_lock(config))
             except OSError:
                 raise DownloadError("Cannot safely lock download resume state.") from None
+        options = {} if audio_results is None else {"audio_results": audio_results}
         return _download_with_resume(yt, model, command, args, confirm, config, stack,
-                                     targets_override=targets_override)
+                                     targets_override=targets_override, **options)
 
 
-def _download_with_resume(yt, model, command, args, confirm, config, stack, *, targets_override=None):
+def _download_with_resume(yt, model, command, args, confirm, config, stack, *, targets_override=None,
+                          audio_results=None):
     global VERBOSE_DOWNLOADS
     VERBOSE_DOWNLOADS = getattr(args, "verbose_downloads", False)
 
@@ -16598,6 +16600,17 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             unavailable = retry_unavailable(target, tracks, unavailable)
             plans_by_index[index] = (kind, title, entries, unavailable, resolved_target)
     plans = [plan for _, plan in sorted(plans_by_index.items())]
+    # A song-only batch must never share a destination between distinct IDs.
+    # Also enforce this on ordinary checkpoint replay, not just playlist sync.
+    if plans and all(plan[0] == "song" for plan in plans):
+        destinations = {}
+        for _, _, entries, _, _ in plans:
+            for row, folder, filename in entries:
+                destination = str(folder / filename).casefold()
+                vid = row.get("videoId")
+                if destination in destinations and destinations[destination] != vid:
+                    raise DownloadError("Distinct song IDs resolve to the same destination; select separate recordings.")
+                destinations[destination] = vid
     if work is not None:
         work.put("phase", "plan", list(phase_plan))
     if not deferred_targets and plans and len(plans) == len(targets_to_resolve) and not any(plan[3] for plan in plans):
@@ -17264,6 +17277,13 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                             audio_by_position[position] = audio
                         Progress.advance_overall()
                 ordered_audio = [audio_by_position[position] for position in sorted(audio_by_position)]
+                if audio_results is not None and kind == "song":
+                    # Invocation-local results only, never persisted as an inventory.
+                    # The caller consumes them only after a fully successful download.
+                    for position, audio in audio_by_position.items():
+                        row = entries[position][0]
+                        if valid_id(row.get("videoId"), "song"):
+                            audio_results[row["videoId"]] = audio
                 if missing_context and kind in ("album", "playlist"):
                     status_print("warning", f"Manifest retained for {summary_text(title)}: non-retry audio is missing; rerun the original collection download to repair it.", flush=True)
                     manifest_problem = True

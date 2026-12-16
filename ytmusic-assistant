@@ -2039,7 +2039,7 @@ def local_playlist_import_plan(command):
     return None
 
 
-def discover_library_playlists(root, plan):
+def discover_library_playlists(root, plan, *, allow_empty=False):
     from ytmusic_download import local_playlist_paths
     root = Path(root).absolute()
     if not root.is_dir() or root.resolve() != root:
@@ -2065,7 +2065,7 @@ def discover_library_playlists(root, plan):
             raise AssistantError("Too many local collection manifests; select individual playlists.")
     if mode == "single" and len(paths) != 1:
         raise AssistantError("Local playlist not found or ambiguous; use its library-relative filename.")
-    if not paths:
+    if not paths and not allow_empty:
         raise AssistantError("No eligible local playlists found.")
     return paths
 
@@ -2111,7 +2111,7 @@ def library_collection_type(path, root, lines, local_entries=None):
     return "ambiguous"
 
 
-def read_library_playlist(path, root, ffprobe, *, classify=False):
+def read_library_playlist(path, root, ffprobe, *, classify=False, evidence=False):
     """Read a bounded manifest and in-library audio tags; never write the cache."""
     import stat
     from urllib.parse import unquote
@@ -2143,9 +2143,10 @@ def read_library_playlist(path, root, ffprobe, *, classify=False):
     if kind in ("album", "ambiguous"):
         if before != operation_resume_stamp(path) or path.resolve(strict=True) != path:
             raise AssistantError("Local collection changed while reading; rerun the import.")
-        return before, [], kind
+        return (before, [], kind, {}) if evidence else (before, [], kind)
     tracks = []
     local_entries = []
+    audio_evidence = {}
     cached = {}
     pending = ""
     for line in lines:
@@ -2176,13 +2177,17 @@ def read_library_playlist(path, root, ffprobe, *, classify=False):
                         tags = genre_probe_tags(genre_probe(local, ffprobe)) if ffprobe else {}
                         if operation_resume_stamp(local) != stamp:
                             tags = {}
+                        else:
+                            audio_evidence[local] = stamp
                     except (OSError, ValueError, subprocess.SubprocessError, _DownloadError):
                         pass
                     cached[local] = tags
                 tags = cached[local]
                 local_entries.append((local, tags))
                 title, credit = tags.get("title"), tags.get("artist")
-                if title and credit:
+                if evidence and local not in audio_evidence:
+                    tracks.append(("(changed or unreadable local audio)", []))
+                elif title and credit:
                     tracks.append((title, [part.strip() for part in credit.split(";") if part.strip()],
                                    tags.get("album", "")))
                 else:
@@ -2193,7 +2198,8 @@ def read_library_playlist(path, root, ffprobe, *, classify=False):
     if before != operation_resume_stamp(path) or path.resolve(strict=True) != path:
         raise AssistantError("Local playlist changed while reading; rerun the import.")
     if classify:
-        return before, tracks, kind or library_collection_type(path, root, lines, local_entries)
+        result = (before, tracks, kind or library_collection_type(path, root, lines, local_entries))
+        return (*result, audio_evidence) if evidence else result
     return before, tracks
 
 
@@ -2291,6 +2297,450 @@ def import_library_playlists(yt, plan, args, confirm, *, root=None):
                f'{album_skips} album manifests skipped | {ambiguous_skips} ambiguous manifests skipped')
     print(summary)
     command_summary(summary)
+
+
+def bidirectional_playlist_request(command):
+    return bool(re.fullmatch(
+        r"\s*sync\s+(?:all\s+)?(?:my\s+)?(?:local\s+)?playlists\s+"
+        r"(?:bidirectionally|both\s+ways)\s+with\s+(?:youtube\s+music|yt[- ]?music|ytmusic)\s*",
+        command, re.I))
+
+
+def sync_remote_playlists(yt):
+    """Read only ordinary editable library playlists, not saved albums/mixes."""
+    rows = api(yt.get_library_playlists, limit=None)
+    if not isinstance(rows, list) or len(rows) > 10000:
+        raise AssistantError("Invalid or oversized YouTube Music playlist library.")
+    candidates = []
+    names = set()
+    ids = set()
+    excluded = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise AssistantError("Invalid YouTube Music playlist library.")
+        pid, title = row.get("playlistId"), row.get("title")
+        if not isinstance(title, str) or not title.strip() or not title.isprintable() or not valid_id(pid, "playlist"):
+            raise AssistantError("Invalid playlist identity in YouTube Music library.")
+        name = norm(title)
+        if pid in ids or name in names:
+            raise AssistantError("Ambiguous online playlist names or IDs; resolve duplicates before syncing.")
+        names.add(name)
+        ids.add(pid)
+        if pid in ("LM", "SE") or pid.startswith(("OLAK5uy_", "MPRE", "RD")):
+            excluded.add(name)
+        else:
+            candidates.append((name, title, pid))
+    result = {}
+    total = 0
+    for (name, title, pid), detail in catalogue_results(
+            yt, candidates, "Reading online playlists",
+            lambda client, item: api(client.get_playlist, item[2], limit=None),
+            lambda item: item[1]):
+        if not isinstance(detail, dict):
+            raise AssistantError("Invalid online playlist response.")
+        if detail.get("isEditable") is not True:
+            excluded.add(name)
+            continue
+        tracks = detail.get("tracks")
+        if (not isinstance(tracks, list) or len(tracks) > 100000 or
+                any(not isinstance(t, dict) for t in tracks)):
+            raise AssistantError("Invalid or oversized online playlist.")
+        if detail.get("title") and norm(detail["title"]) != name:
+            raise AssistantError("Online playlist changed during discovery; rerun sync.")
+        total += len(tracks)
+        if total > 250000:
+            raise AssistantError("Combined online playlist entry limit exceeded.")
+        result[name] = (title, pid, tracks)
+    return result, excluded
+
+
+def sync_match_local(client, entry, remote_tracks):
+    """Prefer a unique exact existing remote match, otherwise verify catalogue candidates."""
+    title, credit = entry[:2]
+    album = entry[2] if len(entry) > 2 else ""
+    if not title or not credit:
+        return None
+
+    def matches(rows):
+        found = {}
+        for row in rows:
+            if (not isinstance(row, dict) or not available([row], []) or
+                    norm(row["title"]) != norm(title) or
+                    set(map(norm, artists(row))) != set(map(norm, credit))):
+                continue
+            found[row["videoId"]] = row
+        if album:
+            exact = {}
+            for vid, row in found.items():
+                info = row.get("album")
+                candidate = (info.get("name") or info.get("title")) if isinstance(info, dict) else info
+                if isinstance(candidate, str) and norm(candidate) == norm(album):
+                    exact[vid] = row
+            # Explicitly different releases are not matches.
+            found = exact or {vid: row for vid, row in found.items()
+                              if not row.get("album") or
+                              (isinstance(row.get("album"), dict) and
+                               not row["album"].get("name") and not row["album"].get("title"))}
+        return found
+
+    existing = matches(remote_tracks)
+    if len(existing) == 1:
+        return next(iter(existing.values()))
+    if existing:
+        return None
+    query = " ".join(credit + [title] + ([album] if album else []))
+    found = matches(api(client.search, query, filter="songs", limit=30))
+    if not found and album:
+        found = matches(api(client.search, " ".join(credit + [title]), filter="songs", limit=30))
+    return next(iter(found.values())) if len(found) == 1 else None
+
+
+def sync_playlist_delta(local_rows, remote_rows):
+    """Use maximum per-video occurrence counts; preserve each side's order."""
+    from collections import Counter
+    def missing(source, other):
+        remaining = Counter(row["videoId"] for row in other)
+        result = []
+        for row in source:
+            vid = row["videoId"]
+            if remaining[vid]:
+                remaining[vid] -= 1
+            else:
+                result.append(row)
+        return result
+    return missing(local_rows, remote_rows), missing(remote_rows, local_rows)
+
+
+def sync_manifest_payload(raw, path, audio, *, new=False):
+    """Append paths without replacing or re-encoding existing manifest bytes."""
+    from ytmusic_download import COLLECTION_TYPE_PREFIX
+    if new:
+        raw = ("#EXTM3U\n" + COLLECTION_TYPE_PREFIX + "playlist\n").encode("utf-8")
+    encoding = "utf-8"
+    bom = b""
+    for marker, codec in ((b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe", "utf-16-le"),
+                          (b"\xfe\xff", "utf-16-be")):
+        if raw.startswith(marker):
+            encoding, bom = codec, marker
+            break
+    try:
+        text = raw[len(bom):].decode(encoding)
+    except UnicodeDecodeError:
+        if bom or path.suffix.casefold() != ".m3u":
+            raise AssistantError("Unsupported local playlist encoding.") from None
+        encoding = "cp1252"
+        text = raw.decode(encoding)
+    newline = "\r\n" if "\r\n" in text else ("\r" if "\r" in text and "\n" not in text else "\n")
+    suffix = ""
+    pending = False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#EXTINF:"):
+            pending = True
+        elif line and not line.startswith("#"):
+            pending = False
+    if audio and pending:
+        raise AssistantError("Playlist ends with an unmatched EXTINF; repair it before synchronization.")
+    if audio and text and not text.endswith(("\r", "\n")):
+        suffix += newline
+    for item in audio:
+        relative = os.path.relpath(item, path.parent)
+        if not relative.startswith("../"):
+            relative = "./" + relative
+        if not relative.isprintable():
+            raise AssistantError("Unsafe audio path for playlist.")
+        suffix += relative + newline
+    try:
+        payload = raw + suffix.encode(encoding)
+    except UnicodeEncodeError:
+        raise AssistantError("Existing playlist encoding cannot represent added audio paths; convert it explicitly to UTF-8.") from None
+    if len(payload) > 16 * 1024 * 1024:
+        raise AssistantError("Updated playlist would exceed the supported size.")
+    return payload
+
+
+def sync_new_manifest(root, path, payload):
+    """Publish a new playlist without replacing a pre-existing path."""
+    import tempfile
+    if root.resolve() != root or root.is_symlink():
+        raise AssistantError("Unsafe music root.")
+    if not path.is_relative_to(root) or path.parent.resolve() != path.parent:
+        raise AssistantError("Unsafe playlist directory.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.resolve() != path.parent:
+        raise AssistantError("Unsafe playlist directory.")
+    if any(p.name.casefold() == path.name.casefold() for p in path.parent.iterdir()):
+        raise AssistantError("Local playlist destination already exists.")
+    fd, temporary = tempfile.mkstemp(prefix=".playlist-sync-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path, follow_symlinks=False)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+@timed_progress("Synchronizing playlists")
+def sync_library_playlists(yt, args, confirm, *, root=None):
+    import copy
+    import tempfile
+    from ytmusic_download import (parallel_results, operation_resume_stamp, clean,
+        delete_playlist_state, backup_and_update_delete_playlist, resume_cleanup_lock)
+
+    if any(getattr(args, name, False) for name in
+           ("overwrite_tags", "playlist_directory", "convert_mp3", "prefer_m4a", "select_albums", "recheck")):
+        raise AssistantError("Playlist sync uses the configured download format and cannot be combined with download layout/conversion overrides.")
+    root = Path(root if root is not None else Path.home() / "Music").absolute()
+    if root.resolve() != root or root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise AssistantError("Unsafe music library root.")
+    paths = discover_library_playlists(root, ("all", None), allow_empty=True) if root.exists() else []
+    local = {}
+    ambiguous = set()
+    counts = dict(local_playlists=0, online_playlists=0, albums_skipped=0, ambiguous_skipped=0,
+                  online_excluded=0, playlists_skipped=0, unavailable=0, unmatched=0,
+                  to_online=0, to_local=0, online_created=0, local_created=0,
+                  online_added=0, local_added=0, cancelled=False, incomplete=False,
+                  dry_run=bool(args.dry_run))
+    ffprobe = shutil.which("ffprobe")
+    total = 0
+    for path, result in parallel_results(
+            paths, "Classifying local playlists",
+            lambda path: read_library_playlist(path, root, ffprobe, classify=True, evidence=True),
+            lambda path: path.relative_to(root), capture_errors=True):
+        if isinstance(result, Exception):
+            raise AssistantError("Cannot safely read collection: " + progress_text(path.relative_to(root))) from None
+        stamp, tracks, kind, audio_evidence = result
+        name = norm(path.stem)
+        if kind == "album":
+            counts["albums_skipped"] += 1
+            continue
+        if kind != "playlist":
+            counts["ambiguous_skipped"] += 1
+            ambiguous.add(name)
+            print("Skipping ambiguous collection:", progress_text(path.relative_to(root)))
+            continue
+        if name in local or not path.stem.isprintable() or len(path.stem) > 150:
+            raise AssistantError("Duplicate or invalid local playlist title; resolve before synchronization.")
+        total += len(tracks)
+        if total > 250000 or len(local) >= 10000:
+            raise AssistantError("Combined local playlist limit exceeded.")
+        local[name] = (path, stamp, tracks, audio_evidence)
+    online, excluded = sync_remote_playlists(yt)
+    counts["local_playlists"], counts["online_playlists"] = len(local), len(online)
+    counts["online_excluded"] = len(excluded)
+    plans = []
+    download_ids = {}
+    proposed_paths = set()
+    for name in progress_iter(sorted(set(local) | set(online)), "Planning playlist differences", str):
+        if name in excluded or name in ambiguous:
+            counts["playlists_skipped"] += 1
+            print("Skipping excluded or ambiguous playlist:", progress_text(name))
+            continue
+        source = local.get(name)
+        title, pid, remote = online.get(name, (source[0].stem if source else name, None, []))
+        valid_remote = [row for row in remote if available([row], [])]
+        counts["unavailable"] += len(remote) - len(valid_remote)
+        if source:
+            path, stamp, tracks, audio_evidence = source
+            if operation_resume_stamp(path) != stamp:
+                raise AssistantError("Local playlist changed during sync planning.")
+            # Unknown or ambiguous local recordings can otherwise cause duplicate
+            # imports in either direction. Skip the entire affected collection.
+            unique = list(dict.fromkeys((entry[0], tuple(entry[1]), *entry[2:]) for entry in tracks))
+            def lookup(client, entry):
+                return sync_match_local(client, (entry[0], list(entry[1]), *entry[2:]), valid_remote)
+            matched = dict(catalogue_results(yt, unique, "Matching local playlist tracks",
+                                            lookup, lambda entry: entry[0]))
+            local_rows = [matched[(entry[0], tuple(entry[1]), *entry[2:])] for entry in tracks]
+            unmatched = sum(row is None for row in local_rows)
+            if unmatched:
+                counts["unmatched"] += unmatched
+                counts["playlists_skipped"] += 1
+                print(f"Skipping {progress_text(title)}: {unmatched} unresolved local entries.")
+                continue
+            state = delete_playlist_state(root, path)
+            if not state[3] or list(state[0]) != stamp:
+                counts["playlists_skipped"] += 1
+                print("Skipping unsafe or changed playlist:", progress_text(title))
+                continue
+        else:
+            local_rows = []
+            state = stamp = None
+            audio_evidence = {}
+            if clean(title) != title or not title.strip() or len(title) > 150:
+                counts["playlists_skipped"] += 1
+                print("Skipping online playlist with non-round-trippable filename:", progress_text(title))
+                continue
+            path = root / "Playlists" / (title + ".m3u8")
+            if path.parent.is_symlink() or (path.parent.exists() and not path.parent.is_dir()):
+                raise AssistantError("Unsafe local Playlists directory.")
+            if path.parent.exists() and any(p.name.casefold() == path.name.casefold() for p in path.parent.iterdir()):
+                counts["playlists_skipped"] += 1
+                print("Skipping occupied local playlist path:", progress_text(title))
+                continue
+        if str(path).casefold() in proposed_paths:
+            raise AssistantError("Case-insensitive local playlist path collision.")
+        proposed_paths.add(str(path).casefold())
+        up, down = sync_playlist_delta(local_rows, valid_remote)
+        # Do not represent an unavailable-only online playlist as empty.
+        if source is None and remote and not down:
+            counts["playlists_skipped"] += 1
+            print("Skipping unavailable-only online playlist:", progress_text(title))
+            continue
+        if not up and not down and source is not None and pid is not None:
+            continue
+        counts["to_online"] += len(up)
+        counts["to_local"] += len(down)
+        print(f"{progress_text(title)}: {len(up)} to YouTube Music | {len(down)} to local" +
+              (" | new local playlist" if source is None else ""))
+        if len(local_rows) + len(down) > 100000 or len(remote) + len(up) > 100000:
+            raise AssistantError("Merged playlist would exceed the supported entry limit.")
+        plans.append((title, pid, remote, path, state, audio_evidence, up, down))
+        for row in down:
+            download_ids.setdefault(row["videoId"], row)
+    def report():
+        record_json_result("playlist_sync", counts)
+        summary = (f'Playlist sync: {counts["online_added"]} added online | {counts["local_added"]} added locally | '
+                   f'{counts["online_created"]} online / {counts["local_created"]} local created | '
+                   f'{counts["albums_skipped"]} albums | {counts["ambiguous_skipped"]} ambiguous | '
+                   f'{counts["playlists_skipped"]} playlists skipped | {counts["unavailable"]} unavailable | '
+                   f'{counts["unmatched"]} unmatched')
+        command_summary(summary + (" | incomplete" if counts["incomplete"] else
+                                   " | preview" if args.dry_run else " | cancelled" if counts["cancelled"] else ""))
+        print(summary)
+    if args.dry_run or not plans:
+        report()
+        return
+    if not args.yes and confirm("Apply this additive two-way sync? No deletions. [y/N] ").strip().lower() not in ("y", "yes"):
+        counts["cancelled"] = True
+        report()
+        return
+    approved = copy.copy(args)
+    approved.yes = True
+    audio_results = {}
+    try:
+        # The downloader uses its own shared cleanup lock, verified checkpoints
+        # and ordinary provider pacing. Never download a full playlist here.
+        if download_ids:
+            _download_audio(yt, None, "Download songs for playlist sync", approved, confirm, CONFIG,
+                            targets_override=[{"kind": "song", "id": vid} for vid in download_ids],
+                            audio_results=audio_results)
+        if set(audio_results) != set(download_ids):
+            raise AssistantError("Not all requested audio paths were verified; rerun sync after completing downloads.")
+        stamps = {}
+        for vid, item in audio_results.items():
+            item = Path(item)
+            if item.resolve(strict=True) != item or not item.is_relative_to(root):
+                raise AssistantError("Unsafe downloaded audio location; no playlist changes made.")
+            stamp = operation_resume_stamp(item)
+            if tuple(stamp[:2]) in stamps:
+                raise AssistantError("Distinct online song IDs resolved to the same local inode; review recordings before syncing.")
+            if not ffprobe:
+                raise AssistantError("ffprobe is required to verify downloaded playlist audio.")
+            tags = genre_probe_tags(genre_probe(item, ffprobe))
+            row = download_ids[vid]
+            album = row.get("album")
+            album = (album.get("name") or album.get("title")) if isinstance(album, dict) else album
+            credit = [part.strip() for part in tags.get("artist", "").split(";") if part.strip()]
+            if (norm(tags.get("title", "")) != norm(row["title"])
+                    or set(map(norm, credit)) != set(map(norm, artists(row)))
+                    or (album and tags.get("album") and norm(tags["album"]) != norm(album))
+                    or operation_resume_stamp(item) != stamp):
+                raise AssistantError("Downloaded audio metadata does not match the requested track; review recordings before syncing.")
+            stamps[tuple(stamp[:2])] = vid
+            audio_results[vid] = (item, stamp)
+        # Exclusive coordination for local publication only, after the download
+        # lock has been released. Preflight every payload before remote writes.
+        if not CONFIG.exists():
+            CONFIG.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with resume_cleanup_lock(CONFIG, exclusive=True):
+            publications = []
+            for title, pid, remote, path, state, audio_evidence, up, down in plans:
+                for item, saved in audio_evidence.items():
+                    if operation_resume_stamp(item) != saved or item.resolve(strict=True) != item:
+                        raise AssistantError("Local audio changed after preview; rerun synchronization.")
+                current_pid, current = import_destination(yt, title)
+                if current_pid != pid or [r.get("videoId") for r in current] != [r.get("videoId") for r in remote]:
+                    raise AssistantError("Online playlist changed after preview; rerun synchronization.")
+                if state is not None:
+                    if delete_playlist_state(root, path) != state:
+                        raise AssistantError("Local playlist changed after preview; rerun synchronization.")
+                    raw = path.read_bytes()
+                    if delete_playlist_state(root, path) != state:
+                        raise AssistantError("Local playlist changed while reading.")
+                else:
+                    if path.exists() or path.is_symlink():
+                        raise AssistantError("Local playlist destination appeared after preview.")
+                    raw = b""
+                audio = [audio_results[row["videoId"]][0] for row in down]
+                payload = sync_manifest_payload(raw, path, audio, new=state is None) if down or state is None else None
+                publications.append((title, pid, remote, path, state, audio_evidence, up, down, raw, payload))
+            backup_root = None
+            for title, pid, remote, path, state, audio_evidence, up, down, raw, payload in progress_iter(
+                    publications, "Publishing synchronized playlists", lambda item: item[0]):
+                def check_source():
+                    for item, saved in audio_evidence.items():
+                        if operation_resume_stamp(item) != saved or item.resolve(strict=True) != item:
+                            raise AssistantError("Local audio changed before playlist publication.")
+                    if state is not None and delete_playlist_state(root, path) != state:
+                        raise AssistantError("Local playlist changed before publication.")
+                    if state is None and (path.exists() or path.is_symlink()):
+                        raise AssistantError("Local playlist destination appeared before publication.")
+                    for row in down:
+                        item, saved = audio_results[row["videoId"]]
+                        if operation_resume_stamp(item) != saved or item.resolve(strict=True) != item:
+                            raise AssistantError("Downloaded audio changed before playlist publication.")
+                check_source()
+                if pid is None and not up:
+                    check_source()
+                    if import_destination(yt, title)[0] is not None:
+                        raise AssistantError("Online playlist appeared after preview.")
+                    new_id = yt.create_playlist(title, "", privacy_status="UNLISTED", video_ids=[])
+                    current_id, current = import_destination(yt, title)
+                    if not valid_id(new_id, "playlist") or current_id != new_id or current:
+                        raise AssistantError("Empty playlist creation could not be verified; inspect library before retrying.")
+                    counts["online_created"] += 1
+                elif up:
+                    outcome = write_import_tracks(yt, title, up, approved, confirm, pid=pid,
+                        old_ids=[r.get("videoId") for r in remote], private=False,
+                        preserve_repeats=True, duplicates=0, missing=[], source_count=len(up),
+                        return_outcome=True, before_write=check_source)
+                if up or payload is not None:
+                    # Re-read online occurrences before local publication, even
+                    # if no upload was required. Abort on any uncertain change.
+                    current_pid, current = import_destination(yt, title)
+                    from collections import Counter
+                    if (current_pid is None or (pid is not None and current_pid != pid)
+                            or Counter(r.get("videoId") for r in current) !=
+                            Counter(r.get("videoId") for r in remote + up)):
+                        raise AssistantError("Online playlist contents could not be verified; inspect before rerunning synchronization.")
+                    if up:
+                        counts["online_added"] += len(up)
+                        counts["online_created"] += int(outcome == "created")
+                if payload is not None:
+                    check_source()
+                    if state is None:
+                        sync_new_manifest(root, path, payload)
+                        counts["local_created"] += 1
+                    else:
+                        if backup_root is None:
+                            backup_root = Path(tempfile.mkdtemp(prefix=".ytmusic-playlist-sync-backup-", dir=root.parent))
+                            status_print("info", f"Playlist backups: {backup_root}", file=sys.stderr)
+                        backup_and_update_delete_playlist(root, path, (state, payload, raw), backup_root,
+                                                          before_publish=check_source)
+                    counts["local_added"] += len(down)
+    except BaseException:
+        counts["incomplete"] = True
+        raise
+    finally:
+        report()
 
 
 CATALOGUE_SEARCH_FILTERS = {
@@ -2408,6 +2858,8 @@ def list_library_playlists(yt):
 
 @dynamic_music_scope
 def execute(yt, model, command, args, confirm=input):
+    if bidirectional_playlist_request(command):
+        return sync_library_playlists(yt, args, confirm)
     local = local_playlist_import_plan(command)
     if local:
         return import_library_playlists(yt, local, args, confirm)
@@ -4086,7 +4538,7 @@ def _main(*, json_output=False):
     parser = (JsonArgumentParser if json_output else TerminalArgumentParser)(
         description=__doc__, epilog=f"ytmusic-assistant {application_version()}")
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
-    parser.add_argument('command', nargs='*', help='Music request (omit on a terminal to open the command picker), including Search for QUERY, Get my Steam favs, Get my Letterboxd favs, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Playlist cleanup, Replace instrumental versions, Add all local playlists to YouTube Music and Clean resume, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
+    parser.add_argument('command', nargs='*', help='Music request (omit on a terminal to open the command picker), including Search for QUERY, Get my Steam favs, Get my Letterboxd favs, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Playlist cleanup, Replace instrumental versions, Add all local playlists to YouTube Music, Sync playlists bidirectionally with YouTube Music and Clean resume, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
@@ -4329,6 +4781,7 @@ COMMAND_PICKER = (
         ("Recommend songs", "Recommend ", "Count and playlist or style"),
         ("Import local playlist or CSV", "Import ", 'Quoted source path, optionally as "Destination"'),
         ("Import all local library playlists", "Add all local playlists to YouTube Music", ""),
+        ("Synchronize playlists both ways", "Sync playlists bidirectionally with YouTube Music", ""),
         ("Import named local library playlist", "Add local playlist ", "Playlist title or relative filename"),
         ("Import Spotify playlist", "Import Spotify playlist ", "URL or quoted playlist name"),
         ("Import private Spotify playlist", "Import private Spotify playlist ", "URL or quoted playlist name"),
@@ -4870,6 +5323,8 @@ def _run_main_impl(args, parser):
             yt = YTMusic(auth_text if auth_text is not None else str(args.auth))
             if auth_text is not None:
                 configure_catalogue_reads(yt, auth_text, YTMusic)
+        if bidirectional_playlist_request(command):
+            return sync_library_playlists(yt, args, input) or 0
         local_import = local_playlist_import_plan(command)
         if local_import:
             return import_library_playlists(yt, local_import, args, input) or 0
