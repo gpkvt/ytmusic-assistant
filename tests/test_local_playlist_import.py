@@ -188,3 +188,18 @@ def test_uncertain_write_stops_and_records_incomplete(assistant, monkeypatch, tm
     assert record.call_args.args[1]["incomplete"] is True
     assert record.call_args.args[1]["added"] == 0
     yt.add_playlist_items.assert_called_once()
+
+
+def test_source_changed_during_confirmation_blocks_writes(assistant, monkeypatch, tmp_path):
+    root = tmp_path / "Music"
+    _, _, mix = library(root)
+    monkeypatch.setattr(assistant.shutil, "which", lambda _: None)
+    yt = catalogue()
+    def approve(_):
+        mix.write_text("#EXTM3U\n")
+        return "y"
+    with pytest.raises(assistant.AssistantError, match="changed after preview"):
+        assistant.import_library_playlists(yt, ("all", None), SimpleNamespace(dry_run=False, yes=False),
+                                           approve, root=root)
+    yt.create_playlist.assert_not_called()
+    yt.add_playlist_items.assert_not_called()
