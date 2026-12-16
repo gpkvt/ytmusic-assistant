@@ -735,9 +735,12 @@ def render_taste_cloud(profiles):
         except (ValueError, TypeError, OverflowError, OSError):
             checked = "Unknown"
         negative = scope == "hated"
+        cached_dislikes = negative and source == "limusic"
+        if cached_dislikes:
+            title = "Limusic · Cached disliked songs"
         feedback = scope in ("loved", "hated")
         ranked_loved = scope == "loved" and isinstance(summary.get("loved_history_entries"), int)
-        unit = ("Hated-track entries, not plays" if negative else "Loved-track entries, not plays" if feedback
+        unit = ("Cached disliked songs, not plays" if cached_dislikes else "Hated-track entries, not plays" if negative else "Loved-track entries, not plays" if feedback
                 else "Scrobbles" if source.startswith("lastfm-") else "Listens" if source == "listenbrainz"
                 else "Recorded music playback events")
         details = [f"Cache updated: {checked}", f"{total:,} music entries"]
@@ -753,6 +756,8 @@ def render_taste_cloud(profiles):
             details.append("Bounded live sample; not full history.")
         if negative:
             details.append("Negative preferences apply only to songs.")
+        if cached_dislikes:
+            details.append("Playback-time ratings may be stale or incomplete; not a current dislike list.")
         if ranked_loved:
             details.append("Loved songs ranked by observed history scrobbles; zero does not establish never played.")
         sections = []

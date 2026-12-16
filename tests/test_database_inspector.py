@@ -488,6 +488,73 @@ def test_limusic_direct_stats(config, tmp_path, capsys):
     assert profiles["last-30-days"]["excluded_playback_events"] == 1
 
 
+def test_limusic_cached_dislikes_are_song_only_and_not_plays(config, tmp_path, capsys):
+    import ytmusic_reports as reports
+
+    path = tmp_path / "limusic.sqlite"
+    now = int(dl.time.time())
+
+    def song(title, rating=None, **extra):
+        return json.dumps({"title": title, "artists": "Muse", "album": "Album",
+                           "rating": rating, **extra})
+
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE listens (id INTEGER PRIMARY KEY, video_id TEXT, played_at INTEGER, secs INTEGER)")
+        db.execute("CREATE TABLE listen_songs (video_id TEXT PRIMARY KEY, song_json TEXT)")
+        db.executemany("INSERT INTO listen_songs VALUES (?, ?)", [
+            ("AAAAAAAAAAA", song("Avoid me", "DISLIKE")),
+            ("BBBBBBBBBBB", song("Avoid me", "dislike")),
+            ("CCCCCCCCCCC", song("Conflicting", "DISLIKE")),
+            ("DDDDDDDDDDD", song("Conflicting", "LIKE")),
+            ("EEEEEEEEEEE", song("Neutral", "INDIFFERENT")),
+            ("FFFFFFFFFFF", song("Unrated")),
+            ("GGGGGGGGGGG", song("Podcast", "DISLIKE", is_episode=True)),
+            ("HHHHHHHHHHH", json.dumps({"rating": "DISLIKE"})),
+            ("LOCAL:/test/file.mp3", song("Local", "DISLIKE")),
+        ])
+        db.executemany("INSERT INTO listens VALUES (?, ?, ?, ?)", [
+            (1, "AAAAAAAAAAA", now - 100, 120), (2, "AAAAAAAAAAA", now - 80, 90),
+            (3, "EEEEEEEEEEE", now - 50, 80),
+        ])
+    before = path.read_bytes()
+    dl.refresh_limusic_taste(config, path, preview=True)
+    assert not (config / "taste.sqlite3").exists()
+    dl.refresh_limusic_taste(config, path)
+    assert path.read_bytes() == before
+    capsys.readouterr()
+    profiles = run(config, "Taste status", capsys)["tables"][0]["stats"]["profiles"]
+    scopes = {p["scope"]: p["summary"] for p in profiles}
+    disliked = scopes["hated"]
+    assert disliked["music_entries"] == 1
+    assert disliked["top_songs"] == [{"name": "Avoid me", "artist": "Muse", "count": 1}]
+    assert disliked["feedback_entries"] == 5
+    assert disliked["feedback_without_metadata"] == 2
+    assert disliked["conflicting_feedback"] == 1
+    assert disliked["playback_events"] is None
+    assert disliked["listening_seconds"] is None
+    assert not any(disliked[k] for k in ("top_artists", "top_albums", "top_genres"))
+    assert scopes["all-time"]["music_entries"] == 3
+    assert scopes["all-time"]["listening_seconds"] == 290
+    assert dl.taste_context(config)["limusic_hated"] == {
+        "top_songs": [{"name": "Avoid me", "artist": "Muse"}]}
+    assert reports.cached_consumption_rows(profiles)[0]["count"] == 3
+    assert reports.overall_taste_clouds(profiles) == reports.overall_taste_clouds(
+        [p for p in profiles if p["scope"] != "hated"])
+    html = reports.render_taste_cloud(profiles)
+    assert "Limusic · Cached disliked songs" in html
+    assert "Playback-time ratings may be stale or incomplete" in html
+    assert "Cached disliked songs, not plays" in html
+
+    # A subsequent refresh with no eligible dislikes must replace old hints.
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE listen_songs SET song_json=? WHERE video_id IN (?, ?)",
+                   (song("Avoid me", "INDIFFERENT"), "AAAAAAAAAAA", "BBBBBBBBBBB"))
+    dl.refresh_limusic_taste(config, path, preview=True)
+    assert "limusic_hated" in dl.taste_context(config)
+    dl.refresh_limusic_taste(config, path)
+    assert "limusic_hated" not in dl.taste_context(config)
+
+
 def test_limusic_unknown_schema_not_modified(tmp_path):
     path = tmp_path / "limusic.sqlite"
     with sqlite3.connect(path) as db:

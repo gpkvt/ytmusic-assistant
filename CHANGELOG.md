@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Include explicit cached Limusic dislikes in musical taste as a separate song-only negative preference profile, with status and taste cloud reporting, conflict handling and recommendation hints; playback-time ratings may be stale or incomplete.
+
 - Improve Steam and Letterboxd soundtrack discovery with additional bounded queries, media-specific title validation, radio/volume qualifiers, an AppID-scoped publisher-documented Portal 2 alias, contained EP/sampler filtering and aggregate rejection/eligibility diagnostics, explicit album-level credit handling and bounded parallel detail checks.
 
 - Omit soundtrack album candidates with fewer than five distinct catalogue tracks with valid available video IDs before selection, for both Steam and Letterboxd. Exclude labelled language-specific and orchestral editions and retain the best Original Soundtrack/OST, Deluxe, Remastered preference tier; preserve manual selection for ties.

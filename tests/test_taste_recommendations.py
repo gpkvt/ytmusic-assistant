@@ -73,3 +73,18 @@ def test_all_time_history_is_separate_from_recent_and_loved(tmp_path):
     hints = dl.taste_context(tmp_path)
     assert list(hints) == ["lastfm_loved", "lastfm_recent", "lastfm_all_time"]
     assert hints["lastfm_all_time"]["top_artists"] == ["All-time"]
+
+
+def test_limusic_dislikes_reach_model_as_song_only_hints(assistant, tmp_path, monkeypatch):
+    monkeypatch.setattr(assistant, "CONFIG", tmp_path)
+    dl.save_taste_profiles(tmp_path, [("limusic", "hated", None, summary("Artist"))])
+    candidates = [{"videoId": "12345678901", "title": "Song", "artists": [{"name": "Artist"}]}]
+    model = Mock()
+    model.ask.return_value = {"indices": [1]}
+    assert assistant.choose(model, candidates, 1, [], "Explicitly requested Song by Artist") == candidates
+    prompt, data = model.ask.call_args.args
+    assert "Limusic cached disliked songs" in prompt
+    assert "not entire artists or genres" in prompt
+    assert "never override" in prompt
+    assert data["personal_taste"]["limusic_hated"] == {
+        "top_songs": [{"name": "Song", "artist": "Artist"}]}
