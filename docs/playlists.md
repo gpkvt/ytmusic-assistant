@@ -119,6 +119,24 @@ CSV imports accept comma, semicolon or tab delimiters. M3U/M3U8 imports use exte
 
 The importer matches catalogue track titles and artist credits, reports unmatched entries and previews the planned creation or merge. Live Spotify and ordinary file imports filter duplicates; Spotify Account data imports preserve intentional repeated occurrences. Spotify imports preserve privacy: private, collaborative and unknown-visibility sources produce private YouTube Music playlists; public non-collaborative Spotify sources and ordinary M3U/M3U8/CSV imports remain unlisted by default for new destinations. `Import private Spotify playlist ...` explicitly requests a private destination even for a public source. If a uniquely named editable destination already exists, imports merge into it instead of overwriting or renaming it. Existing tracks and visibility are preserved. Private-source imports can merge into private or unlisted destinations, but not public or unknown-visibility destinations. `--dry-run` previews matches without creating or modifying a playlist. Imports do not require AI inference.
 
+#### Add local library playlists to YouTube Music
+
+```bash
+ytmusic-assistant --dry-run 'Add all local playlists to YouTube Music'
+```
+
+```bash
+ytmusic-assistant 'Add all local playlists to YouTube Music'
+```
+
+```bash
+ytmusic-assistant 'Add local playlist "Playlists/My Mix.m3u8" to YouTube Music'
+```
+
+Discover M3U/M3U8 files recursively under `~/Music` without following linked directories. The bulk command excludes conventional `Artist/Album/Album.m3u` and legacy `ytmusic-assistant.m3u8` manifests to avoid creating a playlist for every downloaded album. This is a filename/layout heuristic; use the explicit named command for an omitted manifest. Select one playlist by exact normalized title or library-relative filename. Bulk imports reject duplicate destination titles, unsafe or unreadable manifests, HLS streams, more than 10,000 playlists, more than 100,000 entries per playlist or 250,000 entries overall. Each manifest is limited to 16 MiB. UTF-8, BOM-marked UTF-16 and legacy Windows-1252 M3U are supported.
+
+The assistant matches existing supported local audio by embedded title/artist, preferring album evidence where available, with EXTINF title/artist fallback. Missing, remote or outside-library entries are unmatched; no external file is opened. Catalogue matching is not verified recording identity. New same-name destinations are unlisted; existing unique editable destinations retain visibility and contents. Repeated source occurrences are preserved and existing matched video-ID occurrences count toward the desired total. New additions follow source order, subject to destination playlist settings. Empty playlists are skipped. There is no audio upload, AI inference, local audio or manifest change, or remote removal. The normal confirmation is per playlist unless `--yes`; `--dry-run` previews without writes, and `--json` returns aggregate outcomes. All source manifests, destination names and catalogue matches are checked before publication; each destination and manifest is checked again. An uncertain write stops the batch; inspect the destination before retrying. Re-running matches and counts existing entries again, not a blind automatic resume. Explicit file imports, including files outside the library, still use the existing `Import "path" as "name"` syntax.
+
 #### Import Spotify Account data (no Premium or Spotify OAuth required)
 
 Request **Account data** at https://www.spotify.com/account/privacy/ and save the supplied ZIP archive outside the repository. Extended streaming history is not required. The importer accepts the ZIP, an extracted directory containing Playlist*.json files, or a single playlist JSON file.
