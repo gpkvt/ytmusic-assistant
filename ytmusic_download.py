@@ -3737,7 +3737,10 @@ def album_download_location(data):
     return root / clean(title)
 
 
-def write_album_m3u(folder, title, entries):
+COLLECTION_TYPE_PREFIX = "#YTMUSIC-ASSISTANT-COLLECTION:"
+
+
+def write_album_m3u(folder, title, entries, *, collection_type="album"):
     folder.mkdir(parents=True, exist_ok=True)
 
     target = folder / (clean(title) + ".m3u")
@@ -3748,7 +3751,7 @@ def write_album_m3u(folder, title, entries):
 
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
-            out.write("#EXTM3U\n")
+            out.write("#EXTM3U\n" + COLLECTION_TYPE_PREFIX + collection_type + "\n")
 
             for entry in entries:
                 relative = os.path.relpath(entry, folder)
@@ -4187,7 +4190,7 @@ def write_music_playlist(title, entries):
 
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
-            out.write("#EXTM3U\n")
+            out.write("#EXTM3U\n" + COLLECTION_TYPE_PREFIX + "playlist\n")
 
             for entry in entries:
                 out.write(
@@ -15457,12 +15460,13 @@ def save_processed_audio(work, key, folder, audio):
         work.put("processed-track", key, {"name": audio.name, "stamp": stamp})
 
 
-def resume_manifest_matches(folder, title, entries, *, playlist=False):
+def resume_manifest_matches(folder, title, entries, *, playlist=False, collection_type=None):
     """Recognize a manifest already atomically published before an interruption."""
     target = folder / (clean(title) + (".m3u8" if playlist else ".m3u"))
     try:
         resume_relative_folder(folder)
-        lines = ["#EXTM3U"]
+        kind = collection_type or ("playlist" if playlist else "album")
+        lines = ["#EXTM3U", COLLECTION_TYPE_PREFIX + kind]
         for entry in entries:
             relative = os.path.relpath(entry, folder)
             if not playlist and not relative.startswith("../"):
@@ -15473,8 +15477,11 @@ def resume_manifest_matches(folder, title, entries, *, playlist=False):
         with os.fdopen(fd, "rb") as stream:
             import stat
             info = os.fstat(stream.fileno())
-            return (stat.S_ISREG(info.st_mode) and info.st_size == len(expected)
-                    and stream.read(len(expected) + 1) == expected)
+            # Old completed manifests remain valid on resume; a conflicting
+            # explicit marker never matches. Fresh publications carry a marker.
+            legacy = ("\n".join([lines[0], *lines[2:]]) + "\n").encode("utf-8")
+            return (stat.S_ISREG(info.st_mode) and info.st_size in (len(expected), len(legacy))
+                    and stream.read(len(expected) + 1) in (expected, legacy))
     except (OSError, ValueError, UnicodeError, RuntimeError):
         return False
 
@@ -17265,8 +17272,8 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
                 if kind == 'playlist' and ordered_audio:
                     if getattr(args, 'playlist_directory', False):
                         folder = playlist_directory(title)
-                        if work is None or not resume_manifest_matches(folder, title, ordered_audio):
-                            write_album_m3u(folder, title, ordered_audio)
+                        if work is None or not resume_manifest_matches(folder, title, ordered_audio, collection_type="playlist"):
+                            write_album_m3u(folder, title, ordered_audio, collection_type="playlist")
                     elif work is None or not resume_manifest_matches(Path.home() / "Music" / "Playlists", title, ordered_audio, playlist=True):
                         write_music_playlist(title, ordered_audio)
                 if kind == 'album' and ordered_audio:
