@@ -16600,6 +16600,17 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             unavailable = retry_unavailable(target, tracks, unavailable)
             plans_by_index[index] = (kind, title, entries, unavailable, resolved_target)
     plans = [plan for _, plan in sorted(plans_by_index.items())]
+    # A song-only batch must never share a destination between distinct IDs.
+    # Also enforce this on ordinary checkpoint replay, not just playlist sync.
+    if plans and all(plan[0] == "song" for plan in plans):
+        destinations = {}
+        for _, _, entries, _, _ in plans:
+            for row, folder, filename in entries:
+                destination = str(folder / filename).casefold()
+                vid = row.get("videoId")
+                if destination in destinations and destinations[destination] != vid:
+                    raise DownloadError("Distinct song IDs resolve to the same destination; select separate recordings.")
+                destinations[destination] = vid
     if work is not None:
         work.put("phase", "plan", list(phase_plan))
     if not deferred_targets and plans and len(plans) == len(targets_to_resolve) and not any(plan[3] for plan in plans):
