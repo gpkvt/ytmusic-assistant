@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Distinguish albums from actual playlists before local library imports using explicit generated collection markers and conservative legacy layout/metadata evidence. Report ambiguous collections separately and preserve legacy resume compatibility.
+
 - Add named and bulk local library playlist imports to YouTube Music, with album-manifest filtering, local tag matching, repeat-aware verified additive merges, previews, JSON outcomes and command-picker entries.
 
 - Add an offline categorized command picker to interactive startup, after resume selection, with numbered menus, parameter prompts, direct free-form requests, normal command dispatch, model reuse and per-command summaries.
