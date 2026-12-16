@@ -2452,8 +2452,8 @@ def refresh_all_taste(args):
                 connection.close()
             if service in ("Limusic", "ListenBrainz") and not (service == "ListenBrainz" and listenbrainz_file):
                 import json
-                if not any(row[1] == "hated" and json.loads(row[4]).get("distinct_disliked_artist_songs") is True
-                           for row in rows):
+                hated = next((json.loads(row[4]) for row in rows if row[1] == "hated"), None)
+                if not isinstance(hated, dict) or hated.get("distinct_disliked_artist_songs") is not True:
                     return None  # Older snapshots lack distinct-song artist penalty evidence.
             if rows:
                 return album_evidence_digest([str(Path(source).absolute()), stamp, rows])
