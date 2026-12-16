@@ -3802,7 +3802,7 @@ def _main(*, json_output=False):
     parser = (JsonArgumentParser if json_output else TerminalArgumentParser)(
         description=__doc__, epilog=f"ytmusic-assistant {application_version()}")
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
-    parser.add_argument('command', nargs='*', help='Music request (including Search for QUERY, Get my Steam favs, Get my Letterboxd favs, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Playlist cleanup, Replace instrumental versions and Clean resume), offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
+    parser.add_argument('command', nargs='*', help='Music request (omit on a terminal to open the command picker), including Search for QUERY, Get my Steam favs, Get my Letterboxd favs, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Playlist cleanup, Replace instrumental versions and Clean resume, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
