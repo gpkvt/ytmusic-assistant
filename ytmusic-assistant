@@ -2051,18 +2051,9 @@ def discover_library_playlists(root, plan):
     def scan_error(_):
         raise AssistantError("Cannot completely scan local playlists; nothing imported.")
     paths = []
-    skipped = 0
     for path in progress_iter(local_playlist_paths(root, scan_error), "Discovering local playlists",
                               lambda path: path.relative_to(root)):
         relative = path.relative_to(root)
-        # Native album manifests use Artist/Album/Album.m3u; legacy
-        # generic album manifests have no meaningful playlist title.
-        album_manifest = (path.name.casefold() == "ytmusic-assistant.m3u8" or
-                          (len(relative.parts) >= 3 and path.suffix.casefold() == ".m3u"
-                           and norm(path.stem) == norm(path.parent.name)))
-        if mode == "all" and album_manifest:
-            skipped += 1
-            continue
         if wanted is not None:
             if len(wanted.parts) > 1:
                 if norm(str(relative)) != norm(name):
@@ -2076,15 +2067,54 @@ def discover_library_playlists(root, plan):
         raise AssistantError("Local playlist not found or ambiguous; use its library-relative filename.")
     if not paths:
         raise AssistantError("No eligible local playlists found.")
-    titles = [path.stem for path in paths]
-    if any(not title.strip() or len(title) > 150 or not title.isprintable() for title in titles):
-        raise AssistantError("Invalid local playlist title; select a valid named playlist.")
-    if len(set(map(norm, titles))) != len(titles):
-        raise AssistantError("Multiple local playlists share a title; select individual relative filenames.")
-    return paths, skipped
+    return paths
 
 
-def read_library_playlist(path, root, ffprobe):
+def library_collection_type(path, root, lines, local_entries=None):
+    """Classify explicit collection types first; abstain on uncertain legacy layouts."""
+    from ytmusic_download import COLLECTION_TYPE_PREFIX, clean
+    markers = {line.strip()[len(COLLECTION_TYPE_PREFIX):].strip()
+               for line in lines if line.strip().startswith(COLLECTION_TYPE_PREFIX)}
+    if markers:
+        return next(iter(markers)) if markers in ({"album"}, {"playlist"}) else "ambiguous"
+    relative = path.relative_to(root)
+    generic = path.name.casefold() == "ytmusic-assistant.m3u8"
+    # Both the shared Playlists directory and dedicated top-level playlist
+    # folders are supported, including old dedicated .m3u manifests.
+    if relative.parts[0].casefold() == "playlists" and len(relative.parts) >= 2:
+        return "ambiguous" if generic else "playlist"
+    if len(relative.parts) <= 2:
+        return "ambiguous" if generic else "playlist"
+    # Avoid probing conventional album manifests with local sibling references.
+    entries = [line.strip() for line in lines if line.strip() and not line.strip().startswith("#")]
+    direct = bool(entries) and all(
+        not urlsplit(line).scheme and Path(os.path.abspath(path.parent / line)).parent == path.parent
+        for line in entries)
+    conventional = norm(path.stem) == norm(path.parent.name)
+    if direct and conventional:
+        return "album"
+    if local_entries is None:
+        return None  # inspect embedded metadata for non-conventional layouts
+    valid = [item for item in local_entries if item is not None]
+    if not valid:
+        return "ambiguous"
+    if generic and direct:
+        return "album"
+    # Album metadata must agree with the album directory AND manifest name;
+    # shared album tags alone never turn an explicitly named mix into an album.
+    album_names = {norm(clean(tags.get("album"))) for _, tags in valid if tags.get("album")}
+    complete = len(valid) == len(entries) and all(tags.get("album") for _, tags in valid)
+    if complete and album_names == {norm(path.stem)} and all(
+            norm(local.parent.name) in album_names for local, _ in valid):
+        return "album" if direct else "ambiguous"
+    if not generic and not conventional and any(local.parent != path.parent for local, _ in valid):
+        return "playlist"
+    if not generic and not conventional and len(album_names) > 1:
+        return "playlist"
+    return "ambiguous"
+
+
+def read_library_playlist(path, root, ffprobe, *, classify=False):
     """Read a bounded manifest and in-library audio tags; never write the cache."""
     import stat
     from urllib.parse import unquote
@@ -2111,10 +2141,17 @@ def read_library_playlist(path, root, ffprobe):
             text = raw.decode("cp1252")
     if "\x00" in text or any(line.strip().startswith("#EXT-X-") for line in text.splitlines()):
         raise AssistantError("Invalid or streaming playlist manifest.")
+    lines = text.splitlines()
+    kind = library_collection_type(path, root, lines) if classify else None
+    if kind in ("album", "ambiguous"):
+        if before != operation_resume_stamp(path) or path.resolve(strict=True) != path:
+            raise AssistantError("Local collection changed while reading; rerun the import.")
+        return before, [], kind
     tracks = []
+    local_entries = []
     cached = {}
     pending = ""
-    for line in text.splitlines():
+    for line in lines:
         line = line.strip()
         if line.startswith("#EXTINF:"):
             pending = line.partition(",")[2].strip()
@@ -2133,6 +2170,7 @@ def read_library_playlist(path, root, ffprobe):
                     raise ValueError
             except (OSError, ValueError, RuntimeError):
                 tracks.append(("(missing, external or unsupported local entry)", []))
+                local_entries.append(None)
             else:
                 if local not in cached:
                     tags = {}
@@ -2145,6 +2183,7 @@ def read_library_playlist(path, root, ffprobe):
                         pass
                     cached[local] = tags
                 tags = cached[local]
+                local_entries.append((local, tags))
                 title, credit = tags.get("title"), tags.get("artist")
                 if title and credit:
                     tracks.append((title, [part.strip() for part in credit.split(";") if part.strip()],
@@ -2156,6 +2195,8 @@ def read_library_playlist(path, root, ffprobe):
                 raise AssistantError("Local playlist exceeds the supported entry limit.")
     if before != operation_resume_stamp(path) or path.resolve(strict=True) != path:
         raise AssistantError("Local playlist changed while reading; rerun the import.")
+    if classify:
+        return before, tracks, kind or library_collection_type(path, root, lines, local_entries)
     return before, tracks
 
 
@@ -2163,19 +2204,34 @@ def read_library_playlist(path, root, ffprobe):
 def import_library_playlists(yt, plan, args, confirm, *, root=None):
     from ytmusic_download import parallel_results, operation_resume_stamp
     root = Path(root if root is not None else Path.home() / "Music").absolute()
-    paths, album_skips = discover_library_playlists(root, plan)
+    paths = discover_library_playlists(root, plan)
+    album_skips = ambiguous_skips = 0
     ffprobe = shutil.which("ffprobe")
     snapshots = []
     total_entries = 0
     for path, result in parallel_results(paths, "Reading local playlists",
-                                        lambda path: read_library_playlist(path, root, ffprobe),
+                                        lambda path: read_library_playlist(path, root, ffprobe, classify=True),
                                         lambda path: path.relative_to(root), capture_errors=True):
         if isinstance(result, Exception):
             raise AssistantError("Cannot safely read playlist: " + progress_text(path.relative_to(root))) from None
-        total_entries += len(result[1])
+        stamp, tracks, kind = result
+        if kind != "playlist":
+            if kind == "album":
+                album_skips += 1
+            else:
+                ambiguous_skips += 1
+            print(f"Skipping {kind} collection: {progress_text(path.relative_to(root))}")
+            continue
+        total_entries += len(tracks)
         if total_entries > 250000:
             raise AssistantError("Combined playlist entry limit exceeded; import individual playlists.")
-        snapshots.append((path, *result))
+        snapshots.append((path, stamp, tracks))
+    paths = [path for path, _, _ in snapshots]
+    titles = [path.stem for path in paths]
+    if any(not title.strip() or len(title) > 150 or not title.isprintable() for title in titles):
+        raise AssistantError("Invalid local playlist title; select a valid named playlist.")
+    if len(set(map(norm, titles))) != len(titles):
+        raise AssistantError("Multiple local playlists share a title; select individual relative filenames.")
     # Resolve all destinations and tracks before any remote mutation. Writes
     # remain serial and the shared importer rechecks each destination.
     for _path, _destination in catalogue_results(yt, paths, "Checking import destinations",
@@ -2183,7 +2239,8 @@ def import_library_playlists(yt, plan, args, confirm, *, root=None):
                                   lambda path: path.stem):
         pass
     prepared = []
-    totals = dict(playlists=len(paths), album_manifests_skipped=album_skips, empty=0,
+    totals = dict(playlists=len(paths), album_manifests_skipped=album_skips,
+                  ambiguous_manifests_skipped=ambiguous_skips, empty=0,
                   selected=0, unmatched=0, already_present=0, created=0, merged=0,
                   unchanged=0, preview=0, cancelled=0, added=0, incomplete=False)
     for path, stamp, tracks in progress_iter(snapshots, "Matching local playlists", lambda item: item[0].stem):
@@ -2229,7 +2286,7 @@ def import_library_playlists(yt, plan, args, confirm, *, root=None):
                f'{totals["added"]} added | {totals["unmatched"]} unmatched | '
                f'{totals["already_present"]} already present | {totals["empty"]} empty | '
                f'{totals["cancelled"]} cancelled | {totals["preview"]} previewed | '
-               f'{album_skips} album manifests skipped')
+               f'{album_skips} album manifests skipped | {ambiguous_skips} ambiguous manifests skipped')
     print(summary)
     command_summary(summary)
 
