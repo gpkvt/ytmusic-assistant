@@ -2,6 +2,8 @@
 
 ## Usage
 
+For an offline command reference with examples, run `man ytmusic-assistant` after installation.
+
 Run the assistant with a natural-language request:
 
 ```bash
