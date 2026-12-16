@@ -1,0 +1,313 @@
+.TH YTMUSIC-ASSISTANT 1 "" "ytmusic-assistant" "User Commands"
+.SH NAME
+ytmusic\-assistant \- local music library and YouTube Music assistant
+.SH SYNOPSIS
+.B ytmusic\-assistant
+.RI [ options "] [" request ]
+.SH DESCRIPTION
+Manage playlists, download music, maintain local audio metadata and export
+listening statistics. Natural-language requests containing spaces should be
+quoted as one shell argument. Running without a request on a terminal opens
+the interactive command picker after the resume chooser.
+.PP
+Catalogue operations require configured YouTube Music authentication.
+Listening reports and imports use the selected authorized service or local
+export. Some operations use local AI; catalogue search and local status
+commands do not require inference.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Show the complete installed option list.
+.TP
+.B \-\-version
+Show the installed version.
+.TP
+.B \-\-dry\-run
+Preview supported operations without applying playlist or library changes.
+.TP
+.B \-\-yes
+Accept supported confirmations, not ambiguity or safety checks.
+.TP
+.B \-\-json
+Return a single JSON object for a noninteractive request.
+.TP
+.B \-\-no\-progress
+Disable the live terminal display.
+.TP
+.B \-\-resume
+Select a saved download or maintenance checkpoint.
+.TP
+.B \-\-no\-resume
+Skip automatic resume selection and its startup notice.
+.TP
+.B \-\-clean\-resume
+Discard managed checkpoints and journals after confirmation.
+.PP
+Use the installed command's help for the full list of flags, valid choices,
+defaults and compatible combinations.
+.SH EXAMPLES
+Examples are independent commands, not a script to run in sequence.
+Replace sample names, paths and identifiers with your own values.
+Preview changes before applying them. Remove the dry-run flag when ready
+to confirm a supported operation.
+.SS "Playlist creation, discovery and additions"
+.nf
+ytmusic\-assistant \(aqSearch for die drei fragezeichen\(aq
+ytmusic\-assistant \(aqSearch albums for die drei fragezeichen\(aq \-\-no\-progress
+ytmusic\-assistant \(aqSearch YouTube Music for die drei fragezeichen\(aq \-\-json
+ytmusic\-assistant \(aqList all playlists\(aq
+ytmusic\-assistant \(aqShow my playlists\(aq
+ytmusic\-assistant \(aqDisplay all YouTube Music playlists\(aq
+ytmusic\-assistant \-\-dry\-run \(aqCreate an Indie Rock playlist\(aq
+ytmusic\-assistant \-\-dry\-run \(aqCreate a Top 25 Alternative Rock playlist\(aq
+ytmusic\-assistant \-\-dry\-run \(aqCreate a playlist with 25 alternative rock songs\(aq
+ytmusic\-assistant \-\-dry\-run \(aqCreate a playlist with rock songs released only between 1980 and 1989\(aq
+ytmusic\-assistant \-\-dry\-run \(aqCreate a Top 50 Rock playlist based on my liked songs\(aq
+ytmusic\-assistant \-\-dry\-run \(aqCreate an 80s playlist using only my liked songs\(aq
+ytmusic\-assistant \-\-dry\-run \(aqAdd 10 indie rock songs from my liked songs to my Indie playlist\(aq
+ytmusic\-assistant \-\-dry\-run \(aqAdd up to 25 songs by First Aid Kit to my Indie playlist\(aq
+ytmusic\-assistant \-\-dry\-run \(aqAdd 25 of the most successful songs from the rapper NMZS to my playlist NMZS\(aq
+ytmusic\-assistant \-\-dry\-run \(aqAdd 2 songs by \(dqMuse\(dq including \(dqSunburn\(dq and \(dqMuscle Museum\(dq to my \(dqIndie\(dq playlist\(aq
+ytmusic\-assistant \-\-dry\-run \(aqAdd 5 songs by \(dqMuse\(dq like \(dqSunburn\(dq and \(dqMuscle Museum\(dq to my \(dqIndie\(dq playlist\(aq
+ytmusic\-assistant \-\-dry\-run \(aqAdd 10 songs that match my Indie playlist\(aq
+ytmusic\-assistant \-\-dry\-run \(aqAdd songs similar to First Aid Kit to my Indie playlist\(aq
+ytmusic\-assistant \(aqRecommend 5 songs for my Indie playlist\(aq
+.fi
+.SS "Playlist imports and conversions"
+Two-way synchronization is additive: it preserves existing occurrences, excludes albums and does not propagate deletions.
+.nf
+ytmusic\-assistant \-\-dry\-run \(aqAdd all local playlists to YouTube Music\(aq
+ytmusic\-assistant \(aqAdd all local playlists to YouTube Music\(aq
+ytmusic\-assistant \(aqAdd local playlist \(dqMy Mix\(dq to YouTube Music\(aq
+ytmusic\-assistant \(aqAdd local playlist \(dqPlaylists/My Mix.m3u8\(dq to YouTube Music\(aq
+ytmusic\-assistant \-\-dry\-run \(aqSync playlists bidirectionally with YouTube Music\(aq
+ytmusic\-assistant \(aqSync playlists bidirectionally with YouTube Music\(aq
+ytmusic\-assistant \-\-dry\-run \(aqImport \(dq~/Music/Playlists/My Mix.m3u\(dq as \(dqImported Mix\(dq\(aq
+ytmusic\-assistant \-\-dry\-run \(aqImport \(dq~/Music/Playlists/My Mix.m3u8\(dq as \(dqImported Mix\(dq\(aq
+ytmusic\-assistant \-\-dry\-run \(aqImport \(dq~/Downloads/tracks.csv\(dq as \(dqImported CSV\(dq\(aq
+ytmusic\-assistant \-\-dry\-run \(aqConvert local playlist \(dq~/Music/Playlists/My Mix.m3u\(dq to \(dqImported Mix\(dq\(aq
+ytmusic\-assistant \-\-dry\-run \(aqImport \(dq~/Downloads/tracks.csv\(dq\(aq
+ytmusic\-assistant \-\-dry\-run \(aqImport Spotify playlist https://open.spotify.com/playlist/PLAYLIST_ID\(aq
+ytmusic\-assistant \-\-dry\-run \(aqImport Spotify playlist spotify:playlist:PLAYLIST_ID\(aq
+ytmusic\-assistant \-\-dry\-run \(aqImport Spotify playlist \(dqMy Mix\(dq as \(dqImported Mix\(dq\(aq
+ytmusic\-assistant \-\-dry\-run \(aqImport private Spotify playlist \(dqMy Mix\(dq\(aq
+ytmusic\-assistant \-\-dry\-run \(aqImport private Spotify playlist https://open.spotify.com/playlist/PLAYLIST_ID\(aq
+ytmusic\-assistant \(aqList playlists from \(dq~/Downloads/spotify.zip\(dq\(aq
+ytmusic\-assistant \(aqList playlists from \(dq~/Downloads/Spotify Account Data\(dq\(aq
+ytmusic\-assistant \(aqList playlists from \(dq~/Downloads/Playlist1.json\(dq\(aq
+ytmusic\-assistant \-\-dry\-run \(aqImport \(dqMy Mix\(dq from \(dq~/Downloads/spotify.zip\(dq\(aq
+ytmusic\-assistant \-\-dry\-run \(aqImport \(dqMy Mix\(dq from \(dq~/Downloads/spotify.zip\(dq as \(dqImported Mix\(dq\(aq
+ytmusic\-assistant \-\-dry\-run \(aqImport all playlists from \(dq~/Downloads/spotify.zip\(dq\(aq
+.fi
+.SS "Last.fm history and genre cache"
+.nf
+ytmusic\-assistant \(aqList all my loved tracks on Last.fm\(aq
+ytmusic\-assistant \(aqList the last 25 Last.fm tracks\(aq
+ytmusic\-assistant \-\-dry\-run \(aqCreate a playlist based on the last 25 Last.fm tracks as \(dqRecent listens\(dq\(aq
+ytmusic\-assistant \(aqCreate a playlist from my loved tracks on Last.fm\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload all my liked songs on Last.fm\(aq
+ytmusic\-assistant \(aqDownload the last 10 Last.fm tracks\(aq
+ytmusic\-assistant \-\-lastfm\-file \(dq$HOME/lastfm\-recent.csv\(dq \(aqList the last 25 Last.fm tracks\(aq
+ytmusic\-assistant \-\-dry\-run \(aqCache the last 100 Last.fm tracks\(aq
+ytmusic\-assistant \(aqCache all my loved tracks on Last.fm\(aq
+ytmusic\-assistant \-\-lastfm\-file \(dq$HOME/lastfm\-recent.csv\(dq \(aqCache the last 100 Last.fm tracks\(aq
+ytmusic\-assistant \(aqSearch database genre_evidence confidence:community\-tags\(aq
+.fi
+.SS "Film and game soundtracks"
+.nf
+ytmusic\-assistant \-\-letterboxd\-file \(dq$HOME/letterboxd.zip\(dq \(aqList soundtracks of my liked films on Letterboxd\(aq
+ytmusic\-assistant \-\-letterboxd\-file \(dq$HOME/letterboxd.zip\(dq \(aqList soundtracks of movies rated at least 4 stars on Letterboxd\(aq
+ytmusic\-assistant \-\-dry\-run \-\-letterboxd\-file \(dq$HOME/letterboxd.zip\(dq \(aqDownload soundtracks of my liked movies on Letterboxd\(aq
+ytmusic\-assistant \-\-letterboxd\-file \(dq$HOME/letterboxd\-favorites.csv\(dq \(aqDownload soundtracks of my favourite movies on Letterboxd\(aq
+ytmusic\-assistant \(aqget my steam favs\(aq
+ytmusic\-assistant \(aqget my letterboxd favs\(aq
+ytmusic\-assistant \(aqget my letterboxd likes\(aq
+ytmusic\-assistant \(aqget my letterboxd favs and likes\(aq
+ytmusic\-assistant \-\-steam\-file \(dq$HOME/steam\-favorites.csv\(dq \(aqget my steam favs\(aq
+ytmusic\-assistant \-\-letterboxd\-file \(dq$HOME/letterboxd.zip\(dq \(aqlist my letterboxd favs\(aq
+ytmusic\-assistant \-\-steam\-file \(dq$HOME/steam\-favorites.csv\(dq \(aqDownload soundtracks of my favourite Steam games\(aq
+ytmusic\-assistant \(aqList soundtracks of my owned Steam games\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload soundtracks of my 25 most played Steam games\(aq
+ytmusic\-assistant \(aqdownload soundtracks of my steam most played games\(aq
+ytmusic\-assistant \-\-steam\-file \(dq$HOME/steam\-owned.json\(dq \(aqDownload soundtracks of my 25 most played Steam games\(aq
+ytmusic\-assistant \-\-letterboxd\-file \(dq$HOME/letterboxd.zip\(dq \(aqList soundtracks of my favorite films on Letterboxd\(aq
+ytmusic\-assistant \-\-steam\-collections\-file \(dq$HOME/sharedconfig.vdf\(dq \-\-steam\-file \(dq$HOME/steam\-owned.json\(dq \(aqList soundtracks of my favorite Steam games\(aq
+ytmusic\-assistant \-\-steam\-collections\-file \(dq$HOME/sharedconfig.vdf\(dq \-\-steam\-collection Scores \(aqDownload soundtracks of my favorite Steam games\(aq
+ytmusic\-assistant \-\-letterboxd\-file \(dq$HOME/letterboxd.zip\(dq \(aqCreate a playlist from soundtracks of my favorite movies on Letterboxd as \(dqFilm Scores\(dq\(aq
+ytmusic\-assistant \-\-steam\-file \(dq$HOME/steam\-favorites.csv\(dq \(aqCreate a playlist from soundtracks of my favorite Steam games as \(dqGame Scores\(dq\(aq
+.fi
+.SS "Audio downloads and album discovery"
+.nf
+ytmusic\-assistant \-\-dry\-run \(aqDownload song Sunburn by Muse\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload album Showbiz by Muse\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload albums Showbiz and Absolution by Muse\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload all albums by Muse\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload all albums by Muse including singles and EPs\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload all releases by Muse\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload the complete discography of Muse\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload artist Muse\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload the 3 most successful albums by Muse\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload the 3 most representative albums by Muse\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload the 2 latest albums by Muse\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload the 2 oldest albums by Muse\(aq
+ytmusic\-assistant \-\-select\-albums \-\-dry\-run \(aqDownload all albums by Muse\(aq
+ytmusic\-assistant \-\-select\-albums \-\-dry\-run \(aqDownload the 5 most successful albums by Muse\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload my Indie playlist\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload playlist Alternative Rock\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload all my liked songs\(aq
+ytmusic\-assistant \-\-playlist\-directory \-\-dry\-run \(aqDownload my Indie playlist\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload https://music.youtube.com/watch?v=VIDEO_ID\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload https://youtu.be/VIDEO_ID\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload https://music.youtube.com/browse/MPREb_ALBUM_ID\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload https://music.youtube.com/playlist?list=OLAK5uy_ALBUM_ID\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload https://music.youtube.com/playlist?list=PLAYLIST_ID\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload https://youtu.be/VIDEO_ID_1 and https://youtu.be/VIDEO_ID_2\(aq
+ytmusic\-assistant \(aqAdd missing metadata\(aq
+ytmusic\-assistant \-\-resume
+ytmusic\-assistant \-\-resume \-\-dry\-run
+ytmusic\-assistant \(aqClean resume\(aq \-\-dry\-run
+ytmusic\-assistant \-\-dry\-run \(aqDownload retry file \(dq~/.config/ytmusic\-assistant/download\-retry\-EXAMPLE.json\(dq\(aq
+ytmusic\-assistant \(aqDownload retry file \(dq~/.config/ytmusic\-assistant/download\-retry\-EXAMPLE.json\(dq\(aq
+.fi
+.SS "Audio format and metadata combinations"
+.nf
+ytmusic\-assistant \-\-dry\-run \(aqDownload album Showbiz by Muse as original\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload album Showbiz by Muse as mp3\(aq
+ytmusic\-assistant \-\-dry\-run \(aqDownload album Showbiz by Muse in m4a\(aq
+ytmusic\-assistant \-\-prefer\-m4a \-\-dry\-run \(aqDownload album Showbiz by Muse\(aq
+ytmusic\-assistant \-\-convert\-mp3 \-\-dry\-run \(aqDownload album Showbiz by Muse\(aq
+ytmusic\-assistant \-\-overwrite\-tags \(aqDownload album Showbiz by Muse\(aq
+ytmusic\-assistant \-\-playlist\-directory \-\-prefer\-m4a \-\-verbose\-downloads \-\-dry\-run \(aqDownload my Indie playlist\(aq
+.fi
+.SS "Local music-library maintenance"
+.nf
+ytmusic\-assistant \-\-complete\-albums 3 \-\-dry\-run
+ytmusic\-assistant \-\-complete\-albums 3 \-\-select\-albums
+ytmusic\-assistant \-\-complete\-albums 3
+ytmusic\-assistant \-\-dry\-run \(aqDownload every album that has at least 3 songs in ~/Music\(aq
+ytmusic\-assistant \-\-dry\-run \(aqMigrate latest playlist\(aq
+ytmusic\-assistant \-\-dry\-run \(aqMigrate playlist \(dqMy Mix\(dq\(aq
+ytmusic\-assistant \-\-dry\-run \(aqMigrate \(dqMy Mix\(dq playlist\(aq
+ytmusic\-assistant \(aqMigrate playlist \(dqMy Mix.m3u8\(dq\(aq
+ytmusic\-assistant \-\-refresh\-genres \-\-dry\-run
+ytmusic\-assistant \-\-refresh\-genres
+ytmusic\-assistant \-\-dry\-run \(aqRefresh genres\(aq
+ytmusic\-assistant \-\-dry\-run \(aqOverhaul all genres in my library\(aq
+ytmusic\-assistant \(aqAdd missing metadata\(aq \-\-dry\-run
+ytmusic\-assistant \(aqAdd missing metadata\(aq
+ytmusic\-assistant \(aqAdd missing metadata\(aq \-\-yes \-\-no\-progress
+ytmusic\-assistant \-\-refresh\-tag\-cache
+ytmusic\-assistant \-\-refresh\-tag\-cache \-\-dry\-run
+ytmusic\-assistant \(aqRefresh audio tag cache\(aq
+ytmusic\-assistant \-\-hardlink\-identical \-\-dry\-run
+ytmusic\-assistant \-\-hardlink
+ytmusic\-assistant \-\-dry\-run \(aqHardlink all identical files in ~/Music\(aq
+.fi
+.SS "SQLite cache inspection and search"
+.nf
+ytmusic\-assistant \(aqInspect databases\(aq
+ytmusic\-assistant \(aqInspect database audio_tags\(aq
+ytmusic\-assistant \(aqCatalog status\(aq
+ytmusic\-assistant \(aqTechnical status\(aq
+ytmusic\-assistant \(aqMusic status\(aq
+ytmusic\-assistant \(aqShow Catalog status\(aq
+ytmusic\-assistant \(aqShow Technical status\(aq
+ytmusic\-assistant \(aqShow Music status\(aq
+ytmusic\-assistant \(aqRefresh taste from all my Last.fm tracks\(aq
+ytmusic\-assistant \(aqRefresh taste from the last 1000 Last.fm tracks\(aq
+ytmusic\-assistant \(aqRefresh taste from all my loved tracks on Last.fm\(aq
+ytmusic\-assistant \(aqRefresh Limusic taste\(aq
+ytmusic\-assistant \-\-lastfm\-file \(dq$HOME/lastfm\-recent.csv\(dq \(aqRefresh taste from the last 1000 Last.fm tracks\(aq
+ytmusic\-assistant \-\-lastfm\-file \(dq$HOME/lastfm\-history.csv\(dq \(aqRefresh taste from all my Last.fm tracks\(aq
+ytmusic\-assistant \-\-limusic\-db \(dq$HOME/.local/share/com.limusic.desktop/limusic.sqlite\(dq \(aqRefresh Limusic taste\(aq
+ytmusic\-assistant \(aqShow Taste status\(aq
+ytmusic\-assistant \(aqRefresh ListenBrainz taste\(aq
+ytmusic\-assistant \(aqRefresh taste from the last 500 ListenBrainz tracks\(aq
+ytmusic\-assistant \(aqRefresh taste from all my loved tracks on ListenBrainz\(aq
+ytmusic\-assistant \(aqRefresh taste from all my hated tracks on ListenBrainz\(aq
+ytmusic\-assistant \-\-listenbrainz\-file \(dq$HOME/listenbrainz\-history.zip\(dq \(aqRefresh taste from ListenBrainz export\(aq
+ytmusic\-assistant \(aqBrowse database request_metrics\(aq
+ytmusic\-assistant \(aqBrowse database audio_tags\(aq
+ytmusic\-assistant \(aqSearch database audio_tags Muse\(aq
+ytmusic\-assistant \(aqSearch database audio_tags artist:Muse\(aq
+ytmusic\-assistant \(aqSearch database audio_tags album:Absolution\(aq
+ytmusic\-assistant \(aqSearch database audio_tags genre:Alternative Rock\(aq
+ytmusic\-assistant \(aqSearch database audio_tags title:Sunburn\(aq
+ytmusic\-assistant \(aqSearch database audio_tags date:2003\(aq
+ytmusic\-assistant \(aqBrowse database genres\(aq
+ytmusic\-assistant \(aqSearch database genres genre:Rock\(aq
+ytmusic\-assistant \(aqBrowse database genre_evidence\(aq
+ytmusic\-assistant \(aqSearch database genre_evidence confidence:catalogue\(aq
+ytmusic\-assistant \(aqBrowse database release_years\(aq
+ytmusic\-assistant \(aqSearch database release_years year:1999\(aq
+ytmusic\-assistant \-\-db\-limit 10 \(aqSearch database audio_tags artist:Muse\(aq
+ytmusic\-assistant \-\-db\-limit 10 \-\-db\-offset 10 \(aqSearch database audio_tags artist:Muse\(aq
+.fi
+.SS "Download missing library artwork"
+.nf
+ytmusic\-assistant \-\-download\-artwork \-\-dry\-run
+ytmusic\-assistant \-\-download\-artwork
+ytmusic\-assistant \-\-download\-artwork \-\-yes
+ytmusic\-assistant \-\-dry\-run \(aqCreate a Top 30 Alternative Rock playlist\(aq
+.fi
+.SS "Calendar listening reports"
+.nf
+ytmusic\-assistant \(aqExport weekly stats website for 2026\-W48 from Last.fm\(aq
+ytmusic\-assistant \(aqExport monthly stats website for 2026\-11 from Limusic\(aq
+ytmusic\-assistant \(aqExport yearly stats website for 2025 from Last.fm\(aq
+ytmusic\-assistant \-\-stats\-timezone Europe/Amsterdam \-\-stats\-output \(dq$HOME/listening\-november.html\(dq \(aqExport monthly stats website for 2026\-11 from Last.fm\(aq
+ytmusic\-assistant \-\-lastfm\-file \(dq$HOME/lastfm\-history.csv\(dq \(aqExport monthly stats website from Last.fm\(aq
+ytmusic\-assistant \(aqExport weekly stats website from ListenBrainz\(aq
+ytmusic\-assistant \(aqExport monthly stats website for 2026\-11 from ListenBrainz\(aq
+ytmusic\-assistant \-\-listenbrainz\-file \(dq$HOME/listenbrainz\-history.zip\(dq \(aqExport yearly stats website for 2026 from ListenBrainz\(aq
+.fi
+.SS "All-month reports"
+.nf
+ytmusic\-assistant \(aqExport monthly stats website from Last.fm for all months\(aq
+ytmusic\-assistant \(aqExport monthly stats website from Limusic for all months\(aq
+ytmusic\-assistant \(aqExport monthly stats website from ListenBrainz for all months\(aq
+ytmusic\-assistant \-\-lastfm\-file \(dq$HOME/lastfm\-history.csv\(dq \(aqExport monthly stats website from Last.fm for all months\(aq
+ytmusic\-assistant \-\-limusic\-db \(dq$HOME/limusic.sqlite\(dq \(aqExport monthly stats website from Limusic for all months\(aq
+ytmusic\-assistant \-\-listenbrainz\-file \(dq$HOME/listenbrainz\-history.zip\(dq \(aqExport monthly stats website from ListenBrainz for all months\(aq
+.fi
+.SS "Listening reports overview"
+.nf
+ytmusic\-assistant \(aqExport stats overview website\(aq
+ytmusic\-assistant \-\-stats\-output \(dq$HOME/listening\-reports\(dq \(aqExport stats overview website\(aq
+.fi
+.SS "Local MP3 copy and sync"
+.nf
+ytmusic\-assistant \-\-sync\-mp3 \-\-destination /media/usb/Music \-\-dry\-run
+ytmusic\-assistant \-\-copy\-mp3 \-\-source ~/Music \-\-destination /media/usb/Music \-\-workers 16 \-\-yes
+ytmusic\-assistant \-\-destination /mnt/fritz\-nas/Kingston \-\-require\-smb \(aqCopy music as MP3\(aq
+ytmusic\-assistant \-\-json \-\-sync\-mp3 \-\-destination /media/usb/Music \-\-quality 0 \-\-dry\-run
+.fi
+.SS "Delete local artist songs or playlists"
+Deletion commands quarantine local files; they do not delete online playlists. Preview first.
+.nf
+ytmusic\-assistant \(aqDelete all songs by ARTIST\(aq \-\-dry\-run
+ytmusic\-assistant \(aqDelete local playlist \(dqPlaylist name\(dq\(aq \-\-dry\-run
+.fi
+.SS "Clean up stale local playlist entries"
+.nf
+ytmusic\-assistant \(aqPlaylist cleanup\(aq \-\-dry\-run
+.fi
+.SS "Replace instrumental versions in local playlists"
+.nf
+ytmusic\-assistant \(aqReplace instrumental versions\(aq \-\-dry\-run
+.fi
+.SH FILES
+.TP
+.I ~/Music
+Default local music library.
+.TP
+.I ~/.config/ytmusic-assistant/
+Default private configuration directory; respects XDG_CONFIG_HOME.
+.TP
+.I ~/.local/share/ytmusic-assistant/
+Per-user runtime and source installation.
+.SH SEE ALSO
+.BR man (1),
+.BR zshcompsys (1)
+.PP
+The project's docs/commands.md contains the detailed command reference.
