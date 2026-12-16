@@ -333,6 +333,26 @@ Remove, delete and replacement requests are not supported. New playlist creation
 
 ### Playlist imports and conversions
 
+#### Add local library playlists to YouTube Music
+
+```bash
+ytmusic-assistant --dry-run 'Add all local playlists to YouTube Music'
+```
+
+```bash
+ytmusic-assistant 'Add all local playlists to YouTube Music'
+```
+
+```bash
+ytmusic-assistant 'Add local playlist "My Mix" to YouTube Music'
+```
+
+```bash
+ytmusic-assistant 'Add local playlist "Playlists/My Mix.m3u8" to YouTube Music'
+```
+
+`Import all local playlists` and `Sync local playlists` are additive aliases. The bulk command discovers M3U/M3U8 files under `~/Music`, skipping conventional album manifests (`Artist/Album/Album.m3u`) and legacy `ytmusic-assistant.m3u8`; explicitly named selection can include one. See [local library playlist imports](playlists.md#add-local-library-playlists-to-youtube-music) for matching, preview, privacy and limitations. Use `--yes` for supported confirmations and `--json` for verified import counts. The interactive command picker includes both selections.
+
 #### Local playlists (use real file paths)
 
 ```bash
