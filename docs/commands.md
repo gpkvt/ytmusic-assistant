@@ -1296,6 +1296,18 @@ ytmusic-assistant 'Remove disliked songs from ListenBrainz'
 ytmusic-assistant 'Remove disliked songs from YouTube Music' --dry-run
 ```
 
+If the live YouTube Music protection check fails, the normal command stops without moving audio. To intentionally limit protection to local playlists, Limusic and ListenBrainz, use:
+
+```sh
+ytmusic-assistant 'Remove disliked songs without YouTube Music' --dry-run
+```
+
+```sh
+ytmusic-assistant 'Remove disliked songs from Limusic without YouTube Music'
+```
+
+The suffix also works with `from ListenBrainz`. Live YouTube Music liked songs and saved playlists will not be checked; tracks protected only by those online records may qualify. The command warns explicitly and preserves the narrower scope on resume. It does not silently bypass an unavailable service; other configured evidence failures still stop the run.
+
 Only explicit, unambiguous title/performer matches with compatible album evidence qualify, not ordinary orphan files or artist penalties. The default uses either Limusic or ListenBrainz; the optional source restricts negative evidence. Known positive feedback and playlist references from all configured sources protect files, including local album manifests; referenced tracks and multiply linked files remain untouched. Limusic ratings are cached at playback, not current complete feedback, and YouTube Music history/library ratings have partial coverage. Last.fm does not expose a supported dislike collection. The command uses the same recoverable quarantine, confirmation, revalidation, private auth and database options, and exclusive scoped resume as orphan cleanup. No playlists, feedback or external player databases are changed. `--json` exposes `disliked_cleanup` counts and the selected source. Use `--dry-run` before moving files.
 
 ### Remove orphan files

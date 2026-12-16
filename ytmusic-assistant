@@ -4826,6 +4826,7 @@ COMMAND_PICKER = (
         ("Clean stale playlist entries", "Playlist cleanup", ""),
         ("Quarantine orphan files", "Remove orphan files", ""),
         ("Quarantine disliked songs (Limusic or ListenBrainz)", "Remove disliked songs", ""),
+        ("Quarantine dislikes without live YouTube Music checks", "Remove disliked songs without YouTube Music", ""),
         ("Quarantine Limusic dislikes", "Remove disliked songs from Limusic", ""),
         ("Quarantine ListenBrainz dislikes", "Remove disliked songs from ListenBrainz", ""),
         ("Quarantine YouTube Music dislikes", "Remove disliked songs from YouTube Music", ""),

@@ -6,7 +6,7 @@ import pytest
 
 from ytmusic_download import (
     disliked_cleanup_source, orphan_local_identity, orphan_reasons, norm,
-    operation_resume_command, operation_resume_recipe,
+    operation_resume_command, operation_resume_recipe, cleanup_youtube_evidence, DownloadError,
 )
 
 
@@ -16,6 +16,9 @@ from ytmusic_download import (
     ("Delete disliked tracks from LIMUSIC", "limusic"),
     ("Quarantine disliked songs from ListenBrainz", "listenbrainz"),
     ("Remove disliked songs from YouTube Music", "youtube"),
+    ("Remove disliked songs without YouTube Music", "both-no-youtube"),
+    ("Remove disliked songs from Limusic without YouTube Music", "limusic-no-youtube"),
+    ("Remove disliked songs from ListenBrainz without YouTube Music", "listenbrainz-no-youtube"),
     ("Remove orphan files", None),
     ("Remove liked songs", None),
     ("Remove disliked songs from Last.fm", None),
@@ -24,7 +27,8 @@ def test_disliked_request(command, source):
     assert disliked_cleanup_source(command) == source
 
 
-@pytest.mark.parametrize("source", ["both", "limusic", "listenbrainz", "youtube"])
+@pytest.mark.parametrize("source", ["both", "limusic", "listenbrainz", "youtube",
+                                    "both-no-youtube", "limusic-no-youtube", "listenbrainz-no-youtube"])
 def test_disliked_recipe_preserves_scope(source, tmp_path):
     db = tmp_path / "limusic.db"
     auth = tmp_path / "browser.json"
@@ -81,3 +85,29 @@ def test_disliked_missing_album_tag_does_not_ignore_directory(tmp_path):
     assert orphan_reasons(
         tmp_path, path, tags, Counter({key: 1}), set(), set(),
         {key: {norm("Release")}}, {}, set(), dislike_source="both") == ()
+
+
+def test_youtube_feedback_failure_requires_explicit_opt_out(monkeypatch, tmp_path):
+    import ytmusic_download as download
+
+    calls = []
+
+    def fail(config, auth):
+        calls.append((config, auth))
+        raise DownloadError("YouTube Music history: Catalogue request failed (YTMusicServerError).")
+
+    monkeypatch.setattr(download, "orphan_youtube_feedback", fail)
+    with pytest.raises(DownloadError, match="without YouTube Music"):
+        cleanup_youtube_evidence(tmp_path, None, "both")
+    assert len(calls) == 1
+    assert cleanup_youtube_evidence(tmp_path, None, "both", skip_youtube=True) == (
+        {}, set(), set(), False)
+    assert len(calls) == 1
+    with pytest.raises(DownloadError, match="YouTube Music history"):
+        cleanup_youtube_evidence(tmp_path, None, "youtube")
+    assert len(calls) == 2
+
+
+def test_conflicting_youtube_scope_is_rejected():
+    with pytest.raises(DownloadError, match="require YouTube Music"):
+        disliked_cleanup_source("Remove disliked songs from YouTube Music without YouTube Music")

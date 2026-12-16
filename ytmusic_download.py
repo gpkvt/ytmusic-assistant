@@ -9274,12 +9274,18 @@ def disliked_cleanup_source(command):
     """Recognize explicit dislike-only cleanup, optionally restricted to one provider."""
     match = re.fullmatch(
         r"\s*(?:remove|delete|quarantine)\s+disliked\s+(?:songs|tracks)"
-        r"(?:\s+from\s+(limusic|listenbrainz|youtube\s+music|limusic\s+or\s+listenbrainz))?\s*[.!]?\s*",
+        r"(?:\s+from\s+(limusic|listenbrainz|youtube\s+music|limusic\s+or\s+listenbrainz))?"
+        r"(\s+without\s+youtube\s+music)?\s*[.!]?\s*",
         command or "", re.I)
     if not match:
         return None
     source = " ".join((match.group(1) or "").lower().split())
-    return {"": "both", "limusic or listenbrainz": "both", "youtube music": "youtube"}.get(source, source)
+    source = {"": "both", "limusic or listenbrainz": "both", "youtube music": "youtube"}.get(source, source)
+    if match.group(2):
+        if source == "youtube":
+            raise DownloadError("YouTube Music dislikes require YouTube Music access.")
+        return source + "-no-youtube"
+    return source
 
 
 def orphan_song_key(title, credits):
@@ -9451,19 +9457,26 @@ def orphan_youtube_evidence(yt):
             album = norm(album) if isinstance(album, str) and not MusicMetadataTagger.missing(album) else ""
             negative.setdefault(key, set()).add(album)
 
+    def read(label, method, *args, **kwargs):
+        try:
+            return api(method, *args, **kwargs)
+        except DownloadError as exc:
+            raise DownloadError(f"YouTube Music {label}: {exc}") from None
+
     with Progress("Reading YouTube Music history and library ratings") as progress:
-        for method, kwargs in ((yt.get_history, {}), (yt.get_library_songs, {"limit": None})):
-            for row in rows(api(method, **kwargs)):
+        for label, method, kwargs in (("history", yt.get_history, {}),
+                                      ("library songs", yt.get_library_songs, {"limit": None})):
+            for row in rows(read(label, method, **kwargs)):
                 collect(row)
                 progress.advance()
 
     with Progress("Reading YouTube Music liked songs") as progress:
-        for row in playlist_tracks(api(yt.get_playlist, "LM", limit=None)):
+        for row in playlist_tracks(read("liked songs", yt.get_playlist, "LM", limit=None)):
             collect(row, liked=True, playlist=True)
             progress.advance()
 
     playlists = []
-    for row in rows(api(yt.get_library_playlists, limit=None)):
+    for row in rows(read("library playlists", yt.get_library_playlists, limit=None)):
         pid = row_id(row, "playlist")
         if not valid_id(pid, "playlist"):
             raise DownloadError("Invalid YouTube Music library playlist identity; no files moved.")
@@ -9473,7 +9486,7 @@ def orphan_youtube_evidence(yt):
     # unsupported authentication modes use its serial fallback.
     for _, tracks in catalogue_results(
             yt, playlists, "Checking YouTube Music playlist references",
-            lambda client, pid: playlist_tracks(api(client.get_playlist, pid, limit=None)),
+            lambda client, pid: playlist_tracks(read("saved playlist tracks", client.get_playlist, pid, limit=None)),
             stack_items=True):
         for row in tracks:
             collect(row, playlist=True)
@@ -9688,11 +9701,37 @@ def orphan_move(root, path, stamp, quarantine):
         os.close(source_fd)
 
 
+def cleanup_youtube_evidence(config, auth, dislike_source, *, skip_youtube=False):
+    """Only an explicitly selected scope may omit live YouTube protections."""
+    if skip_youtube:
+        return {}, set(), set(), False
+    try:
+        return orphan_youtube_feedback(config, auth)
+    except DownloadError as exc:
+        if dislike_source in ("both", "limusic", "listenbrainz"):
+            command = "Remove disliked songs"
+            if dislike_source != "both":
+                command += " from " + dislike_source.title().replace("Listenbrainz", "ListenBrainz")
+            command += " without YouTube Music"
+            raise DownloadError(
+                f"{exc} No files moved. Retry after restoring YouTube Music access, or explicitly "
+                f"preview '{command}' --dry-run to omit live YouTube Music protections."
+            ) from None
+        raise
+
+
 @timed_progress("Removing orphan files")
 def remove_orphan_files(args, confirm=input, *, root=None, config=None, dislike_source=None):
     """Preview and quarantine orphaned or explicitly disliked audio; never unlink audio."""
     from collections import Counter
 
+    skip_youtube = bool(dislike_source and dislike_source.endswith("-no-youtube"))
+    if skip_youtube:
+        dislike_source = dislike_source.removesuffix("-no-youtube")
+        if dislike_source not in ("both", "limusic", "listenbrainz"):
+            raise DownloadError("Invalid dislike cleanup source.")
+        status_print("warning", "Live YouTube Music liked songs and playlists will NOT be checked; "
+                     "only known local, Limusic and ListenBrainz protections apply.", file=sys.stderr)
     root = Path(root if root is not None else Path.home() / "Music").absolute()
     config = Path(config if config is not None else
                   Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytmusic-assistant")
@@ -9741,7 +9780,8 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None, dislike_
         references = orphan_playlist_references(root, entries)
         lp, lk, ld, ll, lm_available = orphan_limusic_evidence(limusic_path)
         bd, bl, lb_available = orphan_listenbrainz_feedback(config)
-        yd, yl, yk, yt_available = orphan_youtube_feedback(config, youtube_auth)
+        yd, yl, yk, yt_available = cleanup_youtube_evidence(
+            config, youtube_auth, dislike_source, skip_youtube=skip_youtube)
         return references | lp, lk | yk, bd, ld, ll | bl | yl, yd, lm_available, lb_available, yt_available
 
     Progress.start_phase("Checking playlist and feedback evidence")
@@ -9749,7 +9789,7 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None, dislike_
     if yt_available:
         status_print("info", f"YouTube Music: {len(yd):,} unambiguous disliked title/credit pair(s) "
                      "observed in history/library; no complete dislike collection is available.", file=sys.stderr)
-    else:
+    elif not skip_youtube:
         status_print("info", "YouTube Music auth not configured; no live feedback or playlists checked.", file=sys.stderr)
     if not lb_available:
         status_print("info", "ListenBrainz not configured; no live feedback checked.", file=sys.stderr)
@@ -9804,6 +9844,7 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None, dislike_
         label = "Disliked song cleanup" if dislike_source else "Orphan cleanup"
         if dislike_source:
             result["dislike_source"] = dislike_source
+            result["youtube_music_explicitly_skipped"] = skip_youtube
             result["listenbrainz_dislike_candidates"] = sum("listenbrainz-dislike" in row[3] for row in candidates)
             result["limusic_dislike_candidates"] = sum("limusic-cached-dislike" in row[3] for row in candidates)
         command_summary(f"{label}: {counts['candidates']:,} candidate(s), "
@@ -9823,7 +9864,10 @@ def remove_orphan_files(args, confirm=input, *, root=None, config=None, dislike_
     print(f"Candidates: {len(candidates):,} | {counts['candidate_bytes']:,} bytes")
     if args.dry_run or not candidates:
         return report()
-    if not getattr(args, "yes", False) and confirm("Move these files to a private recoverable quarantine? [y/N] ").strip().lower() not in ("y", "yes"):
+    prompt = ("Move these files to a private recoverable quarantine WITHOUT live YouTube Music "
+              "liked-song or playlist checks? [y/N] " if skip_youtube else
+              "Move these files to a private recoverable quarantine? [y/N] ")
+    if not getattr(args, "yes", False) and confirm(prompt).strip().lower() not in ("y", "yes"):
         return report(cancelled=True)
     if work is not None and approved_paths is None:
         work.put("operation-unit", ["orphan-quarantine-plan"],
@@ -14558,6 +14602,9 @@ _OPERATION_COMMANDS = {
     "disliked-limusic": "Remove disliked songs from Limusic",
     "disliked-listenbrainz": "Remove disliked songs from ListenBrainz",
     "disliked-youtube": "Remove disliked songs from YouTube Music",
+    "disliked-both-no-youtube": "Remove disliked songs without YouTube Music",
+    "disliked-limusic-no-youtube": "Remove disliked songs from Limusic without YouTube Music",
+    "disliked-listenbrainz-no-youtube": "Remove disliked songs from ListenBrainz without YouTube Music",
     "playlist-delete": "Delete local playlist {playlist}",
     "playlist-cleanup": "Playlist cleanup",
     "instrumental-replacement": "Replace instrumental versions",
@@ -14583,7 +14630,8 @@ _OPERATION_OPTIONS = {
     "taste-all": {"lastfm_file", "listenbrainz_file", "limusic_db"},
     "taste-limusic": {"limusic_db"}, "orphans": {"limusic_db", "orphan_auth"},
     **{f"disliked-{source}": {"limusic_db", "orphan_auth"}
-       for source in ("both", "limusic", "listenbrainz", "youtube")},
+       for source in ("both", "limusic", "listenbrainz", "youtube", "both-no-youtube",
+                      "limusic-no-youtube", "listenbrainz-no-youtube")},
     "artist-delete": {"artist"}, "playlist-delete": {"playlist"},
     "taste-lastfm-all": {"lastfm_file"}, "taste-lastfm-loved": {"lastfm_file"},
     "taste-lastfm-recent": {"lastfm_file", "count"},
