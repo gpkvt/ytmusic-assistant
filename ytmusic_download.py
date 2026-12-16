@@ -7644,7 +7644,8 @@ class DailyListening:
                 "daily_music_entries_utc": {day_text(day): count for day, count in sorted(self.counts.items())}}
 
 
-def summarize_taste(entries, lookup, *, listening_seconds=None, playback_events=None):
+def summarize_taste(entries, lookup, *, listening_seconds=None, playback_events=None,
+                    distinct_artist_songs=False):
     """Entries contain title, credits, album, count, seconds and optionally a timestamp."""
     from collections import Counter
 
@@ -7664,9 +7665,11 @@ def summarize_taste(entries, lookup, *, listening_seconds=None, playback_events=
         for credit in credits:
             if norm(credit):
                 artist_names.setdefault(norm(credit), credit)
-        for key in credit_keys:
-            artists[key] += weight
-        key = (credit_keys, title_key)
+        song_key = (credit_keys, title_key)
+        if not distinct_artist_songs or song_key not in songs:
+            for key in credit_keys:
+                artists[key] += 1 if distinct_artist_songs else weight
+        key = song_key
         songs[key] += weight
         song_names.setdefault(key, title)
         if norm(album):
@@ -7699,11 +7702,25 @@ def summarize_taste(entries, lookup, *, listening_seconds=None, playback_events=
     }
 
 
+def artist_dislike_penalties(summary):
+    """Bounded soft artist penalties from distinct disliked song evidence only."""
+    if summary.get("distinct_disliked_artist_songs") is not True:
+        return []
+    items = summary.get("top_artists")
+    if not isinstance(items, list):
+        return []
+    return [{"name": item["name"], "penalty_percent": min(25, 5 * item["count"])}
+            for item in items[:10] if isinstance(item, dict)
+            and isinstance(item.get("name"), str) and norm(item["name"])
+            and type(item.get("count")) is int and item["count"] > 0]
+
+
 def taste_context(config):
     """Bounded, local-only recommendation hints; select one snapshot per scope.
 
     Prefer a loved profile over observed listening, without adding overlapping
-    source counts. Return only musical names, not source paths or history.
+    source counts. Return musical names and bounded artist penalty percentages,
+    not source paths or history.
     """
     import json
     import sqlite3
@@ -7758,6 +7775,13 @@ def taste_context(config):
                                 cleaned.append(name)
                         if cleaned:
                             profile[category] = cleaned
+                    if group in ("listenbrainz_hated", "limusic_hated"):
+                        penalties = [{"name": progress_text(item["name"], 160),
+                                      "penalty_percent": item["penalty_percent"]}
+                                     for item in artist_dislike_penalties(summary)]
+                        penalties = [item for item in penalties if item["name"]]
+                        if penalties:
+                            profile["artist_penalties"] = penalties
                     if profile:
                         profiles[group] = profile
                 except (TypeError, ValueError):
@@ -8144,7 +8168,9 @@ def listenbrainz_feedback(user, token, score, lookup, *, collect=None):
                 if offset == expected:
                     return
 
-    summary = summarize_taste(entries(), lookup)
+    summary = summarize_taste(entries(), lookup, distinct_artist_songs=score == -1)
+    if score == -1:
+        summary["distinct_disliked_artist_songs"] = True
     summary.update(feedback_entries=offset, feedback_without_metadata=missing)
     return summary
 
@@ -8349,8 +8375,9 @@ def limusic_dislike_summary(db):
     # A name-based identity with conflicting positive evidence is not a
     # reliable negative hint. Keep membership independent of play counts.
     entries = [entry for key, entry in sorted(disliked.items()) if key not in liked]
-    summary = summarize_taste(entries, lambda credits, album: ())
-    for category in ("top_artists", "top_albums", "top_genres"):
+    summary = summarize_taste(entries, lambda credits, album: (), distinct_artist_songs=True)
+    summary["distinct_disliked_artist_songs"] = True
+    for category in ("top_albums", "top_genres"):
         summary[category] = []
     summary.update(feedback_entries=feedback, feedback_without_metadata=missing,
                    conflicting_feedback=len(disliked.keys() & liked),
@@ -8599,7 +8626,9 @@ def format_status_report(payload):
                         lines.append("  Zero observed scrobbles does not establish that a song was never played.")
                 elif hated:
                     metric("Count basis", "Cached disliked songs, not plays" if cached_dislikes else "Hated-track entries, not plays")
-                    lines.append("  Negative feedback applies to songs, not entire artists or genres.")
+                    lines.append("  Avoid disliked songs; artists receive only soft penalties (5% per distinct disliked song, capped at 25%).")
+                    if data.get("distinct_disliked_artist_songs") is not True:
+                        lines.append("  Refresh taste to enable artist penalties for this older snapshot.")
                     if cached_dislikes:
                         lines.append("  Playback-time ratings may be stale or incomplete; not a current dislike list.")
                         metric("Conflicting song identities excluded", number(data.get("conflicting_feedback")))
@@ -8636,7 +8665,8 @@ def format_status_report(payload):
                     metric("Refreshed (UTC)", "n/a")
                 coverage("Known genre coverage", data["genre_coverage"])
                 for key in ("top_artists", "top_songs", "top_albums", "top_genres"):
-                    if cached_dislikes and key != "top_songs":
+                    if hated and key != "top_songs" and not (
+                            key == "top_artists" and data.get("distinct_disliked_artist_songs") is True):
                         continue
                     label = key.replace("_", " ").capitalize()
                     if loved:
@@ -8645,7 +8675,8 @@ def format_status_report(payload):
                         else:
                             label += " (loved-track entries)"
                     elif hated:
-                        label += " (cached dislikes)" if cached_dislikes else " (hated-track entries)"
+                        label += (" (distinct disliked songs; soft penalty)" if key == "top_artists"
+                                  else " (cached dislikes)" if cached_dislikes else " (hated-track entries)")
                     elif listens:
                         label += " (listens)"
                     elif scrobbles:
@@ -8657,6 +8688,8 @@ def format_status_report(payload):
                             value = number(item.get("scrobbles")) if ranked_loved else "Loved"
                         else:
                             value = number(item["count"])
+                            if hated and key == "top_artists":
+                                value += f" ({min(25, 5 * item['count'])}% penalty)"
                         metric(label, value, indent=2)
                     if not data[key]:
                         lines.append("    No known entries.")

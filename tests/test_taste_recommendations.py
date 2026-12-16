@@ -75,16 +75,21 @@ def test_all_time_history_is_separate_from_recent_and_loved(tmp_path):
     assert hints["lastfm_all_time"]["top_artists"] == ["All-time"]
 
 
-def test_limusic_dislikes_reach_model_as_song_only_hints(assistant, tmp_path, monkeypatch):
+def test_limusic_dislikes_reach_model_as_song_and_soft_artist_hints(assistant, tmp_path, monkeypatch):
     monkeypatch.setattr(assistant, "CONFIG", tmp_path)
-    dl.save_taste_profiles(tmp_path, [("limusic", "hated", None, summary("Artist"))])
+    data = summary("Artist")
+    data["distinct_disliked_artist_songs"] = True
+    dl.save_taste_profiles(tmp_path, [("limusic", "hated", None, data)])
     candidates = [{"videoId": "12345678901", "title": "Song", "artists": [{"name": "Artist"}]}]
     model = Mock()
     model.ask.return_value = {"indices": [1]}
     assert assistant.choose(model, candidates, 1, [], "Explicitly requested Song by Artist") == candidates
     prompt, data = model.ask.call_args.args
     assert "Limusic cached disliked songs" in prompt
-    assert "not entire artists or genres" in prompt
+    assert "never ban entire artists or genres" in prompt
+    assert "strongest penalty" in prompt
+    assert "explicit positive song preferences outweigh artist penalties" in prompt
     assert "never override" in prompt
     assert data["personal_taste"]["limusic_hated"] == {
-        "top_songs": [{"name": "Song", "artist": "Artist"}]}
+        "top_songs": [{"name": "Song", "artist": "Artist"}],
+        "artist_penalties": [{"name": "Artist", "penalty_percent": 5}]}

@@ -55,7 +55,7 @@ def test_reject_unbounded_live_history():
         dl.listenbrainz_plan("Refresh taste from the last 1001 ListenBrainz tracks")
 
 
-def test_combined_preserves_repeats_and_negative_song_only(tmp_path, monkeypatch, account):
+def test_combined_preserves_repeats_and_soft_negative_artist_evidence(tmp_path, monkeypatch, account):
     fetch = Mock(side_effect=[
         {"payload": {"count": 2, "user_id": "test-user", "listens": [listen(stamp=11), listen()]}},
         page([feedback(1, "a", "Favorite")], total=2),
@@ -72,8 +72,26 @@ def test_combined_preserves_repeats_and_negative_song_only(tmp_path, monkeypatch
     assert profiles["loved"]["music_entries"] == 1
     hints = dl.taste_context(tmp_path)
     assert hints["listenbrainz_loved"]["top_songs"] == [{"name": "Favorite", "artist": "Artist"}]
-    assert hints["listenbrainz_hated"] == {"top_songs": [{"name": "Unwanted", "artist": "Artist"}]}
+    assert hints["listenbrainz_hated"] == {
+        "top_songs": [{"name": "Unwanted", "artist": "Artist"}],
+        "artist_penalties": [{"name": "Artist", "penalty_percent": 5}]}
     assert fetch.call_args_list[2].args[1]["offset"] == 1
+
+
+def test_artist_penalties_count_distinct_songs_not_recording_variants(tmp_path, monkeypatch, account):
+    fetch = Mock(return_value=page([
+        feedback(-1, "a", "One"), feedback(-1, "b", "One"),
+        feedback(-1, "c", "Two"), feedback(-1, "d", "Three"),
+        feedback(-1, "e", "Four"), feedback(-1, "f", "Five"),
+        feedback(-1, "g", "Six"),
+    ]))
+    monkeypatch.setattr(dl, "listenbrainz_get", fetch)
+    dl.refresh_listenbrainz_taste(tmp_path, ("hated", None))
+    profile = saved(tmp_path)["hated"]
+    assert profile["feedback_entries"] == 7
+    assert profile["distinct_songs"] == 6
+    assert profile["top_artists"] == [{"name": "Artist", "count": 6}]
+    assert dl.artist_dislike_penalties(profile) == [{"name": "Artist", "penalty_percent": 25}]
 
 
 def test_empty_feedback_replaces_old_preference(tmp_path, monkeypatch, account):
