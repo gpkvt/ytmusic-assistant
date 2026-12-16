@@ -15,7 +15,8 @@ def test_manual_examples_match_documented_requests():
     assert ".SH EXAMPLES" in source
     examples = source.replace(r"\-", "-").replace(r"\(aq", "'").replace(r"\(dq", '"')
     docs = (ROOT / "docs/commands.md").read_text()
-    commands = [line for line in examples.splitlines() if line.startswith("ytmusic-assistant ")]
+    commands = [line for line in examples.split(".SH EXAMPLES", 1)[1].split(".SH FILES", 1)[0].splitlines()
+                if line.startswith("ytmusic-assistant ")]
     assert len(commands) >= 100
     for command in commands:
         assert command in docs, command
