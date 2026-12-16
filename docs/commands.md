@@ -14,6 +14,8 @@ Start interactive mode:
 ytmusic-assistant
 ```
 
+When stdin is a terminal and no command or maintenance flag is supplied, the assistant first offers any valid resume checkpoints, then shows a numbered command picker. Choose a category, choose a command and provide any requested parameters, or enter a free-form music request directly at either menu. Use `0` to go back or exit, `q`/`quit`/`exit` to exit, and a blank parameter to return without executing. EOF exits. After each finished command the main picker returns. The same confirmation and validation rules apply as for direct CLI requests; the picker does not start inference or authenticate before a selection. The menus work with `--no-progress` as ordinary numbered text and preserve startup options such as `--dry-run`; command-specific options can also be supplied on the original command line. Advanced requests can still be entered directly or passed to the CLI. JSON and redirected stdin do not open the picker.
+
 Display available command-line options:
 
 ```bash

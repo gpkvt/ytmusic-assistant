@@ -175,7 +175,7 @@ def test_interactive_startup_uses_newest_resume(assistant, monkeypatch, tmp_path
     monkeypatch.setattr(assistant, "Model", Mock())
     execute = Mock()
     monkeypatch.setattr(assistant, "execute", execute)
-    monkeypatch.setattr(assistant, "input", Mock(return_value="quit"))
+    monkeypatch.setattr(assistant, "input", Mock(return_value="" if expected_resume else "quit"))
     monkeypatch.setattr(sys, "argv", ["ytmusic-assistant", "--auth", str(auth), "--no-progress", *flags])
     assert assistant.main() == 0
     if expected_resume:
