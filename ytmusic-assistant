@@ -4029,17 +4029,18 @@ COMMAND_PICKER = (
         ("Download multiple albums", "Download albums ", "Album titles by artist"),
         ("Download all albums by artist", "Download all albums by ", "Artist"),
         ("Download complete discography", "Download the complete discography of ", "Artist"),
+        ("Download ranked albums", "Download the ", "Count, ranking and artist (e.g. 3 most successful albums by Muse)"),
         ("Download playlist", "Download playlist ", "Playlist name or link"),
         ("Download liked songs", "Download all my liked songs", ""),
         ("Download from URL", "Download ", "YouTube Music URL"),
         ("Download Last.fm loved tracks", "Download all my liked songs on Last.fm", ""),
         ("Download recent Last.fm tracks", "Download the last ", "Count followed by Last.fm tracks (e.g. 25 Last.fm tracks)"),
-        ("Retry saved download", "Download retry file ", "Retry file path"),
+        ("Retry saved download", "Download retry file ", "Quoted retry file path"),
     )),
     ("Playlists and recommendations", (
         ("List playlists", "List all playlists", ""),
         ("Create playlist", "Create a playlist with ", "Theme and optional song count"),
-        ("Create from liked songs", "Create a playlist using only my liked songs", ""),
+        ("Create from liked songs", "Create a ", "Playlist theme (e.g. Top 25 Rock)"),
         ("Add songs to playlist", "Add ", "Songs, artist or style and destination playlist"),
         ("Recommend songs", "Recommend ", "Count and playlist or style"),
         ("Import local playlist or CSV", "Import ", 'Quoted source path, optionally as "Destination"'),
@@ -4090,6 +4091,7 @@ COMMAND_PICKER = (
         ("Refresh Limusic taste", "Refresh Limusic taste", ""),
         ("Refresh ListenBrainz taste", "Refresh ListenBrainz taste", ""),
         ("Refresh Last.fm full history", "Refresh taste from all my Last.fm tracks", ""),
+        ("Refresh recent Last.fm or ListenBrainz tracks", "Refresh taste from the last ", "Count and source (e.g. 500 ListenBrainz tracks)"),
         ("Refresh Last.fm loved tracks", "Refresh taste from all my loved tracks on Last.fm", ""),
         ("Refresh ListenBrainz loved tracks", "Refresh taste from all my loved tracks on ListenBrainz", ""),
         ("Refresh ListenBrainz hated tracks", "Refresh taste from all my hated tracks on ListenBrainz", ""),
@@ -4114,7 +4116,9 @@ COMMAND_PICKER = (
         ("Browse database", "Browse database ", "Table name"),
         ("Search database", "Search database ", "Table and search expression"),
         ("List Last.fm loved tracks", "List all my loved tracks on Last.fm", ""),
+        ("List recent Last.fm tracks", "List the last ", "Count followed by Last.fm tracks"),
         ("Cache Last.fm loved tracks", "Cache all my loved tracks on Last.fm", ""),
+        ("Cache recent Last.fm tracks", "Cache the last ", "Count followed by Last.fm tracks"),
         ("Benchmark genre inference", "--benchmark-genres", ""),
         ("Copy music as MP3", "--sync-mp3", "Existing destination directory"),
         ("Resume saved operation", "--resume", ""),
@@ -4123,8 +4127,8 @@ COMMAND_PICKER = (
 
 
 def picker_number(answer, count):
-    if re.fullmatch(r"[0-9]+", answer):
-        if len(answer) <= len(str(count)):
+    if re.fullmatch(r"[+-]?[0-9]+", answer):
+        if answer.isascii() and answer.isdecimal() and len(answer) <= len(str(count)):
             value = int(answer)
             if 0 <= value <= count:
                 return value
@@ -4198,29 +4202,65 @@ def picker_selection(args):
                 value = input(prompt + " (blank = back): ").strip()
                 if not value:
                     continue
-                request += value
+                if request == "Create a ":
+                    request += value + " playlist using my liked songs"
+                else:
+                    request += value
+            if selected.listenbrainz_file is None and (
+                    request == "Refresh taste from ListenBrainz export" or
+                    re.fullmatch(r"Export yearly stats website (?:for [0-9]{4} )?from ListenBrainz",
+                                 request, re.I)):
+                value = input("ListenBrainz history ZIP path (blank = back): ").strip()
+                if not value:
+                    continue
+                selected.listenbrainz_file = Path(value).expanduser()
             selected.command = [request]
         return selected
 
 
+def request_model(args):
+    """Reuse the shell's lazy model without sharing command-specific flags."""
+    state = getattr(args, "_picker_model_state", None)
+    if state is None:
+        return Model(args)
+    if state.get("model") is None:
+        state["model"] = Model(argparse.Namespace(backend=args.backend, server=args.server,
+                                                 model=args.model, timeout=args.timeout))
+    return state["model"]
+
+
 def run_command_picker(args, parser):
     """Run selections as ordinary commands inside the existing terminal session."""
-    while True:
-        try:
-            selected = picker_selection(args)
-        except EOFError:
-            return 0
-        if selected is None:
-            return 0
-        with Progress.operation(reset=True):
+    model_state = {}
+    try:
+        while True:
             try:
-                code = _run_main(selected, parser)
-            except SystemExit as exc:
-                # A bad option combination should not close the interactive shell.
-                code = exc.code if isinstance(exc.code, int) else 1
-            complete_command_result(code)
-        if code == 130:
-            return 130
+                selected = picker_selection(args)
+            except EOFError:
+                return 0
+            if selected is None:
+                return 0
+            selected._picker_model_state = model_state
+            with Progress.operation(reset=True):
+                try:
+                    code = _run_main(selected, parser)
+                except SystemExit as exc:
+                    # A bad option combination should not close the interactive shell.
+                    code = exc.code if isinstance(exc.code, int) else 1
+                complete_command_result(code)
+            if code == 130:
+                return 130
+            model = model_state.get("model")
+            if code and model is not None and not model.ready:
+                # A failed startup must not leak a partially started model.
+                model.close()
+                atexit.unregister(model.close)
+                model_state.clear()
+    finally:
+        model = model_state.get("model")
+        if model is not None:
+            model.close()
+            atexit.unregister(model.close)
 
 
 def _run_main(args, parser):
@@ -4468,7 +4508,7 @@ def _run_main_impl(args, parser):
         if args.benchmark_genres:
             if command or args.db_limit is not None or args.db_offset is not None or args.lastfm_file is not None or args.letterboxd_file is not None or args.steam_file is not None or args.steam_collections_file is not None or args.steam_collection is not None or args.overwrite_tags or args.playlist_directory or args.convert_mp3 or args.prefer_m4a or args.select_albums:
                 raise AssistantError("--benchmark-genres is a standalone read-only benchmark.")
-            _benchmark_genres(Model(args), args)
+            _benchmark_genres(request_model(args), args)
             return 0
         if args.download_artwork:
             if command or args.db_limit is not None or args.db_offset is not None or args.lastfm_file is not None or args.letterboxd_file is not None or args.steam_file is not None or args.steam_collections_file is not None or args.steam_collection is not None or args.overwrite_tags or args.playlist_directory or args.convert_mp3 or args.prefer_m4a or args.select_albums:
@@ -4523,7 +4563,7 @@ def _run_main_impl(args, parser):
         if args.refresh_genres or (args.command and _genre_refresh_request(' '.join(args.command))):
             if args.refresh_genres and args.command and not _genre_refresh_request(' '.join(args.command)):
                 raise AssistantError('--refresh-genres cannot be combined with another music request.')
-            _refresh_library_genres(Model(args), args, input)
+            _refresh_library_genres(request_model(args), args, input)
             return 0
         migration = _migration_request(' '.join(args.command)) if args.command else None
         if migration:
@@ -4541,7 +4581,7 @@ def _run_main_impl(args, parser):
             yt = YTMusic(auth_text if auth_text is not None else str(args.auth))
             if auth_text is not None:
                 configure_catalogue_reads(yt, auth_text, YTMusic)
-        model=Model(args)
+        model=request_model(args)
         if args.command:
             execute(yt,model,' '.join(args.command),args)
         else:
