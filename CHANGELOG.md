@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add an offline section 1 manual with command examples, install it alongside Zsh completion via source installs and updates, and include both in release packages.
+
 - Add additive bidirectional local/YouTube Music playlist synchronization with occurrence-aware merging, album exclusion, verified downloads, manifest backups, previews and structured outcomes.
 
 - Distinguish albums from actual playlists before local library imports using explicit generated collection markers and conservative legacy layout/metadata evidence. Report ambiguous collections separately and preserve legacy resume compatibility.
