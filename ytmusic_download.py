@@ -7810,8 +7810,12 @@ def save_taste_profiles(config, profiles, *, preview=False):
         finally:
             db.close()
     for source, scope, count, summary in profiles:
-        print(f"{'Preview' if preview else 'Saved'} taste: {source} / {scope}: "
-              f"{summary['music_entries']:,} music entries; {summary['distinct_artists']:,} artists.")
+        if source == "limusic" and scope == "hated":
+            print(f"{'Preview' if preview else 'Saved'} taste: Limusic cached dislikes: "
+                  f"{summary['music_entries']:,} distinct songs (not plays; ratings may be stale).")
+        else:
+            print(f"{'Preview' if preview else 'Saved'} taste: {source} / {scope}: "
+                  f"{summary['music_entries']:,} music entries; {summary['distinct_artists']:,} artists.")
     command_summary(f"Taste: {len(profiles):,} {'planned' if preview else 'saved'} profiles")
     record_json_result("taste_profiles", {"preview": preview, "profiles": [
         {"source": source, "scope": scope, "requested_count": count, "summary": summary}
