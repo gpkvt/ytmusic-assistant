@@ -2217,7 +2217,8 @@ def import_library_playlists(yt, plan, args, confirm, *, root=None):
                 album_skips += 1
             else:
                 ambiguous_skips += 1
-            print(f"Skipping {kind} collection: {progress_text(path.relative_to(root))}")
+            if kind != "album" or getattr(args, "verbose_downloads", False):
+                print(f"Skipping {kind} collection: {progress_text(path.relative_to(root))}")
             continue
         total_entries += len(tracks)
         if total_entries > 250000:
