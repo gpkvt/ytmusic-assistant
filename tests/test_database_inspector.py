@@ -488,7 +488,7 @@ def test_limusic_direct_stats(config, tmp_path, capsys):
     assert profiles["last-30-days"]["excluded_playback_events"] == 1
 
 
-def test_limusic_cached_dislikes_are_song_only_and_not_plays(config, tmp_path, capsys):
+def test_limusic_cached_dislikes_are_soft_artist_evidence_not_plays(config, tmp_path, capsys):
     import ytmusic_reports as reports
 
     path = tmp_path / "limusic.sqlite"
@@ -532,18 +532,25 @@ def test_limusic_cached_dislikes_are_song_only_and_not_plays(config, tmp_path, c
     assert disliked["conflicting_feedback"] == 1
     assert disliked["playback_events"] is None
     assert disliked["listening_seconds"] is None
-    assert not any(disliked[k] for k in ("top_artists", "top_albums", "top_genres"))
+    assert disliked["top_artists"] == [{"name": "Muse", "count": 1}]
+    assert disliked["distinct_disliked_artist_songs"] is True
+    assert not any(disliked[k] for k in ("top_albums", "top_genres"))
     assert scopes["all-time"]["music_entries"] == 3
     assert scopes["all-time"]["listening_seconds"] == 290
     assert dl.taste_context(config)["limusic_hated"] == {
-        "top_songs": [{"name": "Avoid me", "artist": "Muse"}]}
+        "top_songs": [{"name": "Avoid me", "artist": "Muse"}],
+        "artist_penalties": [{"name": "Muse", "penalty_percent": 5}]}
     assert reports.cached_consumption_rows(profiles)[0]["count"] == 3
-    assert reports.overall_taste_clouds(profiles) == reports.overall_taste_clouds(
-        [p for p in profiles if p["scope"] != "hated"])
+    adjusted, _ = reports.overall_taste_clouds(profiles)
+    original, _ = reports.overall_taste_clouds([p for p in profiles if p["scope"] != "hated"])
+    assert dict(adjusted["top_artists"][0]) == {"Muse": 95.0}
+    assert dict(original["top_artists"][0]) == {"Muse": 100.0}
+    assert all(adjusted[key] == original[key] for key in ("top_songs", "top_albums", "top_genres"))
     html = reports.render_taste_cloud(profiles)
     assert "Limusic · Cached disliked songs" in html
     assert "Playback-time ratings may be stale or incomplete" in html
     assert "Cached disliked songs, not plays" in html
+    assert "Soft artist penalties" in html
 
     # A subsequent refresh with no eligible dislikes must replace old hints.
     with sqlite3.connect(path) as db:
