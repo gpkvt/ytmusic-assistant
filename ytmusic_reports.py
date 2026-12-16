@@ -20,7 +20,7 @@ from ytmusic_download import (command_summary, DownloadError, Progress, progress
                               inspect_connection, limusic_database_path, limusic_music_metadata,
                               validate_limusic_schema, norm, taste_genre_lookup, progress_text,
                               record_json_result, listenbrainz_export_events, listenbrainz_window,
-                              database_status_stats)
+                              database_status_stats, artist_dislike_penalties)
 
 
 def report_plan(command):
@@ -551,13 +551,23 @@ def select_taste_profiles(profiles):
 
 
 def overall_taste_clouds(profiles):
-    """Compare bounded positive rankings, not summed listening-event counts."""
+    """Compare bounded positive rankings with a soft artist-only dislike adjustment."""
     from fractions import Fraction
 
     selected = select_taste_profiles(profiles)
     sources = []
     for (service, slot), (_, profile) in sorted(selected.items()):
         sources.append(f"{TASTE_CLOUD_SOURCES[profile['source']]}: {TASTE_CLOUD_SCOPES[profile['scope']]}")
+
+    # Negative feedback from overlapping services must not stack. Only the
+    # strongest bounded penalty for each artist applies to their positive score.
+    penalties = {}
+    for profile in profiles:
+        if profile["scope"] != "hated":
+            continue
+        for item in artist_dislike_penalties(profile["summary"]):
+            identity = (norm(item["name"]),)
+            penalties[identity] = max(penalties.get(identity, 0), item["penalty_percent"])
 
     result = {}
     for key, _ in TASTE_CLOUD_CATEGORIES:
@@ -583,6 +593,9 @@ def overall_taste_clouds(profiles):
         for scores in by_service.values():
             for identity, score in scores.items():
                 combined[identity] = combined.get(identity, 0) + score
+        if key == "top_artists":
+            combined = {identity: score * Fraction(100 - penalties.get(identity, 0), 100)
+                        for identity, score in combined.items()}
         # The denominator counts each contributing service once, not its events or scopes.
         ranked = sorted(combined.items(), key=lambda row: (-row[1], row[0]))[:10]
         rows = [(labels[identity], float(score * 100 / len(by_service))) for identity, score in ranked]
@@ -755,18 +768,27 @@ def render_taste_cloud(profiles):
         if summary.get("bounded_live_sample"):
             details.append("Bounded live sample; not full history.")
         if negative:
-            details.append("Negative preferences apply only to songs.")
+            details.append("Disliked songs are strong negative hints; artists receive only soft penalties.")
+            if summary.get("distinct_disliked_artist_songs") is not True:
+                details.append("Refresh taste to enable artist penalties for this older snapshot.")
         if cached_dislikes:
             details.append("Playback-time ratings may be stale or incomplete; not a current dislike list.")
         if ranked_loved:
             details.append("Loved songs ranked by observed history scrobbles; zero does not establish never played.")
         sections = []
         for key, heading in TASTE_CLOUD_CATEGORIES:
-            if negative and key != "top_songs":
+            if negative and key != "top_songs" and not (
+                    key == "top_artists" and summary.get("distinct_disliked_artist_songs") is True):
                 continue
             observed = ranked_loved and key == "top_songs"
-            sections.append(cloud(heading, taste_cloud_rows(summary, key, observed=observed),
-                                  "Observed scrobbles of loved songs" if observed else unit))
+            if negative and key == "top_artists":
+                sections.append(cloud("Soft artist penalties",
+                                      [(item["name"], item["penalty_percent"])
+                                       for item in artist_dislike_penalties(summary)],
+                                      "Percent reduction (5% per distinct disliked song, maximum 25%)"))
+            else:
+                sections.append(cloud(heading, taste_cloud_rows(summary, key, observed=observed),
+                                      "Observed scrobbles of loved songs" if observed else unit))
         links.append(f'<a href="#profile-{index}">{escape(title)}</a>')
         cards.append(f'<article class="profile{" negative" if negative else ""}" id="profile-{index}">'
                      f'<header><h2>{escape(title)}</h2><p>{escape(" · ".join(details))}</p></header>'
@@ -786,7 +808,8 @@ def render_taste_cloud(profiles):
         '<p>Equal weight per contributing service, based on the broadest saved listening window '
         'and saved loved-track membership. Within each ranking the highest count is 100; '
         'each service contributes its highest normalized value for a tag, then service scores are averaged. '
-        'Hated feedback contributes no positive score or artist/genre penalties; listening and loved evidence remain independent. '
+        'Hated feedback contributes no positive score. Artist scores are reduced by 5% per distinct disliked song, '
+        'up to 25%; only the strongest penalty across services applies. Song, album and genre scores are unchanged. '
         'A tag missing from a service ranking contributes zero to this score, not proof of no listening. '
         'Only cached leaders are compared.</p>'
         f'<p>Selected evidence: {escape(evidence)}</p></header>'
