@@ -2373,7 +2373,7 @@ def sync_match_local(client, entry, remote_tracks):
             exact = {}
             for vid, row in found.items():
                 info = row.get("album")
-                candidate = info.get("name") if isinstance(info, dict) else info
+                candidate = (info.get("name") or info.get("title")) if isinstance(info, dict) else info
                 if isinstance(candidate, str) and norm(candidate) == norm(album):
                     exact[vid] = row
             # Explicitly different releases are not matches.
@@ -2464,6 +2464,8 @@ def sync_new_manifest(root, path, payload):
     import tempfile
     if root.resolve() != root or root.is_symlink():
         raise AssistantError("Unsafe music root.")
+    if not path.is_relative_to(root) or path.parent.resolve() != path.parent:
+        raise AssistantError("Unsafe playlist directory.")
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.parent.resolve() != path.parent:
         raise AssistantError("Unsafe playlist directory.")
@@ -2640,6 +2642,18 @@ def sync_library_playlists(yt, args, confirm, *, root=None):
             stamp = operation_resume_stamp(item)
             if tuple(stamp[:2]) in stamps:
                 raise AssistantError("Distinct online song IDs resolved to the same local inode; review recordings before syncing.")
+            if not ffprobe:
+                raise AssistantError("ffprobe is required to verify downloaded playlist audio.")
+            tags = genre_probe_tags(genre_probe(item, ffprobe))
+            row = download_ids[vid]
+            album = row.get("album")
+            album = (album.get("name") or album.get("title")) if isinstance(album, dict) else album
+            credit = [part.strip() for part in tags.get("artist", "").split(";") if part.strip()]
+            if (norm(tags.get("title", "")) != norm(row["title"])
+                    or set(map(norm, credit)) != set(map(norm, artists(row)))
+                    or (album and tags.get("album") and norm(tags["album"]) != norm(album))
+                    or operation_resume_stamp(item) != stamp):
+                raise AssistantError("Downloaded audio metadata does not match the requested track; review recordings before syncing.")
             stamps[tuple(stamp[:2])] = vid
             audio_results[vid] = (item, stamp)
         # Exclusive coordination for local publication only, after the download
@@ -2698,9 +2712,7 @@ def sync_library_playlists(yt, args, confirm, *, root=None):
                         old_ids=[r.get("videoId") for r in remote], private=False,
                         preserve_repeats=True, duplicates=0, missing=[], source_count=len(up),
                         return_outcome=True, before_write=check_source)
-                    counts["online_added"] += len(up)
-                    counts["online_created"] += int(outcome == "created")
-                if payload is not None:
+                if up or payload is not None:
                     # Re-read online occurrences before local publication, even
                     # if no upload was required. Abort on any uncertain change.
                     current_pid, current = import_destination(yt, title)
@@ -2708,7 +2720,11 @@ def sync_library_playlists(yt, args, confirm, *, root=None):
                     if (current_pid is None or (pid is not None and current_pid != pid)
                             or Counter(r.get("videoId") for r in current) !=
                             Counter(r.get("videoId") for r in remote + up)):
-                        raise AssistantError("Online playlist changed before local publication; rerun synchronization.")
+                        raise AssistantError("Online playlist contents could not be verified; inspect before rerunning synchronization.")
+                    if up:
+                        counts["online_added"] += len(up)
+                        counts["online_created"] += int(outcome == "created")
+                if payload is not None:
                     check_source()
                     if state is None:
                         sync_new_manifest(root, path, payload)
