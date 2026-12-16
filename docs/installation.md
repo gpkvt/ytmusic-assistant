@@ -23,9 +23,25 @@ A Google account with access to YouTube Music is required for authenticated play
 
 YouTube Music Premium is not required for basic functionality. Some audio formats and catalogue content may require an eligible Premium account.
 
+## Manual page
+
+`make install` and `make update` install the section 1 manual, including command examples, in `${XDG_DATA_HOME:-$HOME/.local/share}/man/man1/ytmusic-assistant.1`. Debian packages install it under `/usr/share/man/man1` instead. Read it offline:
+
+```bash
+man ytmusic-assistant
+```
+
+If your manual search path does not include the per-user data directory, use:
+
+```bash
+man -M "${XDG_DATA_HOME:-$HOME/.local/share}/man" ytmusic-assistant
+```
+
+The `man` reader is optional; the installer does not require a formatter. `make install-dry-run` reports both documentation and completion destinations without writing files. Runtime-only setup does not install these assets.
+
 ## Zsh tab completion
 
-Source installs and updates place `_ytmusic-assistant` in `${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions`. Add the following to `~/.zshrc` before its existing `compinit` invocation (or add both lines if you do not already initialize completion):
+`make install`, `make update` and direct source installs place `_ytmusic-assistant` in `${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions`. Add the following to `~/.zshrc` before its existing `compinit` invocation (or add both lines if you do not already initialize completion):
 
 ```zsh
 fpath=("${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions" $fpath)
