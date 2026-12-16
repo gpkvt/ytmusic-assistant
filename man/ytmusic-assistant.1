@@ -3,7 +3,7 @@
 ytmusic\-assistant \- local music library and YouTube Music assistant
 .SH SYNOPSIS
 .B ytmusic\-assistant
-.RI [ options "] [" request ]
+.RI [ options "] [" request "]"
 .SH DESCRIPTION
 Manage playlists, download music, maintain local audio metadata and export
 listening statistics. Natural-language requests containing spaces should be
@@ -50,6 +50,15 @@ Examples are independent commands, not a script to run in sequence.
 Replace sample names, paths and identifiers with your own values.
 Preview changes before applying them. Remove the dry-run flag when ready
 to confirm a supported operation.
+.SS "General controls"
+.nf
+ytmusic\-assistant
+ytmusic\-assistant \-\-help
+ytmusic\-assistant \-\-version
+ytmusic\-assistant \-\-json \(aqShow Taste status\(aq
+ytmusic\-assistant \-\-graph\-style ascii \-\-progress\-keys \-\-refresh\-tag\-cache
+ytmusic\-assistant \-\-no\-progress \-\-refresh\-tag\-cache
+.fi
 .SS "Playlist creation, discovery and additions"
 .nf
 ytmusic\-assistant \(aqSearch for die drei fragezeichen\(aq
@@ -287,6 +296,11 @@ Deletion commands quarantine local files; they do not delete online playlists. P
 .nf
 ytmusic\-assistant \(aqDelete all songs by ARTIST\(aq \-\-dry\-run
 ytmusic\-assistant \(aqDelete local playlist \(dqPlaylist name\(dq\(aq \-\-dry\-run
+.fi
+.SS "Remove orphan files"
+Preview recoverable quarantine of eligible unreferenced or disliked audio.
+.nf
+ytmusic\-assistant \(aqRemove orphan files\(aq \-\-dry\-run
 .fi
 .SS "Clean up stale local playlist entries"
 .nf
