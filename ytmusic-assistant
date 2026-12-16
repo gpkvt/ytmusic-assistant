@@ -1968,7 +1968,8 @@ def import_playlist_tracks(yt, title, tracks, args, confirm, *, private=False, p
 
 
 def write_import_tracks(yt, title, selected, args, confirm, *, pid, old_ids, private,
-                        preserve_repeats, duplicates, missing, source_count, return_outcome=False):
+                        preserve_repeats, duplicates, missing, source_count, return_outcome=False,
+                        before_write=None):
     from collections import Counter
 
     visibility = 'private' if private else 'unlisted'
@@ -1986,6 +1987,8 @@ def write_import_tracks(yt, title, selected, args, confirm, *, pid, old_ids, pri
     current_pid, current_tracks = import_destination(yt, title, private=private)
     if current_pid != pid or [t.get('videoId') for t in current_tracks] != old_ids:
         raise AssistantError('Destination changed since preview; rerun the import. Nothing written.')
+    if before_write is not None:
+        before_write()
     ids = [t['videoId'] for t in selected]
     first_batch = [] if pid or preserve_repeats else ids[:100]
     if not pid:
@@ -2203,8 +2206,11 @@ def import_library_playlists(yt, plan, args, confirm, *, root=None):
                 lambda item: item[0].stem):
             if operation_resume_stamp(path) != stamp or path.resolve(strict=True) != path:
                 raise AssistantError("Local playlist changed; inspect any previous imports before retrying.")
+            def check_source():
+                if operation_resume_stamp(path) != stamp or path.resolve(strict=True) != path:
+                    raise AssistantError("Local playlist changed after preview; inspect earlier imports before retrying.")
             outcome = write_import_tracks(yt, path.stem, selected, args, confirm,
-                                          **options, return_outcome=True)
+                                          **options, return_outcome=True, before_write=check_source)
             totals[outcome] += 1
             if outcome in ("created", "merged"):
                 totals["added"] += len(selected)
