@@ -15,7 +15,7 @@ INSTALLER = Path(__file__).resolve().parents[1] / "install.sh"
 def env(tmp_path):
     result = os.environ.copy()
     result.update(HOME=str(tmp_path / "home"), XDG_CONFIG_HOME=str(tmp_path / "config"),
-                  PYTHON=sys.executable, BUILD_JOBS="2")
+                  XDG_DATA_HOME=str(tmp_path / "data"), PYTHON=sys.executable, BUILD_JOBS="2")
     return result
 
 
@@ -40,7 +40,9 @@ def test_dry_run_does_not_create_directories(env):
     assert result.returncode == 0
     assert "Model: small" in result.stdout
     assert "System packages: skipped" in result.stdout
-    assert "Zsh completion:" in result.stdout
+    assert f"Manual page: {env['XDG_DATA_HOME']}/man/man1/ytmusic-assistant.1" in result.stdout
+    assert f"Zsh completion: {env['XDG_DATA_HOME']}/zsh/site-functions/_ytmusic-assistant" in result.stdout
+    assert not Path(env["XDG_DATA_HOME"]).exists()
     assert not Path(env["HOME"]).exists()
     assert not Path(env["XDG_CONFIG_HOME"]).exists()
 
@@ -63,6 +65,8 @@ def test_install_and_reinstall_preserve_config(tmp_path, env):
     (repo / "requirements.txt").write_text("")
     (repo / "ytmusic_reports.py").write_text("# mocked reports\n")
     (repo / "sync_mp3.py").write_text("# mocked MP3 helper\n")
+    (repo / "man").mkdir()
+    shutil.copyfile(INSTALLER.parent / "man/ytmusic-assistant.1", repo / "man/ytmusic-assistant.1")
     (repo / "completions").mkdir()
     shutil.copyfile(INSTALLER.parent / "completions/_ytmusic-assistant", repo / "completions/_ytmusic-assistant")
     env["XDG_DATA_HOME"] = str(tmp_path / "data")
@@ -111,6 +115,9 @@ exec "$TEST_REAL_PYTHON" "$@"
         assert os.access(launcher, os.X_OK)
         completion = Path(env["XDG_DATA_HOME"]) / "zsh/site-functions/_ytmusic-assistant"
         assert completion.read_bytes() == (repo / "completions/_ytmusic-assistant").read_bytes()
+        manual = Path(env["XDG_DATA_HOME"]) / "man/man1/ytmusic-assistant.1"
+        assert manual.read_bytes() == (repo / "man/ytmusic-assistant.1").read_bytes()
+        assert manual.stat().st_mode & 0o777 == 0o644
         assert not (Path(env["HOME"]) / ".zshrc").exists()
         assert (Path(env["HOME"]) / ".local/share/ytmusic-assistant/VERSION").read_text() == (repo / "VERSION").read_text()
         assert (Path(env["HOME"]) / ".local/share/ytmusic-assistant/PR_NUMBER").read_text() == (repo / "PR_NUMBER").read_text()
@@ -171,3 +178,15 @@ def test_skip_browser_setup_preview(env):
     assert result.returncode == 0
     assert "Browser setup: skipped" in result.stdout
     assert not Path(env["HOME"]).exists()
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="GNU Make unavailable")
+def test_make_install_preview_and_runtime_only(env):
+    result = subprocess.run(["make", "-C", str(INSTALLER.parent), "install-dry-run"],
+                            env=env, text=True, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert "Manual page:" in result.stdout and "Zsh completion:" in result.stdout
+    runtime = run_install(INSTALLER, env, "--dry-run", "--runtime-only")
+    assert runtime.returncode == 0, runtime.stderr
+    assert "Manual page:" not in runtime.stdout and "Zsh completion:" not in runtime.stdout
+    assert not Path(env["XDG_DATA_HOME"]).exists()

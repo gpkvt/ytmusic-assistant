@@ -39,7 +39,7 @@ ytmusic-assistant 'Export stats overview website'
 
 The version command and help identify the installed build using the base version plus a PR suffix, for example `0.1.0+pr.88`. Release tags and package filenames retain the base version.
 
-[Zsh tab completion](docs/installation.md#zsh-tab-completion) is installed with source updates and Debian packages and offers offline option, path and command-template suggestions.
+`make install` and `make update` install the [manual page](docs/installation.md#manual-page) (`man ytmusic-assistant`) and [Zsh tab completion](docs/installation.md#zsh-tab-completion). Debian packages also include both. Completion provides offline option, path and command-template suggestions.
 
 For scripting, use `--json` to keep stdout machine-readable while progress and prompts stay on stderr. See [JSON output](docs/commands.md#json-output) for the result format.
 

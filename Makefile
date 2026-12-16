@@ -10,9 +10,9 @@ export PYTHON BUILD_JOBS MODEL
 
 help:
 	@printf '%s\n' \
-	  'make install          Install all dependencies, application and AI model' \
+	  'make install          Install application, dependencies, AI model, manpage and Zsh completion' \
 	  'make install-dry-run  Preview installation without changes' \
-	  'make update           Reinstall from this checkout, skipping system packages' \
+	  'make update           Reinstall application, manpage and completion, skipping system packages' \
 	  'make dev-deps         Install Python dependencies and pytest into PYTHON environment' \
 	  'make syntax           Validate Bash and Python syntax' \
 	  'make test             Run the regression suite' \

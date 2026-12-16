@@ -1,4 +1,5 @@
 """Version and package tests; never install packages or use network services."""
+import gzip
 import os
 from pathlib import Path
 import shutil
@@ -47,7 +48,7 @@ def test_release_artifacts(tmp_path):
     repo.mkdir()
     for name in ("VERSION", "PR_NUMBER", "README.md", "AGENTS.md", "CHANGELOG.md", "Makefile",
                  "install.sh", "ytmusic-assistant", "ytmusic_download.py", "ytmusic_reports.py", "sync_mp3.py", "requirements.txt",
-                 "completions/_ytmusic-assistant",
+                 "completions/_ytmusic-assistant", "man/ytmusic-assistant.1",
                  "requirements-docs.txt", "mkdocs.yml", ".gitignore",
                  "docs/index.md", "scripts/build-release.sh", ".github/workflows/release.yml",
                  "tests/test_release.py"):
@@ -76,6 +77,8 @@ def test_release_artifacts(tmp_path):
     assert (extracted / "usr/bin/ytmusic-assistant-setup").is_file()
     completion = extracted / "usr/share/zsh/vendor-completions/_ytmusic-assistant"
     assert completion.read_bytes() == (ROOT / "completions/_ytmusic-assistant").read_bytes()
+    manual = extracted / "usr/share/man/man1/ytmusic-assistant.1.gz"
+    assert gzip.decompress(manual.read_bytes()) == (ROOT / "man/ytmusic-assistant.1").read_bytes()
     pr = (ROOT / "PR_NUMBER").read_text().strip()
     assert (share / "PR_NUMBER").read_text().strip() == pr
     assert run(sys.executable, str(share / "ytmusic-assistant"), "--version").stdout.strip() == "ytmusic-assistant " + version + "+pr." + pr
@@ -84,6 +87,7 @@ def test_release_artifacts(tmp_path):
         assert f"ytmusic-assistant-{version}/VERSION" in names
         assert f"ytmusic-assistant-{version}/PR_NUMBER" in names
         assert f"ytmusic-assistant-{version}/completions/_ytmusic-assistant" in names
+        assert f"ytmusic-assistant-{version}/man/ytmusic-assistant.1" in names
         assert not any(name.endswith("/browser.json") for name in names)
     run("bash", "-c", "cd dist && sha256sum -c SHA256SUMS")
     (repo / "VERSION").write_text("invalid\n")

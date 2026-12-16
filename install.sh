@@ -36,6 +36,7 @@ root=$(cd -- "$(dirname -- "$0")" && pwd)
 app="$HOME/.local/share/ytmusic-assistant"
 config="${XDG_CONFIG_HOME:-$HOME/.config}/ytmusic-assistant"
 userbin="$HOME/.local/bin"
+man_dir="${XDG_DATA_HOME:-$HOME/.local/share}/man/man1"
 zsh_completions="${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions"
 python=${PYTHON:-python3}
 jobs=${BUILD_JOBS:-2}
@@ -179,6 +180,7 @@ if ((dry_run)); then
     printf 'Python: %s; reuse or create virtual environment\n' "$python"
     printf 'Application files: %s\n' "$( ((runtime_only)) && echo unchanged || echo install )"
     if (( ! runtime_only )); then
+        printf 'Manual page: %s\n' "$man_dir/ytmusic-assistant.1"
         printf 'Zsh completion: %s\n' "$zsh_completions/_ytmusic-assistant"
     fi
     printf 'Reuse compatible JavaScript runtime and llama.cpp, or install missing components\nModel: %s\n' "${model_choice:-reuse configured model or download balanced}"
@@ -196,6 +198,7 @@ for f in ytmusic-assistant ytmusic_download.py ytmusic_reports.py sync_mp3.py re
     [[ -f "$root/$f" ]] || die "Missing repository file: $f (run from a complete checkout)."
 done
 if (( ! runtime_only )); then
+    [[ -f "$root/man/ytmusic-assistant.1" ]] || die 'Missing manual page (run from a complete checkout).'
     [[ -f "$root/completions/_ytmusic-assistant" ]] || die 'Missing Zsh completion (run from a complete checkout).'
 fi
 if (( ! skip_system )); then
@@ -300,7 +303,8 @@ export PATH="$app/bin:$HOME/.local/bin:$PATH"
 exec "$app/venv/bin/python" "$app/ytmusic-assistant" "$@"
 LAUNCHER
     install -m 755 "$work/launcher" "$userbin/ytmusic-assistant"
-    mkdir -p "$zsh_completions"
+    mkdir -p "$man_dir" "$zsh_completions"
+    install -m 644 "$root/man/ytmusic-assistant.1" "$man_dir/ytmusic-assistant.1"
     install -m 644 "$root/completions/_ytmusic-assistant" "$zsh_completions/_ytmusic-assistant"
     "$venv" -m py_compile "$app/ytmusic-assistant" "$app/ytmusic_download.py" "$app/ytmusic_reports.py" "$app/sync_mp3.py"
     "$userbin/ytmusic-assistant" --help >/dev/null
@@ -308,6 +312,8 @@ LAUNCHER
     "$userbin/ytmusic-assistant" --version
     printf 'Launcher: %s\n' "$userbin/ytmusic-assistant"
     printf 'If needed, add ~/.local/bin to your shell PATH.\n'
+    printf 'Manual page: %s\n' "$man_dir/ytmusic-assistant.1"
+    printf 'Read with man ytmusic-assistant (or man -M "%s" ytmusic-assistant).\n' "${man_dir%/man1}"
     printf 'Zsh completion: %s\n' "$zsh_completions/_ytmusic-assistant"
     printf '%s\n' 'If needed, put fpath=("${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions" $fpath) before compinit in ~/.zshrc.'
 else
