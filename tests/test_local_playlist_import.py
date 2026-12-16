@@ -277,3 +277,17 @@ def test_generated_collection_markers(assistant, monkeypatch, tmp_path):
     dedicated = root / "Mix"
     dl.write_album_m3u(dedicated, "Mix", [audio], collection_type="playlist")
     assert assistant.read_library_playlist(dedicated / "Mix.m3u", root, None, classify=True)[2] == "playlist"
+
+
+def test_resume_manifest_type_compatibility(monkeypatch, tmp_path):
+    import ytmusic_download as dl
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / "Music"
+    audio, album, _ = library(root)
+    assert dl.resume_manifest_matches(audio.parent, "Album", [audio])
+    dl.write_album_m3u(audio.parent, "Album", [audio])
+    assert dl.resume_manifest_matches(audio.parent, "Album", [audio])
+    assert not dl.resume_manifest_matches(audio.parent, "Album", [audio], collection_type="playlist")
+    dl.write_album_m3u(audio.parent, "Album", [audio], collection_type="playlist")
+    assert dl.resume_manifest_matches(audio.parent, "Album", [audio], collection_type="playlist")
+    assert not dl.resume_manifest_matches(audio.parent, "Album", [audio])
