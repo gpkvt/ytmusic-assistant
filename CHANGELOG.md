@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add named and bulk local library playlist imports to YouTube Music, with album-manifest filtering, local tag matching, repeat-aware verified additive merges, previews, JSON outcomes and command-picker entries.
+
 - Add an offline categorized command picker to interactive startup, after resume selection, with numbered menus, parameter prompts, direct free-form requests, normal command dispatch, model reuse and per-command summaries.
 
 - Use distinct disliked songs from Limusic and ListenBrainz as soft artist penalties (5% per song, capped at 25%, strongest source only) in local recommendation hints and overall taste rankings. Preserve positive source counts, song/album/genre scores and explicit requests; show separate artist penalties in status and HTML.
