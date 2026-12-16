@@ -2042,6 +2042,9 @@ def discover_library_playlists(root, plan):
     if not root.is_dir() or root.resolve() != root:
         raise AssistantError("Music library is missing or uses symbolic links.")
     mode, name = plan
+    wanted = Path(name) if mode == "single" else None
+    if wanted is not None and (wanted.is_absolute() or ".." in wanted.parts):
+        raise AssistantError("Use a playlist title or library-relative filename.")
     def scan_error(_):
         raise AssistantError("Cannot completely scan local playlists; nothing imported.")
     paths = []
@@ -2057,22 +2060,19 @@ def discover_library_playlists(root, plan):
         if mode == "all" and album_manifest:
             skipped += 1
             continue
-        if mode == "single":
-            wanted = Path(name)
-            if wanted.is_absolute() or ".." in wanted.parts:
-                raise AssistantError("Use a playlist title or library-relative filename.")
+        if wanted is not None:
             if len(wanted.parts) > 1:
                 if norm(str(relative)) != norm(name):
                     continue
             elif norm(name) not in (norm(path.name), norm(path.stem)):
                 continue
         paths.append(path)
+        if len(paths) > 10000:
+            raise AssistantError("Too many local playlists; select individual playlists.")
     if mode == "single" and len(paths) != 1:
         raise AssistantError("Local playlist not found or ambiguous; use its library-relative filename.")
     if not paths:
         raise AssistantError("No eligible local playlists found.")
-    if len(paths) > 10000:
-        raise AssistantError("Too many local playlists; select individual playlists.")
     titles = [path.stem for path in paths]
     if any(not title.strip() or len(title) > 150 or not title.isprintable() for title in titles):
         raise AssistantError("Invalid local playlist title; select a valid named playlist.")
@@ -2156,20 +2156,26 @@ def import_library_playlists(yt, plan, args, confirm, *, root=None):
     paths, album_skips = discover_library_playlists(root, plan)
     ffprobe = shutil.which("ffprobe")
     snapshots = []
+    total_entries = 0
     for path, result in parallel_results(paths, "Reading local playlists",
                                         lambda path: read_library_playlist(path, root, ffprobe),
                                         lambda path: path.relative_to(root), capture_errors=True):
         if isinstance(result, Exception):
             raise AssistantError("Cannot safely read playlist: " + progress_text(path.relative_to(root))) from None
+        total_entries += len(result[1])
+        if total_entries > 250000:
+            raise AssistantError("Combined playlist entry limit exceeded; import individual playlists.")
         snapshots.append((path, *result))
     # Resolve all destinations and tracks before any remote mutation. Writes
     # remain serial and the shared importer rechecks each destination.
-    for path in progress_iter(paths, "Checking import destinations", lambda path: path.stem):
-        import_destination(yt, path.stem)
+    for _, _ in catalogue_results(yt, paths, "Checking import destinations",
+                                  lambda client, path: import_destination(client, path.stem),
+                                  lambda path: path.stem):
+        pass
     prepared = []
     totals = dict(playlists=len(paths), album_manifests_skipped=album_skips, empty=0,
                   selected=0, unmatched=0, already_present=0, created=0, merged=0,
-                  unchanged=0, preview=0, cancelled=0, added=0)
+                  unchanged=0, preview=0, cancelled=0, added=0, incomplete=False)
     for path, stamp, tracks in progress_iter(snapshots, "Matching local playlists", lambda item: item[0].stem):
         if not tracks:
             totals["empty"] += 1
@@ -2184,17 +2190,28 @@ def import_library_playlists(yt, plan, args, confirm, *, root=None):
     for path, stamp, _, _ in prepared:
         if operation_resume_stamp(path) != stamp or path.resolve(strict=True) != path:
             raise AssistantError("A local playlist changed before import; rerun. Nothing written.")
-    for path, stamp, selected, options in progress_iter(prepared, "Publishing local playlists",
-                                                       lambda item: item[0].stem):
-        if operation_resume_stamp(path) != stamp or path.resolve(strict=True) != path:
-            raise AssistantError("Local playlist changed; inspect any previous imports before retrying.")
-        outcome = write_import_tracks(yt, path.stem, selected, args, confirm,
-                                      **options, return_outcome=True)
-        totals[outcome] += 1
-        if outcome in ("created", "merged"):
-            totals["added"] += len(selected)
-    totals["dry_run"] = bool(args.dry_run)
-    record_json_result("local_playlist_import", totals)
+    try:
+        for path, stamp, selected, options in progress_iter(
+                prepared, "Previewing local playlists" if args.dry_run else "Publishing local playlists",
+                lambda item: item[0].stem):
+            if operation_resume_stamp(path) != stamp or path.resolve(strict=True) != path:
+                raise AssistantError("Local playlist changed; inspect any previous imports before retrying.")
+            outcome = write_import_tracks(yt, path.stem, selected, args, confirm,
+                                          **options, return_outcome=True)
+            totals[outcome] += 1
+            if outcome in ("created", "merged"):
+                totals["added"] += len(selected)
+    except BaseException:
+        totals["incomplete"] = True
+        status_print("warning", "Import stopped; previous verified playlist changes remain. "
+                     "Inspect the destination before retrying.", file=sys.stderr)
+        raise
+    finally:
+        totals["dry_run"] = bool(args.dry_run)
+        record_json_result("local_playlist_import", totals)
+        command_summary(f'Local playlists: {totals["created"]} created | {totals["merged"]} merged | '
+                        f'{totals["added"]} verified additions | {totals["unmatched"]} unmatched' +
+                        (" | incomplete" if totals["incomplete"] else ""))
     summary = (f'Local playlists: {totals["created"]} created | {totals["merged"]} merged | '
                f'{totals["added"]} added | {totals["unmatched"]} unmatched | '
                f'{totals["already_present"]} already present | {totals["empty"]} empty | '
@@ -4781,6 +4798,9 @@ def _run_main_impl(args, parser):
             yt = YTMusic(auth_text if auth_text is not None else str(args.auth))
             if auth_text is not None:
                 configure_catalogue_reads(yt, auth_text, YTMusic)
+        local_import = local_playlist_import_plan(command)
+        if local_import:
+            return import_library_playlists(yt, local_import, args, input) or 0
         model=request_model(args)
         if args.command:
             execute(yt,model,' '.join(args.command),args)
