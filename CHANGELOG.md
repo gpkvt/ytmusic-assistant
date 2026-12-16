@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Explain the failing YouTube Music feedback endpoint and allow explicitly scoped Limusic/ListenBrainz dislike cleanup without live YouTube Music protections, with warnings and preserved resume scope.
+
 - Add explicit dislike-only local quarantine for Limusic and ListenBrainz together or separately, and partial YouTube Music feedback, with known playlist/positive feedback protection, read-only previews and scoped resume.
 
 - Add an offline section 1 manual with command examples, install it alongside Zsh completion via source installs and updates, and include both in release packages.
