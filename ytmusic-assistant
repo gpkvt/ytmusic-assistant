@@ -2111,7 +2111,7 @@ def library_collection_type(path, root, lines, local_entries=None):
     return "ambiguous"
 
 
-def read_library_playlist(path, root, ffprobe, *, classify=False, evidence=False):
+def read_library_playlist(path, root, ffprobe, *, classify=False, evidence=False, artwork_entries=False):
     """Read a bounded manifest and in-library audio tags; never write the cache."""
     import stat
     from urllib.parse import unquote
@@ -2143,6 +2143,8 @@ def read_library_playlist(path, root, ffprobe, *, classify=False, evidence=False
     if kind in ("album", "ambiguous"):
         if before != operation_resume_stamp(path) or path.resolve(strict=True) != path:
             raise AssistantError("Local collection changed while reading; rerun the import.")
+        if artwork_entries:
+            return before, [], kind, {}, []
         return (before, [], kind, {}) if evidence else (before, [], kind)
     tracks = []
     local_entries = []
@@ -2199,8 +2201,247 @@ def read_library_playlist(path, root, ffprobe, *, classify=False, evidence=False
         raise AssistantError("Local playlist changed while reading; rerun the import.")
     if classify:
         result = (before, tracks, kind or library_collection_type(path, root, lines, local_entries))
+        if artwork_entries:
+            return (*result, audio_evidence, local_entries)
         return (*result, audio_evidence) if evidence else result
     return before, tracks
+
+
+def playlist_cover_request(command):
+    """Recognize offline local playlist artwork commands."""
+    command = command.strip()
+    if re.fullmatch(r"generate\s+(?:all\s+)?(?:local\s+)?playlist\s+covers", command, re.I):
+        return "all", None
+    match = re.fullmatch(r"generate\s+(?:local\s+)?playlist\s+cover\s+(.+)", command, re.I)
+    if not match:
+        return None
+    name = match[1].strip()
+    if len(name) >= 2 and name[0] == name[-1] and name[0] in "\"'":
+        name = name[1:-1].strip()
+    if not name or len(name) > 150 or not name.isprintable():
+        raise AssistantError("Specify a playlist title or library-relative filename.")
+    return "single", name
+
+
+def playlist_cover_exists(path):
+    from ytmusic_download import ARTWORK_EXTENSIONS
+    return any((p.stem.casefold() == path.stem.casefold() and
+                p.suffix.casefold() in ARTWORK_EXTENSIONS) or
+               p.name.casefold() == (path.stem + ".source.json").casefold()
+               for p in path.parent.iterdir())
+
+
+def playlist_cover_plan(path, root, ffprobe):
+    """Use only distinct, locally available album covers from included tracks."""
+    import hashlib
+    from ytmusic_download import (ARTWORK_LIMIT, artwork_extension, clean, hardlink_safe_path,
+                                  local_artwork_bytes, managed_artist_fallback, operation_resume_stamp)
+    stamp, _, kind, evidence, entries = read_library_playlist(
+        path, root, ffprobe, classify=True, evidence=True, artwork_entries=True)
+    if kind != "playlist":
+        return kind, None
+    if playlist_cover_exists(path):
+        return "existing", None
+    chosen, seen_folders, seen_images = [], set(), set()
+    priority = ("cover", "front", "album", "folder")
+    for entry in entries:
+        if entry is None:
+            continue
+        audio, tags = entry
+        artist, album = tags.get("album_artist") or tags.get("artist"), tags.get("album")
+        if not artist or not album or audio not in evidence:
+            continue
+        folder = root / clean(artist) / clean(album)
+        if folder in seen_folders:
+            continue
+        seen_folders.add(folder)
+        try:
+            if folder.resolve(strict=True) != folder or not folder.is_relative_to(root):
+                continue
+            hardlink_safe_path(root, folder / "placeholder")
+            fallback = managed_artist_fallback(folder)
+            candidates = sorted((p for p in folder.iterdir()
+                                 if p.stem.casefold() in priority and
+                                 p.suffix.casefold() in (".jpg", ".jpeg", ".png") and p != fallback),
+                                key=lambda p: (priority.index(p.stem.casefold()), p.name))
+        except (OSError, DownloadError, ValueError):
+            continue
+        for image in candidates:
+            try:
+                image_stamp = operation_resume_stamp(image)
+                raw = local_artwork_bytes(image, ARTWORK_LIMIT)
+                mime = "image/png" if image.suffix.casefold() == ".png" else "image/jpeg"
+                artwork_extension(raw, mime)
+                if image_stamp != operation_resume_stamp(image):
+                    continue
+                digest = hashlib.sha256(raw).hexdigest()
+                if digest in seen_images:
+                    continue
+            except (OSError, DownloadError, ValueError):
+                continue
+            seen_images.add(digest)
+            chosen.append((audio, evidence[audio], image, image_stamp, digest))
+            break
+        if len(chosen) == 4:
+            break
+    return ("ready", (stamp, chosen)) if chosen else ("no_artwork", None)
+
+
+def render_playlist_cover(path, root, plan, ffmpeg):
+    """Decode bounded local inputs and compose a deterministic 600px JPEG."""
+    import hashlib
+    import tempfile
+    from ytmusic_download import (ARTWORK_LIMIT, artwork_extension, hardlink_safe_path,
+                                  local_artwork_bytes, operation_resume_stamp)
+    _, sources = plan
+    sizes = {1: [(600, 600, "0_0")],
+             2: [(300, 600, "0_0"), (300, 600, "300_0")],
+             3: [(600, 300, "0_0"), (300, 300, "0_300"), (300, 300, "300_300")],
+             4: [(300, 300, "0_0"), (300, 300, "300_0"),
+                 (300, 300, "0_300"), (300, 300, "300_300")]}[len(sources)]
+    with tempfile.TemporaryDirectory(prefix="ytmusic-playlist-cover-") as directory:
+        temp = Path(directory)
+        command = [ffmpeg, "-nostdin", "-v", "error", "-xerror", "-filter_complex_threads", "1"]
+        filters = []
+        for i, (_, _, image, stamp, digest) in enumerate(sources):
+            hardlink_safe_path(root, image)
+            raw = local_artwork_bytes(image, ARTWORK_LIMIT)
+            if operation_resume_stamp(image) != stamp or hashlib.sha256(raw).hexdigest() != digest:
+                raise AssistantError("Playlist artwork source changed; rerun the command.")
+            source = temp / (str(i) + image.suffix.lower())
+            source.write_bytes(raw)
+            command += ["-protocol_whitelist", "file", "-max_pixels", "36000000",
+                        "-threads", "1", "-i", str(source)]
+            w, h, _ = sizes[i]
+            filters.append(f"[{i}:v:0]scale={w}:{h}:force_original_aspect_ratio=increase,"
+                           f"crop={w}:{h},setsar=1,format=yuv420p[t{i}]")
+        if len(sources) == 1:
+            filters.append("[t0]null[out]")
+        else:
+            labels = "".join(f"[t{i}]" for i in range(len(sources)))
+            layout = "|".join(position for _, _, position in sizes)
+            filters.append(f"{labels}xstack=inputs={len(sources)}:layout={layout}[out]")
+        target = temp / "cover.jpg"
+        result = subprocess.run(command + ["-filter_complex", ";".join(filters), "-map", "[out]",
+                                "-frames:v", "1", "-threads", "1", "-c:v", "mjpeg",
+                                "-q:v", "2", "-f", "image2", "-update", "1", str(target)],
+                                capture_output=True, timeout=60, check=False)
+        if result.returncode:
+            raise AssistantError("FFmpeg could not decode or compose the playlist artwork.")
+        raw = local_artwork_bytes(target, ARTWORK_LIMIT)
+        artwork_extension(raw, "image/jpeg")
+        return raw
+
+
+def publish_playlist_cover(path, root, plan, raw):
+    """Publish a new image and provenance beside the manifest, never overwrite."""
+    import hashlib
+    import stat
+    import tempfile
+    from ytmusic_download import hardlink_safe_path, operation_resume_stamp
+    stamp, sources = plan
+
+    def recheck():
+        hardlink_safe_path(root, path)
+        if (path.parent.lstat().st_uid != os.getuid() or
+                not stat.S_ISDIR(path.parent.lstat().st_mode) or
+                operation_resume_stamp(path) != stamp):
+            raise AssistantError("Playlist or destination changed or is not owned by the user.")
+        for audio, audio_stamp, image, image_stamp, _ in sources:
+            hardlink_safe_path(root, audio)
+            hardlink_safe_path(root, image)
+            if operation_resume_stamp(audio) != audio_stamp or operation_resume_stamp(image) != image_stamp:
+                raise AssistantError("Playlist artwork evidence changed; rerun the command.")
+
+    recheck()
+    if playlist_cover_exists(path):
+        return False
+    target = path.with_suffix(".jpg")
+    sidecar = path.with_suffix(".source.json")
+    provenance = {"provider": "Local playlist artwork", "playlist": str(path.relative_to(root)),
+                  "image": target.name, "sha256": hashlib.sha256(raw).hexdigest(),
+                  "sources": [{"image": str(image.relative_to(root)), "sha256": digest,
+                               "attribution_sidecar": str(image.with_suffix(".source.json").relative_to(root))}
+                              for _, _, image, _, digest in sources]}
+    with tempfile.TemporaryDirectory(prefix=".ytmusic-playlist-cover-", dir=path.parent) as directory:
+        image, meta = Path(directory) / "cover.jpg", Path(directory) / "source.json"
+        image.write_bytes(raw)
+        meta.write_text(json.dumps(provenance, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        recheck()
+        if playlist_cover_exists(path):
+            return False
+        os.link(meta, sidecar, follow_symlinks=False)
+        try:
+            os.link(image, target, follow_symlinks=False)
+        except BaseException:
+            if os.path.samestat(meta.stat(), sidecar.lstat()):
+                sidecar.unlink()
+            raise
+    return True
+
+
+@timed_progress("Generating playlist covers")
+def generate_playlist_covers(selection, args, confirm=input, *, root=None):
+    from ytmusic_download import parallel_results
+    root = Path(root if root is not None else Path.home() / "Music").absolute()
+    phases = ("Discovering local playlists", "Finding playlist artwork", "Previewing playlist covers")
+    Progress.plan_phases(phases if args.dry_run else phases + ("Composing playlist covers",))
+    Progress.start_phase(phases[0])
+    paths = discover_library_playlists(root, selection, allow_empty=selection[0] == "all")
+    ffprobe, ffmpeg = shutil.which("ffprobe"), shutil.which("ffmpeg")
+    if not ffprobe or (not args.dry_run and not ffmpeg):
+        raise AssistantError("Playlist cover generation requires FFmpeg and ffprobe.")
+    counts = dict(album=0, ambiguous=0, existing=0, no_artwork=0, ready=0,
+                  generated=0, failed=0, cancelled=False, preview=bool(args.dry_run))
+    prepared = []
+    Progress.start_phase(phases[1])
+    for path, result in parallel_results(paths, phases[1],
+            lambda p: playlist_cover_plan(p, root, ffprobe), lambda p: p.relative_to(root),
+            capture_errors=True):
+        if isinstance(result, Exception):
+            counts["failed"] += 1
+            status_print("failure", f"Cannot inspect playlist: {progress_text(path.relative_to(root))}", file=sys.stderr)
+            continue
+        state, plan = result
+        counts[state] += 1
+        if plan is not None:
+            prepared.append((path, plan))
+    Progress.start_phase(phases[2])
+    for path, plan in prepared:
+        print(f"{progress_text(path.relative_to(root))}: {len(plan[1])} local album cover(s)")
+
+    def finish():
+        command_summary(f"Playlist covers: {counts['generated']:,} generated; {counts['ready']:,} planned; "
+                        f"{counts['existing']:,} existing; {counts['no_artwork']:,} without artwork; "
+                        f"{counts['album']:,} albums and {counts['ambiguous']:,} ambiguous skipped; "
+                        f"{counts['failed']:,} failed" + ("; preview" if args.dry_run else
+                        "; cancelled" if counts["cancelled"] else ""))
+        record_json_result("playlist_covers", counts)
+        return int(bool(counts["failed"]))
+    if selection[0] == "single" and (counts["album"] or counts["ambiguous"]):
+        raise AssistantError("Selected collection is an album or ambiguous, not a local playlist.")
+    if args.dry_run or not prepared:
+        return finish()
+    if not args.yes and confirm("Generate the listed local playlist covers? [y/N] ").strip().lower() not in ("y", "yes"):
+        counts["cancelled"] = True
+        return finish()
+    Progress.start_phase("Composing playlist covers")
+    for item, result in parallel_results(prepared, "Composing playlist covers",
+            lambda item: render_playlist_cover(item[0], root, item[1], ffmpeg),
+            lambda item: item[0].relative_to(root), capture_errors=True):
+        path, plan = item
+        try:
+            if isinstance(result, Exception):
+                raise result
+            if publish_playlist_cover(path, root, plan, result):
+                counts["generated"] += 1
+                print(f"Generated: {progress_text(path.with_suffix('.jpg').relative_to(root))}")
+            else:
+                counts["existing"] += 1
+        except (OSError, ValueError, subprocess.SubprocessError, AssistantError, DownloadError):
+            counts["failed"] += 1
+            status_print("failure", f"Cannot generate playlist cover: {progress_text(path.relative_to(root))}", file=sys.stderr)
+    return finish()
 
 
 @timed_progress("Importing local playlists")
@@ -4538,7 +4779,7 @@ def _main(*, json_output=False):
     parser = (JsonArgumentParser if json_output else TerminalArgumentParser)(
         description=__doc__, epilog=f"ytmusic-assistant {application_version()}")
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
-    parser.add_argument('command', nargs='*', help='Music request (omit on a terminal to open the command picker), including Search for QUERY, Get my Steam favs, Get my Letterboxd favs, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Remove disliked songs, Playlist cleanup, Replace instrumental versions, Add all local playlists to YouTube Music, Sync playlists bidirectionally with YouTube Music and Clean resume, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
+    parser.add_argument('command', nargs='*', help='Music request (omit on a terminal to open the command picker), including Search for QUERY, Get my Steam favs, Get my Letterboxd favs, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Remove disliked songs, Playlist cleanup, Replace instrumental versions, Generate playlist covers, Add all local playlists to YouTube Music, Sync playlists bidirectionally with YouTube Music and Clean resume, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
@@ -4666,6 +4907,10 @@ def maintenance_resume_recipe(args, command):
     playlist = _delete_playlist_request(command)
     if playlist is not None:
         return operation_resume_recipe("playlist-delete", args, playlist=playlist)
+    cover = playlist_cover_request(command)
+    if cover:
+        return (operation_resume_recipe("playlist-cover-single", args, playlist=cover[1])
+                if cover[0] == "single" else operation_resume_recipe("playlist-covers", args))
     if _playlist_cleanup_request(command):
         return operation_resume_recipe("playlist-cleanup", args)
     if _instrumental_replacement_request(command):
@@ -4813,6 +5058,8 @@ COMMAND_PICKER = (
         ("Refresh genres", "Refresh genres", ""),
         ("Refresh audio tag cache", "Refresh audio tag cache", ""),
         ("Download missing artwork", "--download-artwork", ""),
+        ("Generate all playlist covers", "Generate playlist covers", ""),
+        ("Generate named playlist cover", "Generate playlist cover ", "Playlist name or relative filename"),
         ("Complete all albums", "Complete all albums", ""),
         ("Complete albums with a minimum song count", "--complete-albums", "Minimum distinct local songs"),
         ("Recheck excluded album candidates", "--recheck", ""),
@@ -5080,8 +5327,9 @@ def _run_main_impl(args, parser):
     command = ' '.join(args.command)
     artist = _delete_artist_request(command)
     playlist = _delete_playlist_request(command)
+    cover = playlist_cover_request(command)
     if (artist is not None or playlist is not None or _playlist_cleanup_request(command)
-            or _instrumental_replacement_request(command)):
+            or _instrumental_replacement_request(command) or cover):
         if (any(getattr(args, name, False) for name in (
                     "resume", "clean_resume", "remove_orphan_files", "sync_mp3", "refresh_genres",
                     "benchmark_genres", "hardlink_identical", "complete_all_albums",
@@ -5093,7 +5341,9 @@ def _run_main_impl(args, parser):
                     "db_offset", "lastfm_file", "listenbrainz_file", "limusic_db", "stats_timezone",
                     "stats_output", "letterboxd_file", "steam_file", "steam_collections_file",
                     "steam_collection", "genre_batch_size"))):
-            parser.error("Deletion, playlist cleanup and instrumental replacement are standalone local maintenance operations.")
+            parser.error("Deletion, playlist cleanup, instrumental replacement and playlist covers are standalone local maintenance operations.")
+        if cover:
+            return generate_playlist_covers(cover, args, input)
         if _instrumental_replacement_request(command):
             return _replace_instrumental_playlists(args, input, config=CONFIG)
         if _playlist_cleanup_request(command):

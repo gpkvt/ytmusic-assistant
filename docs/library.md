@@ -670,3 +670,20 @@ ytmusic-assistant 'Replace instrumental versions'
 ```
 
 The command matches embedded titles such as `Song (Instrumental)` to `Song` by exact normalized performer credits and title, preferring the same album and skipping distinct ambiguous matches. It rewrites local M3U/M3U8 references only, preserving both audio files and unrelated entries, and removes stale adjacent EXTINF metadata from replaced entries. Original playlists are backed up. Existing normal versions are required; unavailable versions are reported, not automatically downloaded. Metadata does not establish that a recording contains vocals. Supports `--yes`, `--json`, `--resume` and Zsh completion; remote playlists and external player databases are unchanged.
+
+### Generate local playlist covers
+
+Preview all local playlist cover destinations:
+
+```sh
+ytmusic-assistant 'Generate playlist covers' --dry-run
+```
+
+Generate missing covers for all playlists or select a unique title or library-relative manifest filename:
+
+```sh
+ytmusic-assistant 'Generate playlist covers'
+ytmusic-assistant 'Generate playlist cover My Mix'
+```
+
+The offline command uses FFmpeg and local audio tags to select up to four distinct existing JPEG/PNG album covers in playlist order, excluding managed artist-photo fallbacks. It writes a square 600×600 JPEG beside the manifest (for example `My Mix.jpg` for `My Mix.m3u8`) and `My Mix.source.json` recording source image paths, digests and attribution-sidecar locations. Existing same-name images or sidecars are preserved, and playlists without eligible art are reported rather than given invented covers. Album and ambiguous manifests are skipped. No audio, playlist contents, remote accounts or external player databases are changed; no new images are downloaded. `--yes`, `--json`, `--dry-run` and managed `--resume` are supported; unfinished covers are re-planned from current local evidence. Whether a player displays the sidecar image depends on its own playlist artwork support. No remote playlist cover upload is attempted.
