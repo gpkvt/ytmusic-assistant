@@ -2225,8 +2225,8 @@ def playlist_cover_request(command):
 
 def playlist_cover_exists(path):
     from ytmusic_download import ARTWORK_EXTENSIONS
-    return any(p.stem.casefold() == path.stem.casefold() and
-               p.suffix.casefold() in ARTWORK_EXTENSIONS or
+    return any((p.stem.casefold() == path.stem.casefold() and
+                p.suffix.casefold() in ARTWORK_EXTENSIONS) or
                p.name.casefold() == (path.stem + ".source.json").casefold()
                for p in path.parent.iterdir())
 
@@ -2252,7 +2252,7 @@ def playlist_cover_plan(path, root, ffprobe):
         if not artist or not album or audio not in evidence:
             continue
         folder = root / clean(artist) / clean(album)
-        if folder in seen_folders or folder == path.parent:
+        if folder in seen_folders:
             continue
         seen_folders.add(folder)
         try:
@@ -2310,7 +2310,8 @@ def render_playlist_cover(path, root, plan, ffmpeg):
                 raise AssistantError("Playlist artwork source changed; rerun the command.")
             source = temp / (str(i) + image.suffix.lower())
             source.write_bytes(raw)
-            command += ["-max_pixels", "36000000", "-threads", "1", "-i", str(source)]
+            command += ["-protocol_whitelist", "file", "-max_pixels", "36000000",
+                        "-threads", "1", "-i", str(source)]
             w, h, _ = sizes[i]
             filters.append(f"[{i}:v:0]scale={w}:{h}:force_original_aspect_ratio=increase,"
                            f"crop={w}:{h},setsar=1,format=yuv420p[t{i}]")
@@ -2383,6 +2384,9 @@ def publish_playlist_cover(path, root, plan, raw):
 def generate_playlist_covers(selection, args, confirm=input, *, root=None):
     from ytmusic_download import parallel_results
     root = Path(root if root is not None else Path.home() / "Music").absolute()
+    phases = ("Discovering local playlists", "Finding playlist artwork", "Previewing playlist covers")
+    Progress.plan_phases(phases if args.dry_run else phases + ("Composing playlist covers",))
+    Progress.start_phase(phases[0])
     paths = discover_library_playlists(root, selection, allow_empty=selection[0] == "all")
     ffprobe, ffmpeg = shutil.which("ffprobe"), shutil.which("ffmpeg")
     if not ffprobe or (not args.dry_run and not ffmpeg):
@@ -2390,7 +2394,8 @@ def generate_playlist_covers(selection, args, confirm=input, *, root=None):
     counts = dict(album=0, ambiguous=0, existing=0, no_artwork=0, ready=0,
                   generated=0, failed=0, cancelled=False, preview=bool(args.dry_run))
     prepared = []
-    for path, result in parallel_results(paths, "Finding playlist artwork",
+    Progress.start_phase(phases[1])
+    for path, result in parallel_results(paths, phases[1],
             lambda p: playlist_cover_plan(p, root, ffprobe), lambda p: p.relative_to(root),
             capture_errors=True):
         if isinstance(result, Exception):
@@ -2401,7 +2406,10 @@ def generate_playlist_covers(selection, args, confirm=input, *, root=None):
         counts[state] += 1
         if plan is not None:
             prepared.append((path, plan))
-            print(f"{progress_text(path.relative_to(root))}: {len(plan[1])} local album cover(s)")
+    Progress.start_phase(phases[2])
+    for path, plan in prepared:
+        print(f"{progress_text(path.relative_to(root))}: {len(plan[1])} local album cover(s)")
+
     def finish():
         command_summary(f"Playlist covers: {counts['generated']:,} generated; {counts['ready']:,} planned; "
                         f"{counts['existing']:,} existing; {counts['no_artwork']:,} without artwork; "
@@ -2417,6 +2425,7 @@ def generate_playlist_covers(selection, args, confirm=input, *, root=None):
     if not args.yes and confirm("Generate the listed local playlist covers? [y/N] ").strip().lower() not in ("y", "yes"):
         counts["cancelled"] = True
         return finish()
+    Progress.start_phase("Composing playlist covers")
     for item, result in parallel_results(prepared, "Composing playlist covers",
             lambda item: render_playlist_cover(item[0], root, item[1], ffmpeg),
             lambda item: item[0].relative_to(root), capture_errors=True):
