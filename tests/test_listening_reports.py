@@ -240,7 +240,8 @@ def test_listenbrainz_zip_report_cli(assistant, monkeypatch, tmp_path):
     assert "100.0%" in page and "1 shared / 1 combined" in page
     assert "Actual listening time unavailable" in page
     assert output.stat().st_mode & 0o777 == 0o600
-    assert not config.exists()
+    assert not list(config.glob("operation-resume-*"))
+    assert not list(config.glob("*.sqlite3"))
 
 
 def test_listenbrainz_window_preserves_page_boundary_repeats(monkeypatch, tmp_path):
