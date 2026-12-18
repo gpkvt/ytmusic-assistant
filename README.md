@@ -21,6 +21,7 @@ ytmusic-assistant --help
 ytmusic-assistant --version
 ytmusic-assistant 'List my playlists'
 ytmusic-assistant --dry-run 'Download album Showbiz by Muse'
+ytmusic-assistant --dry-run 'Download all songs I have ever listened to'
 ytmusic-assistant --complete-albums 3 --dry-run
 ytmusic-assistant --complete-all-albums --dry-run
 ytmusic-assistant --recheck --dry-run

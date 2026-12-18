@@ -17,14 +17,14 @@ mkdir -p "$work/out" "$work/deb/DEBIAN" "$work/deb/usr/bin" "$work/deb/usr/share
 # Only explicitly approved tracked source paths enter the archive.
 git archive --format=tar --prefix="$name/" HEAD -- \
     VERSION PR_NUMBER README.md AGENTS.md CHANGELOG.md Makefile install.sh \
-    ytmusic-assistant ytmusic_download.py ytmusic_reports.py sync_mp3.py requirements.txt requirements-docs.txt \
+    ytmusic-assistant ytmusic_download.py ytmusic_listening.py ytmusic_reports.py sync_mp3.py requirements.txt requirements-docs.txt \
     mkdocs.yml docs tests scripts completions man .github .gitignore | gzip -n > "$work/out/$name.tar.gz"
 tar -xzf "$work/out/$name.tar.gz" -C "$work"
 source="$work/$name"
 share="$work/deb/usr/share/ytmusic-assistant"
 doc="$work/deb/usr/share/doc/ytmusic-assistant"
 install -m 755 "$source/ytmusic-assistant" "$source/install.sh" "$share/"
-install -m 644 "$source/ytmusic_download.py" "$source/ytmusic_reports.py" "$source/sync_mp3.py" "$source/requirements.txt" "$source/VERSION" "$source/PR_NUMBER" "$share/"
+install -m 644 "$source/ytmusic_download.py" "$source/ytmusic_listening.py" "$source/ytmusic_reports.py" "$source/sync_mp3.py" "$source/requirements.txt" "$source/VERSION" "$source/PR_NUMBER" "$share/"
 install -d -m 755 "$work/deb/usr/share/zsh/vendor-completions"
 install -m 644 "$source/completions/_ytmusic-assistant" "$work/deb/usr/share/zsh/vendor-completions/"
 install -d -m 755 "$work/deb/usr/share/man/man1"

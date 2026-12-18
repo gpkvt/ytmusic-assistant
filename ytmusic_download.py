@@ -8114,7 +8114,7 @@ def listenbrainz_window(config, since, until, *, recent_sample=False):
     yield from _listenbrainz_window(user, token, since, until, recent_sample=recent_sample)
 
 
-def _listenbrainz_window(user, token, since, until, *, recent_sample=False):
+def _listenbrainz_window(user, token, since, until, *, recent_sample=False, max_pages=10):
     from collections import Counter
 
     cutoff = until
@@ -8124,7 +8124,9 @@ def _listenbrainz_window(user, token, since, until, *, recent_sample=False):
         stamp, title, credits, album, _ = event
         return stamp, title, tuple(credits), album
 
-    for _ in range(10):
+    if type(max_pages) is not int or not 1 <= max_pages <= 100000:
+        raise DownloadError("Invalid ListenBrainz page limit.")
+    for _ in range(max_pages):
         page = listenbrainz_listen_page(user, token, 1000, cutoff)
         if pending:
             observed = Counter(identity(event) for event in page if event[0] == cutoff - 1)
@@ -8146,7 +8148,9 @@ def _listenbrainz_window(user, token, since, until, *, recent_sample=False):
                 yield event
         cutoff = oldest + 1
     if not recent_sample:
-        raise DownloadError("ListenBrainz report exceeds the ten-page live query limit; use --listenbrainz-file with a history ZIP.")
+        if max_pages == 10:
+            raise DownloadError("ListenBrainz report exceeds the ten-page live query limit; use --listenbrainz-file with a history ZIP.")
+        raise DownloadError(f"ListenBrainz query exceeds the {max_pages:,}-page live limit; use --listenbrainz-file with a history ZIP.")
     # The final deferred second may be incomplete. Never publish it in a sample.
 
 
@@ -14634,6 +14638,7 @@ _OPERATION_COMMANDS = {
     "playlist-cover-single": "Generate playlist cover {playlist}",
     "instrumental-replacement": "Replace instrumental versions",
     "sync": "Copy music as MP3", "taste-all": "Refresh taste",
+    "listening-download": "Download all songs I have ever listened to",
     "taste-limusic": "Refresh Limusic taste",
     "taste-lastfm-all": "Refresh taste from all my Last.fm tracks",
     "taste-lastfm-loved": "Refresh taste from all my loved tracks on Last.fm",
@@ -14648,11 +14653,12 @@ _OPERATION_FLAGS = {"genres": "refresh_genres", "tag-cache": "refresh_tag_cache"
                     "hardlinks": "hardlink_identical", "number-tracks": "number_album_tracks",
                     "artwork": "download_artwork", "sync": "sync_mp3",
                     "orphans": "remove_orphan_files"}
-_OPERATION_PATHS = {"source", "destination", "lastfm_file", "listenbrainz_file", "limusic_db", "stats_output", "orphan_auth"}
+_OPERATION_PATHS = {"source", "destination", "lastfm_file", "listenbrainz_file", "limusic_db", "stats_output", "orphan_auth", "history_auth"}
 _OPERATION_OPTIONS = {
     "genres": {"genre_batch_size"}, "missing-metadata": {"genre_batch_size"},
     "sync": {"source", "destination", "quality", "workers", "require_smb"},
     "taste-all": {"lastfm_file", "listenbrainz_file", "limusic_db"},
+    "listening-download": {"lastfm_file", "listenbrainz_file", "limusic_db", "history_auth"},
     "taste-limusic": {"limusic_db"}, "orphans": {"limusic_db", "orphan_auth"},
     **{f"disliked-{source}": {"limusic_db", "orphan_auth"}
        for source in ("both", "limusic", "listenbrainz", "youtube", "both-no-youtube",
@@ -14712,6 +14718,8 @@ def operation_resume_command(recipe):
             raise DownloadError("Invalid saved report option.")
     if kind == "sync" and "destination" not in options:
         raise DownloadError("Resume sync requires its original destination.")
+    if kind == "listening-download" and "history_auth" not in options:
+        raise DownloadError("Listening-history resume requires its original authentication path.")
     if kind == "report":
         report_kind, source, period = (options.get(key) for key in ("report_kind", "source_kind", "period"))
         if report_kind == "taste-cloud" and source is None and period is None:
