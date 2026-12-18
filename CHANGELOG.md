@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Generate local playlist cover collages from up to four distinct existing album covers, with offline preview, confirmation, provenance, no-overwrite publication and managed resume.
+
 - Consolidate deterministic Limusic taste command recognition across startup, resume and execution; accept source-last phrasing, quoted input and punctuation for Limusic and ListenBrainz, and report unsupported Limusic taste refresh syntax before starting inference.
 
 - Explain the failing YouTube Music feedback endpoint and allow explicitly scoped Limusic/ListenBrainz dislike cleanup without live YouTube Music protections, with warnings and preserved resume scope.

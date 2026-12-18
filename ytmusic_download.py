@@ -14630,6 +14630,8 @@ _OPERATION_COMMANDS = {
     "disliked-listenbrainz-no-youtube": "Remove disliked songs from ListenBrainz without YouTube Music",
     "playlist-delete": "Delete local playlist {playlist}",
     "playlist-cleanup": "Playlist cleanup",
+    "playlist-covers": "Generate playlist covers",
+    "playlist-cover-single": "Generate playlist cover {playlist}",
     "instrumental-replacement": "Replace instrumental versions",
     "sync": "Copy music as MP3", "taste-all": "Refresh taste",
     "taste-limusic": "Refresh Limusic taste",
@@ -14656,6 +14658,7 @@ _OPERATION_OPTIONS = {
        for source in ("both", "limusic", "listenbrainz", "youtube", "both-no-youtube",
                       "limusic-no-youtube", "listenbrainz-no-youtube")},
     "artist-delete": {"artist"}, "playlist-delete": {"playlist"},
+    "playlist-cover-single": {"playlist"},
     "taste-lastfm-all": {"lastfm_file"}, "taste-lastfm-loved": {"lastfm_file"},
     "taste-lastfm-recent": {"lastfm_file", "count"},
     "taste-listenbrainz-export": {"listenbrainz_file"},
@@ -14728,7 +14731,7 @@ def operation_resume_command(recipe):
         if "artist" not in options or not options["artist"].strip():
             raise DownloadError("Missing saved artist name.")
         return command.format(artist=options["artist"])
-    if kind == "playlist-delete":
+    if kind in {"playlist-delete", "playlist-cover-single"}:
         if "playlist" not in options or not options["playlist"].strip():
             raise DownloadError("Missing saved playlist name.")
         return command.format(playlist=options["playlist"])
