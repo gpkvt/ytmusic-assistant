@@ -119,6 +119,20 @@ def test_unmatched_recording_does_not_download(listening, tmp_path):
     called.assert_not_called()
 
 
+def test_ambiguous_song_editions_are_not_guessed(listening, tmp_path):
+    yt = SimpleNamespace(
+        get_history=lambda: [], get_library_songs=lambda limit=None: [],
+        search=lambda query, filter, limit: [
+            song("Track", "AbCdEfGhIj2"), song("Track", "AbCdEfGhIj3")])
+    called = Mock()
+    with pytest.raises(listening.DownloadError, match="No matching YouTube Music songs"):
+        listening.download_listening_history(
+            yt, settings(lastfm_file=tmp_path / "history.csv"), tmp_path / "config",
+            lambda: iter([("Track", ["Recording Artist"], "Actual Album")]),
+            called)
+    called.assert_not_called()
+
+
 def test_configured_feedback_failure_blocks_download(listening, tmp_path):
     def fail(*args, **kwargs):
         raise RuntimeError("no response")
@@ -141,7 +155,7 @@ def test_full_listenbrainz_pagination_does_not_stop_after_ten_pages(listening, m
     rows = list(engine._listenbrainz_window("someone", None, 1, 12000,
                                             max_pages=20))
     assert len(rows) == 11001
-    with pytest.raises(engine.DownloadError, match="live limit"):
+    with pytest.raises(engine.DownloadError, match="ten-page live query limit"):
         list(engine._listenbrainz_window("someone", None, 1, 12000))
 
 
