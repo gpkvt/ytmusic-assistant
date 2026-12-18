@@ -214,8 +214,13 @@ def _match_catalogue(yt, tracks):
         if not matches:
             unmatched.append((artists, title))
             continue
-        matches.sort(key=lambda row: row.get("videoType") != "MUSIC_VIDEO_TYPE_ATV")
-        video_id = matches[0]["videoId"]
+        # Do not silently choose one of several different eligible
+        # recordings. A catalogue title/credit match is not an identity proof.
+        distinct_ids = {row["videoId"] for row in matches}
+        if len(distinct_ids) != 1:
+            unmatched.append((artists, title))
+            continue
+        video_id = next(iter(distinct_ids))
         ids.setdefault(video_id, {"kind": "song", "id": video_id})
     return list(ids.values()), unmatched
 
