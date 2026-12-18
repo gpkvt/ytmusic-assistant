@@ -2,6 +2,7 @@
 """Local natural-language YouTube Music playlist assistant."""
 import argparse
 import builtins
+from collections import Counter
 import io
 from contextlib import contextmanager, redirect_stdout
 import json
