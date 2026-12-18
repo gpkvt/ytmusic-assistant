@@ -1316,10 +1316,12 @@ ytmusic-assistant 'Remove disliked songs' --dry-run
 ```
 
 ```sh
+ytmusic-assistant 'Remove disliked songs from Limusic' --dry-run
 ytmusic-assistant 'Remove disliked songs from Limusic'
 ```
 
 ```sh
+ytmusic-assistant 'Remove disliked songs from ListenBrainz' --dry-run
 ytmusic-assistant 'Remove disliked songs from ListenBrainz'
 ```
 
