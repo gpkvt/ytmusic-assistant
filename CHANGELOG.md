@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-- Download all distinct available lifetime listening-history songs from Last.fm, ListenBrainz, Limusic and YouTube Music while excluding explicit dislikes across services, with conservative catalogue matching, confirmation, dry-run, JSON and resumable source/download work.
+- Make calendar listening-report rankings freely adjustable in the browser, independently for artists, albums, tracks and known genres. Show ten initially, support any positive count or all observed entries, and retain offline privacy, accessible charts and bounded overview indexing.
 
-- Generate local playlist cover collages from up to four distinct existing album covers, with offline preview, confirmation, provenance, no-overwrite publication and managed resume.
+- Download distinct songs from all accessible lifetime listening histories (Last.fm, ListenBrainz, Limusic and YouTube Music), excluding known explicit dislikes. Reject ambiguous recordings and configured source failures before downloading; history and feedback coverage is partial, and a ListenBrainz ZIP alone contains no hate feedback. Resume discovery from current sources and retain separate download checkpoints; support confirmation, dry-run and JSON.
+
+- Generate offline 600×600 JPEG playlist cover collages from up to four distinct existing album covers, with source-digest sidecars, album and artist-photo fallback exclusion, preview, confirmation, no-overwrite publication and managed resume. No remote artwork upload or new image downloads.
 
 - Consolidate deterministic Limusic taste command recognition across startup, resume and execution; accept source-last phrasing, quoted input and punctuation for Limusic and ListenBrainz, and report unsupported Limusic taste refresh syntax before starting inference.
 
