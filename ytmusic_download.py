@@ -8148,6 +8148,8 @@ def _listenbrainz_window(user, token, since, until, *, recent_sample=False, max_
                 yield event
         cutoff = oldest + 1
     if not recent_sample:
+        if max_pages == 10:
+            raise DownloadError("ListenBrainz report exceeds the ten-page live query limit; use --listenbrainz-file with a history ZIP.")
         raise DownloadError(f"ListenBrainz query exceeds the {max_pages:,}-page live limit; use --listenbrainz-file with a history ZIP.")
     # The final deferred second may be incomplete. Never publish it in a sample.
 
