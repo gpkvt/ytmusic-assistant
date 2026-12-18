@@ -36,6 +36,7 @@ jobs:
         run: |
           python -m py_compile ytmusic-assistant
           python -m py_compile ytmusic_download.py
+          python -m py_compile ytmusic_listening.py
           python -m py_compile ytmusic_reports.py
           python -m py_compile sync_mp3.py
 

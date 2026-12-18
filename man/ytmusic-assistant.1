@@ -108,6 +108,14 @@ ytmusic\-assistant \-\-dry\-run \(aqImport \(dqMy Mix\(dq from \(dq~/Downloads/s
 ytmusic\-assistant \-\-dry\-run \(aqImport \(dqMy Mix\(dq from \(dq~/Downloads/spotify.zip\(dq as \(dqImported Mix\(dq\(aq
 ytmusic\-assistant \-\-dry\-run \(aqImport all playlists from \(dq~/Downloads/spotify.zip\(dq\(aq
 .fi
+.SS "Complete listening history (excluding dislikes)"
+Collect all available Last.fm, ListenBrainz, Limusic and YouTube Music listening records, exclude explicit song-level dislikes across available sources, deduplicate title/artist identities and download verified YouTube Music songs through the normal throttled, resumable audio pipeline. YouTube Music history and cached Limusic ratings may be incomplete; a ListenBrainz ZIP lacks feedback unless a live account is also configured. Resume re-reads histories but retains saved download progress. Use a preview first.
+.nf
+ytmusic\-assistant \-\-dry\-run \(aqDownload all songs I have ever listened to\(aq
+ytmusic\-assistant \(aqDownload all songs I have ever listened to (except dislikes)\(aq
+ytmusic\-assistant \-\-lastfm\-file "$HOME/lastfm-history.csv" \-\-listenbrainz\-file "$HOME/listenbrainz-history.zip" \(aqDownload all songs I have ever listened to\(aq
+ytmusic\-assistant \-\-resume
+.fi
 .SS "Last.fm history and genre cache"
 .nf
 ytmusic\-assistant \(aqList all my loved tracks on Last.fm\(aq

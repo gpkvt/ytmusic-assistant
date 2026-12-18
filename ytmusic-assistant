@@ -27,6 +27,7 @@ from ytmusic_download import read_lastfm_config, MusicGenreResolver
 from ytmusic_download import begin_request_metrics, measured_request, finish_request_metrics, provider_request_slot, ProviderDeferred
 from ytmusic_download import refresh_lastfm_taste, refresh_lastfm_loved_taste, refresh_limusic_taste, taste_context
 from ytmusic_reports import report_plan, export_report
+from ytmusic_listening import listening_history_request, download_listening_history
 from ytmusic_download import listenbrainz_plan, refresh_listenbrainz_taste, limusic_database_path, limusic_taste_request
 from ytmusic_download import collect_taste_profiles, check_taste_cancelled, save_taste_profiles
 from ytmusic_download import progress_print as print, progress_input as input, status_print
@@ -3318,6 +3319,16 @@ def lastfm_plan(command):
     return action, count, title
 
 
+def execute_listening_download(yt, args, confirm=input):
+    """Match lifetime listening history without starting the local AI model."""
+    return download_listening_history(
+        yt, args, CONFIG,
+        lambda: (iter_lastfm_csv(args.lastfm_file, "all")
+                 if getattr(args, "lastfm_file", None) is not None
+                 else iter_lastfm_live("all")),
+        _download_audio, confirm)
+
+
 def all_taste_request(command):
     return bool(re.fullmatch(r"refresh\s+taste(?:\s+(?:status|from\s+all(?:\s+services)?))?[.!]?",
                              command.strip(), re.I))
@@ -4779,7 +4790,7 @@ def _main(*, json_output=False):
     parser = (JsonArgumentParser if json_output else TerminalArgumentParser)(
         description=__doc__, epilog=f"ytmusic-assistant {application_version()}")
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
-    parser.add_argument('command', nargs='*', help='Music request (omit on a terminal to open the command picker), including Search for QUERY, Get my Steam favs, Get my Letterboxd favs, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Remove disliked songs, Playlist cleanup, Replace instrumental versions, Generate playlist covers, Add all local playlists to YouTube Music, Sync playlists bidirectionally with YouTube Music and Clean resume, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
+    parser.add_argument('command', nargs='*', help='Music request (omit on a terminal to open the command picker), including Download all songs I have ever listened to, Search for QUERY, Get my Steam favs, Get my Letterboxd favs, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Remove disliked songs, Playlist cleanup, Replace instrumental versions, Generate playlist covers, Add all local playlists to YouTube Music, Sync playlists bidirectionally with YouTube Music and Clean resume, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
@@ -4917,6 +4928,10 @@ def maintenance_resume_recipe(args, command):
         return operation_resume_recipe("instrumental-replacement", args)
     if _missing_metadata_request(command):
         return operation_resume_recipe("missing-metadata", args)
+    if listening_history_request(command):
+        return operation_resume_recipe(
+            "listening-download", args,
+            history_auth=str(Path(args.auth).expanduser().absolute()))
     if all_taste_request(command):
         return operation_resume_recipe("taste-all", args)
     if limusic_taste_request(command):
@@ -4969,6 +4984,12 @@ def restore_operation_args(args, recipe):
     if (recipe["kind"].startswith("disliked-") or recipe["kind"] in {"artist-delete", "playlist-delete", "playlist-cleanup", "instrumental-replacement"}) and args.dry_run:
         raise AssistantError("Use --resume for the original approved scope; "
                              "use the original command with --dry-run for a fresh read-only preview.")
+    if recipe["kind"] == "listening-download":
+        saved = Path(recipe["options"]["history_auth"])
+        supplied = Path(args.auth).expanduser().absolute()
+        if supplied not in ((CONFIG / "browser.json").absolute(), saved):
+            raise AssistantError("Resume must use the original YouTube Music authentication path.")
+        args.auth = saved
     if (recipe["kind"] == "orphans" or recipe["kind"].startswith("disliked-")) and "orphan_auth" in recipe["options"]:
         saved = Path(recipe["options"]["orphan_auth"])
         supplied = getattr(args, "auth", None)
@@ -5017,6 +5038,7 @@ COMMAND_PICKER = (
         ("Download ranked albums", "Download the ", "Count, ranking and artist (e.g. 3 most successful albums by Muse)"),
         ("Download playlist", "Download playlist ", "Playlist name or link"),
         ("Download liked songs", "Download all my liked songs", ""),
+        ("Download complete listening history", "Download all songs I have ever listened to", ""),
         ("Download from URL", "Download ", "YouTube Music URL"),
         ("Download Last.fm loved tracks", "Download all my liked songs on Last.fm", ""),
         ("Download recent Last.fm tracks", "Download the last ", "Count followed by Last.fm tracks (e.g. 25 Last.fm tracks)"),
@@ -5469,7 +5491,7 @@ def _run_main_impl(args, parser):
         limusic_taste = limusic_taste_request(command)
         report = report_plan(command)
         listenbrainz = listenbrainz_plan(command)
-        if args.listenbrainz_file is not None and not (listenbrainz or (report and report[2] == "listenbrainz")):
+        if args.listenbrainz_file is not None and not (listenbrainz or listening_history_request(command) or (report and report[2] == "listenbrainz")):
             raise AssistantError("--listenbrainz-file requires a ListenBrainz export taste refresh or listening report.")
         if listenbrainz:
             if (args.refresh_tag_cache or args.refresh_genres or args.hardlink_identical or
@@ -5495,7 +5517,7 @@ def _run_main_impl(args, parser):
             return 0
         if args.stats_timezone is not None or args.stats_output is not None:
             raise AssistantError("--stats-timezone and --stats-output require a listening report command.")
-        if args.limusic_db is not None and not limusic_taste:
+        if args.limusic_db is not None and not (limusic_taste or listening_history_request(command)):
             raise AssistantError("--limusic-db requires Refresh Limusic taste.")
         if limusic_taste:
             if (args.refresh_tag_cache or args.refresh_genres or args.hardlink_identical or
@@ -5537,7 +5559,7 @@ def _run_main_impl(args, parser):
                 execute_soundtracks(None, None, soundtrack, args, input)
                 return 0
         lastfm = lastfm_plan(command)
-        if args.lastfm_file is not None and not lastfm:
+        if args.lastfm_file is not None and not (lastfm or listening_history_request(command)):
             raise AssistantError('--lastfm-file requires a Last.fm history command.')
         if lastfm and (args.refresh_tag_cache or args.refresh_genres or args.hardlink_identical or args.complete_albums is not None or args.db_limit is not None or args.db_offset is not None):
             raise AssistantError('Last.fm history commands cannot be combined with maintenance or database flags.')
@@ -5586,6 +5608,8 @@ def _run_main_impl(args, parser):
             yt = YTMusic(auth_text if auth_text is not None else str(args.auth))
             if auth_text is not None:
                 configure_catalogue_reads(yt, auth_text, YTMusic)
+        if listening_history_request(command):
+            return execute_listening_download(yt, args, input) or 0
         if bidirectional_playlist_request(command):
             return sync_library_playlists(yt, args, input) or 0
         local_import = local_playlist_import_plan(command)
@@ -5683,6 +5707,8 @@ def execute(yt, model, command, args, confirm=input):
         playlist = _delete_playlist_request(command)
         if playlist is not None:
             return _delete_local_playlist(playlist, args, confirm, config=CONFIG)
+        if listening_history_request(command):
+            return execute_listening_download(yt, args, confirm)
         if all_taste_request(command):
             return refresh_all_taste(args)
         listenbrainz = listenbrainz_plan(command)

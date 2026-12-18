@@ -12,7 +12,7 @@ _ytmusic_assistant_requests() {
         'Add all local playlists to YouTube Music' 'Add local playlist' 'Import all local playlists' 'Sync playlists bidirectionally with YouTube Music'
         'Download song' 'Download album' 'Download albums' 'Download all albums by'
         'Download all releases by' 'Download the complete discography of' 'Download artist'
-        'Download playlist' 'Download all my liked songs' 'Download retry file' 'Complete all albums'
+        'Download playlist' 'Download all my liked songs' 'Download all songs I have ever listened to' 'Download retry file' 'Complete all albums'
         'Download all my liked songs on Last.fm' 'Download soundtracks of my favorite Steam games'
         'Download soundtracks of my liked movies on Letterboxd'
         'Get my Steam favs' 'Get my Letterboxd favs' 'List my Steam favs' 'List my Letterboxd favs'

@@ -420,6 +420,30 @@ ytmusic-assistant --dry-run 'Import all playlists from "~/Downloads/spotify.zip"
 
 Remove `--dry-run` to apply the verified import after confirmation. Imports merge into uniquely named editable destinations; the existing visibility and privacy rules still apply. See [Import playlists](playlists.md#import-playlists) for setup and supported source formats.
 
+### Download available listening-history songs, excluding dislikes
+
+Download each distinct song observed in configured Last.fm, ListenBrainz and Limusic histories and available YouTube Music history. The operation reads full paginated Last.fm history or a selected CSV, full ListenBrainz listening history (live pagination or a selected ZIP), all available Limusic playback records and the YouTube Music history view. It deduplicates exact normalized title/artist-credit pairs, excludes explicitly disliked songs across all available feedback sources, validates YouTube Music catalogue matches and uses the ordinary checked, throttled, resumable song downloader. It does **not** download all albums, infer plays from loved tracks, overwrite existing audio or require local AI.
+
+#### Preview, download and resume
+
+```bash
+ytmusic-assistant --dry-run 'Download all songs I have ever listened to'
+ytmusic-assistant 'Download all songs I have ever listened to (except dislikes)'
+ytmusic-assistant --yes 'Download all songs I have ever listened to'
+ytmusic-assistant --resume
+```
+
+#### Supply complete local histories
+
+```bash
+ytmusic-assistant --lastfm-file "$HOME/lastfm-history.csv" --listenbrainz-file "$HOME/listenbrainz-history.zip" 'Download all songs I have ever listened to'
+ytmusic-assistant --limusic-db "$HOME/.local/share/com.limusic.desktop/limusic.sqlite" --dry-run 'Download all songs I have ever listened to'
+```
+
+A configured source failure stops the batch before downloading, so missing dislike evidence cannot silently be treated as permission to download. Last.fm live history can require account/API access; its CSV input is an alternative. A ListenBrainz ZIP contains listens but not its explicit hate feedback: configure ListenBrainz credentials for those checks or accept that other providers' known dislikes are the only filter. Limusic ratings are playback-time snapshots. YouTube Music history and library rating reads are partial API views and are **not proof of an exhaustive lifetime history or complete dislike collection**. Album labels and artist credits can differ across providers; unmatched or ambiguous recordings are reported rather than silently substituted. Local media may already exist under another catalogue ID or album edition; the downloader checks destination audio but does not perform cross-album identity deduplication.
+
+The operation's private resume recipe retains source paths and original YouTube Music authentication path, not raw listening events. A resumed source-discovery phase starts again from current provider data; the separately checkpointed download phase retains verified target IDs and interrupted work. `--dry-run` writes neither checkpoints nor audio. Full histories can be large and provider rate limits still apply.
+
 ### Last.fm history and genre cache
 
 #### List loved tracks or recent completed scrobbles
