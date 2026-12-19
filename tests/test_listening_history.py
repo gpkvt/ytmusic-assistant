@@ -98,7 +98,7 @@ def test_lastfm_album_evidence_and_no_model(listening, tmp_path):
     args = settings(lastfm_file=tmp_path / "history.csv")
     code = listening.download_listening_history(
         yt, args, tmp_path / "config",
-        lambda: iter([("Track", ["Recording Artist"], "Actual Album")]),
+        lambda: (row for row in [("Track", ["Recording Artist"], "Actual Album")]),
         called)
     assert code == 0
     assert called.call_args.kwargs["targets_override"] == [
@@ -114,7 +114,7 @@ def test_unmatched_recording_does_not_download(listening, tmp_path):
     with pytest.raises(listening.DownloadError, match="No matching YouTube Music songs"):
         listening.download_listening_history(
             yt, settings(lastfm_file=tmp_path / "history.csv"), tmp_path / "config",
-            lambda: iter([("Track", ["Recording Artist"], "Actual Album")]),
+            lambda: (row for row in [("Track", ["Recording Artist"], "Actual Album")]),
             called)
     called.assert_not_called()
 
@@ -128,7 +128,7 @@ def test_ambiguous_song_editions_are_not_guessed(listening, tmp_path):
     with pytest.raises(listening.DownloadError, match="No matching YouTube Music songs"):
         listening.download_listening_history(
             yt, settings(lastfm_file=tmp_path / "history.csv"), tmp_path / "config",
-            lambda: iter([("Track", ["Recording Artist"], "Actual Album")]),
+            lambda: (row for row in [("Track", ["Recording Artist"], "Actual Album")]),
             called)
     called.assert_not_called()
 
