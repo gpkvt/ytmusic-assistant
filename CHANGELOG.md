@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-- Make calendar listening-report rankings freely adjustable in the browser, independently for artists, albums, tracks and known genres. Show ten initially, support any positive count or all observed entries, and retain offline privacy, accessible charts and bounded overview indexing.
-
 - Download distinct songs from all accessible lifetime listening histories (Last.fm, ListenBrainz, Limusic and YouTube Music), excluding known explicit dislikes. Reject ambiguous recordings and configured source failures before downloading; history and feedback coverage is partial, and a ListenBrainz ZIP alone contains no hate feedback. Resume discovery from current sources and retain separate download checkpoints; support confirmation, dry-run and JSON.
 
 - Generate offline 600×600 JPEG playlist cover collages from up to four distinct existing album covers, with source-digest sidecars, album and artist-photo fallback exclusion, preview, confirmation, no-overwrite publication and managed resume. No remote artwork upload or new image downloads.
