@@ -47,7 +47,7 @@ def test_release_artifacts(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     for name in ("VERSION", "PR_NUMBER", "README.md", "AGENTS.md", "CHANGELOG.md", "Makefile",
-                 "install.sh", "ytmusic-assistant", "ytmusic_download.py", "ytmusic_reports.py", "sync_mp3.py", "requirements.txt",
+                 "install.sh", "ytmusic-assistant", "ytmusic_download.py", "ytmusic_listening.py", "ytmusic_reports.py", "sync_mp3.py", "requirements.txt",
                  "completions/_ytmusic-assistant", "man/ytmusic-assistant.1",
                  "requirements-docs.txt", "mkdocs.yml", ".gitignore",
                  "docs/index.md", "scripts/build-release.sh", ".github/workflows/release.yml",
@@ -74,6 +74,7 @@ def test_release_artifacts(tmp_path):
     run("dpkg-deb", "-x", str(deb), str(extracted))
     share = extracted / "usr/share/ytmusic-assistant"
     assert (share / "VERSION").read_text().strip() == version
+    assert (share / "ytmusic_listening.py").read_bytes() == (ROOT / "ytmusic_listening.py").read_bytes()
     assert (extracted / "usr/bin/ytmusic-assistant-setup").is_file()
     completion = extracted / "usr/share/zsh/vendor-completions/_ytmusic-assistant"
     assert completion.read_bytes() == (ROOT / "completions/_ytmusic-assistant").read_bytes()
@@ -85,6 +86,7 @@ def test_release_artifacts(tmp_path):
     with tarfile.open(archive, "r:gz") as tar:
         names = tar.getnames()
         assert f"ytmusic-assistant-{version}/VERSION" in names
+        assert f"ytmusic-assistant-{version}/ytmusic_listening.py" in names
         assert f"ytmusic-assistant-{version}/PR_NUMBER" in names
         assert f"ytmusic-assistant-{version}/completions/_ytmusic-assistant" in names
         assert f"ytmusic-assistant-{version}/man/ytmusic-assistant.1" in names
