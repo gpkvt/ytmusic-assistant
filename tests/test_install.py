@@ -64,6 +64,7 @@ def test_install_and_reinstall_preserve_config(tmp_path, env):
     (repo / "ytmusic_download.py").write_text("# mocked application\n")
     (repo / "requirements.txt").write_text("")
     (repo / "ytmusic_reports.py").write_text("# mocked reports\n")
+    (repo / "ytmusic_listening.py").write_text("# mocked listening history\n")
     (repo / "sync_mp3.py").write_text("# mocked MP3 helper\n")
     (repo / "man").mkdir()
     shutil.copyfile(INSTALLER.parent / "man/ytmusic-assistant.1", repo / "man/ytmusic-assistant.1")
@@ -119,6 +120,7 @@ exec "$TEST_REAL_PYTHON" "$@"
         assert manual.read_bytes() == (repo / "man/ytmusic-assistant.1").read_bytes()
         assert manual.stat().st_mode & 0o777 == 0o644
         assert not (Path(env["HOME"]) / ".zshrc").exists()
+        assert (Path(env["HOME"]) / ".local/share/ytmusic-assistant/ytmusic_listening.py").read_bytes() == (repo / "ytmusic_listening.py").read_bytes()
         assert (Path(env["HOME"]) / ".local/share/ytmusic-assistant/VERSION").read_text() == (repo / "VERSION").read_text()
         assert (Path(env["HOME"]) / ".local/share/ytmusic-assistant/PR_NUMBER").read_text() == (repo / "PR_NUMBER").read_text()
 

@@ -55,7 +55,8 @@ def test_inspect_counts_columns_and_missing_tables(config, capsys):
 
 def test_search_unicode_and_field_filter(config, capsys):
     assert [row["title"] for row in records(run(config, "Search database audio-tags artist:BJÖRK", capsys))] == ["Jóga"]
-    assert records(run(config, "Search database audio_tags title:Muse", capsys)) == []
+    assert [row["title"] for row in records(run(config, "Search database audio_tags title:Muse", capsys))] == ["Muscle Museum"]
+    assert records(run(config, "Search database audio_tags title:BJÖRK", capsys)) == []
     assert len(records(run(config, "Search database audio_tags artist:MUSE", capsys))) == 2
 
 
@@ -445,10 +446,10 @@ def test_live_loved_refresh_dispatch(assistant, config, monkeypatch, capsys):
     monkeypatch.setattr(assistant, "CONFIG", config)
     monkeypatch.setattr(assistant, "lastfm_live", Mock(return_value=loved))
 
-    def history(count):
-        assert count == "all"
-        yield loved[0]
-        yield loved[0]
+    def history(count, *, dated=False):
+        assert count == "all" and dated
+        yield (1704067200, *loved[0], None)
+        yield (1704067201, *loved[0], None)
 
     monkeypatch.setattr(assistant, "iter_lastfm_live", history)
     assistant.execute_lastfm(None, None, ("refresh", None, "Loved"),
