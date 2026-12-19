@@ -1179,8 +1179,6 @@ The local model uses cached taste hints, with explicit Last.fm loved tracks prio
 
 ### Calendar listening reports
 
-Open a newly generated HTML report and enter any positive whole number in the ranking-item field for artists, albums, tracks or known genres, independently. Select **All** to show every observed entry in that category. The default is ten items; the controls work offline without refreshing the history. Existing reports are not rewritten.
-
 ```bash
 ytmusic-assistant 'Export weekly stats website for 2026-W48 from Last.fm'
 ytmusic-assistant 'Export monthly stats website for 2026-11 from Limusic'
