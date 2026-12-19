@@ -33,7 +33,7 @@ def test_all_cli_options_are_completed():
                 expected.update("--no-" + f[2:] for f in flags if f.startswith("--"))
     source = COMPLETION.read_text()
     specs = source.split("\n_arguments ", 1)[1].split("\n", 1)[1]
-    actual = set(re.findall(r"(?<![\w-])(?:--[a-z][a-z-]+|-[a-z])(?=[^\w-]|$)", specs))
+    actual = set(re.findall(r"(?<![\w-])(?:--[a-z][a-z0-9-]+|-[a-z])(?=[^\w-]|$)", specs))
     assert actual == expected
 
 
