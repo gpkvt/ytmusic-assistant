@@ -1,7 +1,5 @@
 """Private, offline calendar-period listening reports. No raw history persisted."""
 from collections import Counter
-from base64 import b64encode
-from hashlib import sha256
 from contextlib import closing
 from datetime import date, datetime, time as midnight, timedelta, timezone
 from html import escape, unescape
@@ -326,74 +324,6 @@ def period_taste_prose(current, previous, *, comparison_limited=False):
     return " ".join(parts)
 
 
-# Fixed, local-only script; the CSP permits exactly this code, not arbitrary scripts.
-RANKING_SCRIPT = """(() => {
-    "use strict";
-    const rankings = JSON.parse(document.getElementById("ranking-data").textContent);
-    const svgNS = "http://www.w3.org/2000/svg";
-    const number = new Intl.NumberFormat("en-US");
-    function element(tag, className, value) {
-        const node = document.createElement(tag);
-        if (className) node.className = className;
-        if (value !== undefined) node.textContent = value;
-        return node;
-    }
-    function bar(value, maximum) {
-        const svg = document.createElementNS(svgNS, "svg");
-        for (const [name, val] of Object.entries({
-            class: "bar-svg", width: "100%", height: "8", viewBox: "0 0 100 100",
-            preserveAspectRatio: "none", "aria-hidden": "true", focusable: "false"
-        })) svg.setAttribute(name, val);
-        for (const [width, fill] of [[100, "#344448"],
-            [value > 0 ? Math.max(0.5, 100 * value / maximum) : 0, "#74e0bd"]]) {
-            const rect = document.createElementNS(svgNS, "rect");
-            rect.setAttribute("width", width.toFixed(4));
-            rect.setAttribute("height", "100");
-            rect.setAttribute("fill", fill);
-            svg.append(rect);
-        }
-        return svg;
-    }
-    for (const section of document.querySelectorAll("[data-ranking]")) {
-        const rows = rankings[section.dataset.ranking];
-        if (!Array.isArray(rows) || !rows.length) continue;
-        const input = section.querySelector("input");
-        const list = section.querySelector(".barlist");
-        const status = section.querySelector(".ranking-status");
-        let shown = Math.min(10, rows.length);
-        function update(count) {
-            if (!Number.isSafeInteger(count) || count < 1) {
-                input.value = shown;
-                return;
-            }
-            const limit = Math.min(count, rows.length);
-            const fragment = document.createDocumentFragment();
-            for (let index = 0; index < limit; index++) {
-                const [name, value] = rows[index];
-                const row = element("div", "barrow");
-                const rail = element("div", "rail");
-                rail.append(bar(value, rows[0][1] || 1));
-                row.append(element("span", "", name), rail,
-                           element("b", "", number.format(value)));
-                fragment.append(row);
-            }
-            list.replaceChildren(fragment);
-            shown = limit;
-            input.value = limit;
-            status.textContent = "Showing " + number.format(limit) + " of " +
-                                 number.format(rows.length);
-        }
-        input.addEventListener("change", () => update(input.valueAsNumber));
-        input.addEventListener("keydown", event => {
-            if (event.key === "Enter") update(input.valueAsNumber);
-        });
-        section.querySelector(".ranking-all").addEventListener("click", () => update(rows.length));
-        section.querySelector(".ranking-controls").hidden = false;
-    }
-})();"""
-RANKING_DATA_MARKER = "<!-- ytmusic-assistant: ranking-data v1 -->"
-
-
 def render_report(kind, label, source, zone_name, previous_day, start, end, partial, previous, current,
                   *, coverage_note="", comparison_limited=False):
     def safe(value):
@@ -433,24 +363,11 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
                 'viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" focusable="false">'
                 f'{rail}<rect {geometry} fill="#74e0bd"/></svg>')
 
-    def bars(title, rows, *, ranking=None):
+    def bars(title, rows):
         maximum = max((value for _, value in rows), default=0) or 1
-        if not rows:
-            return f'<section><h2>{safe(title)}</h2><p>No data in this period.</p></section>'
-        controls = ""
-        attributes = ""
-        if ranking is not None:
-            attributes = f' data-ranking="{ranking}"'
-            initial = min(10, len(rows))
-            controls = (
-                f'<div class="ranking-controls" hidden><label for="rank-{ranking}">Ranking items</label>'
-                f'<input id="rank-{ranking}" type="number" min="1" max="{len(rows)}" step="1" value="{initial}">'
-                '<button type="button" class="ranking-all">All</button>'
-                f'<small class="ranking-status" aria-live="polite">Showing {number(initial)} of {number(len(rows))}</small></div>')
-            rows = rows[:initial]
         content = "".join(f'<div class="barrow"><span>{safe(name)}</span><div class="rail">{bar_svg(value, maximum)}</div><b>{number(value)}</b></div>'
                           for name, value in rows)
-        return f'<section{attributes}><h2>{safe(title)}</h2>{controls}<div class="barlist">{content}</div></section>'
+        return f'<section><h2>{safe(title)}</h2><div class="barlist">{content}</div></section>' if content else f'<section><h2>{safe(title)}</h2><p>No data in this period.</p></section>'
 
     def columns(title, rows):
         maximum = max((value for _, value in rows), default=0) or 1
@@ -486,20 +403,12 @@ def render_report(kind, label, source, zone_name, previous_day, start, end, part
         activity = [(calendar.month_abbr[month], sum(value for day, value in current.days.items() if day.month == month)) for month in range(1, 13)]
     else:
         activity = [((start + timedelta(days=offset)).strftime("%d %b"), current.days[start + timedelta(days=offset)]) for offset in range(days)]
-    rankings = {
-        category: current.top(category, counter, limit=None)
-        for category, counter in (("artist", current.artists), ("album", current.albums),
-                                  ("track", current.tracks), ("genre", current.genres))
-    }
-    cards = "".join(bars(title, rankings[category], ranking=category) for category, title in (
-        ("artist", "Top artists"), ("album", "Top albums"),
-        ("track", "Top tracks"), ("genre", "Top known genres")))
-    # Only aggregate display labels and counts are embedded; escape '<' so a
-    # malicious music label cannot close the inert JSON script element.
-    ranking_data = json.dumps({category: [(progress_text(name, 220), count) for name, count in rows]
-                               for category, rows in rankings.items()}, ensure_ascii=True,
-                              separators=(",", ":")).replace("<", "\\u003c")
-    ranking_hash = b64encode(sha256(RANKING_SCRIPT.encode("utf-8")).digest()).decode("ascii")
+    cards = "".join([
+        bars("Top artists", current.top("artist", current.artists)),
+        bars("Top albums", current.top("album", current.albums)),
+        bars("Top tracks", current.top("track", current.tracks)),
+        bars("Top known genres", current.top("genre", current.genres)),
+    ])
     artist_overlap, artist_detail = period_overlap(current.artists, previous.artists)
     track_overlap, track_detail = period_overlap(current.tracks, previous.tracks)
     taste = "".join([
@@ -529,10 +438,6 @@ a{color:#74e0bd}p,small{color:#a5b7b2}small{display:block;font-size:13px}.eyebro
 .barlist{display:grid;grid-template-columns:minmax(0,2fr) minmax(36px,1fr) max-content;gap:10px 12px;align-items:center;font-size:13px}
 .barrow{display:contents}.barrow b{text-align:right;font-variant-numeric:tabular-nums}
 .barrow span{overflow-wrap:anywhere}.rail{height:8px;min-width:0;border-radius:6px;overflow:hidden}
-.ranking-controls:not([hidden]){display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 16px;font-size:13px}
-.ranking-controls input,.ranking-controls button{font:inherit;color:inherit;background:#263437;border:1px solid #607b76;border-radius:5px;padding:5px 8px}
-.ranking-controls input{width:7em}.ranking-controls button{cursor:pointer}.ranking-status{margin-left:auto}
-.ranking-controls :focus-visible{outline:2px solid #74e0bd;outline-offset:2px}
 .bar-svg{display:block;width:100%}.rail .bar-svg{height:8px}
 .columns{height:136px;display:flex;align-items:stretch;gap:3px;border-bottom:1px solid #49635e;padding-bottom:3px}
 .columns div{flex:1 1 0;min-width:0}.columns .bar-svg{height:132px}
@@ -542,7 +447,7 @@ details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-ch
 """
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-{ranking_hash}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>{safe(label)} · Listening report</title><style>{css}</style></head><body><main>
 <header><nav><a href="index.html">All listening reports</a></nav><div class="eyebrow">YTMusic Assistant · {safe(source)}</div><h1>Your {safe(kind)} in music</h1>
 <p>{start.isoformat()} — {(end-timedelta(days=1)).isoformat()} · {safe(zone_name)}{safe(note)}</p>
@@ -558,9 +463,6 @@ details{margin-top:12px;color:#a5b7b2}table{width:100%;font-size:13px}td:last-ch
 <h3>Your favourites this period</h3><div class="charts">{cards}</div>
 <h3>Taste across your own periods</h3><div class="grid">{taste}</div>
 <footer>Private local report. Track and album counts use normalized names and credits, not verified recording IDs. Limusic artist counts use linked IDs when available and unambiguous name matching, with the lead artist for plain credits. Genre counts may overlap. Missing albums and genre evidence are not inferred. No comparisons with other accounts. {safe(f"Limusic: {current.events:,} recorded events, {current.events-current.plays:,} excluded from music rankings.") if source == "Limusic" else safe(listenbrainz_note) if listenbrainz_note else "Only completed scrobbles in the supplied history are counted; actual listening time is unavailable."} Source coverage may be incomplete.</footer>
-{RANKING_DATA_MARKER}
-<script type="application/json" id="ranking-data">{ranking_data}</script>
-<script>{RANKING_SCRIPT}</script>
 </main></body></html>"""
 
 
@@ -1170,22 +1072,15 @@ REPORT_SOURCES = {"Last.fm", "Last.fm CSV", "Limusic", "ListenBrainz",
                   "ListenBrainz ZIP", "ListenBrainz live sample"}
 
 
-def read_report_html(path, *, calendar_prefix=False):
+def read_report_html(path):
     """Bounded, non-following reads of regular HTML files only."""
-    limit = 2 * 1024 * 1024
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or (info.st_size > limit and not calendar_prefix):
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024 * 1024:
             raise ValueError("Not a bounded regular HTML file")
-        data = stream.read(limit + 1)
-        if calendar_prefix:
-            # Calendar reports put their aggregate summary before the potentially
-            # large ranking payload. The index never needs to parse that payload.
-            boundary = data.find(RANKING_DATA_MARKER.encode("ascii"))
-            if boundary >= 0 and data[:boundary].rstrip().endswith(b"</footer>"):
-                data = data[:boundary]
-        if len(data) > limit:
+        data = stream.read(2 * 1024 * 1024 + 1)
+        if len(data) > 2 * 1024 * 1024:
             raise ValueError("Oversized HTML file")
         return data.decode("utf-8")
 
@@ -1274,7 +1169,7 @@ def publish_taste_cloud(output, html):
 def overview_report(path):
     """Read only known aggregate fields, including legacy generated reports."""
     try:
-        html = read_report_html(path, calendar_prefix=True)
+        html = read_report_html(path)
     except (OSError, ValueError):
         return None
     profiles = taste_cloud_info(html)
