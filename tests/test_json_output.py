@@ -69,7 +69,7 @@ def test_resume_without_checkpoint_fails_before_auth(assistant, monkeypatch, tmp
     monkeypatch.setattr(assistant, "CONFIG", tmp_path)
     code, payload, err = invoke(assistant, monkeypatch, capsys, "--json", "--resume")
     assert code == 1 and not payload["ok"]
-    assert "No saved download resume checkpoint found" in err
+    assert "No saved download or maintenance resume checkpoint found" in err
 
 
 def test_json_operational_failure(assistant, monkeypatch, capsys):
