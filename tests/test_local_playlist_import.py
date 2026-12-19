@@ -22,7 +22,7 @@ def library(root):
     audio = root / "Artist" / "Album" / "Song.webm"
     audio.parent.mkdir(parents=True)
     audio.write_bytes(b"synthetic audio")
-    album = manifest(root, "Artist/Album/Album.m3u", "./Song.webm\n")
+    album = manifest(root, "Artist/Album/Album.m3u", "#EXTM3U\n./Song.webm\n")
     mix = manifest(root, "Playlists/Mix.m3u8",
                    "#EXTM3U\n#EXTINF:42,Artist - Song\n../Artist/Album/Song.webm\n"
                    "#EXTINF:42,Artist - Song\n../Artist/Album/Song.webm\n")
