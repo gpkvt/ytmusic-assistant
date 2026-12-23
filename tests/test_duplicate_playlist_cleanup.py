@@ -358,3 +358,57 @@ def test_tail_tolerance_caps_combined_unmatched_tracks(assistant, capsys):
     output = capsys.readouterr().out
     assert "Delete near-duplicate" not in output
     assert "Deletion candidates:           0" in output
+
+
+def test_rejected_delete_response_is_nonfatal_and_later_candidates_continue(assistant, monkeypatch):
+    yt = Mock()
+    library = [
+        playlist("PLkeep", "Keeper", owned=True),
+        playlist("PLfirst", "First copy", owned=True),
+        playlist("PLsecond", "Second copy", owned=True),
+    ]
+    yt.get_library_playlists.side_effect = [
+        library, library, library, library,
+        [library[0], library[1]],
+    ]
+    tracks = {"tracks": [{"videoId": "abcdefghijk"}]}
+    yt.get_playlist.side_effect = [tracks, tracks, tracks, tracks, tracks, tracks, tracks]
+    yt.delete_playlist.side_effect = [
+        {"status": "STATUS_FAILED"},
+        {"status": "STATUS_SUCCEEDED"},
+    ]
+    results = []
+    monkeypatch.setattr(assistant, "record_json_result", lambda kind, data: results.append((kind, data)))
+    monkeypatch.setattr(assistant, "status_print", lambda *args, **kwargs: None)
+
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=False, yes=True))
+
+    assert [call.args[0] for call in yt.delete_playlist.call_args_list] == [
+        "PLfirst", "PLsecond"
+    ]
+    report = results[0][1]
+    assert report["deleted"] == 1
+    assert report["failed_deletions"] == [
+        {"playlist_id": "PLfirst", "response_status": "STATUS_FAILED"}
+    ]
+
+
+def test_unexpected_delete_response_is_accepted_when_library_confirms_absence(assistant, monkeypatch):
+    yt = Mock()
+    library = [
+        playlist("PLkeep", "Keeper", owned=True),
+        playlist("PLcopy", "Copy", owned=True),
+    ]
+    yt.get_library_playlists.side_effect = [library, library, []]
+    tracks = {"tracks": [{"videoId": "abcdefghijk"}]}
+    yt.get_playlist.side_effect = [tracks, tracks, tracks, tracks]
+    yt.delete_playlist.return_value = {"status": "UNEXPECTED_STATUS"}
+    results = []
+    monkeypatch.setattr(assistant, "record_json_result", lambda kind, data: results.append((kind, data)))
+    monkeypatch.setattr(assistant, "status_print", lambda *args, **kwargs: None)
+
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=False, yes=True))
+
+    assert yt.delete_playlist.call_count == 1
+    assert results[0][1]["deleted"] == 1
+    assert results[0][1]["failed_deletions"] == []

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep duplicate-playlist cleanup running when YouTube Music returns an unexpected deletion status: verify each result against a fresh library listing, continue after confirmed non-deletions, and never retry a remote deletion automatically.
+
 - Allow configurable near-duplicate playlist matching when differences are confined to a small ordered suffix (default three tracks); retain the longer playlist, recheck the exact sequence and ownership before deletion, and keep interior differences strict.
 
 - Treat a playlist as redundant when all its track occurrences are contained in a more complete playlist, not only when two playlists have identical contents. Keep the most complete copy, preserve repeated-track multiplicity, and recheck the containment relationship before deletion.
