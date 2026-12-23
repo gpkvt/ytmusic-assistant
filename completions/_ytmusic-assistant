@@ -57,7 +57,7 @@ _arguments -s -S \
     '--auth=[YouTube Music request-header JSON]:authentication file:_files' \
     '--timeout=[Local AI timeout in seconds]:seconds:' \
     '--dry-run[Preview without changes]' \
-    '--duplicate-playlist-tolerance=[Trailing track differences allowed]:tracks:(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)' \\
+    '--duplicate-playlist-tolerance=[Trailing track differences allowed]:tracks:(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)' \
     '--no-progress[Disable live terminal progress]' \
     '(--no-resume --no-resume-notice)'{--no-resume,--no-resume-notice}'[Suppress automatic resume and notices]' \
     '--graph-interval=[Graph sampling interval]:seconds:' \
