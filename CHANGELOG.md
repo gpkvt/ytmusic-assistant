@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Retry transient duplicate-playlist track reads up to three times. If a playlist remains unreadable, skip its entire normalized-title group while continuing independent verified groups; never treat unreadable contents as empty or delete based on incomplete evidence.
+- Report duplicate-playlist scan coverage, unreadable playlists, excluded title groups, duplicate groups and deletion candidates. Mark partial scans INCOMPLETE with a nonzero exit status and structured JSON details, while still allowing independently verified duplicate groups to be previewed or cleaned. Include the last read failure reason; never treat unreadable contents as empty or delete based on incomplete evidence.
 
 - Retry transient playlist read-back errors and delayed track visibility up to three times using read-only requests; never replay a playlist mutation, and distinguish persistent read failures from confirmed content mismatches.
 
