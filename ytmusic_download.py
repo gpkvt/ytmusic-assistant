@@ -947,7 +947,8 @@ class Progress:
     @classmethod
     def deferred_output_owner(cls):
         """Find the phase buffer even inside a nested album or worker scope."""
-        if cls._session_root is not None:
+        if (cls._session_root is not None and cls._operation is not None
+                and isinstance(cls._operation.diagnostics, SessionMessageHistory)):
             return cls._session_root
         current = cls._current
         while current is not None:
