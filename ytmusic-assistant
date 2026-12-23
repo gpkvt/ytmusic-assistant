@@ -3168,12 +3168,14 @@ def list_library_playlists(yt, *, numbered=False):
         or not p['title'].strip() for p in playlists
     ):
         raise AssistantError('Unexpected playlist library response; could not verify the full list.')
-    for playlist in playlists:
+    for index, playlist in enumerate(playlists, 1):
         title = ''.join(ch if ch.isprintable() else ' ' for ch in playlist['title'])
-        print(title)
+        print(f'{index:>4}  {title}' if numbered else title)
     command_summary(f'Total playlists: {len(playlists)}')
     record_json_result("playlists", {"count": len(playlists),
-                                     "playlists": [{"title": p["title"]} for p in playlists]})
+                                     "playlists": ([{"numeric_id": i, "title": p["title"]}
+                                                   for i, p in enumerate(playlists, 1)]
+                                                  if numbered else [{"title": p["title"]} for p in playlists])})
 
 
 def merge_playlist_plan(command):
