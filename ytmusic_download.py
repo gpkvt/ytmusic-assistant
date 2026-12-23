@@ -4720,7 +4720,45 @@ def interactive_album_targets(original):
     return wrapped
 
 
+def all_playlists_request(command):
+    """Recognize explicit requests to download every playlist in the user's library."""
+    return bool(re.fullmatch(
+        r"\\s*(?:please\\s+)?download\\s+(?:(?:all|every)\\s+)?"
+        r"(?:my\\s+)?playlists(?:\\s+(?:from|in)\\s+(?:my\\s+)?"
+        r"(?:library|youtube music))?\\s*[.!]?\\s*",
+        command, re.I
+    ))
+
+
 def download_targets(yt, model, command, args, confirm):
+    if all_playlists_request(command):
+        library = api(yt.get_library_playlists, limit=None)
+        if not isinstance(library, list):
+            raise DownloadError("Unexpected playlist library response.")
+        selected = []
+        seen = set()
+        for row in library:
+            if not isinstance(row, dict):
+                continue
+            ident = row.get("playlistId") or row.get("browseId")
+            title = row.get("title")
+            if not valid_id(ident, "playlist") or not isinstance(title, str) or not title.strip():
+                continue
+            if ident in seen:
+                continue
+            seen.add(ident)
+            selected.append({
+                "kind": "playlist",
+                "id": ident,
+                "title": title.strip(),
+                "artist": "",
+                "personal": True
+            })
+        if not selected:
+            raise DownloadError("No playlists found in your YouTube Music library.")
+        status_print("info", f"Selected all {len(selected):,} playlists from your library.")
+        return selected
+
     request = artist_download_request(command)
 
     if request:
