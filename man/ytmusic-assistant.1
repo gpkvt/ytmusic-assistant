@@ -313,7 +313,7 @@ ytmusic\-assistant \(aqDelete all songs by ARTIST\(aq \-\-dry\-run
 ytmusic\-assistant \(aqDelete local playlist \(dqPlaylist name\(dq\(aq \-\-dry\-run
 .fi
 .SS "Delete duplicate YouTube Music playlists"
-Preview first; only exact same-title, same-ordered-content copies are eligible. The first copy is retained.
+Preview first; only exact same-title, same-ordered-content copies are eligible. The first copy is retained. Each run reports scan coverage, unreadable playlists, excluded title groups, duplicate groups and deletion candidates. Unreadable playlists include their ID and read-failure reason; their entire title group is excluded. Independently verified groups may still be processed, but an incomplete scan is marked INCOMPLETE and exits nonzero.
 .nf
 ytmusic\-assistant 'Delete duplicate playlists' \-\-dry\-run
 ytmusic\-assistant 'Delete duplicate playlists'
