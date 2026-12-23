@@ -2000,18 +2000,20 @@ class Progress:
             return [progress_width(self.line(width, status=self.session_status), width)]
         if self.rows:
             rows = tuple(self.rows)
+            prefix = self.prefix(width)
             indent = min(2, max(0, width - 1))
-            capacity = max(1, height - 1)
+            capacity = max(0, height - 1)
             count = len(rows)
             visible = [" " * indent + row for row in rows[:capacity]]
-            if count > capacity:
+            if count > capacity and visible:
                 suffix = f" (+{count - capacity} more active)"
                 available = max(0, width - indent)
                 if terminal_cells(suffix) < available:
                     visible[-1] = progress_width(visible[-1], width - terminal_cells(suffix)) + suffix
                 else:
                     visible[-1] = f"+{count - capacity + 1} active"
-            return [progress_width(row, width) for row in visible]
+            return [progress_width(prefix, width)] + [
+                progress_width(row, width) for row in visible]
         prefix = self.prefix(width)
         indent = min(2, max(0, width - 1))
         # Use the allocated work region; reserve a header row so workers
