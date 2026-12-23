@@ -126,8 +126,8 @@ def test_duplicate_comparison_preserves_repeated_track_counts(assistant, capsys)
     assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=True, yes=True))
     output = capsys.readouterr().out
     assert "Delete duplicate: Two [PLsecond]" in output
-    assert "Delete duplicate: Three [PLthird]" not in output
-    assert "Deletion candidates:           1" in output
+    assert "Delete duplicate: Three [PLthird]" in output
+    assert "Deletion candidates:           2" in output
 
 
 def test_title_changes_do_not_invalidate_content_duplicate_evidence(assistant, monkeypatch):
@@ -186,3 +186,54 @@ def test_explicitly_non_owned_duplicate_is_not_deleted(assistant, capsys):
     output = capsys.readouterr().out
     assert "Skip non-owned duplicate: Saved copy [PLcopy]" in output
     assert "Deletion candidates:           0" in output
+
+
+
+def test_strict_subset_is_duplicate_of_more_complete_playlist(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        playlist("PLshort", "Short version", owned=True),
+        playlist("PLfull", "Full version", owned=True),
+    ]
+    yt.get_playlist.side_effect = [
+        {"tracks": [{"videoId": "abcdefghijk"}, {"videoId": "lmnopqrstuv"}]},
+        {"tracks": [{"videoId": "abcdefghijk"}, {"videoId": "lmnopqrstuv"},
+                    {"videoId": "zzzzzzzzzzz"}]},
+    ]
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=True, yes=True))
+    output = capsys.readouterr().out
+    assert "Keep more complete: Full version [PLfull]" in output
+    assert "Delete duplicate: Short version [PLshort]" in output
+    assert "Deletion candidates:           1" in output
+
+
+def test_subset_comparison_preserves_repeated_track_multiplicity(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        playlist("PLshort", "Short", owned=True),
+        playlist("PLfull", "Full", owned=True),
+    ]
+    yt.get_playlist.side_effect = [
+        {"tracks": [{"videoId": "abcdefghijk"}, {"videoId": "abcdefghijk"}]},
+        {"tracks": [{"videoId": "abcdefghijk"}, {"videoId": "lmnopqrstuv"}]},
+    ]
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=True, yes=True))
+    output = capsys.readouterr().out
+    assert "Delete duplicate: Short [PLshort]" not in output
+    assert "Deletion candidates:           0" in output
+
+
+def test_subset_deletion_rechecks_inclusion_and_ownership(assistant, monkeypatch):
+    yt = Mock()
+    yt.get_library_playlists.side_effect = [
+        [playlist("PLshort", "Short", owned=True), playlist("PLfull", "Full", owned=True)],
+        [playlist("PLshort", "Short", owned=True), playlist("PLfull", "Full", owned=True)],
+        [],
+    ]
+    short = {"tracks": [{"videoId": "abcdefghijk"}]}
+    full = {"tracks": [{"videoId": "abcdefghijk"}, {"videoId": "lmnopqrstuv"}]}
+    yt.get_playlist.side_effect = [short, full, full, short]
+    yt.delete_playlist.return_value = {"status": "STATUS_SUCCEEDED"}
+    monkeypatch.setattr(assistant, "record_json_result", lambda *args: None)
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=False, yes=True))
+    yt.delete_playlist.assert_called_once_with("PLshort")
