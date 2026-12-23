@@ -3203,8 +3203,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
     unreadable_details = []
     eligible_count = 0
     for playlist in playlists:
-        if (not isinstance(playlist, dict) or not isinstance(playlist.get("title"), str)
-                or not playlist["title"].strip()):
+        if not isinstance(playlist, dict):
             raise AssistantError("Unreadable playlist identity; nothing was changed.")
         pid = playlist.get("playlistId")
         if (not isinstance(pid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", pid)
@@ -3243,12 +3242,12 @@ def delete_duplicate_playlists(yt, args, confirm=input):
 
         if detail is None:
             unreadable_details.append({
-                "playlist_id": pid, "title": playlist["title"], "reason": failure_reason
+                "playlist_id": pid, "title": playlist.get("title"), "reason": failure_reason
             })
             status_print(
                 "warning",
                 f"Skipping unreadable playlist; its contents cannot be compared: "
-                f"{playlist['title']} [{pid}] ({failure_reason})",
+                f"{playlist.get('title') or '(untitled)'} [{pid}] ({failure_reason})",
                 file=sys.stderr,
             )
             continue
@@ -3274,11 +3273,11 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             duplicate, detail, signature, _ = snapshots[duplicate_id]
             if detail.get("isEditable") is True:
                 duplicates.append((keeper_id, duplicate_id))
-                print(f"Keep: {keeper['title']} [{keeper_id}]")
-                print(f"Delete duplicate: {duplicate['title']} [{duplicate_id}]")
+                print(f"Keep: {keeper.get('title') or '(untitled)'} [{keeper_id}]")
+                print(f"Delete duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
             else:
                 non_editable_duplicates += 1
-                print(f"Skip non-editable duplicate: {duplicate['title']} [{duplicate_id}]")
+                print(f"Skip non-editable duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
 
     incomplete = bool(unreadable_details)
 
