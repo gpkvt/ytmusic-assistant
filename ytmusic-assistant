@@ -3305,7 +3305,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         print(f"  Eligible user playlists:       {eligible_count}")
         print(f"  Readable playlists:            {checked_count}/{eligible_count}")
         print(f"  Unreadable playlists:          {len(unreadable_details)}")
-        print(f"  Unreadable playlists un-compared: {len(unreadable_details)}")
+        print(f"  Unreadable playlists not compared: {len(unreadable_details)}")
         print(f"  Identical-content groups:      {duplicate_groups}")
         print(f"  Non-editable copies skipped:  {non_editable_duplicates}")
         print(f"  Deletion candidates:           {len(duplicates)}")
