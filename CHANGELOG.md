@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix the all-playlists request recognizer: correct over-escaped whitespace tokens in its raw regex, which caused the PR #200 command to fall through to local AI target extraction.
+
 - Recognize explicit “Download all playlists” requests deterministically by expanding the authenticated YouTube Music playlist library into verified playlist-ID targets, bypassing local AI target extraction and preserving normal download, tag-overwrite and playlist-directory processing.
 
 - Continue duplicate-playlist cleanup when some playlists are unreadable: exclude unreadable entries from comparison, but delete candidates verified among readable owned playlists after fresh ownership/content checks; report the incomplete inventory and its limitation.

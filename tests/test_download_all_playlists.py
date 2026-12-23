@@ -16,6 +16,8 @@ SPEC.loader.exec_module(MODULE)
     "download every playlist",
     "Please download all my playlists.",
     "Download all playlists from my library",
+    "Download all playlists from YouTube Music",
+    "  download every playlist!  ",
 ])
 def test_all_playlists_request_expands_library_without_ai(command, monkeypatch):
     library = [
@@ -52,3 +54,8 @@ def test_specific_playlist_still_uses_normal_target_parser(monkeypatch):
     monkeypatch.setattr(MODULE, "targets", lambda model, command: expected)
 
     assert MODULE.download_targets(Mock(), Mock(), "Download playlist Road trip", Mock(), Mock()) == expected
+
+
+def test_all_playlists_request_does_not_match_unrelated_commands():
+    assert not MODULE.all_playlists_request("Download playlist Road trip")
+    assert not MODULE.all_playlists_request("Download all albums")
