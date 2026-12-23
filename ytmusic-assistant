@@ -3530,6 +3530,14 @@ def delete_duplicate_playlists(yt, args, confirm=input):
                         "playlist_id": duplicate_id,
                         "response_status": status_label[:80],
                     })
+                    if status == "STATUS_FAILED":
+                        status_print(
+                            "warning",
+                            f"Playlist deletion was rejected ({status_label}); "
+                            f"it remains in the library: {duplicate_id}",
+                            file=sys.stderr,
+                        )
+                        continue
                     raise AssistantError(
                         f"Playlist deletion did not confirm success ({status_label}); "
                         f"the playlist remains in the library. Inspect it before retrying: {duplicate_id}"
