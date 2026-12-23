@@ -3189,9 +3189,27 @@ def duplicate_playlist_request(command):
         command, re.I))
 
 
+def duplicate_playlist_match(candidate_sequence, candidate_counts, keeper_sequence, keeper_counts, tolerance):
+    """Match exact/subset contents or a near-match differing only at the tail."""
+    if all(count <= keeper_counts.get(video_id, 0)
+           for video_id, count in candidate_counts.items()):
+        return "contained"
+    if tolerance <= 0 or min(len(candidate_sequence), len(keeper_sequence)) < 5:
+        return None
+    common_prefix = 0
+    for candidate_id, keeper_id in zip(candidate_sequence, keeper_sequence):
+        if candidate_id != keeper_id:
+            break
+        common_prefix += 1
+    if (common_prefix >= 5
+            and (len(candidate_sequence) + len(keeper_sequence) - 2 * common_prefix) <= tolerance):
+        return "tail"
+    return None
+
+
 @timed_progress("Checking duplicate playlists")
 def delete_duplicate_playlists(yt, args, confirm=input):
-    """Delete playlists whose track multiset is contained in a more complete copy."""
+    """Delete contained or near-identical playlists, allowing bounded trailing differences."""
     try:
         playlists = yt.get_library_playlists(limit=None)
     except Exception:
@@ -3250,39 +3268,54 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             continue
 
         signature = tuple(sorted(track["videoId"] for track in detail["tracks"]))
-        snapshots[pid] = (playlist, detail, signature, Counter(signature))
+        sequence = tuple(track["videoId"] for track in detail["tracks"])
+        snapshots[pid] = (playlist, detail, signature, Counter(signature), sequence)
 
     checked_count = len(snapshots)
-    # A playlist is redundant when every occurrence it contains also appears
-    # in another playlist. Prefer the largest containing playlist, then the
-    # earliest library entry. This removes intermediate versions as well as
-    # exact copies, while retaining every maximal playlist.
+    # Prefer the playlist with the most tracks; for equal lengths retain the
+    # earliest library entry. Fuzzy matches are restricted to a shared ordered
+    # prefix and a bounded differing suffix at the end.
     ordered_ids = list(snapshots)
+    tolerance = getattr(args, "duplicate_playlist_tolerance", 3)
+    if not isinstance(tolerance, int) or not 0 <= tolerance <= 20:
+        raise AssistantError("Duplicate playlist tolerance must be between 0 and 20.")
+    rank = {
+        pid: (len(snapshots[pid][4]), -index)
+        for index, pid in enumerate(ordered_ids)
+    }
     duplicates = []
     keeper_by_duplicate = {}
+    match_type_by_duplicate = {}
     for duplicate_id in ordered_ids:
-        duplicate, _, duplicate_signature, duplicate_counts = snapshots[duplicate_id]
-        supersets = []
+        duplicate, _, duplicate_signature, duplicate_counts, duplicate_sequence = snapshots[duplicate_id]
+        matches = []
         for keeper_id in ordered_ids:
-            if keeper_id == duplicate_id:
+            if rank[keeper_id] <= rank[duplicate_id]:
                 continue
-            keeper, _, keeper_signature, keeper_counts = snapshots[keeper_id]
-            if len(keeper_signature) < len(duplicate_signature):
-                continue
-            if all(count <= keeper_counts.get(video_id, 0)
-                   for video_id, count in duplicate_counts.items()):
-                supersets.append(keeper_id)
-        if supersets:
-            keeper_id = max(
-                supersets,
-                key=lambda pid: (len(snapshots[pid][2]), -ordered_ids.index(pid)),
+            keeper, _, keeper_signature, keeper_counts, keeper_sequence = snapshots[keeper_id]
+            match_type = duplicate_playlist_match(
+                duplicate_sequence, duplicate_counts, keeper_sequence,
+                keeper_counts, tolerance,
             )
+            if match_type:
+                matches.append((keeper_id, match_type))
+        if matches:
+            keeper_id, match_type = max(matches, key=lambda item: rank[item[0]])
+            keeper = snapshots[keeper_id][0]
             keeper_by_duplicate[duplicate_id] = keeper_id
+            match_type_by_duplicate[duplicate_id] = match_type
             duplicates.append((keeper_id, duplicate_id))
-            print(f"Keep more complete: {snapshots[keeper_id][0].get('title') or '(untitled)'} [{keeper_id}]")
-            print(f"Delete duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
+            print(f"Keep more complete: {keeper.get('title') or '(untitled)'} [{keeper_id}]")
+            if match_type == "tail":
+                print(
+                    f"Delete near-duplicate (trailing differences <= {tolerance} tracks): "
+                    f"{duplicate.get('title') or '(untitled)'} [{duplicate_id}]"
+                )
+            else:
+                print(f"Delete duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
 
     duplicate_groups = len(set(keeper_by_duplicate.values()))
+    tail_tolerance_candidates = sum(1 for kind in match_type_by_duplicate.values() if kind == "tail")
     non_owned_duplicates = 0
     eligible_duplicates = []
     for keeper_id, duplicate_id in duplicates:
@@ -3304,6 +3337,8 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             "unreadable_details": unreadable_details,
             "unreadable_playlists_uncompared": len(unreadable_details),
             "duplicate_groups": duplicate_groups,
+            "tail_tolerance": tolerance,
+            "tail_tolerance_candidates": tail_tolerance_candidates,
             "non_owned_duplicates": non_owned_duplicates,
             "non_editable_duplicates": non_owned_duplicates,
             "candidates": len(duplicates),
@@ -3321,6 +3356,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         print(f"  Unreadable playlists:          {len(unreadable_details)}")
         print(f"  Unreadable playlists not compared: {len(unreadable_details)}")
         print(f"  Redundant-content groups:      {duplicate_groups}")
+        print(f"  Tail-tolerance matches:        {tail_tolerance_candidates} (limit {tolerance})")
         print(f"  Non-owned copies skipped:      {non_owned_duplicates}")
         print(f"  Deletion candidates:           {len(duplicates)}")
         if preview:
@@ -3390,10 +3426,16 @@ def delete_duplicate_playlists(yt, args, confirm=input):
                 raise AssistantError("Duplicate evidence or ownership changed; stopped before deleting another playlist.")
             keeper_counts = Counter(track["videoId"] for track in keeper_tracks)
             duplicate_counts = Counter(track["videoId"] for track in duplicate_tracks)
-            if (not all(count <= keeper_counts.get(video_id, 0)
-                        for video_id, count in duplicate_counts.items())
-                    or tuple(sorted(track["videoId"] for track in keeper_tracks)) != snapshots[keeper_id][2]
-                    or tuple(sorted(track["videoId"] for track in duplicate_tracks)) != snapshots[duplicate_id][2]
+            keeper_sequence = tuple(track["videoId"] for track in keeper_tracks)
+            duplicate_sequence = tuple(track["videoId"] for track in duplicate_tracks)
+            if (not duplicate_playlist_match(
+                        duplicate_sequence, duplicate_counts, keeper_sequence,
+                        keeper_counts, tolerance,
+                    )
+                    or tuple(sorted(keeper_sequence)) != snapshots[keeper_id][2]
+                    or tuple(sorted(duplicate_sequence)) != snapshots[duplicate_id][2]
+                    or keeper_sequence != snapshots[keeper_id][4]
+                    or duplicate_sequence != snapshots[duplicate_id][4]
                     or current_by_id[keeper_id].get("owned", True) is not True
                     or current_by_id[duplicate_id].get("owned", True) is not True):
                 raise AssistantError("Duplicate evidence or ownership changed; stopped before deleting another playlist.")
@@ -5240,6 +5282,7 @@ def _main(*, json_output=False):
     parser.add_argument('--timeout', type=int, default=180,
                         help='Local AI startup and per-request timeout in seconds (default: %(default)s)')
     parser.add_argument('--dry-run',action='store_true')
+    parser.add_argument('--duplicate-playlist-tolerance', type=int, choices=range(0, 21), default=3, metavar='N', help='Allow up to N differing tracks at the end when matching near-duplicate YouTube Music playlists (default: 3; 0 disables tail tolerance)')
     parser.add_argument('--no-progress',action='store_true',help='Disable live terminal progress and retain ordinary logs')
     parser.add_argument('--no-resume-notice', '--no-resume', dest='no_resume_notice', action='store_true',
                         help='Do not announce or automatically load saved operation checkpoints on startup')
