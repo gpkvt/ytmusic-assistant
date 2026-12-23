@@ -3328,7 +3328,8 @@ def delete_duplicate_playlists(yt, args, confirm=input):
     duplicates = eligible_duplicates
     incomplete = bool(unreadable_details)
 
-    def finish_report(*, deleted=0, preview=False, cancelled=False, verified=False):
+    def finish_report(*, deleted=0, failed_deletions=None, preview=False, cancelled=False, verified=False):
+        failed_deletions = failed_deletions or []
         result = {
             "library_entries": len(playlists),
             "eligible_playlists": eligible_count,
@@ -3343,6 +3344,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             "non_editable_duplicates": non_owned_duplicates,
             "candidates": len(duplicates),
             "deleted": deleted,
+            "failed_deletions": failed_deletions,
             "verified": verified,
             "preview": preview,
             "cancelled": cancelled,
@@ -3363,6 +3365,8 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             print(f"  Preview only:                  would delete {len(duplicates)}")
         if deleted:
             print(f"  Deleted and verified:          {deleted}")
+        if failed_deletions:
+            print(f"  Deletions not completed:        {len(failed_deletions)}")
         if cancelled:
             print("  Deletion:                      cancelled; no playlists deleted")
         outcome = "INCOMPLETE" if incomplete else "COMPLETE"
@@ -3370,8 +3374,14 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             summary = f"{outcome}: previewed {len(duplicates)} redundant playlist deletion(s); nothing changed."
         elif cancelled:
             summary = f"{outcome}: deletion cancelled; no playlists deleted."
+        elif deleted and failed_deletions:
+            summary = (f"{outcome}: deleted and verified {deleted} redundant playlist(s); "
+                       f"{len(failed_deletions)} deletion(s) were not completed.")
         elif deleted:
             summary = f"{outcome}: deleted and verified {deleted} redundant playlist(s)."
+        elif failed_deletions:
+            summary = (f"{outcome}: {len(failed_deletions)} playlist deletion(s) were not completed; "
+                       "other candidates were checked.")
         elif duplicates:
             summary = f"{outcome}: {len(duplicates)} redundant playlist(s) identified."
         else:
@@ -3403,6 +3413,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         return
 
     deleted = 0
+    failed_deletions = []
     for keeper_id, duplicate_id in duplicates:
         try:
             current = yt.get_library_playlists(limit=None)
@@ -3441,18 +3452,49 @@ def delete_duplicate_playlists(yt, args, confirm=input):
                 raise AssistantError("Duplicate evidence or ownership changed; stopped before deleting another playlist.")
             response = yt.delete_playlist(duplicate_id)
             status = response.get("status") if isinstance(response, dict) else response
-            if status != "STATUS_SUCCEEDED":
-                raise AssistantError("YouTube Music did not confirm playlist deletion; inspect the library before retrying.")
+            # The mutation response is not authoritative: always inspect the
+            # library once, without ever replaying the deletion request.
             remaining = yt.get_library_playlists(limit=None)
-            if any(isinstance(p, dict) and p.get("playlistId") == duplicate_id for p in remaining):
+            if not isinstance(remaining, list):
+                raise AssistantError("Playlist deletion outcome is uncertain; inspect the library before retrying.")
+            still_present = any(
+                isinstance(p, dict) and p.get("playlistId") == duplicate_id
+                for p in remaining
+            )
+            if still_present:
+                if status != "STATUS_SUCCEEDED":
+                    status_label = status if isinstance(status, str) else (
+                        type(status).__name__ if status is not None else "missing"
+                    )
+                    failed_deletions.append({
+                        "playlist_id": duplicate_id,
+                        "response_status": status_label[:80],
+                    })
+                    status_print(
+                        "warning",
+                        f"Playlist deletion was not confirmed ({status_label}); "
+                        f"playlist remains in the library, continuing with other candidates: {duplicate_id}",
+                        file=sys.stderr,
+                    )
+                    continue
                 raise AssistantError("Playlist deletion could not be verified; inspect the library before retrying.")
+            if status != "STATUS_SUCCEEDED":
+                status_label = status if isinstance(status, str) else (
+                    type(status).__name__ if status is not None else "missing"
+                )
+                status_print(
+                    "warning",
+                    f"Deletion response status was {status_label}, but the library confirms "
+                    f"the playlist is gone: {duplicate_id}",
+                    file=sys.stderr,
+                )
             deleted += 1
         except AssistantError:
             raise
         except Exception:
             raise AssistantError("Playlist deletion outcome is uncertain; inspect the library before retrying.") from None
 
-    finish_report(deleted=deleted, verified=True)
+    finish_report(deleted=deleted, failed_deletions=failed_deletions, verified=True)
 
 @timed_progress("Reading library playlists")
 def list_library_playlists(yt, *, numbered=False):
