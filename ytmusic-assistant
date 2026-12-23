@@ -3271,7 +3271,10 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         keeper = snapshots[keeper_id][0]
         for duplicate_id in ids[1:]:
             duplicate, detail, signature, _ = snapshots[duplicate_id]
-            if detail.get("isEditable") is True:
+            # get_playlist() does not expose isEditable. Ownership is supplied
+            # by get_library_playlists(); older ytmusicapi versions documented
+            # that endpoint as returning owned playlists without an explicit flag.
+            if duplicate.get("owned", True) is True:
                 duplicates.append((keeper_id, duplicate_id))
                 print(f"Keep: {keeper.get('title') or '(untitled)'} [{keeper_id}]")
                 print(f"Delete duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
@@ -3364,7 +3367,8 @@ def delete_duplicate_playlists(yt, args, confirm=input):
                            for t in keeper_tracks + duplicate_tracks)
                     or tuple(sorted(t["videoId"] for t in keeper_tracks)) != snapshots[keeper_id][3]
                     or tuple(sorted(t["videoId"] for t in duplicate_tracks)) != snapshots[duplicate_id][3]
-                    or duplicate_detail.get("isEditable") is not True):
+                    or current_by_id[keeper_id].get("owned", True) is not True
+                    or current_by_id[duplicate_id].get("owned", True) is not True):
                 raise AssistantError("Duplicate evidence or edit permissions changed; stopped before deleting another playlist.")
             response = yt.delete_playlist(duplicate_id)
             status = response.get("status") if isinstance(response, dict) else response
