@@ -1353,8 +1353,10 @@ def verify_write(yt, pid, ids, *, created=False):
     verified = sum(v in actual_ids for v in expected)
     operation = 'created tracks' if created else 'additions'
     command_summary(f'Verified {verified} of {len(expected)} {operation}.')
+    if created and Counter(actual) != Counter(expected):
+        raise AssistantError('Created playlist contents differ from the request; inspect the playlist before retrying.')
     if created and actual != expected:
-        raise AssistantError('Created playlist contents or ordering differ from the request; inspect the playlist before retrying.')
+        print('Playlist contents verified; YouTube Music returned a different track order.')
     if verified != len(expected):
         raise AssistantError('Some additions could not be verified; inspect the playlist before retrying.')
 
