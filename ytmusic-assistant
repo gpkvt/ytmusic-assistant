@@ -3455,7 +3455,9 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             # The mutation response is not authoritative: always inspect the
             # library once, without ever replaying the deletion request.
             remaining = yt.get_library_playlists(limit=None)
-            if not isinstance(remaining, list):
+            if (not isinstance(remaining, list)
+                    or any(not isinstance(item, dict) or not isinstance(item.get("playlistId"), str)
+                           for item in remaining)):
                 raise AssistantError("Playlist deletion outcome is uncertain; inspect the library before retrying.")
             still_present = any(
                 isinstance(p, dict) and p.get("playlistId") == duplicate_id
@@ -3494,7 +3496,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         except Exception:
             raise AssistantError("Playlist deletion outcome is uncertain; inspect the library before retrying.") from None
 
-    finish_report(deleted=deleted, failed_deletions=failed_deletions, verified=True)
+    finish_report(deleted=deleted, failed_deletions=failed_deletions, verified=not failed_deletions)
 
 @timed_progress("Reading library playlists")
 def list_library_playlists(yt, *, numbered=False):
