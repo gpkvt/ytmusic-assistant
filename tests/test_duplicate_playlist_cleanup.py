@@ -143,3 +143,17 @@ def test_title_changes_do_not_invalidate_content_duplicate_evidence(assistant, m
     monkeypatch.setattr(assistant, "record_json_result", lambda *args: None)
     assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=False, yes=True))
     yt.delete_playlist.assert_called_once_with("PLcopy")
+
+
+
+def test_playlist_titles_are_not_required_for_duplicate_detection(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        {"playlistId": "PLfirst"}, {"playlistId": "PLcopy"},
+    ]
+    tracks = {"tracks": [{"videoId": "abcdefghijk"}], "isEditable": True}
+    yt.get_playlist.side_effect = [tracks, tracks]
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=True, yes=True))
+    output = capsys.readouterr().out
+    assert "Keep: (untitled) [PLfirst]" in output
+    assert "Delete duplicate: (untitled) [PLcopy]" in output
