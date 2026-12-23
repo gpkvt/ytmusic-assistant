@@ -416,16 +416,6 @@ ytmusic-assistant --dry-run 'Import "My Mix" from "~/Downloads/spotify.zip" as "
 
 ```bash
 ytmusic-assistant --dry-run 'Import all playlists from "~/Downloads/spotify.zip"'
-
-Bulk Spotify Account-data imports support duplicate-title renaming and merging into existing playlists:
-
-```text
-yt music-assistant 'Import all playlists from "~/Downloads/spotify.zip" rename duplicates'
-yt music-assistant 'Import all playlists from "~/Downloads/spotify.zip" update existing'
-yt music-assistant 'Import all playlists from "~/Downloads/spotify.zip" rename duplicates and update existing'
-```
-
-When renaming duplicates, the first playlist keeps its original title and subsequent duplicates receive numbered suffixes (for example, `Mix (2)`). Updating existing playlists adds missing tracks while preserving existing entries and playlist visibility.
 ```
 
 Remove `--dry-run` to apply the verified import after confirmation. Imports merge into uniquely named editable destinations; the existing visibility and privacy rules still apply. See [Import playlists](playlists.md#import-playlists) for setup and supported source formats.
