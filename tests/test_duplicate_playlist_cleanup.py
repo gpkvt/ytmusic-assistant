@@ -372,7 +372,7 @@ def test_rejected_delete_response_is_nonfatal_and_later_candidates_continue(assi
         [library[0], library[1]],
     ]
     tracks = {"tracks": [{"videoId": "abcdefghijk"}]}
-    yt.get_playlist.side_effect = [tracks, tracks, tracks, tracks, tracks, tracks]
+    yt.get_playlist.side_effect = [tracks, tracks, tracks, tracks, tracks, tracks, tracks]
     yt.delete_playlist.side_effect = [
         {"status": "STATUS_FAILED"},
         {"status": "STATUS_SUCCEEDED"},
