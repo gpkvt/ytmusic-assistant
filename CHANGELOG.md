@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Import all Spotify Account-data playlists with optional automatic numbered renaming of duplicate playlist titles and additive updates to existing playlists; preserve existing entries and visibility. Document the new command modifiers and add regression coverage.
+- Import all Spotify Account-data playlists with optional automatic numbered renaming of duplicate playlist titles and additive updates to existing playlists; preserve existing entries and visibility. When a same-name YouTube Music destination is not confirmed editable, create a private copy with a `(Spotify)` suffix (numbered if needed) instead of aborting or modifying it. Add regression coverage.
 
 - Download distinct songs from all accessible lifetime listening histories (Last.fm, ListenBrainz, Limusic and YouTube Music), excluding known explicit dislikes. Reject ambiguous recordings and configured source failures before downloading; history and feedback coverage is partial, and a ListenBrainz ZIP alone contains no hate feedback. Resume discovery from current sources and retain separate download checkpoints; support confirmation, dry-run and JSON.
 

@@ -418,7 +418,7 @@ ytmusic-assistant --dry-run 'Import "My Mix" from "~/Downloads/spotify.zip" as "
 ytmusic-assistant --dry-run 'Import all playlists from "~/Downloads/spotify.zip"'
 ```
 
-Remove `--dry-run` to apply the verified import after confirmation. Imports merge into uniquely named editable destinations; the existing visibility and privacy rules still apply. See [Import playlists](playlists.md#import-playlists) for setup and supported source formats.
+Remove `--dry-run` to apply the verified import after confirmation. Imports merge into uniquely named editable destinations; the existing visibility and privacy rules still apply. If a same-name YouTube Music playlist is not confirmed editable, the import creates a private duplicate named `Original title (Spotify)` (or `Original title (Spotify 2)`, etc. if that title is already occupied), leaving the existing playlist untouched. See [Import playlists](playlists.md#import-playlists) for setup and supported source formats.
 
 ### Download available listening-history songs, excluding dislikes
 
