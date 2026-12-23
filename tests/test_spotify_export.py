@@ -167,6 +167,29 @@ def test_uneditable_spotify_destination_creates_suffix_copy(assistant, tmp_path,
     assert "importing as: Mix (Spotify)" in capsys.readouterr().err
 
 
+def test_duplicate_library_titles_create_spotify_suffix_copy(assistant, tmp_path, capsys):
+    path = tmp_path / "Playlist1.json"
+    path.write_text(json.dumps(payload()))
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        {"title": "Mix", "playlistId": "PLfirst"},
+        {"title": "Mix", "playlistId": "PLsecond"},
+    ]
+    yt.search.return_value = [song(A)]
+    yt.create_playlist.return_value = "PLnew"
+    yt.add_playlist_items.return_value = {"status": "STATUS_SUCCEEDED"}
+    yt.get_playlist.return_value = {"tracks": [song(A)]}
+    assistant.import_spotify_export(
+        yt, ("single", "Mix", str(path), None),
+        SimpleNamespace(dry_run=False, yes=True), Mock()
+    )
+    yt.get_playlist.assert_called_once_with("PLnew", limit=None)
+    yt.create_playlist.assert_called_once_with(
+        "Mix (Spotify)", "", privacy_status="PRIVATE", video_ids=[]
+    )
+    assert "Multiple existing playlists share this title" in capsys.readouterr().err
+
+
 def test_malformed_export_rejected(assistant, tmp_path):
     path = tmp_path / "Playlist1.json"
     path.write_text('{"playlists":[{"name":"Mix"}]}')
