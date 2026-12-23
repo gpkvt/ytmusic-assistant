@@ -2741,6 +2741,15 @@ def progress_print(*args, **kwargs):
         message = raw_stderr if raw_stderr is not None else " ".join(map(str, args))
         plain = re.sub(r"\x1b\[[0-9;]*m", "", message)
         severity = diagnostic_status(plain)
+        if (root is not None and Progress._operation is not None
+                and not isinstance(Progress._operation.diagnostics, SessionMessageHistory)
+                and (session_status is not None or session_diagnostic is not None)):
+            session_text = session_diagnostic if session_diagnostic is not None else plain
+            if session_text:
+                Progress.remember_diagnostic(
+                    session_text, stderr=(stream is sys.stderr or bool(session_diagnostic)),
+                    source_stderr=stream is sys.stderr, severity=session_status)
+            recorded = True
         if not recorded:
             if stream is sys.stderr:
                 for line in plain.splitlines():
@@ -4666,7 +4675,7 @@ def interactive_album_targets(original):
 
         args = bound.arguments.get("args")
 
-        if not getattr(args, "select_albums", False):
+        if getattr(args, "select_albums", False) is not True:
             return original(*positional, **keywords)
 
         command = str(bound.arguments["command"]).strip()
@@ -7942,11 +7951,15 @@ def summarize_loved_taste(loved_tracks, history, lookup):
 
     def history_entries():
         for track in history:
-            title, credits, album = track[:3]
+            # Dated Last.fm iterators yield (timestamp, title, credits, album,
+            # duration); ordinary cached/test iterators may omit the timestamp.
+            dated = len(track) >= 4 and isinstance(track[0], (int, float))
+            title, credits, album = track[1:4] if dated else track[:3]
+            extra = track[4:5] if dated else track[3:4]
             key = taste_song_key(title, credits)
             if key in membership:
                 scrobbles[key] += 1
-            yield (title, credits, album, 1, None, *track[3:4])
+            yield (title, credits, album, 1, None, *extra)
 
     overall = summarize_taste(history_entries(), lookup)
     ranked = sorted(membership, key=lambda key: (-scrobbles[key], key))
@@ -15804,7 +15817,8 @@ def print_download_summary(jobs, unavailable, interrupted=False):
     mismatches = sum(job.mismatch for job in jobs.values())
     post_failed = sum(bool(job.post_errors) for job in jobs.values())
     command_summary(f"Download: {counts['downloaded']} downloaded | {counts['skipped']} skipped | "
-                    f"{counts['failed']} failed | {counts['pending']} pending"
+                    f"{counts['failed']} failed | {counts['pending']} pending "
+                    f"({counts['pending']} not completed)"
                     + (" | interrupted" if interrupted else ""))
     if counts["linked"]:
         print(f"  Reused by hardlink: {counts['linked']}")
@@ -16800,19 +16814,18 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         resume_finish_phase(work, "Resolving targets", resolved_scope,
                             {"targets": [plan[4] for plan in plans], "count": len(plans)})
     for kind, title, entries, unavailable, resolved_target in plans:
-        if kind == "album" and not getattr(args, "verbose_downloads", False):
-            continue
         selected = [entry for entry in entries if retry_selected(resolved_target or {}, entry[0])]
         print(f'{kind.title()}: {title}')
         print(f'  {len(selected)} tracks to check for download')
         if len(selected) != len(entries):
             print(f'  {len(entries) - len(selected)} other entries for manifest context only')
         print(f'  {len(unavailable)} unavailable')
-        for row, folder, filename in selected[:20]:
-            print('  ' + label(row))
-            print('    ' + str(folder / filename))
-        if len(selected) > 20:
-            print(f'  ... and {len(selected) - 20} more')
+        if getattr(args, "verbose_downloads", False):
+            for row, folder, filename in selected[:20]:
+                print('  ' + label(row))
+                print('    ' + str(folder / filename))
+            if len(selected) > 20:
+                print(f'  ... and {len(selected) - 20} more')
     if resolution_issues:
         status_print("warning", f"{len(resolution_issues):,} download target(s) could not be resolved; deferred for retry.")
         record_json_result("download_resolution", {"deferred": len(resolution_issues),
@@ -17558,6 +17571,7 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             status_print("info", "Canonical album hardlinks: " + ", ".join(f"{key}: {value}" for key, value in completion_counts.items()))
             record_json_result("album_completion_links", completion_counts)
         if aborted:
+            print(f"  {len(remaining):,} not completed")
             print("  Run stopped before all processing completed; see the error below.")
         incomplete = incomplete or manifest_problem or bool(deferred_targets) or discovery_pending or bool(deferred_processing)
         if remaining or discovery_pending or retain_replay_recipe:
