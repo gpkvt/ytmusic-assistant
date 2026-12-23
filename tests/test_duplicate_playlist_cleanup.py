@@ -338,3 +338,23 @@ def test_tail_tolerance_rechecked_before_deletion(assistant, monkeypatch):
         yt, SimpleNamespace(dry_run=False, yes=True, duplicate_playlist_tolerance=3)
     )
     yt.delete_playlist.assert_called_once_with("PLsecond")
+
+
+
+def test_tail_tolerance_caps_combined_unmatched_tracks(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        playlist("PLfirst", "First", owned=True),
+        playlist("PLsecond", "Second", owned=True),
+    ]
+    prefix = ["abcdefghijk", "lmnopqrstuv", "zzzzzzzzzzz",
+              "11111111111", "22222222222", "33333333333"]
+    first = {"tracks": [{"videoId": value} for value in prefix + ["44444444444", "55555555555"]]}
+    second = {"tracks": [{"videoId": value} for value in prefix + ["66666666666"]]}
+    yt.get_playlist.side_effect = [first, second]
+    assistant.delete_duplicate_playlists(
+        yt, SimpleNamespace(dry_run=True, yes=True, duplicate_playlist_tolerance=2)
+    )
+    output = capsys.readouterr().out
+    assert "Delete near-duplicate" not in output
+    assert "Deletion candidates:           0" in output
