@@ -3157,6 +3157,110 @@ def is_playlist_listing(command):
         r'\s*[.!?]?\s*', command, re.I))
 
 
+def duplicate_playlist_request(command):
+    """Recognize explicit online duplicate-playlist cleanup requests."""
+    return bool(re.fullmatch(
+        r'\s*(?:please\s+)?(?:delete|remove)\s+(?:(?:all|my|the)\s+)?'
+        r'(?:duplicate|duplicated)\s+(?:youtube\s+music\s+)?playlists\s*[.!]?\s*',
+        command, re.I))
+
+
+@timed_progress("Checking duplicate playlists")
+def delete_duplicate_playlists(yt, args, confirm=input):
+    """Delete later copies with the same normalized title and exact ordered tracks."""
+    try:
+        playlists = yt.get_library_playlists(limit=None)
+    except Exception:
+        raise AssistantError("Could not read the full playlist library; nothing was changed.") from None
+    if not isinstance(playlists, list):
+        raise AssistantError("Unexpected playlist library response; nothing was changed.")
+    identities, snapshots = {}, {}
+    for playlist in playlists:
+        if (not isinstance(playlist, dict) or not isinstance(playlist.get("title"), str)
+                or not playlist["title"].strip()):
+            raise AssistantError("Unreadable playlist identity; nothing was changed.")
+        pid = playlist.get("playlistId")
+        if (not isinstance(pid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", pid)
+                or pid in ("LM", "SE") or pid.startswith(("OLAK5uy_", "MPRE", "RD"))):
+            continue
+        if pid in snapshots:
+            raise AssistantError("Duplicate playlist IDs in library response; nothing was changed.")
+        try:
+            detail = yt.get_playlist(pid, limit=None)
+        except Exception:
+            raise AssistantError("Could not inspect every eligible playlist; nothing was changed.") from None
+        tracks = detail.get("tracks") if isinstance(detail, dict) else None
+        if not isinstance(tracks, list) or any(
+            not isinstance(track, dict) or not isinstance(track.get("videoId"), str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{11}", track["videoId"]) for track in tracks
+        ):
+            raise AssistantError("A playlist has unreadable track contents; nothing was changed.")
+        signature = tuple(track["videoId"] for track in tracks)
+        key = (norm(playlist["title"]), signature)
+        snapshots[pid] = (playlist, detail, signature, key)
+        identities.setdefault(key, []).append(pid)
+    duplicates = []
+    for ids in identities.values():
+        if len(ids) < 2:
+            continue
+        keeper_id = ids[0]
+        keeper = snapshots[keeper_id][0]
+        for duplicate_id in ids[1:]:
+            duplicate, detail, signature, _ = snapshots[duplicate_id]
+            if detail.get("isEditable") is True:
+                duplicates.append((keeper_id, duplicate_id))
+                print(f"Keep: {keeper['title']} [{keeper_id}]")
+                print(f"Delete duplicate: {duplicate['title']} [{duplicate_id}]")
+            else:
+                print(f"Skip non-editable duplicate: {duplicate['title']} [{duplicate_id}]")
+    if not duplicates:
+        command_summary("No exact duplicate playlists found; nothing changed.")
+        record_json_result("duplicate_playlists", {"deleted": 0, "candidates": 0})
+        return
+    print(f"Exact duplicate playlists to delete: {len(duplicates)}")
+    if args.dry_run:
+        command_summary(f"Preview: would delete {len(duplicates)} duplicate playlist(s); nothing changed.")
+        record_json_result("duplicate_playlists", {"deleted": 0, "candidates": len(duplicates), "preview": True})
+        return
+    if not args.yes and confirm(
+        f"Delete {len(duplicates)} exact duplicate playlist(s), keeping the first copy? [y/N] "
+    ).strip().lower() not in ("y", "yes"):
+        command_summary("Cancelled; no playlists deleted.")
+        record_json_result("duplicate_playlists", {"deleted": 0, "candidates": len(duplicates), "cancelled": True})
+        return
+    deleted = 0
+    for keeper_id, duplicate_id in duplicates:
+        try:
+            current = yt.get_library_playlists(limit=None)
+            current_ids = {p.get("playlistId") for p in current if isinstance(p, dict)}
+            if keeper_id not in current_ids or duplicate_id not in current_ids:
+                raise AssistantError("Playlist library changed after preview; stopped before deleting another playlist.")
+            keeper_detail = yt.get_playlist(keeper_id, limit=None)
+            duplicate_detail = yt.get_playlist(duplicate_id, limit=None)
+            keeper_tracks = keeper_detail.get("tracks") if isinstance(keeper_detail, dict) else None
+            duplicate_tracks = duplicate_detail.get("tracks") if isinstance(duplicate_detail, dict) else None
+            if (not isinstance(keeper_tracks, list) or not isinstance(duplicate_tracks, list)
+                    or any(not isinstance(t, dict) or not isinstance(t.get("videoId"), str) for t in keeper_tracks)
+                    or any(not isinstance(t, dict) or not isinstance(t.get("videoId"), str) for t in duplicate_tracks)
+                    or tuple(t["videoId"] for t in keeper_tracks) != tuple(t["videoId"] for t in duplicate_tracks)
+                    or keeper_detail.get("isEditable") is not True
+                    or duplicate_detail.get("isEditable") is not True):
+                raise AssistantError("Duplicate evidence or edit permissions changed; stopped before deleting another playlist.")
+            response = yt.delete_playlist(duplicate_id)
+            status = response.get("status") if isinstance(response, dict) else response
+            if status != "STATUS_SUCCEEDED":
+                raise AssistantError("YouTube Music did not confirm playlist deletion; inspect the library before retrying.")
+            remaining = yt.get_library_playlists(limit=None)
+            if any(isinstance(p, dict) and p.get("playlistId") == duplicate_id for p in remaining):
+                raise AssistantError("Playlist deletion could not be verified; inspect the library before retrying.")
+            deleted += 1
+        except AssistantError:
+            raise
+        except Exception:
+            raise AssistantError("Playlist deletion outcome is uncertain; inspect the library before retrying.") from None
+    command_summary(f"Deleted and verified {deleted} duplicate playlist(s); kept the first copy of each group.")
+    record_json_result("duplicate_playlists", {"deleted": deleted, "candidates": len(duplicates), "verified": True})
+
 @timed_progress("Reading library playlists")
 def list_library_playlists(yt, *, numbered=False):
     try:
@@ -4973,7 +5077,7 @@ def _main(*, json_output=False):
     parser = (JsonArgumentParser if json_output else TerminalArgumentParser)(
         description=__doc__, epilog=f"ytmusic-assistant {application_version()}")
     parser.add_argument("--version", action="version", version=f"ytmusic-assistant {application_version()}")
-    parser.add_argument('command', nargs='*', help='Music request (omit on a terminal to open the command picker), including Download all songs I have ever listened to, Search for QUERY, Get my Steam favs, Get my Letterboxd favs, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Remove disliked songs, Playlist cleanup, Replace instrumental versions, Generate playlist covers, Add all local playlists to YouTube Music, Sync playlists bidirectionally with YouTube Music and Clean resume, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
+    parser.add_argument('command', nargs='*', help='Music request (omit on a terminal to open the command picker), including Download all songs I have ever listened to, Search for QUERY, Get my Steam favs, Get my Letterboxd favs, Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME, Delete duplicate playlists, Remove disliked songs, Playlist cleanup, Replace instrumental versions, Generate playlist covers, Add all local playlists to YouTube Music, Sync playlists bidirectionally with YouTube Music and Clean resume, offline migration, Refresh taste (all configured sources), or local [Show] Catalog status / Technical status / Music status / Taste status')
     parser.add_argument('--backend', choices=['auto', 'server', 'cli'], default='auto',
                         help='Local AI mode: auto launches a server as needed (default); server uses an existing local server; cli runs llama CLI per request')
     parser.add_argument('--server', default=os.getenv('YTMUSIC_LLAMA_SERVER', 'http://127.0.0.1:8080'),
@@ -5276,6 +5380,7 @@ COMMAND_PICKER = (
     )),
     ("Cleanup and deletion", (
         ("Clean stale playlist entries", "Playlist cleanup", ""),
+        ("Delete exact duplicate YouTube Music playlists", "Delete duplicate playlists", ""),
         ("Quarantine orphan files", "Remove orphan files", ""),
         ("Quarantine disliked songs (Limusic or ListenBrainz)", "Remove disliked songs", ""),
         ("Quarantine dislikes without live YouTube Music checks", "Remove disliked songs without YouTube Music", ""),
@@ -5873,6 +5978,8 @@ _execute_without_download = execute
 @timed_progress("Processing music request")
 def execute(yt, model, command, args, confirm=input):
     try:
+        if duplicate_playlist_request(command):
+            return delete_duplicate_playlists(yt, args, confirm)
         if _clean_resume_request(command):
             return _clean_resume(CONFIG, args, confirm)
         dislike_source = _disliked_cleanup_source(command)
