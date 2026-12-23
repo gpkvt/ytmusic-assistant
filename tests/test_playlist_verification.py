@@ -420,3 +420,14 @@ def test_delete_duplicate_playlists_stops_on_uncertain_delete(assistant):
     with pytest.raises(assistant.AssistantError, match="did not confirm"):
         assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=False, yes=True), Mock())
     yt.delete_playlist.assert_called_once_with("PLsecond")
+
+def test_delete_duplicate_playlists_stops_if_title_changes_after_preview(assistant):
+    yt = Mock()
+    first = {"title": "Road Trip", "playlistId": "PLfirst"}
+    second = {"title": "Road Trip", "playlistId": "PLsecond"}
+    changed_second = {"title": "New Playlist", "playlistId": "PLsecond"}
+    yt.get_library_playlists.side_effect = [[first, second], [first, changed_second]]
+    yt.get_playlist.side_effect = [detail("ABCDEFGHIJK"), detail("ABCDEFGHIJK")]
+    with pytest.raises(assistant.AssistantError, match="titles changed"):
+        assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=False, yes=True), Mock())
+    yt.delete_playlist.assert_not_called()
