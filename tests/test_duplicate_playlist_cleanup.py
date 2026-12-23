@@ -32,7 +32,7 @@ def test_unreadable_playlist_does_not_block_other_content_groups(assistant, caps
     ]
     valid = {"tracks": [{"videoId": "abcdefghijk"}], "isEditable": True}
     yt.get_playlist.side_effect = [
-        {"tracks": [{"title": "missing video id"}]}, 
+        {"tracks": [{"title": "missing video id"}]},
         {"tracks": [{"title": "missing video id"}]},
         {"tracks": [{"title": "missing video id"}]},
         {"tracks": [{"videoId": "zzzzzzzzzzz"}], "isEditable": True},
@@ -42,10 +42,9 @@ def test_unreadable_playlist_does_not_block_other_content_groups(assistant, caps
 
     results = []
     monkeypatch.setattr(assistant, "record_json_result", lambda kind, data: results.append((kind, data)))
-    with pytest.raises(assistant.AssistantError, match="scan incomplete"):
-        assistant.delete_duplicate_playlists(
-            yt, SimpleNamespace(dry_run=True, yes=True)
-        )
+    assistant.delete_duplicate_playlists(
+        yt, SimpleNamespace(dry_run=True, yes=True)
+    )
 
     output = capsys.readouterr().out
     assert "Independent" in output
@@ -53,13 +52,12 @@ def test_unreadable_playlist_does_not_block_other_content_groups(assistant, caps
     assert "Readable playlists:            3/4" in output
     assert "Unreadable playlists not compared: 1" in output
     assert "Deletion candidates:           1" in output
-    assert "INCOMPLETE: previewed 1 duplicate playlist deletion(s)" in output
+    assert "INCOMPLETE: previewed 1 candidate deletion(s) from readable playlists" in output
     assert results[0][0] == "duplicate_playlists"
     assert results[0][1]["incomplete"] is True
     assert results[0][1]["candidates"] == 1
     assert results[0][1]["unreadable_details"][0]["playlist_id"] == "PLbad"
     yt.delete_playlist.assert_not_called()
-
 
 def test_transient_playlist_read_failure_is_retried(assistant, monkeypatch):
     yt = Mock()
@@ -82,15 +80,15 @@ def test_unreadable_playlist_is_never_deleted(assistant, monkeypatch):
     monkeypatch.setattr(assistant.time, "sleep", lambda _: None)
     results = []
     monkeypatch.setattr(assistant, "record_json_result", lambda kind, data: results.append((kind, data)))
-    with pytest.raises(assistant.AssistantError, match="scan incomplete"):
-        assistant.delete_duplicate_playlists(
-            yt, SimpleNamespace(dry_run=False, yes=True)
-        )
+    assistant.delete_duplicate_playlists(
+        yt, SimpleNamespace(dry_run=False, yes=True)
+    )
     yt.delete_playlist.assert_not_called()
     assert results[0][1]["incomplete"] is True
     assert results[0][1]["checked_playlists"] == 0
     assert results[0][1]["unreadable_playlists"] == 2
-
+    assert results[0][1]["candidates"] == 0
+    assert results[0][1]["deleted"] == 0
 
 def test_identical_contents_match_across_titles_and_track_order(assistant, capsys):
     yt = Mock()
@@ -240,17 +238,19 @@ def test_subset_deletion_rechecks_inclusion_and_ownership(assistant, monkeypatch
 
 
 
-def test_incomplete_scan_warns_and_returns_without_deleting(assistant, monkeypatch, capsys):
+def test_incomplete_scan_deletes_candidates_from_readable_playlists(assistant, monkeypatch, capsys):
     yt = Mock()
-    yt.get_library_playlists.side_effect = [
-        [playlist("PLshort", "Short", owned=True),
-         playlist("PLfull", "Full", owned=True),
-         playlist("PLunreadable", "Unreadable", owned=True)],
+    library = [
+        playlist("PLshort", "Short", owned=True),
+        playlist("PLfull", "Full", owned=True),
+        playlist("PLunreadable", "Unreadable", owned=True),
     ]
+    yt.get_library_playlists.side_effect = [library, library, []]
     short = {"tracks": [{"videoId": "abcdefghijk"}]}
     full = {"tracks": [{"videoId": "abcdefghijk"}, {"videoId": "lmnopqrstuv"}]}
     unreadable = {"tracks": None}
-    yt.get_playlist.side_effect = [short, full, unreadable, unreadable, unreadable]
+    yt.get_playlist.side_effect = [short, full, unreadable, unreadable, unreadable, full, short]
+    yt.delete_playlist.return_value = {"status": "STATUS_SUCCEEDED"}
     reports = []
     monkeypatch.setattr(assistant.time, "sleep", lambda _: None)
     monkeypatch.setattr(assistant, "record_json_result", lambda kind, data: reports.append(data))
@@ -260,16 +260,15 @@ def test_incomplete_scan_warns_and_returns_without_deleting(assistant, monkeypat
         yt, SimpleNamespace(dry_run=False, yes=True)
     )
 
-    yt.delete_playlist.assert_not_called()
+    yt.delete_playlist.assert_called_once_with("PLshort")
     assert reports[0]["incomplete"] is True
     assert reports[0]["candidates"] == 1
-    assert reports[0]["deleted"] == 0
-    assert reports[0]["verified"] is False
+    assert reports[0]["deleted"] == 1
+    assert reports[0]["verified"] is True
     assert reports[0]["status"] == "incomplete"
     output = capsys.readouterr().out
     assert "INCOMPLETE:" in output
-    assert "skipped deletion of all 1 candidate(s)" in output
-
+    assert "deleted and verified 1 candidate playlist(s) from readable playlists" in output
 
 def test_incomplete_dry_run_returns_summary_without_deleting(assistant, monkeypatch, capsys):
     yt = Mock()

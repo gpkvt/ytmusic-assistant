@@ -3371,11 +3371,43 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             print("  Deletion:                      cancelled; no playlists deleted")
         outcome = "INCOMPLETE" if incomplete else "COMPLETE"
         if incomplete:
-            summary = (
-                f"INCOMPLETE: {len(unreadable_details)} playlist(s) could not be read; "
-                f"skipped deletion of all {len(duplicates)} candidate(s) because their contents "
-                "could not be compared. Nothing was changed."
+            unreadable_note = (
+                f"{len(unreadable_details)} unreadable playlist(s) were excluded from comparison"
             )
+            if preview:
+                summary = (
+                    f"INCOMPLETE: previewed {len(duplicates)} candidate deletion(s) from readable "
+                    f"playlists; {unreadable_note}."
+                )
+            elif cancelled:
+                summary = (
+                    f"INCOMPLETE: deletion cancelled; no playlists deleted; {unreadable_note}."
+                )
+            elif deleted and failed_deletions:
+                summary = (
+                    f"INCOMPLETE: deleted and verified {deleted} candidate playlist(s) from readable "
+                    f"playlists; {len(failed_deletions)} deletion(s) not completed; {unreadable_note}."
+                )
+            elif deleted:
+                summary = (
+                    f"INCOMPLETE: deleted and verified {deleted} candidate playlist(s) from readable "
+                    f"playlists; {unreadable_note}."
+                )
+            elif failed_deletions:
+                summary = (
+                    f"INCOMPLETE: {len(failed_deletions)} candidate deletion(s) not completed; "
+                    f"{unreadable_note}."
+                )
+            elif duplicates:
+                summary = (
+                    f"INCOMPLETE: identified {len(duplicates)} candidate deletion(s) among readable "
+                    f"playlists; none were deleted; {unreadable_note}."
+                )
+            else:
+                summary = (
+                    f"INCOMPLETE: no candidate deletions found among readable playlists; "
+                    f"{unreadable_note}."
+                )
         elif preview:
             summary = f"{outcome}: previewed {len(duplicates)} redundant playlist deletion(s); nothing changed."
         elif cancelled:
@@ -3398,15 +3430,10 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             status_print(
                 "warning",
                 f"Duplicate playlist scan incomplete: {len(unreadable_details)} playlist(s) "
-                "could not be read; no playlists were deleted.",
+                "could not be read; continuing with candidates from readable playlists. "
+                "Unreadable playlists were excluded and may contain a more complete copy.",
                 file=sys.stderr,
             )
-
-    if incomplete and not args.dry_run:
-        # With subset matching, an unreadable playlist could contain any of the
-        # readable candidates. Never delete on an incomplete content inventory.
-        finish_report()
-        return
 
     if args.dry_run:
         finish_report(preview=bool(duplicates))
