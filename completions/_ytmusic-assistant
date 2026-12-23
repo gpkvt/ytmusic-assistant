@@ -6,7 +6,7 @@ _ytmusic_assistant_requests() {
         'Search for' 'Search songs for' 'Search videos for'
         'Search albums for' 'Search artists for' 'Search playlists for'
         'Search YouTube Music for' 'Search catalogue for'
-        'List all playlists' 'Show my playlists' 'Create a playlist'
+        'List all playlists' 'Show my playlists' 'Create a playlist' 'Merge playlist'
         'Recommend' 'Add' 'Import' 'Import Spotify playlist' 'Import private Spotify playlist'
         'Import all playlists from' 'List playlists from' 'Convert local playlist' 'Migrate playlist'
         'Add all local playlists to YouTube Music' 'Add local playlist' 'Import all local playlists' 'Sync playlists bidirectionally with YouTube Music'
