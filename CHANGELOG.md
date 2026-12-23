@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add conservative duplicate YouTube Music playlist cleanup: detect identical normalized titles and ordered track IDs, retain the first copy, preview/confirm, recheck permissions and contents before each deletion, and verify each removal.
+
 - List YouTube Music playlists with 1-based numeric references and accept those references in additive playlist merge commands, so duplicate titles can be selected unambiguously.
 
 - Report exact missing and unexpected track IDs and occurrence counts when playlist creation read-back differs from the requested contents; never retry the uncertain write automatically.

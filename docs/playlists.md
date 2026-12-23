@@ -217,3 +217,19 @@ ytmusic-assistant --steam-collections-file "$HOME/sharedconfig.vdf" --steam-file
 ```
 
 Omit the quoted destination to use `Letterboxd Soundtracks` or `Steam Soundtracks`. Discovery omits albums with fewer than five distinct catalogue tracks with valid video IDs not marked unavailable, explicitly language-specific editions and orchestral releases. Only the highest preference tier survives (Original Soundtrack/OST, then Deluxe, then Remastered); see the soundtrack download guide for limitations. Select albums explicitly even with `--yes`; dry runs display candidates without selecting or writing. Selected album details are rechecked and their actual available video IDs are used in catalogue order, without re-searching titles or substituting recordings. Duplicate video IDs are skipped; distinct recordings with the same title remain eligible. The existing verified import writer creates a private playlist or merges missing IDs into a uniquely named editable private/unlisted destination. Existing visibility and entries remain unchanged. No audio is downloaded by playlist creation. Unavailable tracks are reported, and a changed album aborts before playlist writes.
+
+### Delete duplicate YouTube Music playlists
+
+Preview exact duplicate groups:
+
+```bash
+ytmusic-assistant 'Delete duplicate playlists' --dry-run
+```
+
+Delete after reviewing the preview:
+
+```bash
+ytmusic-assistant 'Delete duplicate playlists'
+```
+
+A playlist is considered a duplicate only when both its normalized title and its complete ordered track-ID sequence exactly match an earlier library entry. The first copy is kept. Different titles, different track contents, system playlists and non-editable copies are not deleted. The command rechecks both copies and their edit permissions immediately before each deletion, then verifies that the deleted playlist disappeared from the library. It stops on any uncertain API result; inspect the library before retrying. Use `--yes` to skip the confirmation or `--json` for structured counts.

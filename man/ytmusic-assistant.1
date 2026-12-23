@@ -312,6 +312,12 @@ Deletion commands quarantine local files; they do not delete online playlists. P
 ytmusic\-assistant \(aqDelete all songs by ARTIST\(aq \-\-dry\-run
 ytmusic\-assistant \(aqDelete local playlist \(dqPlaylist name\(dq\(aq \-\-dry\-run
 .fi
+.SS "Delete duplicate YouTube Music playlists"
+Preview first; only exact same-title, same-ordered-content copies are eligible. The first copy is retained.
+.nf
+ytmusic\-assistant 'Delete duplicate playlists' \-\-dry\-run
+ytmusic\-assistant 'Delete duplicate playlists'
+.fi
 .SS "Remove disliked songs"
 Preview recoverable quarantine of explicit Limusic or ListenBrainz dislikes.
 Known playlist entries, liked tracks and ambiguous matches are protected.

@@ -21,7 +21,7 @@ _ytmusic_assistant_requests() {
         'Download soundtracks of my Steam most played games' 'List soundtracks of my most played Steam games'
         'Add missing metadata' 'Refresh genres' 'Refresh audio tag cache' 'Rename album tracks'
         'Hardlink all identical files in ~/Music' 'Delete playlist' 'Delete all songs by'
-        'Remove orphan files' 'Remove disliked songs' 'Remove disliked songs from Limusic' 'Remove disliked songs from ListenBrainz' 'Remove disliked songs from YouTube Music' 'Remove disliked songs without YouTube Music' 'Remove disliked songs from Limusic without YouTube Music' 'Remove disliked songs from ListenBrainz without YouTube Music' 'Delete local playlist' 'Playlist cleanup' 'Clean up local playlists' 'Replace instrumental versions' 'Generate playlist covers' 'Generate playlist cover'
+        'Remove orphan files' 'Remove disliked songs' 'Remove disliked songs from Limusic' 'Remove disliked songs from ListenBrainz' 'Remove disliked songs from YouTube Music' 'Remove disliked songs without YouTube Music' 'Remove disliked songs from Limusic without YouTube Music' 'Remove disliked songs from ListenBrainz without YouTube Music' 'Delete local playlist' 'Delete duplicate playlists' 'Playlist cleanup' 'Clean up local playlists' 'Replace instrumental versions' 'Generate playlist covers' 'Generate playlist cover'
         'Clean resume' 'Copy music as MP3'
         'Inspect databases' 'Inspect database' 'Browse database' 'Search database'
         'Catalog status' 'Technical status' 'Music status' 'Taste status'

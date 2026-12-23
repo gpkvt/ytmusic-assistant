@@ -1427,3 +1427,12 @@ ytmusic-assistant 'Generate playlist cover My Mix'
 ```
 
 The offline command uses FFmpeg and local audio tags to select up to four distinct existing JPEG/PNG album covers in playlist order, excluding managed artist-photo fallbacks. It writes a square 600×600 JPEG beside the manifest (for example `My Mix.jpg` for `My Mix.m3u8`) and `My Mix.source.json` recording source image paths, digests and attribution-sidecar locations. Existing same-name images or sidecars are preserved, and playlists without eligible art are reported rather than given invented covers. Album and ambiguous manifests are skipped. No audio, playlist contents, remote accounts or external player databases are changed; no new images are downloaded. `--yes`, `--json`, `--dry-run` and managed `--resume` are supported; unfinished covers are re-planned from current local evidence. Whether a player displays the sidecar image depends on its own playlist artwork support. No remote playlist cover upload is attempted.
+
+### Delete duplicate YouTube Music playlists
+
+```bash
+ytmusic-assistant 'Delete duplicate playlists' --dry-run
+ytmusic-assistant 'Delete duplicate playlists'
+```
+
+Only later copies with the same normalized title and identical ordered track IDs are eligible; the first copy is retained. The command skips system and non-editable playlists, confirms by default, rechecks before every deletion and verifies each result.
