@@ -78,3 +78,16 @@ def test_model_list_fallback(assistant, capsys):
     assistant.execute(yt, model, "Which playlists do I have?", SimpleNamespace(dry_run=False, yes=False))
     yt.get_library_playlists.assert_called_once_with(limit=None)
     assert capsys.readouterr().out == "Fallback\nTotal playlists: 1\n"
+
+
+def test_numbered_listing_assigns_one_based_ids_and_json(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        {"title": "Same", "playlistId": "PL1"},
+        {"title": "Same", "playlistId": "PL2"},
+        {"title": "Third", "playlistId": "PL3"},
+    ]
+    assistant.execute(yt, Mock(), "List playlists with numeric IDs", SimpleNamespace(dry_run=True, yes=False))
+    assert capsys.readouterr().out.splitlines() == ["   1  Same", "   2  Same", "   3  Third", "Total playlists: 3"]
+    assert assistant.is_playlist_listing_with_ids("Show my YouTube Music playlists with IDs")
+    assert not assistant.is_playlist_listing_with_ids("List playlists from /tmp/export.zip")
