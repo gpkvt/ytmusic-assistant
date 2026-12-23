@@ -3262,7 +3262,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
     checked_count = len(snapshots)
     duplicates = []
     duplicate_groups = 0
-    non_editable_duplicates = 0
+    non_owned_duplicates = 0
     for ids in identities.values():
         if len(ids) < 2:
             continue
@@ -3279,8 +3279,8 @@ def delete_duplicate_playlists(yt, args, confirm=input):
                 print(f"Keep: {keeper.get('title') or '(untitled)'} [{keeper_id}]")
                 print(f"Delete duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
             else:
-                non_editable_duplicates += 1
-                print(f"Skip non-editable duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
+                non_owned_duplicates += 1
+                print(f"Skip non-owned duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
 
     incomplete = bool(unreadable_details)
 
@@ -3293,7 +3293,8 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             "unreadable_details": unreadable_details,
             "unreadable_playlists_uncompared": len(unreadable_details),
             "duplicate_groups": duplicate_groups,
-            "non_editable_duplicates": non_editable_duplicates,
+            "non_owned_duplicates": non_owned_duplicates,
+            "non_editable_duplicates": non_owned_duplicates,
             "candidates": len(duplicates),
             "deleted": deleted,
             "verified": verified,
@@ -3309,7 +3310,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         print(f"  Unreadable playlists:          {len(unreadable_details)}")
         print(f"  Unreadable playlists not compared: {len(unreadable_details)}")
         print(f"  Identical-content groups:      {duplicate_groups}")
-        print(f"  Non-editable copies skipped:  {non_editable_duplicates}")
+        print(f"  Non-owned copies skipped:      {non_owned_duplicates}")
         print(f"  Deletion candidates:           {len(duplicates)}")
         if preview:
             print(f"  Preview only:                  would delete {len(duplicates)}")
@@ -3369,7 +3370,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
                     or tuple(sorted(t["videoId"] for t in duplicate_tracks)) != snapshots[duplicate_id][3]
                     or current_by_id[keeper_id].get("owned", True) is not True
                     or current_by_id[duplicate_id].get("owned", True) is not True):
-                raise AssistantError("Duplicate evidence or edit permissions changed; stopped before deleting another playlist.")
+                raise AssistantError("Duplicate evidence or ownership changed; stopped before deleting another playlist.")
             response = yt.delete_playlist(duplicate_id)
             status = response.get("status") if isinstance(response, dict) else response
             if status != "STATUS_SUCCEEDED":
