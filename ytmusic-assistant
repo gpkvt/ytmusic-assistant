@@ -1758,9 +1758,16 @@ def gdpr_plan(command):
     listing = re.fullmatch(r'\s*list\s+playlists\s+from\s+(' + quoted + r')\s*', command, re.I)
     if listing:
         return 'list', None, listing[1][1:-1], None
-    bulk = re.fullmatch(r'\s*import\s+all\s+playlists\s+from\s+(' + quoted + r')\s*', command, re.I)
+    bulk = re.fullmatch(
+        r'\s*import\s+all\s+playlists\s+from\s+(' + quoted +
+        r')(?:\s+(rename\s+duplicates|update\s+existing|rename\s+duplicates\s+and\s+update\s+existing))?\s*',
+        command, re.I)
     if bulk:
-        return 'all', None, bulk[1][1:-1], None
+        mode = (bulk[2] or '').casefold()
+        operation = 'all-rename-update' if mode == 'rename duplicates and update existing' else (
+            'all-rename' if mode == 'rename duplicates' else (
+                'all-update' if mode == 'update existing' else 'all'))
+        return operation, None, bulk[1][1:-1], None
     single = re.fullmatch(r'\s*import\s+(' + quoted + r')\s+from\s+(' + quoted + r')(?:\s+as\s+(' + quoted + r'))?\s*', command, re.I)
     if single:
         return 'single', single[1][1:-1], single[2][1:-1], single[3][1:-1] if single[3] else None
@@ -1844,16 +1851,30 @@ def import_spotify_export(yt, plan, args, confirm):
         playlists = [(title, tracks) for title, tracks in playlists if norm(title) == norm(name)]
         if len(playlists) != 1:
             raise AssistantError('Spotify export playlist not found or ambiguous; list the export or select a specific JSON file.')
+    rename_duplicates = operation in ('all-rename', 'all-rename-update')
+    update_existing = operation in ('all-update', 'all-rename-update')
     titles = [destination or title for title, _ in playlists]
     if len(set(map(norm, titles))) != len(titles):
-        raise AssistantError('Duplicate playlist names in export; select individual JSON files or rename the destination.')
+        if not rename_duplicates:
+            raise AssistantError('Duplicate playlist names in export; use “rename duplicates” or select individual JSON files.')
+        seen = set()
+        renamed = []
+        for title in titles:
+            candidate = title
+            suffix = 2
+            while norm(candidate) in seen:
+                candidate = f'{title} ({suffix})'
+                suffix += 1
+            seen.add(norm(candidate))
+            renamed.append(candidate)
+        titles = renamed
     if any(not title.strip() or len(title) > 150 for title in titles):
         raise AssistantError('Invalid destination playlist title; import individually with a valid name.')
     # Validate all destinations before starting bulk imports.
     for title in progress_iter(titles, 'Checking import destinations', str):
         import_destination(yt, title, private=True)
     for title, (_, tracks) in progress_iter(zip(titles, playlists), 'Importing playlists', lambda item: item[0], total=len(titles)):
-        if not tracks and operation == 'all':
+        if not tracks and operation in ('all', 'all-rename', 'all-update', 'all-rename-update'):
             status_print('info', f'Skipping empty playlist: {title}', file=sys.stderr)
             continue
         import_playlist_tracks(yt, title, tracks, args, confirm, private=True, preserve_repeats=True)

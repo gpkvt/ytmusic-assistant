@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Import all Spotify Account-data playlists with optional automatic numbered renaming of duplicate playlist titles and additive updates to existing playlists; preserve existing entries and visibility. Document the new command modifiers and add regression coverage.
+
 - Download distinct songs from all accessible lifetime listening histories (Last.fm, ListenBrainz, Limusic and YouTube Music), excluding known explicit dislikes. Reject ambiguous recordings and configured source failures before downloading; history and feedback coverage is partial, and a ListenBrainz ZIP alone contains no hate feedback. Resume discovery from current sources and retain separate download checkpoints; support confirmation, dry-run and JSON.
 
 - Generate offline 600×600 JPEG playlist cover collages from up to four distinct existing album covers, with source-digest sidecars, album and artist-photo fallback exclusion, preview, confirmation, no-overwrite publication and managed resume. No remote artwork upload or new image downloads.
