@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Treat a playlist as redundant when all its track occurrences are contained in a more complete playlist, not only when two playlists have identical contents. Keep the most complete copy, preserve repeated-track multiplicity, and recheck the containment relationship before deletion.
+
 - Fix duplicate playlist cleanup to use ownership from the library listing instead of the unsupported `isEditable` field in playlist details, allowing owned duplicates to be deleted while protecting explicitly non-owned playlists.
 
 - Detect duplicate YouTube Music playlists by their complete track-ID multisets, independent of playlist titles and order, while preserving repeated-track counts and rechecking content before deletion.
