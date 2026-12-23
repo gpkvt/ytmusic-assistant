@@ -3191,7 +3191,7 @@ def duplicate_playlist_request(command):
 
 @timed_progress("Checking duplicate playlists")
 def delete_duplicate_playlists(yt, args, confirm=input):
-    """Delete later copies with identical track IDs, regardless of title or order."""
+    """Delete playlists whose track multiset is contained in a more complete copy."""
     try:
         playlists = yt.get_library_playlists(limit=None)
     except Exception:
@@ -3199,8 +3199,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
     if not isinstance(playlists, list):
         raise AssistantError("Unexpected playlist library response; nothing was changed.")
 
-    identities, snapshots = {}, {}
-    unreadable_details = []
+    snapshots, unreadable_details = {}, []
     eligible_count = 0
     for playlist in playlists:
         if not isinstance(playlist, dict):
@@ -3215,8 +3214,6 @@ def delete_duplicate_playlists(yt, args, confirm=input):
 
         detail = None
         failure_reason = "track list missing or malformed"
-        # The library endpoint can briefly expose a playlist before its full
-        # track listing is readable. Retry reads, but never infer empty content.
         for attempt in range(3):
             try:
                 candidate = yt.get_playlist(pid, limit=None)
@@ -3252,36 +3249,50 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             )
             continue
 
-        signature = tuple(track["videoId"] for track in detail["tracks"])
-        # Sort while retaining duplicate IDs: order is irrelevant, but the
-        # number of occurrences of each track remains significant.
-        key = tuple(sorted(signature))
-        snapshots[pid] = (playlist, detail, signature, key)
-        identities.setdefault(key, []).append(pid)
+        signature = tuple(sorted(track["videoId"] for track in detail["tracks"]))
+        snapshots[pid] = (playlist, detail, signature, Counter(signature))
 
     checked_count = len(snapshots)
+    # A playlist is redundant when every occurrence it contains also appears
+    # in another playlist. Prefer the largest containing playlist, then the
+    # earliest library entry. This removes intermediate versions as well as
+    # exact copies, while retaining every maximal playlist.
+    ordered_ids = list(snapshots)
     duplicates = []
-    duplicate_groups = 0
-    non_owned_duplicates = 0
-    for ids in identities.values():
-        if len(ids) < 2:
-            continue
-        duplicate_groups += 1
-        keeper_id = ids[0]
-        keeper = snapshots[keeper_id][0]
-        for duplicate_id in ids[1:]:
-            duplicate, detail, signature, _ = snapshots[duplicate_id]
-            # get_playlist() does not expose isEditable. Ownership is supplied
-            # by get_library_playlists(); older ytmusicapi versions documented
-            # that endpoint as returning owned playlists without an explicit flag.
-            if duplicate.get("owned", True) is True:
-                duplicates.append((keeper_id, duplicate_id))
-                print(f"Keep: {keeper.get('title') or '(untitled)'} [{keeper_id}]")
-                print(f"Delete duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
-            else:
-                non_owned_duplicates += 1
-                print(f"Skip non-owned duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
+    keeper_by_duplicate = {}
+    for duplicate_id in ordered_ids:
+        duplicate, _, duplicate_signature, duplicate_counts = snapshots[duplicate_id]
+        supersets = []
+        for keeper_id in ordered_ids:
+            if keeper_id == duplicate_id:
+                continue
+            keeper, _, keeper_signature, keeper_counts = snapshots[keeper_id]
+            if len(keeper_signature) < len(duplicate_signature):
+                continue
+            if all(count <= keeper_counts.get(video_id, 0)
+                   for video_id, count in duplicate_counts.items()):
+                supersets.append(keeper_id)
+        if supersets:
+            keeper_id = max(
+                supersets,
+                key=lambda pid: (len(snapshots[pid][2]), -ordered_ids.index(pid)),
+            )
+            keeper_by_duplicate[duplicate_id] = keeper_id
+            duplicates.append((keeper_id, duplicate_id))
+            print(f"Keep more complete: {snapshots[keeper_id][0].get('title') or '(untitled)'} [{keeper_id}]")
+            print(f"Delete duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
 
+    duplicate_groups = len(set(keeper_by_duplicate.values()))
+    non_owned_duplicates = 0
+    eligible_duplicates = []
+    for keeper_id, duplicate_id in duplicates:
+        duplicate = snapshots[duplicate_id][0]
+        if duplicate.get("owned", True) is True:
+            eligible_duplicates.append((keeper_id, duplicate_id))
+        else:
+            non_owned_duplicates += 1
+            print(f"Skip non-owned duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
+    duplicates = eligible_duplicates
     incomplete = bool(unreadable_details)
 
     def finish_report(*, deleted=0, preview=False, cancelled=False, verified=False):
@@ -3309,7 +3320,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         print(f"  Readable playlists:            {checked_count}/{eligible_count}")
         print(f"  Unreadable playlists:          {len(unreadable_details)}")
         print(f"  Unreadable playlists not compared: {len(unreadable_details)}")
-        print(f"  Identical-content groups:      {duplicate_groups}")
+        print(f"  Redundant-content groups:      {duplicate_groups}")
         print(f"  Non-owned copies skipped:      {non_owned_duplicates}")
         print(f"  Deletion candidates:           {len(duplicates)}")
         if preview:
@@ -3320,15 +3331,15 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             print("  Deletion:                      cancelled; no playlists deleted")
         outcome = "INCOMPLETE" if incomplete else "COMPLETE"
         if preview:
-            summary = f"{outcome}: previewed {len(duplicates)} duplicate playlist deletion(s); nothing changed."
+            summary = f"{outcome}: previewed {len(duplicates)} redundant playlist deletion(s); nothing changed."
         elif cancelled:
             summary = f"{outcome}: deletion cancelled; no playlists deleted."
         elif deleted:
-            summary = f"{outcome}: deleted and verified {deleted} duplicate playlist(s)."
+            summary = f"{outcome}: deleted and verified {deleted} redundant playlist(s)."
         elif duplicates:
-            summary = f"{outcome}: {len(duplicates)} duplicate playlist(s) identified."
+            summary = f"{outcome}: {len(duplicates)} redundant playlist(s) identified."
         else:
-            summary = f"{outcome}: no identical-content duplicate playlists found; nothing changed."
+            summary = f"{outcome}: no redundant-content duplicate playlists found; nothing changed."
         command_summary(summary)
         record_json_result("duplicate_playlists", result)
         if incomplete:
@@ -3344,7 +3355,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         finish_report()
         return
     if not args.yes and confirm(
-        f"Delete {len(duplicates)} identical-content duplicate playlist(s), keeping the first copy? [y/N] "
+        f"Delete {len(duplicates)} duplicate playlist(s), keeping the most complete copy of each? [y/N] "
     ).strip().lower() not in ("y", "yes"):
         finish_report(cancelled=True)
         return
@@ -3362,12 +3373,21 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             duplicate_detail = yt.get_playlist(duplicate_id, limit=None)
             keeper_tracks = keeper_detail.get("tracks") if isinstance(keeper_detail, dict) else None
             duplicate_tracks = duplicate_detail.get("tracks") if isinstance(duplicate_detail, dict) else None
-            if (not isinstance(keeper_tracks, list) or not isinstance(duplicate_tracks, list)
-                    or any(not isinstance(t, dict) or not isinstance(t.get("videoId"), str)
-                           or not re.fullmatch(r"[A-Za-z0-9_-]{11}", t["videoId"])
-                           for t in keeper_tracks + duplicate_tracks)
-                    or tuple(sorted(t["videoId"] for t in keeper_tracks)) != snapshots[keeper_id][3]
-                    or tuple(sorted(t["videoId"] for t in duplicate_tracks)) != snapshots[duplicate_id][3]
+            valid_tracks = lambda tracks: (
+                isinstance(tracks, list) and all(
+                    isinstance(track, dict) and isinstance(track.get("videoId"), str)
+                    and re.fullmatch(r"[A-Za-z0-9_-]{11}", track["videoId"])
+                    for track in tracks
+                )
+            )
+            if not valid_tracks(keeper_tracks) or not valid_tracks(duplicate_tracks):
+                raise AssistantError("Duplicate evidence or ownership changed; stopped before deleting another playlist.")
+            keeper_counts = Counter(track["videoId"] for track in keeper_tracks)
+            duplicate_counts = Counter(track["videoId"] for track in duplicate_tracks)
+            if (not all(count <= keeper_counts.get(video_id, 0)
+                        for video_id, count in duplicate_counts.items())
+                    or tuple(sorted(track["videoId"] for track in keeper_tracks)) != snapshots[keeper_id][2]
+                    or tuple(sorted(track["videoId"] for track in duplicate_tracks)) != snapshots[duplicate_id][2]
                     or current_by_id[keeper_id].get("owned", True) is not True
                     or current_by_id[duplicate_id].get("owned", True) is not True):
                 raise AssistantError("Duplicate evidence or ownership changed; stopped before deleting another playlist.")
