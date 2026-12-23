@@ -3202,8 +3202,7 @@ def duplicate_playlist_match(candidate_sequence, candidate_counts, keeper_sequen
             break
         common_prefix += 1
     if (common_prefix >= 5
-            and len(candidate_sequence) - common_prefix <= tolerance
-            and len(keeper_sequence) - common_prefix <= tolerance):
+            and (len(candidate_sequence) + len(keeper_sequence) - 2 * common_prefix) <= tolerance):
         return "tail"
     return None
 
