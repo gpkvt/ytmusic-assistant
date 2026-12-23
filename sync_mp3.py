@@ -21,7 +21,7 @@ from ytmusic_download import (command_summary, Progress, TerminalArgumentParser,
                               operation_resume_recipe, run_resumable_operation, operation_resume_work, DownloadError)
 
 MAX_WORKERS = 1024
-DEFAULT_WORKERS = default_worker_count(4)
+DEFAULT_WORKERS = default_worker_count(MAX_WORKERS)
 SMB_FILESYSTEMS = {"cifs", "smb3", "fuse.gvfsd-fuse"}
 AT_FDCWD = -100
 RENAME_NOREPLACE = 1
