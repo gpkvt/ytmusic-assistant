@@ -237,3 +237,23 @@ def test_subset_deletion_rechecks_inclusion_and_ownership(assistant, monkeypatch
     monkeypatch.setattr(assistant, "record_json_result", lambda *args: None)
     assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=False, yes=True))
     yt.delete_playlist.assert_called_once_with("PLshort")
+
+
+
+def test_incomplete_scan_blocks_all_subset_deletions(assistant, monkeypatch):
+    yt = Mock()
+    yt.get_library_playlists.side_effect = [
+        [playlist("PLshort", "Short", owned=True),
+         playlist("PLfull", "Full", owned=True),
+         playlist("PLunreadable", "Unreadable", owned=True)],
+    ]
+    short = {"tracks": [{"videoId": "abcdefghijk"}]}
+    full = {"tracks": [{"videoId": "abcdefghijk"}, {"videoId": "lmnopqrstuv"}]}
+    unreadable = {"tracks": None}
+    yt.get_playlist.side_effect = [short, full, unreadable, unreadable, unreadable]
+    monkeypatch.setattr(assistant.time, "sleep", lambda _: None)
+    with pytest.raises(assistant.AssistantError, match="scan incomplete"):
+        assistant.delete_duplicate_playlists(
+            yt, SimpleNamespace(dry_run=False, yes=True)
+        )
+    yt.delete_playlist.assert_not_called()
