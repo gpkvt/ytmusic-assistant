@@ -17572,7 +17572,11 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             status_print("info", "Canonical album hardlinks: " + ", ".join(f"{key}: {value}" for key, value in completion_counts.items()))
             record_json_result("album_completion_links", completion_counts)
         if aborted:
-            print(f"  {len(remaining):,} not completed")
+            not_completed = sum(
+                len(target.get("track_ids", ())) + len(target.get("unresolved", ()))
+                for target in remaining if isinstance(target, dict))
+            if not_completed:
+                print(f"  {not_completed:,} not completed")
             print("  Run stopped before all processing completed; see the error below.")
         incomplete = incomplete or manifest_problem or bool(deferred_targets) or discovery_pending or bool(deferred_processing)
         if remaining or discovery_pending or retain_replay_recipe:
