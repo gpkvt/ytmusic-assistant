@@ -51,7 +51,7 @@ def test_unreadable_playlist_does_not_block_other_content_groups(assistant, caps
     assert "Independent" in output
     assert "Shared" not in output
     assert "Readable playlists:            3/4" in output
-    assert "Unreadable playlists un-compared: 1" in output
+    assert "Unreadable playlists not compared: 1" in output
     assert "Deletion candidates:           1" in output
     assert "INCOMPLETE: previewed 1 duplicate playlist deletion(s)" in output
     assert results[0][0] == "duplicate_playlists"
