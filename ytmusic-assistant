@@ -1357,6 +1357,8 @@ def verify_write(yt, pid, ids, *, created=False):
             if complete:
                 break
         except Exception:
+            # Keep the last valid response, if any, but retry the read.
+            pass
 
         if attempt + 1 < attempts:
             # Playlist creation and track indexing can become visible shortly
