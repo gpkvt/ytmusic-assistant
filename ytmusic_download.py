@@ -1117,7 +1117,7 @@ class Progress:
         # up to 27 cells for the optional ETA and processing rate. Every
         # remaining cell belongs to the task name, with no upper bound.
         extra_width = min(27, max(0, width - 85))
-        label_width = max(1, width - 49 - extra_width)
+        label_width = max(1, width - 39 - extra_width)
         now = time.monotonic()
         elapsed_exact = max(0.0, now - self.started)
         elapsed = int(elapsed_exact)
