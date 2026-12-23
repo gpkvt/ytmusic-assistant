@@ -2000,7 +2000,7 @@ class Progress:
         if self.rows:
             rows = tuple(self.rows)
             indent = min(2, max(0, width - 1))
-            capacity = max(1, height)
+            capacity = max(1, height - 1)
             count = len(rows)
             visible = [" " * indent + row for row in rows[:capacity]]
             if count > capacity:
