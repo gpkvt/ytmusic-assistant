@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Retry transient duplicate-playlist track reads up to three times. If a playlist remains unreadable, skip its entire normalized-title group while continuing independent verified groups; never treat unreadable contents as empty or delete based on incomplete evidence.
+
 - Retry transient playlist read-back errors and delayed track visibility up to three times using read-only requests; never replay a playlist mutation, and distinguish persistent read failures from confirmed content mismatches.
 
 - Add conservative duplicate YouTube Music playlist cleanup: detect identical normalized titles and ordered track IDs, retain the first copy, preview/confirm, recheck permissions and contents before each deletion, and verify each removal.

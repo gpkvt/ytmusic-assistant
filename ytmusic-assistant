@@ -3199,6 +3199,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
     if not isinstance(playlists, list):
         raise AssistantError("Unexpected playlist library response; nothing was changed.")
     identities, snapshots = {}, {}
+    unreadable_titles = set()
     for playlist in playlists:
         if (not isinstance(playlist, dict) or not isinstance(playlist.get("title"), str)
                 or not playlist["title"].strip()):
@@ -3209,20 +3210,37 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             continue
         if pid in snapshots:
             raise AssistantError("Duplicate playlist IDs in library response; nothing was changed.")
-        try:
-            detail = yt.get_playlist(pid, limit=None)
-        except Exception:
-            raise AssistantError("Could not inspect every eligible playlist; nothing was changed.") from None
-        tracks = detail.get("tracks") if isinstance(detail, dict) else None
-        if not isinstance(tracks, list) or any(
-            not isinstance(track, dict) or not isinstance(track.get("videoId"), str)
-            or not re.fullmatch(r"[A-Za-z0-9_-]{11}", track["videoId"]) for track in tracks
-        ):
-            raise AssistantError("A playlist has unreadable track contents; nothing was changed.")
-        signature = tuple(track["videoId"] for track in tracks)
+        detail = None
+        # The library endpoint can briefly expose a playlist before its full
+        # track listing is readable. Retry reads, but never infer empty content.
+        for attempt in range(3):
+            try:
+                candidate = yt.get_playlist(pid, limit=None)
+            except Exception:
+                candidate = None
+            tracks = candidate.get("tracks") if isinstance(candidate, dict) else None
+            if isinstance(tracks, list) and all(
+                isinstance(track, dict) and isinstance(track.get("videoId"), str)
+                and re.fullmatch(r"[A-Za-z0-9_-]{11}", track["videoId"])
+                for track in tracks
+            ):
+                detail = candidate
+                break
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+        if detail is None:
+            unreadable_titles.add(norm(playlist["title"]))
+            status_print("warning",
+                         f"Skipping unreadable playlist and same-title comparisons: {playlist['title']} [{pid}]",
+                         file=sys.stderr)
+            continue
+        signature = tuple(track["videoId"] for track in detail["tracks"])
         key = (norm(playlist["title"]), signature)
         snapshots[pid] = (playlist, detail, signature, key)
         identities.setdefault(key, []).append(pid)
+    if unreadable_titles:
+        identities = {key: ids for key, ids in identities.items()
+                      if key[0] not in unreadable_titles}
     duplicates = []
     for ids in identities.values():
         if len(ids) < 2:
