@@ -3503,7 +3503,16 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             status = response.get("status") if isinstance(response, dict) else response
             # The mutation response is not authoritative: always inspect the
             # library once, without ever replaying the deletion request.
-            remaining = yt.get_library_playlists(limit=None)
+            try:
+                remaining = yt.get_library_playlists(limit=None)
+            except Exception:
+                status_label = status if isinstance(status, str) else (
+                    type(status).__name__ if status is not None else "missing"
+                )
+                raise AssistantError(
+                    f"Playlist deletion did not confirm success ({status_label}); "
+                    f"inspect the library before retrying: {duplicate_id}"
+                ) from None
             if (not isinstance(remaining, list)
                     or any(not isinstance(item, dict) or not isinstance(item.get("playlistId"), str)
                            for item in remaining)):
