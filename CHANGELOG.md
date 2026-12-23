@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Report exact missing and unexpected track IDs and occurrence counts when playlist creation read-back differs from the requested contents; never retry the uncertain write automatically.
+- Add an explicit additive merge between two named YouTube Music playlists. Recheck destination before mutation, preserve its existing order and entries, add only source track occurrences it lacks, require an editable destination, support preview/confirmation/JSON and verify the resulting occurrence counts.
+
 - Verify newly created playlist contents by track multiplicity rather than strict order, so an API-returned ordering difference does not falsely report failure; still reject missing or unexpected tracks and warn when ordering differs. Add regression coverage.
 
 - Import all Spotify Account-data playlists with optional automatic numbered renaming of duplicate playlist titles and additive updates to existing playlists; preserve existing entries and visibility. When a same-name YouTube Music destination is not confirmed editable, or multiple library playlists share its title, create a private copy with a `(Spotify)` suffix (numbered if needed) instead of aborting or modifying them. Add regression coverage.

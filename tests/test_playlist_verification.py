@@ -48,6 +48,15 @@ def test_verify_creation_accepts_same_tracks_in_different_order(assistant, capsy
     assert "different track order" in output
     yt.get_playlist.assert_called_once_with("PLtest", limit=None)
 
+
+def test_creation_mismatch_reports_missing_and_unexpected_ids(assistant):
+    yt = Mock()
+    yt.get_playlist.return_value = detail("first", "extra", "extra")
+    with pytest.raises(assistant.AssistantError) as err:
+        assistant.verify_write(yt, "PLtest", ["first", "second"], created=True)
+    assert "missing: second ×1" in str(err.value)
+    assert "unexpected: extra ×2" in str(err.value)
+
 def test_verify_append_allows_existing_tracks(assistant, capsys):
     yt = Mock()
     yt.get_playlist.return_value = detail("existing", "new")
@@ -272,3 +281,60 @@ def test_popular_artist_addition_ranks_full_preview_and_rechecks_versions(
         yt.add_playlist_items.assert_called_once_with(
             "PLtest", [item["videoId"] for item in reversed(hits[:24])], duplicates=False,
         )
+
+
+def test_merge_playlist_plan_requires_two_quoted_names(assistant):
+    assert assistant.merge_playlist_plan('Merge playlist "Source Mix" into playlist "Target Mix"') == ("Source Mix", "Target Mix")
+    assert assistant.merge_playlist_plan("Merge Source Mix into Target Mix") is None
+
+
+def test_merge_playlists_adds_only_missing_occurrences_and_verifies(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        {"title": "Source", "playlistId": "PLsource"},
+        {"title": "Destination", "playlistId": "PLdest"},
+    ]
+    yt.get_playlist.side_effect = [
+        detail("track000001"),
+        detail("track000001", "track000001", "track000002"),
+        detail("track000001"),
+        detail("track000001", "track000001", "track000002"),
+    ]
+    yt.add_playlist_items.return_value = {"status": "STATUS_SUCCEEDED"}
+    assistant.merge_playlists(
+        yt, "Source", "Destination",
+        SimpleNamespace(dry_run=False, yes=True), Mock(),
+    )
+    yt.add_playlist_items.assert_called_once_with(
+        "PLdest", ["track000001", "track000002"], duplicates=True,
+    )
+    assert "Merged and verified 2 track occurrence(s)" in capsys.readouterr().out
+
+
+def test_merge_playlists_preview_never_writes(assistant):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        {"title": "Source", "playlistId": "PLsource"},
+        {"title": "Destination", "playlistId": "PLdest"},
+    ]
+    yt.get_playlist.side_effect = [detail("track000001"), detail()]
+    assistant.merge_playlists(
+        yt, "Source", "Destination",
+        SimpleNamespace(dry_run=True, yes=False), Mock(),
+    )
+    yt.add_playlist_items.assert_not_called()
+
+
+def test_merge_playlists_rejects_noneditable_destination(assistant):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        {"title": "Source", "playlistId": "PLsource"},
+        {"title": "Destination", "playlistId": "PLdest"},
+    ]
+    yt.get_playlist.return_value = {"tracks": [], "isEditable": False}
+    with pytest.raises(assistant.AssistantError, match="not editable"):
+        assistant.merge_playlists(
+            yt, "Source", "Destination",
+            SimpleNamespace(dry_run=True, yes=False), Mock(),
+        )
+    yt.add_playlist_items.assert_not_called()
