@@ -37,9 +37,10 @@ For explicit songs, the assistant resolves titles and artists against the catalo
 ytmusic-assistant "List all playlists"
 ytmusic-assistant "List my playlists"
 ytmusic-assistant "Show all my playlists"
+ytmusic-assistant "List playlists with numeric IDs"
 ```
 
-These commands retrieve the entire authenticated YouTube Music library playlist list (all pages via `get_library_playlists(limit=None)`), print one title per entry in the order returned by YouTube Music, and display the total playlist count. Same-name entries remain separate. No AI inference, confirmation or playlist writes are needed. The list is limited to playlists returned by the authenticated library API, not every public playlist on YouTube. For local Spotify exports, use `List playlists from "path/to/export.zip"` instead.
+These commands retrieve the entire authenticated YouTube Music library playlist list (all pages via `get_library_playlists(limit=None)`), print one title per entry in the order returned by YouTube Music, and display the total playlist count. The `with numeric IDs` variant prefixes each row with a 1-based numeric reference in that same order, allowing duplicate titles to be selected unambiguously. Same-name entries remain separate. No AI inference, confirmation or playlist writes are needed. The list is limited to playlists returned by the authenticated library API, not every public playlist on YouTube. For local Spotify exports, use `List playlists from "path/to/export.zip"` instead. Numeric references are 1-based positions in the current listing; list them again just before merging if playlist order may have changed.
 
 ### Discover similar music
 

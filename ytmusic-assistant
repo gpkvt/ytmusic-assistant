@@ -3141,6 +3141,14 @@ def search_catalogue(yt, query, result_filter=None):
                                             "results": results})
 
 
+def is_playlist_listing_with_ids(command):
+    """Recognize explicit numbered library listing requests without AI."""
+    return bool(re.fullmatch(
+        r'\s*(?:please\s+)?(?:list|show|display)\s+(?:me\s+)?'
+        r'(?:(?:all|my|the|of)\s+)*(?:youtube\s+music\s+)?playlists'
+        r'\s+with\s+(?:numeric\s+)?ids\s*[.!?]?\s*', command, re.I))
+
+
 def is_playlist_listing(command):
     """Recognize unambiguous library listing commands without AI."""
     return bool(re.fullmatch(
@@ -3150,7 +3158,7 @@ def is_playlist_listing(command):
 
 
 @timed_progress("Reading library playlists")
-def list_library_playlists(yt):
+def list_library_playlists(yt, *, numbered=False):
     try:
         playlists = yt.get_library_playlists(limit=None)
     except Exception as exc:
@@ -3160,20 +3168,37 @@ def list_library_playlists(yt):
         or not p['title'].strip() for p in playlists
     ):
         raise AssistantError('Unexpected playlist library response; could not verify the full list.')
-    for playlist in playlists:
+    for index, playlist in enumerate(playlists, 1):
         title = ''.join(ch if ch.isprintable() else ' ' for ch in playlist['title'])
-        print(title)
+        print(f'{index:>4}  {title}' if numbered else title)
     command_summary(f'Total playlists: {len(playlists)}')
     record_json_result("playlists", {"count": len(playlists),
-                                     "playlists": [{"title": p["title"]} for p in playlists]})
+                                     "playlists": ([{"numeric_id": i, "title": p["title"]}
+                                                   for i, p in enumerate(playlists, 1)]
+                                                  if numbered else [{"title": p["title"]} for p in playlists])})
 
 
 def merge_playlist_plan(command):
+    reference = r'(?:["“]([^"”]+)["”]|([1-9][0-9]*))'
     match = re.fullmatch(
-        r'\s*merge\s+playlist\s+["“]([^"”]+)["”]\s+into\s+playlist\s+["“]([^"”]+)["”]\s*[.!]?\s*',
+        r'\s*merge\s+playlist\s+' + reference + r'\s+into\s+playlist\s+' + reference + r'\s*[.!]?\s*',
         command, re.I,
     )
-    return (match.group(1).strip(), match.group(2).strip()) if match else None
+    if not match:
+        return None
+    source = match.group(1) or match.group(2)
+    destination = match.group(3) or match.group(4)
+    return source.strip(), destination.strip()
+
+
+def resolve_playlist_reference(playlists, reference):
+    """Resolve an exact title or a 1-based position from the current library listing."""
+    if reference.isdecimal():
+        index = int(reference)
+        if not 1 <= index <= len(playlists):
+            raise AssistantError(f'Playlist numeric ID {index} is out of range; list playlists with numeric IDs again.')
+        return playlists[index - 1]
+    return resolve(playlists, reference)
 
 
 @timed_progress("Merging playlists")
@@ -3181,8 +3206,8 @@ def merge_playlists(yt, source_name, destination_name, args, confirm=input):
     if norm(source_name) == norm(destination_name):
         raise AssistantError("Source and destination playlists must be different.")
     playlists = yt.get_library_playlists(limit=None)
-    source = resolve(playlists, source_name)
-    destination = resolve(playlists, destination_name)
+    source = resolve_playlist_reference(playlists, source_name)
+    destination = resolve_playlist_reference(playlists, destination_name)
     source_id, destination_id = source.get("playlistId"), destination.get("playlistId")
     for pid in (source_id, destination_id):
         if not isinstance(pid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", pid) or pid in ("LM", "SE"):
@@ -3268,6 +3293,8 @@ def execute(yt, model, command, args, confirm=input):
     if conversion:
         source, title, spotify_named, private = conversion
         return convert_playlist(yt, source, title, args, confirm, spotify_named=spotify_named, private=private)
+    if is_playlist_listing_with_ids(command):
+        return list_library_playlists(yt, numbered=True)
     if is_playlist_listing(command):
         return list_library_playlists(yt)
     liked = liked_creation_plan(command)

@@ -338,3 +338,29 @@ def test_merge_playlists_rejects_noneditable_destination(assistant):
             SimpleNamespace(dry_run=True, yes=False), Mock(),
         )
     yt.add_playlist_items.assert_not_called()
+
+
+def test_merge_playlist_plan_accepts_numeric_references(assistant):
+    assert assistant.merge_playlist_plan("Merge playlist 2 into playlist 5") == ("2", "5")
+    assert assistant.merge_playlist_plan('Merge playlist "Road Trip" into playlist 3') == ("Road Trip", "3")
+    assert assistant.merge_playlist_plan('Merge playlist 0 into playlist 3') is None
+
+
+def test_merge_playlists_resolves_one_based_numeric_ids(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        {"title": "Source", "playlistId": "PLsource"},
+        {"title": "Destination", "playlistId": "PLdest"},
+    ]
+    yt.get_playlist.side_effect = [detail("track000001"), detail(), detail(), detail("track000001")]
+    assistant.merge_playlists(yt, "1", "2", SimpleNamespace(dry_run=True, yes=False), Mock())
+    assert "Source: Source" in capsys.readouterr().out
+    yt.add_playlist_items.assert_not_called()
+
+
+def test_merge_playlist_numeric_reference_out_of_range(assistant):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [{"title": "Only", "playlistId": "PL1"}]
+    with pytest.raises(assistant.AssistantError, match="out of range"):
+        assistant.merge_playlists(yt, "2", "1", SimpleNamespace(dry_run=True, yes=False), Mock())
+    yt.get_playlist.assert_not_called()

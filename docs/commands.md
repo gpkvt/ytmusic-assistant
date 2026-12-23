@@ -259,9 +259,10 @@ Apply it after reviewing the preview:
 
 ```bash
 ytmusic-assistant 'Merge playlist "Road Trip" into playlist "Favorites"'
+ytmusic-assistant 'Merge playlist 2 into playlist 5'
 ```
 
-The source is unchanged. Only the editable destination is updated, adding each source track occurrence only when the destination has fewer copies of that track. Existing destination order and contents are preserved. Duplicate or ambiguous playlist names are rejected; use `--yes` to skip the confirmation, and `--json` for structured output. If verification is uncertain, inspect the destination before retrying.
+The source is unchanged. Only the editable destination is updated, adding each source track occurrence only when the destination has fewer copies of that track. Existing destination order and contents are preserved. Numeric references are 1-based positions from the current library listing; list them again immediately before use because playlist order can change. Duplicate or ambiguous playlist names are rejected; use `--yes` to skip the confirmation, and `--json` for structured output. If verification is uncertain, inspect the destination before retrying.
 
 #### List the authenticated library; these are equivalent
 
@@ -269,6 +270,7 @@ The source is unchanged. Only the editable destination is updated, adding each s
 ytmusic-assistant 'List all playlists'
 ytmusic-assistant 'Show my playlists'
 ytmusic-assistant 'Display all YouTube Music playlists'
+ytmusic-assistant 'List playlists with numeric IDs'
 ```
 
 #### Create a named, themed playlist (default 20 songs)
