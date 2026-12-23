@@ -50,7 +50,7 @@ def test_unreadable_playlist_skips_its_title_but_other_groups_continue(assistant
     assert "Independent" in output
     assert "Shared" not in output
     assert "Readable playlists:            3/4" in output
-    assert "Same-title groups excluded:    1" in output
+    assert "Unreadable playlists un-compared: 1" in output
     assert "Deletion candidates:           1" in output
     assert "INCOMPLETE: previewed 1 duplicate playlist deletion(s)" in output
     assert results[0][0] == "duplicate_playlists"
