@@ -94,7 +94,7 @@ def test_malformed_readback(assistant, response):
 def test_failed_readback_does_not_expose_api_details_or_retry(assistant):
     yt = Mock()
     yt.get_playlist.side_effect = RuntimeError("sensitive API detail")
-    with pytest.raises(assistant.AssistantError, match="inspect the playlist before retrying") as err:
+    with pytest.raises(assistant.AssistantError, match="inspect it before retrying") as err:
         assistant.verify_write(yt, "PLtest", ["new"])
     assert "sensitive" not in str(err.value)
     assert yt.get_playlist.call_count == 3
