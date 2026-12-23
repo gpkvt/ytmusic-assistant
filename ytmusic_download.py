@@ -964,7 +964,7 @@ class Progress:
         Progress.clear()
         for next_index, record in history.syslog_records(self.session_log_start):
             # Incompatible terminal encodings must not lose the rest of the log.
-            encoding = getattr(sys.stdout, "encoding", None)
+            encoding = getattr(self.output_stream, "encoding", None)
             if encoding:
                 record = record.encode(encoding, errors="backslashreplace").decode(encoding)
             self.output_stream.write(record + "\n")
@@ -15818,8 +15818,8 @@ def print_download_summary(jobs, unavailable, interrupted=False):
     mismatches = sum(job.mismatch for job in jobs.values())
     post_failed = sum(bool(job.post_errors) for job in jobs.values())
     command_summary(f"Download: {counts['downloaded']} downloaded | {counts['skipped']} skipped | "
-                    f"{counts['failed']} failed | {counts['pending']} pending "
-                    f"({counts['pending']} not completed)"
+                    f"{counts['failed']} failed | {counts['pending']} not completed "
+                    f"({counts['pending']} pending)"
                     + (" | interrupted" if interrupted else ""))
     if counts["linked"]:
         print(f"  Reused by hardlink: {counts['linked']}")
