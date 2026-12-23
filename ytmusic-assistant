@@ -1881,7 +1881,17 @@ def import_spotify_export(yt, plan, args, confirm):
     for index, title in enumerate(list(titles)):
         matches = [p for p in library if norm(p.get('title') or '') == norm(title)]
         if len(matches) > 1:
-            raise AssistantError('Multiple destination playlists have the same name; nothing merged.')
+            # A duplicate title in the account library is ambiguous even if
+            # one of the matching playlists happens to be editable.
+            candidate = f'{title} (Spotify)'
+            suffix = 2
+            while norm(candidate) in occupied:
+                candidate = f'{title} (Spotify {suffix})'
+                suffix += 1
+            titles[index] = candidate
+            occupied.add(norm(candidate))
+            status_print('info', f'Multiple existing playlists share this title; importing as: {candidate}', file=sys.stderr)
+            continue
         if matches:
             pid = matches[0].get('playlistId')
             if not isinstance(pid, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', pid) or pid in ('LM', 'SE'):
