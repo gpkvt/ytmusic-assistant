@@ -3348,6 +3348,12 @@ def delete_duplicate_playlists(yt, args, confirm=input):
                 f"could not be read; their contents could not be compared."
             )
 
+    if incomplete and not args.dry_run:
+        # With subset matching, an unreadable playlist could contain any of the
+        # readable candidates. Never delete on an incomplete content inventory.
+        finish_report()
+        return
+
     if args.dry_run:
         finish_report(preview=bool(duplicates))
         return
