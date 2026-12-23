@@ -4752,7 +4752,7 @@ def all_playlists_request(command):
     """Recognize explicit requests to download every playlist in the user's library."""
     return bool(re.fullmatch(
         r"\s*(?:please\s+)?download\s+(?:(?:all|every)\s+)?"
-        r"(?:my\s+)?playlists(?:\s+(?:from|in)\s+(?:my\s+)?"
+        r"(?:my\s+)?playlists?(?:\s+(?:from|in)\s+(?:my\s+)?"
         r"(?:library|youtube music))?\s*[.!]?\s*",
         command, re.I
     ))
