@@ -2866,7 +2866,8 @@ def session_input(prompt):
             overall.prompt_cursor = 0
             overall.diagnostic_offset = 0
             Progress._session_root.session_reviewing_history = False
-            progress_print(overall.prompt_question, file=sys.stderr)
+            progress_print(terminal_status_marker("info", sys.stderr) + " "
+                            + overall.prompt_question, file=sys.stderr)
         original = termios.tcgetattr(fd)
         settings = termios.tcgetattr(fd)
         settings[3] &= ~(termios.ICANON | termios.ECHO)
