@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Make incomplete duplicate-playlist scans non-fatal: report unreadable playlists and skipped deletion candidates, return control to the application, and continue blocking all destructive changes until the full library can be compared.
+
 - Keep duplicate-playlist cleanup running when YouTube Music returns an unexpected deletion status: verify each result against a fresh library listing, continue after confirmed non-deletions, and never retry a remote deletion automatically.
 
 - Allow configurable near-duplicate playlist matching when differences are confined to a small ordered suffix (default three tracks); retain the longer playlist, recheck the exact sequence and ownership before deletion, and keep interior differences strict.
