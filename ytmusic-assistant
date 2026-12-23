@@ -1354,7 +1354,17 @@ def verify_write(yt, pid, ids, *, created=False):
     operation = 'created tracks' if created else 'additions'
     command_summary(f'Verified {verified} of {len(expected)} {operation}.')
     if created and Counter(actual) != Counter(expected):
-        raise AssistantError('Created playlist contents differ from the request; inspect the playlist before retrying.')
+        missing = Counter(expected) - Counter(actual)
+        unexpected = Counter(actual) - Counter(expected)
+        details = []
+        if missing:
+            details.append('missing: ' + ', '.join(f'{video_id} ×{count}' for video_id, count in sorted(missing.items())))
+        if unexpected:
+            details.append('unexpected: ' + ', '.join(f'{video_id} ×{count}' for video_id, count in sorted(unexpected.items())))
+        raise AssistantError(
+            'Created playlist contents differ from the request; ' + '; '.join(details)
+            + '. Inspect the playlist before retrying.'
+        )
     if created and actual != expected:
         print('Playlist contents verified; YouTube Music returned a different track order.')
     if verified != len(expected):
@@ -3158,8 +3168,94 @@ def list_library_playlists(yt):
                                      "playlists": [{"title": p["title"]} for p in playlists]})
 
 
+def merge_playlist_plan(command):
+    match = re.fullmatch(
+        r'\s*merge\s+playlist\s+["“]([^"”]+)["”]\s+into\s+playlist\s+["“]([^"”]+)["”]\s*[.!]?\s*',
+        command, re.I,
+    )
+    return (match.group(1).strip(), match.group(2).strip()) if match else None
+
+
+@timed_progress("Merging playlists")
+def merge_playlists(yt, source_name, destination_name, args, confirm=input):
+    if norm(source_name) == norm(destination_name):
+        raise AssistantError("Source and destination playlists must be different.")
+    playlists = yt.get_library_playlists(limit=None)
+    source = resolve(playlists, source_name)
+    destination = resolve(playlists, destination_name)
+    source_id, destination_id = source.get("playlistId"), destination.get("playlistId")
+    for pid in (source_id, destination_id):
+        if not isinstance(pid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", pid) or pid in ("LM", "SE"):
+            raise AssistantError("Invalid or system playlist; nothing changed.")
+    destination_detail = yt.get_playlist(destination_id, limit=None)
+    if destination_detail.get("isEditable") is False:
+        raise AssistantError("Destination playlist is not editable; nothing changed.")
+    source_detail = yt.get_playlist(source_id, limit=None)
+    source_tracks = source_detail.get("tracks")
+    destination_tracks = destination_detail.get("tracks")
+    if not isinstance(source_tracks, list) or not isinstance(destination_tracks, list):
+        raise AssistantError("Could not read both playlists; nothing changed.")
+
+    def valid_tracks(rows):
+        if any(not isinstance(row, dict) or not isinstance(row.get("videoId"), str)
+               or not re.fullmatch(r"[A-Za-z0-9_-]{11}", row["videoId"]) for row in rows):
+            raise AssistantError("Playlist contains unreadable track entries; nothing changed.")
+        return Counter(row["videoId"] for row in rows)
+
+    source_counts = valid_tracks(source_tracks)
+    destination_counts = valid_tracks(destination_tracks)
+
+    def occurrence_delta(source_count, destination_count):
+        return [video_id for video_id, count in source_count.items()
+                for _ in range(max(0, count - destination_count[video_id]))]
+
+    additions = occurrence_delta(source_counts, destination_counts)
+    print(f"Source: {source['title']} ({len(source_tracks)} tracks)")
+    print(f"Destination: {destination['title']} ({len(destination_tracks)} tracks)")
+    print(f"Occurrences to add: {len(additions)}")
+    if not additions:
+        command_summary("Destination already contains all source track occurrences; nothing changed.")
+        return
+    if args.dry_run:
+        command_summary(f"Preview: would add {len(additions)} track occurrence(s); nothing changed.")
+        return
+    if not args.yes and confirm(f"Merge {source['title']} into {destination['title']}? [y/N] ").strip().lower() not in ("y", "yes"):
+        command_summary("Cancelled; no changes made.")
+        return
+
+    latest = yt.get_playlist(destination_id, limit=None)
+    latest_tracks = latest.get("tracks") if isinstance(latest, dict) else None
+    if not isinstance(latest_tracks, list):
+        raise AssistantError("Could not recheck destination before writing; nothing changed.")
+    latest_counts = valid_tracks(latest_tracks)
+    additions = occurrence_delta(source_counts, latest_counts)
+    if not additions:
+        command_summary("Destination already contains all source occurrences; nothing changed.")
+        return
+    try:
+        yt.add_playlist_items(destination_id, additions, duplicates=True)
+    except Exception:
+        raise AssistantError("Playlist merge write outcome is uncertain; inspect the destination before retrying.") from None
+    try:
+        after = yt.get_playlist(destination_id, limit=None)
+        after_tracks = after.get("tracks") if isinstance(after, dict) else None
+        if not isinstance(after_tracks, list):
+            raise ValueError
+        after_counts = valid_tracks(after_tracks)
+    except Exception:
+        raise AssistantError("Playlist merge write outcome is uncertain; inspect the destination before retrying.") from None
+    missing = Counter(additions) - (after_counts - latest_counts)
+    if missing:
+        detail = ", ".join(f"{video_id} ×{count}" for video_id, count in sorted(missing.items()))
+        raise AssistantError(f"Merge verification incomplete; missing additions: {detail}. Inspect destination before retrying.")
+    command_summary(f"Merged and verified {len(additions)} track occurrence(s) into {destination['title']}.")
+
+
 @dynamic_music_scope
 def execute(yt, model, command, args, confirm=input):
+    merge = merge_playlist_plan(command)
+    if merge:
+        return merge_playlists(yt, *merge, args, confirm)
     if bidirectional_playlist_request(command):
         return sync_library_playlists(yt, args, confirm)
     local = local_playlist_import_plan(command)
