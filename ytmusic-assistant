@@ -3364,7 +3364,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         print(f"  Non-owned copies skipped:      {non_owned_duplicates}")
         print(f"  Deletion candidates:           {len(duplicates)}")
         if preview:
-            print(f"  Preview only:                  would delete {len(duplicates)}")
+            print(f"  Preview only:                  would delete {len(duplicates)} duplicate playlist(s)")
         if deleted:
             print(f"  Deleted and verified:          {deleted}")
         if failed_deletions:
