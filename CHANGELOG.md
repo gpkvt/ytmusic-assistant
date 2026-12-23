@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- List YouTube Music playlists with 1-based numeric references and accept those references in additive playlist merge commands, so duplicate titles can be selected unambiguously.
+
 - Report exact missing and unexpected track IDs and occurrence counts when playlist creation read-back differs from the requested contents; never retry the uncertain write automatically.
 - Add an explicit additive merge between two named YouTube Music playlists. Recheck destination before mutation, preserve its existing order and entries, add only source track occurrences it lacks, require an editable destination, support preview/confirmation/JSON and verify the resulting occurrence counts.
 
