@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Verify newly created playlist contents by track multiplicity rather than strict order, so an API-returned ordering difference does not falsely report failure; still reject missing or unexpected tracks and warn when ordering differs. Add regression coverage.
+
 - Import all Spotify Account-data playlists with optional automatic numbered renaming of duplicate playlist titles and additive updates to existing playlists; preserve existing entries and visibility. When a same-name YouTube Music destination is not confirmed editable, or multiple library playlists share its title, create a private copy with a `(Spotify)` suffix (numbered if needed) instead of aborting or modifying them. Add regression coverage.
 
 - Download distinct songs from all accessible lifetime listening histories (Last.fm, ListenBrainz, Limusic and YouTube Music), excluding known explicit dislikes. Reject ambiguous recordings and configured source failures before downloading; history and feedback coverage is partial, and a ListenBrainz ZIP alone contains no hate feedback. Resume discovery from current sources and retain separate download checkpoints; support confirmation, dry-run and JSON.

@@ -37,6 +37,17 @@ def test_verify_creation_in_requested_order(assistant, capsys):
     yt.add_playlist_items.assert_not_called()
 
 
+
+
+def test_verify_creation_accepts_same_tracks_in_different_order(assistant, capsys):
+    yt = Mock()
+    yt.get_playlist.return_value = detail("second", "first")
+    assistant.verify_write(yt, "PLtest", ["first", "second"], created=True)
+    output = capsys.readouterr().out
+    assert "Verified 2 of 2 created tracks" in output
+    assert "different track order" in output
+    yt.get_playlist.assert_called_once_with("PLtest", limit=None)
+
 def test_verify_append_allows_existing_tracks(assistant, capsys):
     yt = Mock()
     yt.get_playlist.return_value = detail("existing", "new")
@@ -44,8 +55,8 @@ def test_verify_append_allows_existing_tracks(assistant, capsys):
     assert "Verified 1 of 1 additions" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("actual", [("second", "first"), ("first",), ("first", "second", "extra")])
-def test_creation_mismatch(assistant, actual):
+@pytest.mark.parametrize("actual", [("first",), ("first", "second", "extra")])
+def test_creation_contents_mismatch(assistant, actual):
     yt = Mock()
     yt.get_playlist.return_value = detail(*actual)
     with pytest.raises(assistant.AssistantError, match="inspect the playlist before retrying"):
