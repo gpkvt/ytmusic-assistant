@@ -103,7 +103,7 @@ def test_identical_contents_match_across_titles_and_track_order(assistant, capsy
     yt.get_playlist.side_effect = [first, second]
     assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=True, yes=True))
     output = capsys.readouterr().out
-    assert "Keep: Road Trip [PLfirst]" in output
+    assert "Keep more complete: Road Trip [PLfirst]" in output
     assert "Delete duplicate: Completely Different Name [PLcopy]" in output
     assert "Deletion candidates:           1" in output
 
@@ -257,3 +257,84 @@ def test_incomplete_scan_blocks_all_subset_deletions(assistant, monkeypatch):
             yt, SimpleNamespace(dry_run=False, yes=True)
         )
     yt.delete_playlist.assert_not_called()
+
+
+
+def test_tail_tolerance_matches_only_small_ordered_suffix_differences(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        playlist("PLfirst", "Original", owned=True),
+        playlist("PLsecond", "Slightly different ending", owned=True),
+    ]
+    prefix = ["abcdefghijk", "lmnopqrstuv", "zzzzzzzzzzz",
+              "11111111111", "22222222222", "33333333333"]
+    first = {"tracks": [{"videoId": value} for value in prefix + ["44444444444", "55555555555"]]}
+    second = {"tracks": [{"videoId": value} for value in prefix + ["66666666666"]]}
+    yt.get_playlist.side_effect = [first, second]
+    assistant.delete_duplicate_playlists(
+        yt, SimpleNamespace(dry_run=True, yes=True, duplicate_playlist_tolerance=3)
+    )
+    output = capsys.readouterr().out
+    assert "Keep more complete: Original [PLfirst]" in output
+    assert "Delete near-duplicate (trailing differences <= 3 tracks): Slightly different ending [PLsecond]" in output
+    assert "Tail-tolerance matches:        1 (limit 3)" in output
+    assert "Deletion candidates:           1" in output
+
+
+def test_tail_tolerance_does_not_hide_interior_track_differences(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        playlist("PLfirst", "First", owned=True),
+        playlist("PLsecond", "Second", owned=True),
+    ]
+    first_ids = ["abcdefghijk", "lmnopqrstuv", "zzzzzzzzzzz",
+                 "11111111111", "22222222222", "33333333333", "44444444444"]
+    second_ids = ["abcdefghijk", "lmnopqrstuv", "xxxxxxxxxxx",
+                  "11111111111", "22222222222", "33333333333", "44444444444"]
+    yt.get_playlist.side_effect = [
+        {"tracks": [{"videoId": value} for value in first_ids]},
+        {"tracks": [{"videoId": value} for value in second_ids]},
+    ]
+    assistant.delete_duplicate_playlists(
+        yt, SimpleNamespace(dry_run=True, yes=True, duplicate_playlist_tolerance=3)
+    )
+    output = capsys.readouterr().out
+    assert "Delete near-duplicate" not in output
+    assert "Deletion candidates:           0" in output
+
+
+def test_zero_tail_tolerance_disables_near_duplicate_matching(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        playlist("PLfirst", "First", owned=True),
+        playlist("PLsecond", "Second", owned=True),
+    ]
+    prefix = ["abcdefghijk", "lmnopqrstuv", "zzzzzzzzzzz",
+              "11111111111", "22222222222", "33333333333"]
+    yt.get_playlist.side_effect = [
+        {"tracks": [{"videoId": value} for value in prefix + ["44444444444"]]},
+        {"tracks": [{"videoId": value} for value in prefix + ["55555555555"]]},
+    ]
+    assistant.delete_duplicate_playlists(
+        yt, SimpleNamespace(dry_run=True, yes=True, duplicate_playlist_tolerance=0)
+    )
+    output = capsys.readouterr().out
+    assert "Deletion candidates:           0" in output
+
+
+def test_tail_tolerance_rechecked_before_deletion(assistant, monkeypatch):
+    yt = Mock()
+    library = [playlist("PLfirst", "Keeper", owned=True),
+               playlist("PLsecond", "Near duplicate", owned=True)]
+    yt.get_library_playlists.side_effect = [library, library, []]
+    prefix = ["abcdefghijk", "lmnopqrstuv", "zzzzzzzzzzz",
+              "11111111111", "22222222222", "33333333333"]
+    first = {"tracks": [{"videoId": value} for value in prefix + ["44444444444", "55555555555"]]}
+    second = {"tracks": [{"videoId": value} for value in prefix + ["66666666666"]]}
+    yt.get_playlist.side_effect = [first, second, first, second]
+    yt.delete_playlist.return_value = {"status": "STATUS_SUCCEEDED"}
+    monkeypatch.setattr(assistant, "record_json_result", lambda *args: None)
+    assistant.delete_duplicate_playlists(
+        yt, SimpleNamespace(dry_run=False, yes=True, duplicate_playlist_tolerance=3)
+    )
+    yt.delete_playlist.assert_called_once_with("PLsecond")
