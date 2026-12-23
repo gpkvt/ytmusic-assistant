@@ -24,7 +24,7 @@ def playlist(pid, title):
     return {"playlistId": pid, "title": title}
 
 
-def test_unreadable_playlist_skips_its_title_but_other_groups_continue(assistant, capsys, monkeypatch):
+def test_unreadable_playlist_does_not_block_other_content_groups(assistant, capsys, monkeypatch):
     yt = Mock()
     yt.get_library_playlists.return_value = [
         playlist("PLbad", "Shared"), playlist("PLshared", "Shared"),
@@ -35,7 +35,8 @@ def test_unreadable_playlist_skips_its_title_but_other_groups_continue(assistant
         {"tracks": [{"title": "missing video id"}]}, 
         {"tracks": [{"title": "missing video id"}]},
         {"tracks": [{"title": "missing video id"}]},
-        valid, valid, valid
+        {"tracks": [{"videoId": "zzzzzzzzzzz"}], "isEditable": True},
+        valid, valid
     ]
     monkeypatch.setattr(assistant.time, "sleep", lambda _: None)
 
