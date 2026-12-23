@@ -2743,12 +2743,13 @@ def progress_print(*args, **kwargs):
         severity = diagnostic_status(plain)
         if (root is not None and Progress._operation is not None
                 and not isinstance(Progress._operation.diagnostics, SessionMessageHistory)
-                and (session_status is not None or session_diagnostic is not None)):
-            session_text = session_diagnostic if session_diagnostic is not None else plain
+                and stream is sys.stdout):
+            capture = io.StringIO()
+            builtins.print(*args, sep=kwargs.get("sep"), end=kwargs.get("end"), file=capture)
+            session_text = session_diagnostic if session_diagnostic is not None else capture.getvalue()
             if session_text:
-                Progress.remember_diagnostic(
-                    session_text, stderr=(stream is sys.stderr or bool(session_diagnostic)),
-                    source_stderr=stream is sys.stderr, severity=session_status)
+                Progress.remember_diagnostic(session_text, preserve_spacing=True,
+                                             severity=session_status)
             recorded = True
         if not recorded:
             if stream is sys.stderr:
