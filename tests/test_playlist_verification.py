@@ -364,3 +364,59 @@ def test_merge_playlist_numeric_reference_out_of_range(assistant):
     with pytest.raises(assistant.AssistantError, match="out of range"):
         assistant.merge_playlists(yt, "2", "1", SimpleNamespace(dry_run=True, yes=False), Mock())
     yt.get_playlist.assert_not_called()
+
+
+def test_duplicate_playlist_request_is_explicit(assistant):
+    assert assistant.duplicate_playlist_request("Delete duplicate playlists")
+    assert assistant.duplicate_playlist_request("Remove all duplicate YouTube Music playlists")
+    assert not assistant.duplicate_playlist_request("Delete playlist duplicates from local files")
+
+
+def test_delete_duplicate_playlists_previews_exact_title_and_track_copies(assistant, capsys):
+    yt = Mock()
+    first = {"title": "Road Trip", "playlistId": "PLfirst"}
+    second = {"title": "Road Trip", "playlistId": "PLsecond"}
+    distinct = {"title": "Favorites", "playlistId": "PLthird"}
+    yt.get_library_playlists.side_effect = [[first, second, distinct]]
+    yt.get_playlist.side_effect = [detail("ABCDEFGHIJK"), detail("ABCDEFGHIJK"), detail("LMNOPQRSTUV")]
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=True, yes=False), Mock())
+    output = capsys.readouterr().out
+    assert "Keep: Road Trip [PLfirst]" in output
+    assert "Delete duplicate: Road Trip [PLsecond]" in output
+    assert "would delete 1 duplicate" in output
+    yt.delete_playlist.assert_not_called()
+
+
+def test_delete_duplicate_playlists_rechecks_and_verifies(assistant, capsys):
+    yt = Mock()
+    first = {"title": "Road Trip", "playlistId": "PLfirst"}
+    second = {"title": "Road Trip", "playlistId": "PLsecond"}
+    yt.get_library_playlists.side_effect = [[first, second], [first, second], [first]]
+    yt.get_playlist.side_effect = [detail("ABCDEFGHIJK"), detail("ABCDEFGHIJK"), detail("ABCDEFGHIJK"), detail("ABCDEFGHIJK")]
+    yt.delete_playlist.return_value = "STATUS_SUCCEEDED"
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=False, yes=True), Mock())
+    assert yt.delete_playlist.call_args_list == [call("PLsecond")]
+    assert "Deleted and verified 1 duplicate" in capsys.readouterr().out
+
+
+def test_delete_duplicate_playlists_preserves_different_contents(assistant):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        {"title": "Road Trip", "playlistId": "PLfirst"},
+        {"title": "Road Trip", "playlistId": "PLsecond"},
+    ]
+    yt.get_playlist.side_effect = [detail("ABCDEFGHIJK"), detail("LMNOPQRSTUV")]
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=False, yes=True), Mock())
+    yt.delete_playlist.assert_not_called()
+
+
+def test_delete_duplicate_playlists_stops_on_uncertain_delete(assistant):
+    yt = Mock()
+    first = {"title": "Road Trip", "playlistId": "PLfirst"}
+    second = {"title": "Road Trip", "playlistId": "PLsecond"}
+    yt.get_library_playlists.side_effect = [[first, second], [first, second]]
+    yt.get_playlist.side_effect = [detail("ABCDEFGHIJK"), detail("ABCDEFGHIJK"), detail("ABCDEFGHIJK"), detail("ABCDEFGHIJK")]
+    yt.delete_playlist.return_value = "STATUS_UNKNOWN"
+    with pytest.raises(assistant.AssistantError, match="did not confirm"):
+        assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=False, yes=True), Mock())
+    yt.delete_playlist.assert_called_once_with("PLsecond")
