@@ -313,7 +313,7 @@ ytmusic\-assistant \(aqDelete all songs by ARTIST\(aq \-\-dry\-run
 ytmusic\-assistant \(aqDelete local playlist \(dqPlaylist name\(dq\(aq \-\-dry\-run
 .fi
 .SS "Delete duplicate YouTube Music playlists"
-Preview first; identical track contents are compared regardless of title or order. The first copy is retained. Ownership comes from the authenticated library listing; explicitly non-owned copies are skipped. The command does not rely on an isEditable field in get_playlist(). Each run reports scan coverage, unreadable playlists, duplicate groups and deletion candidates. Unreadable playlists include their ID and read-failure reason. Independently verified groups may still be processed, but an incomplete scan is marked INCOMPLETE and exits nonzero.
+Preview first. Strict containment ignores title and order; optional near-duplicate matching allows up to three differing tracks at the end, provided at least five leading tracks match in order. Interior differences are not tolerated. Set --duplicate-playlist-tolerance N (0–20, default 3; 0 disables fuzzy matching). The longer playlist is retained, so tolerated unique tracks at the shorter playlist's end may be discarded. Ownership comes from the authenticated library listing; explicitly non-owned copies are skipped. The command rechecks ownership and exact track sequences before deletion. An unreadable playlist blocks all deletions; incomplete scans exit nonzero.
 .nf
 ytmusic\-assistant 'Delete duplicate playlists' \-\-dry\-run
 ytmusic\-assistant 'Delete duplicate playlists'
