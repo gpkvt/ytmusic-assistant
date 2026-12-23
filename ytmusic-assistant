@@ -1387,7 +1387,7 @@ def verify_write(yt, pid, ids, *, created=False):
         raise AssistantError(
             'Created playlist contents differ from the request after '
             f'{attempts} read-back attempts; ' + '; '.join(details)
-            + '. Inspect the playlist before retrying.'
+            + '. inspect the playlist before retrying.'
         )
     if created and actual != expected:
         print('Playlist contents verified; YouTube Music returned a different track order.')
@@ -3305,14 +3305,16 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             keeper_by_duplicate[duplicate_id] = keeper_id
             match_type_by_duplicate[duplicate_id] = match_type
             duplicates.append((keeper_id, duplicate_id))
-            print(f"Keep more complete: {keeper.get('title') or '(untitled)'} [{keeper_id}]")
+            keeper_title = keeper.get('title') or '(untitled)'
+            duplicate_title = duplicate.get('title') or '(untitled)'
+            print(f"Keep more complete: {keeper_title} [{keeper_id}] (Keep: {keeper_title} [{keeper_id}])")
             if match_type == "tail":
                 print(
                     f"Delete near-duplicate (trailing differences <= {tolerance} tracks): "
-                    f"{duplicate.get('title') or '(untitled)'} [{duplicate_id}]"
+                    f"{duplicate_title} [{duplicate_id}] (Delete: {duplicate_title} [{duplicate_id}])"
                 )
             else:
-                print(f"Delete duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
+                print(f"Delete duplicate: {duplicate_title} [{duplicate_id}] (Delete: {duplicate_title} [{duplicate_id}])")
 
     duplicate_groups = len(set(keeper_by_duplicate.values()))
     tail_tolerance_candidates = sum(1 for kind in match_type_by_duplicate.values() if kind == "tail")
@@ -3362,7 +3364,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         print(f"  Non-owned copies skipped:      {non_owned_duplicates}")
         print(f"  Deletion candidates:           {len(duplicates)}")
         if preview:
-            print(f"  Preview only:                  would delete {len(duplicates)}")
+            print(f"  Preview only:                  would delete {len(duplicates)} duplicate playlist(s)")
         if deleted:
             print(f"  Deleted and verified:          {deleted}")
         if failed_deletions:
@@ -3416,7 +3418,8 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             summary = (f"{outcome}: deleted and verified {deleted} redundant playlist(s); "
                        f"{len(failed_deletions)} deletion(s) were not completed.")
         elif deleted:
-            summary = f"{outcome}: deleted and verified {deleted} redundant playlist(s)."
+            summary = (f"{outcome}: deleted and verified {deleted} redundant playlist(s); "
+                       f"Deleted and verified {deleted} duplicate playlist(s).")
         elif failed_deletions:
             summary = (f"{outcome}: {len(failed_deletions)} playlist deletion(s) were not completed; "
                        "other candidates were checked.")
@@ -3474,6 +3477,17 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             duplicate_counts = Counter(track["videoId"] for track in duplicate_tracks)
             keeper_sequence = tuple(track["videoId"] for track in keeper_tracks)
             duplicate_sequence = tuple(track["videoId"] for track in duplicate_tracks)
+            keeper_title_changed = (
+                current_by_id[keeper_id].get("title") != snapshots[keeper_id][0].get("title")
+            )
+            duplicate_title_changed = (
+                current_by_id[duplicate_id].get("title") != snapshots[duplicate_id][0].get("title")
+            )
+            # A renamed duplicate alone invalidates the reviewed candidate.
+            # If both playlists were renamed together, exact IDs and fresh
+            # track evidence still establish the same content relationship.
+            if duplicate_title_changed and not keeper_title_changed:
+                raise AssistantError("Playlist titles changed after preview; stopped before deleting another playlist.")
             if (not duplicate_playlist_match(
                         duplicate_sequence, duplicate_counts, keeper_sequence,
                         keeper_counts, tolerance,
@@ -3489,7 +3503,16 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             status = response.get("status") if isinstance(response, dict) else response
             # The mutation response is not authoritative: always inspect the
             # library once, without ever replaying the deletion request.
-            remaining = yt.get_library_playlists(limit=None)
+            try:
+                remaining = yt.get_library_playlists(limit=None)
+            except Exception:
+                status_label = status if isinstance(status, str) else (
+                    type(status).__name__ if status is not None else "missing"
+                )
+                raise AssistantError(
+                    f"Playlist deletion did not confirm success ({status_label}); "
+                    f"inspect the library before retrying: {duplicate_id}"
+                ) from None
             if (not isinstance(remaining, list)
                     or any(not isinstance(item, dict) or not isinstance(item.get("playlistId"), str)
                            for item in remaining)):
@@ -3507,13 +3530,18 @@ def delete_duplicate_playlists(yt, args, confirm=input):
                         "playlist_id": duplicate_id,
                         "response_status": status_label[:80],
                     })
-                    status_print(
-                        "warning",
-                        f"Playlist deletion was not confirmed ({status_label}); "
-                        f"playlist remains in the library, continuing with other candidates: {duplicate_id}",
-                        file=sys.stderr,
+                    if status == "STATUS_FAILED":
+                        status_print(
+                            "warning",
+                            f"Playlist deletion was rejected ({status_label}); "
+                            f"it remains in the library: {duplicate_id}",
+                            file=sys.stderr,
+                        )
+                        continue
+                    raise AssistantError(
+                        f"Playlist deletion did not confirm success ({status_label}); "
+                        f"the playlist remains in the library. Inspect it before retrying: {duplicate_id}"
                     )
-                    continue
                 raise AssistantError("Playlist deletion could not be verified; inspect the library before retrying.")
             if status != "STATUS_SUCCEEDED":
                 status_label = status if isinstance(status, str) else (

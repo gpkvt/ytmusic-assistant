@@ -588,6 +588,7 @@ class Progress:
         self.started = 0.0
         self.parent = None
         self.stream = None
+        self.output_stream = sys.stdout
         self.stop = threading.Event()
         self.thread = None
         self.shown = False
@@ -946,7 +947,8 @@ class Progress:
     @classmethod
     def deferred_output_owner(cls):
         """Find the phase buffer even inside a nested album or worker scope."""
-        if cls._session_root is not None:
+        if (cls._session_root is not None and cls._operation is not None
+                and isinstance(cls._operation.diagnostics, SessionMessageHistory)):
             return cls._session_root
         current = cls._current
         while current is not None:
@@ -963,12 +965,12 @@ class Progress:
         Progress.clear()
         for next_index, record in history.syslog_records(self.session_log_start):
             # Incompatible terminal encodings must not lose the rest of the log.
-            encoding = getattr(sys.stdout, "encoding", None)
+            encoding = getattr(self.output_stream, "encoding", None)
             if encoding:
                 record = record.encode(encoding, errors="backslashreplace").decode(encoding)
-            sys.stdout.write(record + "\n")
+            self.output_stream.write(record + "\n")
             self.session_log_start = next_index
-        sys.stdout.flush()
+        self.output_stream.flush()
 
     def flush_deferred_output(self):
         """Replay the standalone transfer buffer to its original streams."""
@@ -1116,7 +1118,7 @@ class Progress:
         # up to 27 cells for the optional ETA and processing rate. Every
         # remaining cell belongs to the task name, with no upper bound.
         extra_width = min(27, max(0, width - 85))
-        label_width = max(1, width - 49 - extra_width)
+        label_width = max(1, width - 39 - extra_width)
         now = time.monotonic()
         elapsed_exact = max(0.0, now - self.started)
         elapsed = int(elapsed_exact)
@@ -1907,8 +1909,8 @@ class Progress:
                 line = self.styled_line(line, app_header=True, width=width)
             elif kind in ("stats", "benchmark"):
                 line = self.styled_line(line, tag_width=offset - 3 if offset else width)
-            sys.stdout.write(line + "\n")
-        sys.stdout.flush()
+            self.output_stream.write(line + "\n")
+        self.output_stream.flush()
         self.flush_session_log()
 
     def render_lines(self, width, height):
@@ -1996,6 +1998,21 @@ class Progress:
             rows += self.rows
         if not rows:
             return [progress_width(self.line(width, status=self.session_status), width)]
+        if self.rows:
+            prefix = self.prefix(width)
+            indent = min(2, max(0, width - 1))
+            capacity = max(0, height - 1)
+            count = len(rows)
+            visible = [" " * indent + row for row in rows[:capacity]]
+            if count > capacity and visible:
+                suffix = f" (+{count - capacity} more active)"
+                available = max(0, width - indent)
+                if terminal_cells(suffix) < available:
+                    visible[-1] = progress_width(visible[-1], width - terminal_cells(suffix)) + suffix
+                else:
+                    visible[-1] = f"+{count - capacity + 1} active"
+            return [progress_width(prefix, width)] + [
+                progress_width(row, width) for row in visible]
         prefix = self.prefix(width)
         indent = min(2, max(0, width - 1))
         # Use the allocated work region; reserve a header row so workers
@@ -2695,7 +2712,9 @@ def progress_print(*args, **kwargs):
         session_status = kwargs.pop("_session_status", None)
         stream = kwargs.get("file") or sys.stdout
         root = Progress._session_root
-        if root is not None and (stream is sys.stdout or stream is sys.stderr):
+        if (root is not None and Progress._operation is not None
+                and isinstance(Progress._operation.diagnostics, SessionMessageHistory)
+                and (stream is sys.stdout or stream is sys.stderr)):
             # Keep one chronological history for the live pager and final log.
             capture = io.StringIO()
             builtins.print(*args, sep=kwargs.get("sep"), end=kwargs.get("end"), file=capture)
@@ -2724,6 +2743,16 @@ def progress_print(*args, **kwargs):
         message = raw_stderr if raw_stderr is not None else " ".join(map(str, args))
         plain = re.sub(r"\x1b\[[0-9;]*m", "", message)
         severity = diagnostic_status(plain)
+        if (root is not None and Progress._operation is not None
+                and not isinstance(Progress._operation.diagnostics, SessionMessageHistory)
+                and stream is sys.stdout):
+            capture = io.StringIO()
+            builtins.print(*args, sep=kwargs.get("sep"), end=kwargs.get("end"), file=capture)
+            session_text = session_diagnostic if session_diagnostic is not None else capture.getvalue()
+            if session_text:
+                Progress.remember_diagnostic(session_text, preserve_spacing=True,
+                                             severity=session_status)
+            recorded = True
         if not recorded:
             if stream is sys.stderr:
                 for line in plain.splitlines():
@@ -2836,7 +2865,8 @@ def session_input(prompt):
             overall.prompt_cursor = 0
             overall.diagnostic_offset = 0
             Progress._session_root.session_reviewing_history = False
-            progress_print(overall.prompt_question, file=sys.stderr)
+            progress_print(terminal_status_marker("info", sys.stderr) + " "
+                            + overall.prompt_question, file=sys.stderr)
         original = termios.tcgetattr(fd)
         settings = termios.tcgetattr(fd)
         settings[3] &= ~(termios.ICANON | termios.ECHO)
@@ -4649,7 +4679,7 @@ def interactive_album_targets(original):
 
         args = bound.arguments.get("args")
 
-        if not getattr(args, "select_albums", False):
+        if getattr(args, "select_albums", False) is not True:
             return original(*positional, **keywords)
 
         command = str(bound.arguments["command"]).strip()
@@ -4724,7 +4754,7 @@ def all_playlists_request(command):
     """Recognize explicit requests to download every playlist in the user's library."""
     return bool(re.fullmatch(
         r"\s*(?:please\s+)?download\s+(?:(?:all|every)\s+)?"
-        r"(?:my\s+)?playlists(?:\s+(?:from|in)\s+(?:my\s+)?"
+        r"(?:my\s+)?playlists?(?:\s+(?:from|in)\s+(?:my\s+)?"
         r"(?:library|youtube music))?\s*[.!]?\s*",
         command, re.I
     ))
@@ -7925,11 +7955,15 @@ def summarize_loved_taste(loved_tracks, history, lookup):
 
     def history_entries():
         for track in history:
-            title, credits, album = track[:3]
+            # Dated Last.fm iterators yield (timestamp, title, credits, album,
+            # duration); ordinary cached/test iterators may omit the timestamp.
+            dated = len(track) >= 4 and isinstance(track[0], (int, float))
+            title, credits, album = track[1:4] if dated else track[:3]
+            extra = track[4:5] if dated else track[3:4]
             key = taste_song_key(title, credits)
             if key in membership:
                 scrobbles[key] += 1
-            yield (title, credits, album, 1, None, *track[3:4])
+            yield (title, credits, album, 1, None, *extra)
 
     overall = summarize_taste(history_entries(), lookup)
     ranked = sorted(membership, key=lambda key: (-scrobbles[key], key))
@@ -15787,7 +15821,8 @@ def print_download_summary(jobs, unavailable, interrupted=False):
     mismatches = sum(job.mismatch for job in jobs.values())
     post_failed = sum(bool(job.post_errors) for job in jobs.values())
     command_summary(f"Download: {counts['downloaded']} downloaded | {counts['skipped']} skipped | "
-                    f"{counts['failed']} failed | {counts['pending']} pending"
+                    f"{counts['failed']} failed | {counts['pending']} not completed "
+                    f"({counts['pending']} pending)"
                     + (" | interrupted" if interrupted else ""))
     if counts["linked"]:
         print(f"  Reused by hardlink: {counts['linked']}")
@@ -16783,19 +16818,18 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
         resume_finish_phase(work, "Resolving targets", resolved_scope,
                             {"targets": [plan[4] for plan in plans], "count": len(plans)})
     for kind, title, entries, unavailable, resolved_target in plans:
-        if kind == "album" and not getattr(args, "verbose_downloads", False):
-            continue
         selected = [entry for entry in entries if retry_selected(resolved_target or {}, entry[0])]
         print(f'{kind.title()}: {title}')
         print(f'  {len(selected)} tracks to check for download')
         if len(selected) != len(entries):
             print(f'  {len(entries) - len(selected)} other entries for manifest context only')
         print(f'  {len(unavailable)} unavailable')
-        for row, folder, filename in selected[:20]:
-            print('  ' + label(row))
-            print('    ' + str(folder / filename))
-        if len(selected) > 20:
-            print(f'  ... and {len(selected) - 20} more')
+        if getattr(args, "verbose_downloads", False):
+            for row, folder, filename in selected[:20]:
+                print('  ' + label(row))
+                print('    ' + str(folder / filename))
+            if len(selected) > 20:
+                print(f'  ... and {len(selected) - 20} more')
     if resolution_issues:
         status_print("warning", f"{len(resolution_issues):,} download target(s) could not be resolved; deferred for retry.")
         record_json_result("download_resolution", {"deferred": len(resolution_issues),
@@ -17541,6 +17575,11 @@ def _download_with_resume(yt, model, command, args, confirm, config, stack, *, t
             status_print("info", "Canonical album hardlinks: " + ", ".join(f"{key}: {value}" for key, value in completion_counts.items()))
             record_json_result("album_completion_links", completion_counts)
         if aborted:
+            not_completed = sum(
+                len(target.get("track_ids", ())) + len(target.get("unresolved", ()))
+                for target in remaining if isinstance(target, dict))
+            if not_completed:
+                print(f"  {not_completed:,} not completed")
             print("  Run stopped before all processing completed; see the error below.")
         incomplete = incomplete or manifest_problem or bool(deferred_targets) or discovery_pending or bool(deferred_processing)
         if remaining or discovery_pending or retain_replay_recipe:

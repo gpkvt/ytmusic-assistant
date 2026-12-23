@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Fix playlist download dispatch when option objects are truthy but do not explicitly enable album selection; preserve ordinary playlist and all-playlists target resolution.
+- Match dated Last.fm loved-track history by title and artist rather than treating the event timestamp as a track field.
+- Accept ordinary iterators in listening-report exports, and retain partial-period and bounded-sample coverage labels in the generated overview.
+- Use the process's available logical CPU count for the default MP3 synchronization worker pool, capped at 1024, while preserving explicit worker overrides.
+- Recognize singular and plural all-playlists requests without invoking local AI; keep the active phase header above explicit worker rows in the terminal progress view.
+- Preserve the reviewed duplicate-playlist identity when keeper and duplicate are renamed together but exact IDs and track evidence remain unchanged; continue after a definitive rejected deletion while recording it, and stop on genuinely uncertain outcomes.
+- Mark interactive prompt questions in the session transcript with the shared informational status glyph.
+- Keep compact album-selection summaries visible by default, distinguish pending tracks from the aggregate not-completed count, and report manifest-only context entries without printing per-track details unless verbose mode is enabled.
+- Preserve the original session output stream for the final syslog transcript, route fallback session messages through the transcript buffer, keep active phase names visible on compact terminals, and render explicit multi-row worker batches without duplicate phase rows.
+- Stop duplicate-playlist deletion after an uncertain remote mutation, revalidate playlist titles as well as contents and ownership, and retain clear legacy summary labels.
+- Use case-consistent playlist verification diagnostics when created playlist contents do not match the requested track multiset.
+
+
 - Fix the all-playlists request recognizer: correct over-escaped whitespace tokens in its raw regex, which caused the PR #200 command to fall through to local AI target extraction.
 
 - Recognize explicit “Download all playlists” requests deterministically by expanding the authenticated YouTube Music playlist library into verified playlist-ID targets, bypassing local AI target extraction and preserving normal download, tag-overwrite and playlist-directory processing.
