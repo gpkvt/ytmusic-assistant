@@ -39,14 +39,24 @@ def test_unreadable_playlist_skips_its_title_but_other_groups_continue(assistant
     ]
     monkeypatch.setattr(assistant.time, "sleep", lambda _: None)
 
-    assistant.delete_duplicate_playlists(
-        yt, SimpleNamespace(dry_run=True, yes=True)
-    )
+    results = []
+    monkeypatch.setattr(assistant, "record_json_result", lambda kind, data: results.append((kind, data)))
+    with pytest.raises(assistant.AssistantError, match="scan incomplete"):
+        assistant.delete_duplicate_playlists(
+            yt, SimpleNamespace(dry_run=True, yes=True)
+        )
 
     output = capsys.readouterr().out
     assert "Independent" in output
     assert "Shared" not in output
-    assert "would delete 1 duplicate playlist(s)" in output
+    assert "Readable playlists:            3/4" in output
+    assert "Same-title groups excluded:    1" in output
+    assert "Deletion candidates:           1" in output
+    assert "INCOMPLETE: previewed 1 duplicate playlist deletion(s)" in output
+    assert results[0][0] == "duplicate_playlists"
+    assert results[0][1]["incomplete"] is True
+    assert results[0][1]["candidates"] == 1
+    assert results[0][1]["unreadable_details"][0]["playlist_id"] == "PLbad"
     yt.delete_playlist.assert_not_called()
 
 
@@ -69,7 +79,13 @@ def test_unreadable_playlist_is_never_deleted(assistant, monkeypatch):
     ]
     yt.get_playlist.return_value = {"tracks": None, "isEditable": True}
     monkeypatch.setattr(assistant.time, "sleep", lambda _: None)
-    assistant.delete_duplicate_playlists(
-        yt, SimpleNamespace(dry_run=False, yes=True)
-    )
+    results = []
+    monkeypatch.setattr(assistant, "record_json_result", lambda kind, data: results.append((kind, data)))
+    with pytest.raises(assistant.AssistantError, match="scan incomplete"):
+        assistant.delete_duplicate_playlists(
+            yt, SimpleNamespace(dry_run=False, yes=True)
+        )
     yt.delete_playlist.assert_not_called()
+    assert results[0][1]["incomplete"] is True
+    assert results[0][1]["checked_playlists"] == 0
+    assert results[0][1]["unreadable_playlists"] == 2
