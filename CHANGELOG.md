@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recognize explicit “Download all playlists” requests deterministically by expanding the authenticated YouTube Music playlist library into verified playlist-ID targets, bypassing local AI target extraction and preserving normal download, tag-overwrite and playlist-directory processing.
+
 - Continue duplicate-playlist cleanup when some playlists are unreadable: exclude unreadable entries from comparison, but delete candidates verified among readable owned playlists after fresh ownership/content checks; report the incomplete inventory and its limitation.
 
 - Keep duplicate-playlist cleanup running when YouTube Music returns an unexpected deletion status: verify each result against a fresh library listing, continue after confirmed non-deletions, and never retry a remote deletion automatically.
