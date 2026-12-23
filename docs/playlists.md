@@ -233,3 +233,5 @@ ytmusic-assistant 'Delete duplicate playlists'
 ```
 
 A playlist is considered a duplicate only when both its normalized title and its complete ordered track-ID sequence exactly match an earlier library entry. The first copy is kept. Different titles, different track contents, system playlists and non-editable copies are not deleted. The command rechecks both copies and their edit permissions immediately before each deletion, then verifies that the deleted playlist disappeared from the library. It stops on any uncertain API result; inspect the library before retrying. Use `--yes` to skip the confirmation or `--json` for structured counts.
+
+Playlist writes are verified with up to three read-only fetch attempts to tolerate transient API failures or delayed indexing. A failed verification never triggers an automatic repeat of the write; inspect the playlist before retrying manually.

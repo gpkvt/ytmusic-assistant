@@ -70,7 +70,7 @@ def test_creation_contents_mismatch(assistant, actual):
     yt.get_playlist.return_value = detail(*actual)
     with pytest.raises(assistant.AssistantError, match="inspect the playlist before retrying"):
         assistant.verify_write(yt, "PLtest", ["first", "second"], created=True)
-    yt.get_playlist.assert_called_once_with("PLtest", limit=None)
+    assert yt.get_playlist.call_count == 3
     yt.create_playlist.assert_not_called()
 
 
@@ -86,17 +86,18 @@ def test_append_partial_write(assistant):
 def test_malformed_readback(assistant, response):
     yt = Mock()
     yt.get_playlist.return_value = response
-    with pytest.raises(assistant.AssistantError, match="could not be verified"):
+    with pytest.raises(assistant.AssistantError, match="Could not read back"):
         assistant.verify_write(yt, "PLtest", ["new"])
+    assert yt.get_playlist.call_count == 3
 
 
-def test_failed_readback_does_not_expose_api_details_or_retry(assistant):
+def test_failed_readback_retries_without_exposing_api_details(assistant):
     yt = Mock()
     yt.get_playlist.side_effect = RuntimeError("sensitive API detail")
-    with pytest.raises(assistant.AssistantError, match="inspect the playlist before retrying") as err:
+    with pytest.raises(assistant.AssistantError, match="inspect it before retrying") as err:
         assistant.verify_write(yt, "PLtest", ["new"])
     assert "sensitive" not in str(err.value)
-    yt.get_playlist.assert_called_once_with("PLtest", limit=None)
+    assert yt.get_playlist.call_count == 3
     yt.add_playlist_items.assert_not_called()
     yt.create_playlist.assert_not_called()
 
@@ -431,3 +432,40 @@ def test_delete_duplicate_playlists_stops_if_title_changes_after_preview(assista
     with pytest.raises(assistant.AssistantError, match="titles changed"):
         assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=False, yes=True), Mock())
     yt.delete_playlist.assert_not_called()
+
+
+
+def test_verify_creation_retries_transient_read_error(assistant, monkeypatch, capsys):
+    yt = Mock()
+    yt.get_playlist.side_effect = [RuntimeError("temporary"), detail("first", "second")]
+    sleeps = []
+    monkeypatch.setattr(assistant.time, "sleep", sleeps.append)
+    assistant.verify_write(yt, "PLtest", ["first", "second"], created=True)
+    assert yt.get_playlist.call_count == 2
+    assert sleeps == [0.5]
+    assert "Verified 2 of 2 created tracks" in capsys.readouterr().out
+
+
+def test_verify_creation_retries_eventually_consistent_contents(assistant, monkeypatch, capsys):
+    yt = Mock()
+    yt.get_playlist.side_effect = [
+        detail("first"),
+        detail("first", "second"),
+    ]
+    sleeps = []
+    monkeypatch.setattr(assistant.time, "sleep", sleeps.append)
+    assistant.verify_write(yt, "PLtest", ["first", "second"], created=True)
+    assert yt.get_playlist.call_count == 2
+    assert sleeps == [0.5]
+    assert "Verified 2 of 2 created tracks" in capsys.readouterr().out
+
+
+def test_verify_creation_reports_persistent_readback_failure_without_writing_again(assistant, monkeypatch):
+    yt = Mock()
+    yt.get_playlist.side_effect = RuntimeError("private API detail")
+    monkeypatch.setattr(assistant.time, "sleep", lambda _: None)
+    with pytest.raises(assistant.AssistantError, match="Could not read back the created playlist"):
+        assistant.verify_write(yt, "PLtest", ["new"], created=True)
+    assert yt.get_playlist.call_count == 3
+    yt.create_playlist.assert_not_called()
+    yt.add_playlist_items.assert_not_called()
