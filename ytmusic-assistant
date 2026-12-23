@@ -3514,7 +3514,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
                         "response_status": status_label[:80],
                     })
                     raise AssistantError(
-                        f"Playlist deletion was not confirmed ({status_label}); "
+                        f"Playlist deletion did not confirm success ({status_label}); "
                         f"the playlist remains in the library. Inspect it before retrying: {duplicate_id}"
                     )
                 raise AssistantError("Playlist deletion could not be verified; inspect the library before retrying.")
