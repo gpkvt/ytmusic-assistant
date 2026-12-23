@@ -3200,7 +3200,6 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         raise AssistantError("Unexpected playlist library response; nothing was changed.")
     identities, snapshots = {}, {}
     unreadable_titles = set()
-    unreadable_count = 0
     for playlist in playlists:
         if (not isinstance(playlist, dict) or not isinstance(playlist.get("title"), str)
                 or not playlist["title"].strip()):
@@ -3231,7 +3230,6 @@ def delete_duplicate_playlists(yt, args, confirm=input):
                 time.sleep(0.5 * (attempt + 1))
         if detail is None:
             unreadable_titles.add(norm(playlist["title"]))
-            unreadable_count += 1
             status_print("warning",
                          f"Skipping unreadable playlist and same-title comparisons: {playlist['title']} [{pid}]",
                          file=sys.stderr)
