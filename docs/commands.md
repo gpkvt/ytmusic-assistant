@@ -8,6 +8,9 @@ Run the assistant with a natural-language request:
 
 ```bash
 ytmusic-assistant "Create a playlist with 80s rock music"
+
+# Download every playlist in your YouTube Music library
+ytmusic-assistant --overwrite-tags --playlist-directory "Download all playlists"
 ```
 
 Start interactive mode:
