@@ -247,6 +247,22 @@ ytmusic-assistant 'Search YouTube Music for die drei fragezeichen' --json
 
 `Search for QUERY` and `Search catalogue for QUERY` use a mixed catalogue search; `Search songs`, `videos`, `albums`, `artists` or `playlists for QUERY` select a provider filter. The assistant requests up to 50 candidates and prints the returned type, title, credits and available validated YouTube Music links. Results are not exhaustive. These commands use existing YouTube Music authentication, require no local AI inference, and do not download or change playlists. JSON includes a structured `catalogue_search` result. Local `Search database TABLE TEXT` is unchanged. Other sources retain their separate history and discovery commands.
 
+#### Merge one playlist into another (additive, occurrence-aware)
+
+Preview the merge:
+
+```bash
+ytmusic-assistant --dry-run 'Merge playlist "Road Trip" into playlist "Favorites"'
+```
+
+Apply it after reviewing the preview:
+
+```bash
+ytmusic-assistant 'Merge playlist "Road Trip" into playlist "Favorites"'
+```
+
+The source is unchanged. Only the editable destination is updated, adding each source track occurrence only when the destination has fewer copies of that track. Existing destination order and contents are preserved. Duplicate or ambiguous playlist names are rejected; use `--yes` to skip the confirmation, and `--json` for structured output. If verification is uncertain, inspect the destination before retrying.
+
 #### List the authenticated library; these are equivalent
 
 ```bash
