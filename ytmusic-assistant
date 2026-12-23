@@ -3370,7 +3370,13 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         if cancelled:
             print("  Deletion:                      cancelled; no playlists deleted")
         outcome = "INCOMPLETE" if incomplete else "COMPLETE"
-        if preview:
+        if incomplete:
+            summary = (
+                f"INCOMPLETE: {len(unreadable_details)} playlist(s) could not be read; "
+                f"skipped deletion of all {len(duplicates)} candidate(s) because their contents "
+                "could not be compared. Nothing was changed."
+            )
+        elif preview:
             summary = f"{outcome}: previewed {len(duplicates)} redundant playlist deletion(s); nothing changed."
         elif cancelled:
             summary = f"{outcome}: deletion cancelled; no playlists deleted."
@@ -3389,9 +3395,11 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         command_summary(summary)
         record_json_result("duplicate_playlists", result)
         if incomplete:
-            raise AssistantError(
+            status_print(
+                "warning",
                 f"Duplicate playlist scan incomplete: {len(unreadable_details)} playlist(s) "
-                f"could not be read; their contents could not be compared."
+                "could not be read; no playlists were deleted.",
+                file=sys.stderr,
             )
 
     if incomplete and not args.dry_run:
