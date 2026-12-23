@@ -1,6 +1,6 @@
 """Private, offline calendar-period listening reports. No raw history persisted."""
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import date, datetime, time as midnight, timedelta, timezone
 from html import escape, unescape
 from urllib.parse import quote
@@ -22,6 +22,10 @@ from ytmusic_download import (command_summary, DownloadError, Progress, progress
                               record_json_result, listenbrainz_export_events, listenbrainz_window,
                               database_status_stats, artist_dislike_penalties)
 
+
+def close_if_supported(iterator):
+    """Close generators when supported; ordinary iterators need no cleanup."""
+    return closing(iterator) if callable(getattr(iterator, "close", None)) else nullcontext(iterator)
 
 def report_plan(command):
     if re.fullmatch(r"(?:export|generate)\s+(?:music(?:al)?\s+)?taste\s+tag\s+cloud(?:\s+(?:as\s+)?(?:website|html))?[.!]?",
@@ -922,7 +926,7 @@ def export_report(config, plan, args, live_events):
     def listenbrainz_events():
         source_events = (listenbrainz_export_events(listenbrainz_path) if listenbrainz_path is not None
                          else listenbrainz_window(config, since, until))
-        with closing(source_events):
+        with close_if_supported(source_events):
             for event in source_events:
                 if since <= event[0] < until:
                     yield event
@@ -932,7 +936,7 @@ def export_report(config, plan, args, live_events):
               dated_csv(csv_path, since, until) if csv_path is not None else live_events(since, until))
     Progress.plan_phases(("Read history", "Render report") + (() if args.dry_run else ("Publish report", "Update index")))
     Progress.start_phase("Read history")
-    with closing(events):
+    with close_if_supported(events):
         before, current = summarize_periods(events, zone, split, lookup)
     Progress.start_phase("Render report")
     with Progress("Rendering listening report"):
@@ -1005,7 +1009,7 @@ def export_all_months(config, args, zone, zone_name, source, live_events):
         source_events = limusic_events(limusic_path, 1, cutoff, artist_identity=True)
     Progress.plan_phases(("Read history", "Export months") + (() if args.dry_run else ("Update index",)))
     Progress.start_phase("Read history")
-    with closing(source_events) as events, Progress(f"Aggregating monthly {source_name} statistics") as progress:
+    with close_if_supported(source_events) as events, Progress(f"Aggregating monthly {source_name} statistics") as progress:
         for event in events:
             if 1 <= event[0] < cutoff:
                 day = datetime.fromtimestamp(event[0], zone).date().replace(day=1)
@@ -1216,7 +1220,7 @@ def overview_report(path):
         plays = int(hero.group(1).replace(",", ""))
     except ValueError:
         return None
-    partial = " · Partial current period;" in zone
+    partial = "Partial current period" in html or " · Partial current period;" in zone
     zone = zone.split(" · Partial current period;", 1)[0]
     tiles = dict(re.findall(r'<div class="tile"><span>([^<]+)</span><strong>([^<]+)</strong>', html))
     def metric(name):
