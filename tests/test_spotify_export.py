@@ -149,3 +149,14 @@ def test_malformed_export_rejected(assistant, tmp_path):
     path.write_text('{"playlists":[{"name":"Mix"}]}')
     with pytest.raises(assistant.AssistantError, match="Malformed"):
         assistant.read_spotify_export(str(path))
+
+
+@pytest.mark.parametrize(("suffix", "operation"), [
+    ("", "all"),
+    (" rename duplicates", "all-rename"),
+    (" update existing", "all-update"),
+    (" rename duplicates and update existing", "all-rename-update"),
+])
+def test_bulk_export_options(assistant, suffix, operation):
+    assert assistant.gdpr_plan(f'Import all playlists from "export.zip"{suffix}') == (
+        operation, None, "export.zip", None)
