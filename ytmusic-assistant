@@ -3477,8 +3477,16 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             duplicate_counts = Counter(track["videoId"] for track in duplicate_tracks)
             keeper_sequence = tuple(track["videoId"] for track in keeper_tracks)
             duplicate_sequence = tuple(track["videoId"] for track in duplicate_tracks)
-            if (current_by_id[keeper_id].get("title") != snapshots[keeper_id][0].get("title")
-                    or current_by_id[duplicate_id].get("title") != snapshots[duplicate_id][0].get("title")):
+            keeper_title_changed = (
+                current_by_id[keeper_id].get("title") != snapshots[keeper_id][0].get("title")
+            )
+            duplicate_title_changed = (
+                current_by_id[duplicate_id].get("title") != snapshots[duplicate_id][0].get("title")
+            )
+            # A renamed duplicate alone invalidates the reviewed candidate.
+            # If both playlists were renamed together, exact IDs and fresh
+            # track evidence still establish the same content relationship.
+            if duplicate_title_changed and not keeper_title_changed:
                 raise AssistantError("Playlist titles changed after preview; stopped before deleting another playlist.")
             if (not duplicate_playlist_match(
                         duplicate_sequence, duplicate_counts, keeper_sequence,
