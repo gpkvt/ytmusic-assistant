@@ -20,8 +20,8 @@ def assistant(monkeypatch):
     return module
 
 
-def playlist(pid, title):
-    return {"playlistId": pid, "title": title}
+def playlist(pid, title, **extra):
+    return {"playlistId": pid, "title": title, **extra}
 
 
 def test_unreadable_playlist_does_not_block_other_content_groups(assistant, capsys, monkeypatch):
@@ -133,8 +133,8 @@ def test_duplicate_comparison_preserves_repeated_track_counts(assistant, capsys)
 def test_title_changes_do_not_invalidate_content_duplicate_evidence(assistant, monkeypatch):
     yt = Mock()
     yt.get_library_playlists.side_effect = [
-        [playlist("PLfirst", "Original title"), playlist("PLcopy", "Copy title")],
-        [playlist("PLfirst", "Renamed keeper"), playlist("PLcopy", "Renamed copy")],
+        [playlist("PLfirst", "Original title", owned=True), playlist("PLcopy", "Copy title", owned=True)],
+        [playlist("PLfirst", "Renamed keeper", owned=True), playlist("PLcopy", "Renamed copy", owned=True)],
         [],
     ]
     tracks = {"tracks": [{"videoId": "abcdefghijk"}], "isEditable": True}
@@ -157,3 +157,32 @@ def test_playlist_titles_are_not_required_for_duplicate_detection(assistant, cap
     output = capsys.readouterr().out
     assert "Keep: (untitled) [PLfirst]" in output
     assert "Delete duplicate: (untitled) [PLcopy]" in output
+
+
+def test_owned_playlists_are_editable_without_get_playlist_is_editable(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        playlist("PLfirst", "Keeper", owned=True),
+        playlist("PLcopy", "Duplicate", owned=True),
+    ]
+    tracks = {"tracks": [{"videoId": "abcdefghijk"}]}
+    yt.get_playlist.side_effect = [tracks, tracks]
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=True, yes=True))
+    output = capsys.readouterr().out
+    assert "Delete duplicate: Duplicate [PLcopy]" in output
+    assert "Non-editable copies skipped:  0" in output
+    assert "Deletion candidates:           1" in output
+
+
+def test_explicitly_non_owned_duplicate_is_not_deleted(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        playlist("PLfirst", "Keeper", owned=True),
+        playlist("PLcopy", "Saved copy", owned=False),
+    ]
+    tracks = {"tracks": [{"videoId": "abcdefghijk"}]}
+    yt.get_playlist.side_effect = [tracks, tracks]
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=True, yes=True))
+    output = capsys.readouterr().out
+    assert "Skip non-editable duplicate: Saved copy [PLcopy]" in output
+    assert "Deletion candidates:           0" in output
