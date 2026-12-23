@@ -24,7 +24,7 @@ def playlist(pid, title):
     return {"playlistId": pid, "title": title}
 
 
-def test_unreadable_playlist_skips_its_title_but_other_groups_continue(assistant, capsys, monkeypatch):
+def test_unreadable_playlist_does_not_block_other_content_groups(assistant, capsys, monkeypatch):
     yt = Mock()
     yt.get_library_playlists.return_value = [
         playlist("PLbad", "Shared"), playlist("PLshared", "Shared"),
@@ -35,7 +35,8 @@ def test_unreadable_playlist_skips_its_title_but_other_groups_continue(assistant
         {"tracks": [{"title": "missing video id"}]}, 
         {"tracks": [{"title": "missing video id"}]},
         {"tracks": [{"title": "missing video id"}]},
-        valid, valid, valid
+        {"tracks": [{"videoId": "zzzzzzzzzzz"}], "isEditable": True},
+        valid, valid
     ]
     monkeypatch.setattr(assistant.time, "sleep", lambda _: None)
 
@@ -50,7 +51,7 @@ def test_unreadable_playlist_skips_its_title_but_other_groups_continue(assistant
     assert "Independent" in output
     assert "Shared" not in output
     assert "Readable playlists:            3/4" in output
-    assert "Same-title groups excluded:    1" in output
+    assert "Unreadable playlists not compared: 1" in output
     assert "Deletion candidates:           1" in output
     assert "INCOMPLETE: previewed 1 duplicate playlist deletion(s)" in output
     assert results[0][0] == "duplicate_playlists"
@@ -89,3 +90,70 @@ def test_unreadable_playlist_is_never_deleted(assistant, monkeypatch):
     assert results[0][1]["incomplete"] is True
     assert results[0][1]["checked_playlists"] == 0
     assert results[0][1]["unreadable_playlists"] == 2
+
+
+def test_identical_contents_match_across_titles_and_track_order(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        playlist("PLfirst", "Road Trip"),
+        playlist("PLcopy", "Completely Different Name"),
+    ]
+    first = {"tracks": [{"videoId": "abcdefghijk"}, {"videoId": "lmnopqrstuv"}], "isEditable": False}
+    second = {"tracks": [{"videoId": "lmnopqrstuv"}, {"videoId": "abcdefghijk"}], "isEditable": True}
+    yt.get_playlist.side_effect = [first, second]
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=True, yes=True))
+    output = capsys.readouterr().out
+    assert "Keep: Road Trip [PLfirst]" in output
+    assert "Delete duplicate: Completely Different Name [PLcopy]" in output
+    assert "Deletion candidates:           1" in output
+
+
+def test_duplicate_comparison_preserves_repeated_track_counts(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        playlist("PLfirst", "One"), playlist("PLsecond", "Two"),
+        playlist("PLthird", "Three"),
+    ]
+    tracks = [
+        {"tracks": [{"videoId": "abcdefghijk"}, {"videoId": "abcdefghijk"},
+                    {"videoId": "lmnopqrstuv"}], "isEditable": False},
+        {"tracks": [{"videoId": "lmnopqrstuv"}, {"videoId": "abcdefghijk"},
+                    {"videoId": "abcdefghijk"}], "isEditable": True},
+        {"tracks": [{"videoId": "abcdefghijk"}, {"videoId": "lmnopqrstuv"}],
+         "isEditable": True},
+    ]
+    yt.get_playlist.side_effect = tracks
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=True, yes=True))
+    output = capsys.readouterr().out
+    assert "Delete duplicate: Two [PLsecond]" in output
+    assert "Delete duplicate: Three [PLthird]" not in output
+    assert "Deletion candidates:           1" in output
+
+
+def test_title_changes_do_not_invalidate_content_duplicate_evidence(assistant, monkeypatch):
+    yt = Mock()
+    yt.get_library_playlists.side_effect = [
+        [playlist("PLfirst", "Original title"), playlist("PLcopy", "Copy title")],
+        [playlist("PLfirst", "Renamed keeper"), playlist("PLcopy", "Renamed copy")],
+        [],
+    ]
+    tracks = {"tracks": [{"videoId": "abcdefghijk"}], "isEditable": True}
+    yt.get_playlist.side_effect = [tracks, tracks, tracks, tracks]
+    yt.delete_playlist.return_value = {"status": "STATUS_SUCCEEDED"}
+    monkeypatch.setattr(assistant, "record_json_result", lambda *args: None)
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=False, yes=True))
+    yt.delete_playlist.assert_called_once_with("PLcopy")
+
+
+
+def test_playlist_titles_are_not_required_for_duplicate_detection(assistant, capsys):
+    yt = Mock()
+    yt.get_library_playlists.return_value = [
+        {"playlistId": "PLfirst"}, {"playlistId": "PLcopy"},
+    ]
+    tracks = {"tracks": [{"videoId": "abcdefghijk"}], "isEditable": True}
+    yt.get_playlist.side_effect = [tracks, tracks]
+    assistant.delete_duplicate_playlists(yt, SimpleNamespace(dry_run=True, yes=True))
+    output = capsys.readouterr().out
+    assert "Keep: (untitled) [PLfirst]" in output
+    assert "Delete duplicate: (untitled) [PLcopy]" in output

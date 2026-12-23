@@ -3191,7 +3191,7 @@ def duplicate_playlist_request(command):
 
 @timed_progress("Checking duplicate playlists")
 def delete_duplicate_playlists(yt, args, confirm=input):
-    """Delete later copies with the same normalized title and exact ordered tracks."""
+    """Delete later copies with identical track IDs, regardless of title or order."""
     try:
         playlists = yt.get_library_playlists(limit=None)
     except Exception:
@@ -3200,11 +3200,10 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         raise AssistantError("Unexpected playlist library response; nothing was changed.")
 
     identities, snapshots = {}, {}
-    unreadable_titles, unreadable_details = set(), []
+    unreadable_details = []
     eligible_count = 0
     for playlist in playlists:
-        if (not isinstance(playlist, dict) or not isinstance(playlist.get("title"), str)
-                or not playlist["title"].strip()):
+        if not isinstance(playlist, dict):
             raise AssistantError("Unreadable playlist identity; nothing was changed.")
         pid = playlist.get("playlistId")
         if (not isinstance(pid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", pid)
@@ -3242,30 +3241,25 @@ def delete_duplicate_playlists(yt, args, confirm=input):
                 time.sleep(0.5 * (attempt + 1))
 
         if detail is None:
-            unreadable_titles.add(norm(playlist["title"]))
             unreadable_details.append({
-                "playlist_id": pid, "title": playlist["title"], "reason": failure_reason
+                "playlist_id": pid, "title": playlist.get("title"), "reason": failure_reason
             })
             status_print(
                 "warning",
-                f"Skipping unreadable playlist and same-title comparisons: "
-                f"{playlist['title']} [{pid}] ({failure_reason})",
+                f"Skipping unreadable playlist; its contents cannot be compared: "
+                f"{playlist.get('title') or '(untitled)'} [{pid}] ({failure_reason})",
                 file=sys.stderr,
             )
             continue
 
         signature = tuple(track["videoId"] for track in detail["tracks"])
-        key = (norm(playlist["title"]), signature)
+        # Sort while retaining duplicate IDs: order is irrelevant, but the
+        # number of occurrences of each track remains significant.
+        key = tuple(sorted(signature))
         snapshots[pid] = (playlist, detail, signature, key)
         identities.setdefault(key, []).append(pid)
 
     checked_count = len(snapshots)
-    if unreadable_titles:
-        identities = {
-            key: ids for key, ids in identities.items()
-            if key[0] not in unreadable_titles
-        }
-
     duplicates = []
     duplicate_groups = 0
     non_editable_duplicates = 0
@@ -3279,11 +3273,11 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             duplicate, detail, signature, _ = snapshots[duplicate_id]
             if detail.get("isEditable") is True:
                 duplicates.append((keeper_id, duplicate_id))
-                print(f"Keep: {keeper['title']} [{keeper_id}]")
-                print(f"Delete duplicate: {duplicate['title']} [{duplicate_id}]")
+                print(f"Keep: {keeper.get('title') or '(untitled)'} [{keeper_id}]")
+                print(f"Delete duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
             else:
                 non_editable_duplicates += 1
-                print(f"Skip non-editable duplicate: {duplicate['title']} [{duplicate_id}]")
+                print(f"Skip non-editable duplicate: {duplicate.get('title') or '(untitled)'} [{duplicate_id}]")
 
     incomplete = bool(unreadable_details)
 
@@ -3294,7 +3288,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             "checked_playlists": checked_count,
             "unreadable_playlists": len(unreadable_details),
             "unreadable_details": unreadable_details,
-            "skipped_title_groups": len(unreadable_titles),
+            "unreadable_playlists_uncompared": len(unreadable_details),
             "duplicate_groups": duplicate_groups,
             "non_editable_duplicates": non_editable_duplicates,
             "candidates": len(duplicates),
@@ -3310,8 +3304,8 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         print(f"  Eligible user playlists:       {eligible_count}")
         print(f"  Readable playlists:            {checked_count}/{eligible_count}")
         print(f"  Unreadable playlists:          {len(unreadable_details)}")
-        print(f"  Same-title groups excluded:    {len(unreadable_titles)}")
-        print(f"  Exact duplicate groups:       {duplicate_groups}")
+        print(f"  Unreadable playlists not compared: {len(unreadable_details)}")
+        print(f"  Identical-content groups:      {duplicate_groups}")
         print(f"  Non-editable copies skipped:  {non_editable_duplicates}")
         print(f"  Deletion candidates:           {len(duplicates)}")
         if preview:
@@ -3330,13 +3324,13 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         elif duplicates:
             summary = f"{outcome}: {len(duplicates)} duplicate playlist(s) identified."
         else:
-            summary = f"{outcome}: no exact duplicate playlists found; nothing changed."
+            summary = f"{outcome}: no identical-content duplicate playlists found; nothing changed."
         command_summary(summary)
         record_json_result("duplicate_playlists", result)
         if incomplete:
             raise AssistantError(
                 f"Duplicate playlist scan incomplete: {len(unreadable_details)} playlist(s) "
-                f"could not be read; {len(unreadable_titles)} same-title group(s) were excluded."
+                f"could not be read; their contents could not be compared."
             )
 
     if args.dry_run:
@@ -3346,7 +3340,7 @@ def delete_duplicate_playlists(yt, args, confirm=input):
         finish_report()
         return
     if not args.yes and confirm(
-        f"Delete {len(duplicates)} exact duplicate playlist(s), keeping the first copy? [y/N] "
+        f"Delete {len(duplicates)} identical-content duplicate playlist(s), keeping the first copy? [y/N] "
     ).strip().lower() not in ("y", "yes"):
         finish_report(cancelled=True)
         return
@@ -3360,9 +3354,6 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             current_by_id = {p.get("playlistId"): p for p in current if isinstance(p, dict)}
             if keeper_id not in current_by_id or duplicate_id not in current_by_id:
                 raise AssistantError("Playlist library changed after preview; stopped before deleting another playlist.")
-            if (norm(current_by_id[keeper_id].get("title") or "") != snapshots[keeper_id][3][0]
-                    or norm(current_by_id[duplicate_id].get("title") or "") != snapshots[duplicate_id][3][0]):
-                raise AssistantError("Playlist titles changed after preview; stopped before deleting another playlist.")
             keeper_detail = yt.get_playlist(keeper_id, limit=None)
             duplicate_detail = yt.get_playlist(duplicate_id, limit=None)
             keeper_tracks = keeper_detail.get("tracks") if isinstance(keeper_detail, dict) else None
@@ -3371,7 +3362,8 @@ def delete_duplicate_playlists(yt, args, confirm=input):
                     or any(not isinstance(t, dict) or not isinstance(t.get("videoId"), str)
                            or not re.fullmatch(r"[A-Za-z0-9_-]{11}", t["videoId"])
                            for t in keeper_tracks + duplicate_tracks)
-                    or tuple(t["videoId"] for t in keeper_tracks) != tuple(t["videoId"] for t in duplicate_tracks)
+                    or tuple(sorted(t["videoId"] for t in keeper_tracks)) != snapshots[keeper_id][3]
+                    or tuple(sorted(t["videoId"] for t in duplicate_tracks)) != snapshots[duplicate_id][3]
                     or duplicate_detail.get("isEditable") is not True):
                 raise AssistantError("Duplicate evidence or edit permissions changed; stopped before deleting another playlist.")
             response = yt.delete_playlist(duplicate_id)

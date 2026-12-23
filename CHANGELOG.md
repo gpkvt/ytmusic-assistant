@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Report duplicate-playlist scan coverage, unreadable playlists, excluded title groups, duplicate groups and deletion candidates. Mark partial scans INCOMPLETE with a nonzero exit status and structured JSON details, while still allowing independently verified duplicate groups to be previewed or cleaned. Include the last read failure reason; never treat unreadable contents as empty or delete based on incomplete evidence.
+- Detect duplicate YouTube Music playlists by their complete track-ID multisets, independent of playlist titles and order, while preserving repeated-track counts and rechecking content before deletion.
+
+- Report duplicate-playlist scan coverage, unreadable playlists, identical-content groups and deletion candidates. Mark partial scans INCOMPLETE with a nonzero exit status and structured JSON details, while still comparing all readable playlists and allowing independently verified duplicate groups to be previewed or cleaned. Include the last read failure reason; never treat unreadable contents as empty or delete based on incomplete evidence.
 
 - Retry transient playlist read-back errors and delayed track visibility up to three times using read-only requests; never replay a playlist mutation, and distinguish persistent read failures from confirmed content mismatches.
 
