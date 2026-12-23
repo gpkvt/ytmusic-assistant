@@ -1338,7 +1338,6 @@ def verify_write(yt, pid, ids, *, created=False):
     expected = list(ids)
     attempts = 3
     actual = None
-    read_error = False
 
     for attempt in range(attempts):
         try:
@@ -1350,7 +1349,6 @@ def verify_write(yt, pid, ids, *, created=False):
             if any(not isinstance(video_id, str) or not video_id for video_id in candidate):
                 raise ValueError("Playlist response has missing track IDs")
             actual = candidate
-            read_error = False
             if created:
                 complete = Counter(actual) == Counter(expected)
             else:
@@ -1359,8 +1357,6 @@ def verify_write(yt, pid, ids, *, created=False):
             if complete:
                 break
         except Exception:
-            actual = None
-            read_error = True
 
         if attempt + 1 < attempts:
             # Playlist creation and track indexing can become visible shortly
