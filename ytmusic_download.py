@@ -588,6 +588,7 @@ class Progress:
         self.started = 0.0
         self.parent = None
         self.stream = None
+        self.output_stream = sys.stdout
         self.stop = threading.Event()
         self.thread = None
         self.shown = False
@@ -966,9 +967,9 @@ class Progress:
             encoding = getattr(sys.stdout, "encoding", None)
             if encoding:
                 record = record.encode(encoding, errors="backslashreplace").decode(encoding)
-            sys.stdout.write(record + "\n")
+            self.output_stream.write(record + "\n")
             self.session_log_start = next_index
-        sys.stdout.flush()
+        self.output_stream.flush()
 
     def flush_deferred_output(self):
         """Replay the standalone transfer buffer to its original streams."""
@@ -1907,8 +1908,8 @@ class Progress:
                 line = self.styled_line(line, app_header=True, width=width)
             elif kind in ("stats", "benchmark"):
                 line = self.styled_line(line, tag_width=offset - 3 if offset else width)
-            sys.stdout.write(line + "\n")
-        sys.stdout.flush()
+            self.output_stream.write(line + "\n")
+        self.output_stream.flush()
         self.flush_session_log()
 
     def render_lines(self, width, height):
@@ -1996,6 +1997,20 @@ class Progress:
             rows += self.rows
         if not rows:
             return [progress_width(self.line(width, status=self.session_status), width)]
+        if self.rows:
+            rows = tuple(self.rows)
+            indent = min(2, max(0, width - 1))
+            capacity = max(1, height)
+            count = len(rows)
+            visible = [" " * indent + row for row in rows[:capacity]]
+            if count > capacity:
+                suffix = f" (+{count - capacity} more active)"
+                available = max(0, width - indent)
+                if terminal_cells(suffix) < available:
+                    visible[-1] = progress_width(visible[-1], width - terminal_cells(suffix)) + suffix
+                else:
+                    visible[-1] = f"+{count - capacity + 1} active"
+            return [progress_width(row, width) for row in visible]
         prefix = self.prefix(width)
         indent = min(2, max(0, width - 1))
         # Use the allocated work region; reserve a header row so workers
@@ -2695,7 +2710,9 @@ def progress_print(*args, **kwargs):
         session_status = kwargs.pop("_session_status", None)
         stream = kwargs.get("file") or sys.stdout
         root = Progress._session_root
-        if root is not None and (stream is sys.stdout or stream is sys.stderr):
+        if (root is not None and Progress._operation is not None
+                and isinstance(Progress._operation.diagnostics, SessionMessageHistory)
+                and (stream is sys.stdout or stream is sys.stderr)):
             # Keep one chronological history for the live pager and final log.
             capture = io.StringIO()
             builtins.print(*args, sep=kwargs.get("sep"), end=kwargs.get("end"), file=capture)
