@@ -1999,7 +1999,6 @@ class Progress:
         if not rows:
             return [progress_width(self.line(width, status=self.session_status), width)]
         if self.rows:
-            rows = tuple(self.rows)
             prefix = self.prefix(width)
             indent = min(2, max(0, width - 1))
             capacity = max(0, height - 1)
