@@ -4739,11 +4739,33 @@ def interactive_album_targets(original):
 def all_playlists_request(command):
     """Recognize explicit requests to download every playlist in the user's library."""
     return bool(re.fullmatch(
-        r"\s*(?:please\s+)?download\s+(?:(?:all|every)\s+)?"
-        r"(?:my\s+)?playlists?(?:\s+(?:from|in)\s+(?:my\s+)?"
+        r"\s*(?:please\s+)?download\s+"
+        r"(?:(?:all|every)\s+(?:my\s+)?playlists?|(?:my\s+)?playlists)"
+        r"(?:\s+(?:from|in)\s+(?:my\s+)?"
         r"(?:library|youtube music))?\s*[.!]?\s*",
         command, re.I
     ))
+
+
+def unnamed_playlist_targets(model, command, confirm):
+    """Ask which single playlist is meant; never widen the request to all of them."""
+    match = re.fullmatch(
+        r"\s*(?:please\s+)?download\s+(?:(my|the|a)\s+)?playlist"
+        r"(?:\s+(?:from|in)\s+(?:my\s+)?(?:library|youtube music))?\s*[.!]?\s*",
+        command, re.I)
+    if match is None:
+        return None
+    if hasattr(sys.stdout, "record_result") or not sys.stdin.isatty():
+        raise DownloadError('No playlist named. Use "Download playlist NAME", or '
+                            '"Download all playlists" for your whole library.')
+    try:
+        name = confirm("Playlist name or link (Enter to cancel): ").strip()
+    except EOFError:
+        name = ""
+    if not name:
+        raise DownloadError("Playlist selection cancelled.")
+    personal = "my " if (match[1] or "").casefold() == "my" else ""
+    return targets(model, f"Download {personal}playlist {name}")
 
 
 def download_targets(yt, model, command, args, confirm):
@@ -4774,6 +4796,10 @@ def download_targets(yt, model, command, args, confirm):
             raise DownloadError("No playlists found in your YouTube Music library.")
         status_print("info", f"Selected all {len(selected):,} playlists from your library.")
         return selected
+
+    unnamed = unnamed_playlist_targets(model, command, confirm)
+    if unnamed is not None:
+        return unnamed
 
     request = artist_download_request(command)
 

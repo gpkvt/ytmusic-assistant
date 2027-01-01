@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Ask for a name or link when a request names a single playlist without saying which (`Download playlist`, `Download my playlist`) instead of downloading the whole library. Redirected and JSON runs stop with guidance. `Download all playlists`, `Download every playlist` and `Download my playlists` still select every playlist.
 - Restore the processing rate beside the full-size progress bar and ETA on wide terminals, and the worker bullets for explicitly listed active items; both were lost in PR #202.
 - Report a playlist renamed after the duplicate-cleanup preview as a title change before re-reading contents, instead of an uncertain deletion outcome. No playlist was deleted in either case.
 - Keep the simulated terminal active while progress tests run under pytest output capture, isolate progress settings between tests, and align stale expectations with the documented sixteen-row message area, one-second graph sampling, status glyphs and final syslog transcript.
