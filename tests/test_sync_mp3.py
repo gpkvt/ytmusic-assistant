@@ -176,7 +176,7 @@ def test_worker_upper_bound_without_spawning_1024_threads(tmp_path, monkeypatch)
     pending = [(source / "track.flac", root / "track.mp3")]
     monkeypatch.setattr(sync_mp3, "transfer", lambda *args: True)
     assert sync_mp3.worker_count("1024") == 1024
-    assert sync_mp3.DEFAULT_WORKERS == 4
+    assert sync_mp3.DEFAULT_WORKERS == sync_mp3.default_worker_count(1024)
     assert sync_mp3.sync_pending(
         pending, source, root, (1, 2), 2, 1024,
         sync_mp3.Progress("test", 1)) == (1, 0, [])

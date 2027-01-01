@@ -87,6 +87,7 @@ def test_interrupt_discards_unfinished_worker_snapshots(app, monkeypatch):
     import ytmusic_download as download
 
     configure_all(app)
+    monkeypatch.setattr(app, "default_worker_count", lambda limit: limit)
     all_started = Barrier(3)
     publish = Mock()
     monkeypatch.setattr(app, "save_taste_profiles", publish)
@@ -131,6 +132,7 @@ def test_services_overlap_and_only_main_thread_publishes(app, monkeypatch):
     import ytmusic_download as download
 
     configure_all(app)
+    monkeypatch.setattr(app, "default_worker_count", lambda limit: limit)
     overlap = Barrier(3)
     published = []
 

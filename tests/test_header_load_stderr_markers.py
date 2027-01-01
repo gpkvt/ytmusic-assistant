@@ -84,6 +84,6 @@ def test_session_and_native_replay_use_same_stderr_markers(monkeypatch):
             rows = root.diagnostic_lines(120, 24, capacity=12)
             assert rows == ["⠿ one", "⠿ two", "✓ already", "stdout report"]
             records = [json.loads(line) for line in root.deferred_terminal_output.getvalue().splitlines()]
-            assert [record[0] for record in records] == [True, True, True, False]
-            assert [record[1].rstrip("\n") for record in records] == rows
+            assert [record[0] for record in records] == [True, False]
+            assert "".join(record[1] for record in records).splitlines() == rows
         root.deferred_terminal_output.close()

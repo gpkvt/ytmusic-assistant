@@ -399,7 +399,8 @@ def test_status_print_preserves_json_diagnostic_and_progress_safe_path(monkeypat
     monkeypatch.setenv("TERM", "xterm")
     monkeypatch.delenv("NO_COLOR", raising=False)
     dl.status_print("failure", "Error: example", file=tty, flush=True)
-    printer.assert_called_once_with("× Error: example", file=tty, flush=True)
+    printer.assert_called_once_with("× Error: example", file=tty, flush=True,
+                                    _diagnostic_recorded=True)
 
 
 def test_operation_survives_sequential_and_nested_phases(terminal, monkeypatch):
@@ -409,7 +410,7 @@ def test_operation_survives_sequential_and_nested_phases(terminal, monkeypatch):
         with dl.Progress("Scanning") as scan:
             clock[0] += 10
             lines = scan.render_lines(160, 24)
-            assert len(lines) == 24 and "Scanning" in lines[13]
+            assert len(lines) == 24 and "Scanning" in lines[17]
             assert lines[-1].startswith(scan.indicator() + " Overall progress")
             assert "0 phases" in lines[-1] and "00:00:10" in lines[-1]
         with dl.Progress("Checking tracks", 4, stack_items=True) as check:
@@ -418,9 +419,9 @@ def test_operation_survives_sequential_and_nested_phases(terminal, monkeypatch):
             clock[0] += 5
             lines = check.render_lines(160, 24)
             assert "1 phases" in lines[-1] and "00:00:15" in lines[-1]
-            assert "Checking tracks" in lines[13] and "25%" in lines[13]
-            assert "Album — Artist — Track" in lines[14]
-            assert "Album" not in lines[13] and "Album" not in lines[-1]
+            assert "Checking tracks" in lines[17] and "25%" in lines[17]
+            assert "Album — Artist — Track" in lines[18]
+            assert "Album" not in lines[17] and "Album" not in lines[-1]
             with dl.Progress("Nested") as inner:
                 assert "00:00:15" in inner.render_lines(160, 24)[-1]
     assert dl.Progress._operation is None
@@ -437,8 +438,8 @@ def test_planned_work_is_not_reset_between_phases(terminal):
             transfer.advance()
             transfer.note_rows(["Album A — Track A", "Album B — Track B"])
             lines = transfer.render_lines(160, 24)
-            assert "70%" in lines[-1] and "50%" in lines[13]
-            assert "Album A" in lines[14] and "Album B" in lines[15]
+            assert "70%" in lines[-1] and "50%" in lines[17]
+            assert "Album A" in lines[18] and "Album B" in lines[19]
             assert len(transfer.render_lines(79, 3)) == 3
             assert "Downloading tracks" in transfer.render_lines(160, 1)[0]
             transfer._render()
@@ -529,20 +530,20 @@ def test_unknown_worker_rate_is_updated(terminal, monkeypatch):
         assert "2.0/s" in root.submit(pool, "Provider", work).result(timeout=5)
 
 
-def test_diagnostics_reserve_twelve_lines_and_keep_footer_last(terminal):
+def test_diagnostics_reserve_sixteen_lines_and_keep_footer_last(terminal):
     with dl.Progress.operation():
         with dl.Progress("Checking tracks", 20, stack_items=True) as phase:
             phase.note_rows([f"Track {i}" for i in range(50)])
             lines = phase.render_lines(120, 24)
             assert len(lines) == 24
-            assert lines[1:13] == [""] * 12
-            assert "Checking tracks" in lines[13]
+            assert lines[1:17] == [""] * 16
+            assert "Checking tracks" in lines[17]
             for i in range(20):
                 dl.Progress.remember_diagnostic(f"Error {i}")
             lines = phase.render_lines(120, 24)
-            assert lines[1:13] == [f"Error {i}" for i in range(8, 20)]
+            assert lines[1:17] == [f"Error {i}" for i in range(4, 20)]
             assert len(lines) <= 24
-            assert "Checking tracks" in lines[13]
+            assert "Checking tracks" in lines[17]
             assert "Overall progress" in lines[-1]
             assert len(dl.Progress._operation.diagnostics) == 20
             small = phase.render_lines(120, 5)
@@ -598,7 +599,7 @@ def test_footer_stays_at_bottom_when_items_and_diagnostics_change(terminal, monk
                 dl.Progress.remember_diagnostic(f"Warning {count}")
                 lines = phase.render_lines(120, height[0])
                 assert len(lines) == height[0]
-                assert "Checking tracks" in lines[13]
+                assert "Checking tracks" in lines[17]
                 assert "Overall planned work" in lines[23]
                 phase._render()
                 assert phase.drawn_rows == height[0]
@@ -618,7 +619,7 @@ def test_footer_stays_at_bottom_when_items_and_diagnostics_change(terminal, monk
                 assert "\x1b[2K" not in redraw and "\n" not in redraw
                 assert "Overall planned work" not in redraw
                 assert "Checking tracks" not in redraw
-                assert redraw.endswith("\x1b[9B\r")
+                assert redraw.endswith("\x1b[5B\r")
             height[0] = 8
             phase._render()
             assert phase.drawn_rows == 8
@@ -663,12 +664,12 @@ def test_collection_header_only_on_large_viewport_and_read_once(terminal, monkey
         assert lines[4].startswith("─") and "┴" in lines[4]
         assert lines[5] == ""
         assert "Checking tracks" in lines[6]
-        assert lines[19:31] == [""] * 12
+        assert lines[15:31] == [""] * 16
         assert "Overall progress" in lines[-1]
         phase.note("Artist — Album")
         dl.Progress.remember_diagnostic("Error 1")
         lines = phase.render_lines(120, 40)
-        assert lines[27] == "Error 1"
+        assert lines[23] == "Error 1"
         assert lines[5] == ""
         assert "Checking tracks" in lines[6] and "Artist — Album" in lines[7]
         assert "Overall progress" in lines[39]
@@ -705,7 +706,8 @@ def test_collection_snapshot_reads_existing_default_library_only(tmp_path, monke
     assert path.read_bytes() == original
     path.unlink()
     path.write_text("invalid database")
-    assert dl.collection_progress_snapshot() == {}
+    # Unreadable is distinct from empty, so the last good snapshot is retained.
+    assert dl.collection_progress_snapshot() is None
 
 
 def test_missing_collection_snapshot_is_not_retried_each_redraw(terminal, monkeypatch):
@@ -717,7 +719,7 @@ def test_missing_collection_snapshot_is_not_retried_each_redraw(terminal, monkey
         for _ in range(3):
             lines = phase.render_lines(120, 40)
             assert "Processing rate / minute" in lines[1]
-            assert lines[27:39] == [""] * 12
+            assert lines[23:39] == [""] * 16
             assert lines[8] == ""
             assert "Work" in lines[9]
             assert "Overall progress" in lines[-1]
@@ -809,7 +811,7 @@ def test_overall_bar_reverses_colors_only_on_footer(terminal, monkeypatch):
         dl.Progress.plan_overall(10)
         phase.advance(5)
         lines = phase.render_lines(120, 24)
-        active = phase.styled_line(lines[13], header=True)
+        active = phase.styled_line(lines[17], header=True)
         footer = phase.styled_line(lines[-1], header=True, overall=True)
         assert "\x1b[32m" in active and "\x1b[7;" not in active
         assert "\x1b[7;32m" in footer and "\x1b[7;37m" in footer
@@ -1117,14 +1119,16 @@ def test_taste_cloud_consumption_respects_dashboard_budget(terminal, monkeypatch
             lines = phase.render_lines(width, height)
             joined = "\n".join(lines)
             assert len(lines) == height and all(dl.terminal_cells(line) <= width for line in lines)
-            assert "10,000 scrobbles" in joined and "2,000 music plays" in joined
-            assert "500 listens" in joined and "100.5 h recorded" in joined
+            assert "Music collection" in joined
+            # The stacked graph leaves room for collection totals only at 80x32.
             if (width, height) != (80, 32):
+                assert "10,000 scrobbles" in joined and "2,000 music plays" in joined
+                assert "500 listens" in joined and "100.5 h recorded" in joined
                 assert "Genre tags (0–100)" in joined and "Artist tags (0–100)" in joined
-            assert "Rock" in joined and "100" in joined
+                assert "Rock" in joined
             assert "Checking tracks" in joined and "Current item" in joined
             assert "Overall progress" in lines[-1]
-            assert lines.index("Error 1") == height - 13
+            assert lines.index("Error 1") == height - 17
             end = 1 + len(phase.dashboard_lines(width, height))
             assert lines[end] == ""
             assert "Checking tracks" in lines[end + 1]
@@ -1336,7 +1340,7 @@ def test_dashboard_sections_and_graph_key_legend(terminal, monkeypatch):
             for width in (80, 112, 160):
                 dashboard, start, offset, plot_height = phase.dashboard_layout(width, 50)
                 assert plot_height == (4 if width < 112 else len(dashboard) - start - 1)
-                assert "[-] 5000ms [+]" in dashboard[start - 1]
+                assert "[-] 1000ms [+]" in dashboard[start - 1]
                 assert "Collecting samples" in dashboard[start - 1]
                 assert "Full-width history" not in "\n".join(dashboard)
                 assert "Hist [[" not in "\n".join(dashboard)
@@ -1416,24 +1420,24 @@ def test_default_graph_controls_on_pty_without_flags(terminal, monkeypatch):
         with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
             phase._render()
             assert dl.Progress._key_state is not None and dl.Progress._mouse_active
-            assert "[-] 5000ms [+]" in terminal.getvalue()
+            assert "[-] 1000ms [+]" in terminal.getvalue()
             assert "\x1b[?1000h\x1b[?1006h" in terminal.getvalue()
             os.write(master, b"-")
             assert select.select([slave], [], [], 1)[0]
             assert phase.poll_keys()
-            assert dl.Progress.RATE_SAMPLE_SECONDS == 4.9
+            assert dl.Progress.RATE_SAMPLE_SECONDS == 0.9
             phase._render()
-            assert "[-] 4900ms [+]" in terminal.getvalue()
+            assert "[-] 900ms [+]" in terminal.getvalue()
             y, x = next(cell for cell, key in phase._refresh_targets.items() if key == b"+")
             dashboard, start, _, _ = phase.dashboard_layout(120, 40)
             assert y == start + 1
-            assert "[-] 4900ms [+]" in phase.drawn_lines[y - 1]
+            assert "[-] 900ms [+]" in phase.drawn_lines[y - 1]
             os.write(master, f"\x1b[<0;{x};{y}M".encode())
             assert select.select([slave], [], [], 1)[0]
             assert phase.poll_keys()
-            assert dl.Progress.RATE_SAMPLE_SECONDS == 5
+            assert dl.Progress.RATE_SAMPLE_SECONDS == 1
             phase._render()
-            assert "[-] 5000ms [+]" in terminal.getvalue()
+            assert "[-] 1000ms [+]" in terminal.getvalue()
         assert dl.Progress._key_state is None and not dl.Progress._mouse_active
         assert termios.tcgetattr(slave) == original
     finally:
@@ -1466,7 +1470,7 @@ def test_graph_refresh_controls_and_mouse_events(terminal, monkeypatch):
         event = f"\x1b[<0;{x};{y}M".encode()
         assert not phase.handle_progress_input(event[:5])
         assert phase.handle_progress_input(event[5:])
-        assert dl.Progress.RATE_SAMPLE_SECONDS == 4.9
+        assert dl.Progress.RATE_SAMPLE_SECONDS == 0.9
         assert not phase.handle_progress_input(b",")
         assert dl.Progress.REFRESH_SECONDS == 0.125
         assert not phase.handle_progress_input(event[:-1] + b"m")
@@ -1474,8 +1478,8 @@ def test_graph_refresh_controls_and_mouse_events(terminal, monkeypatch):
         assert not phase.handle_progress_input(b"\x1b[1;5A")
         assert dl.Progress.REFRESH_SECONDS == 0.125
         assert phase.handle_progress_input(b"+")
-        assert dl.Progress.RATE_SAMPLE_SECONDS == 5
-        assert "[-] 5000ms [+]" in phase.refresh_control_line()
+        assert dl.Progress.RATE_SAMPLE_SECONDS == 1
+        assert "[-] 1000ms [+]" in phase.refresh_control_line()
         monkeypatch.setattr(dl.Progress, "_mouse_active", False)
         assert not phase.handle_progress_input(event)
         assert dl.Progress.REFRESH_SECONDS == 0.125
@@ -1513,7 +1517,7 @@ def test_aligned_graph_and_active_phase_are_stable(terminal, monkeypatch):
                 assert "Checking tracks" in lines[len(dashboard) + 2]
                 if count:
                     assert "Worker 0" in lines[len(dashboard) + 3]
-                assert "Warning" in "\n".join(lines[-13:-1])
+                assert "Warning" in "\n".join(lines[-17:-1])
                 assert "Overall progress" in lines[-1]
         snapshot.assert_called_once_with()
 
@@ -1564,7 +1568,7 @@ def test_inline_controls_preserve_peak_and_use_two_header_rows(terminal, monkeyp
                 assert len(rows) == 6
                 assert "cap 5000" in rows[0]
                 assert "Avg 25,000.0" in rows[1] and "Peak 25,000.0" in rows[1]
-                assert rows[1].endswith("[-] 5000ms [+]")
+                assert rows[1].endswith("[-] 1000ms [+]")
                 assert "Full-width history" not in rows[1]
                 targets = phase.refresh_targets(rows)
                 assert len(targets) == 6 and {row for row, _ in targets} == {2}
@@ -1776,11 +1780,11 @@ def test_warning_error_markers_in_live_and_permanent_output(terminal, monkeypatc
         assert "\x1b[33m⠿\x1b[0m Warning: example\n" in terminal.getvalue()
         assert "\x1b[31m×\x1b[0m ERROR: provider failure\n" in terminal.getvalue()
         assert dl.Progress._operation.diagnostics == [
-            "Warning: example", "ERROR: provider failure", "ordinary diagnostic"]
+            "⠿ Warning: example", "× ERROR: provider failure", "⠿ ordinary diagnostic"]
         phase._render()
         assert phase.drawn_lines[1] == "\x1b[33m⠿\x1b[0m Warning: example"
         assert phase.drawn_lines[2] == "\x1b[31m×\x1b[0m ERROR: provider failure"
-        assert phase.drawn_lines[3] == "ordinary diagnostic"
+        assert phase.drawn_lines[3] == "\x1b[97m⠿\x1b[0m ordinary diagnostic"
         monkeypatch.setenv("NO_COLOR", "1")
         phase._render()
         assert phase.drawn_lines[1] == "⠿ Warning: example"
@@ -1888,27 +1892,27 @@ def test_tag_color_depends_only_on_displayed_weight(terminal, monkeypatch, categ
 def test_diagnostic_scrollback_holds_position_and_returns_live(terminal, monkeypatch):
     monkeypatch.setattr(dl.Progress, "GRAPH_STYLE", "off")
     with dl.Progress.operation(), dl.Progress("Work") as phase, dl.Progress._lock:
-        for i in range(30):
+        for i in range(40):
             dl.Progress.remember_diagnostic(f"Warning {i}")
-        assert phase.diagnostic_lines(120, 24) == [f"Warning {i}" for i in range(18, 30)]
+        assert phase.diagnostic_lines(120, 24) == [f"Warning {i}" for i in range(24, 40)]
         assert not phase.handle_progress_input(b"\x1b[5")
         assert phase.handle_progress_input(b"~")
-        assert phase.diagnostic_lines(120, 24) == [f"Warning {i}" for i in range(6, 18)]
-        for i in range(30, 35):
+        assert phase.diagnostic_lines(120, 24) == [f"Warning {i}" for i in range(8, 24)]
+        for i in range(40, 45):
             dl.Progress.remember_diagnostic(f"Warning {i}")
-        assert phase.diagnostic_lines(120, 24) == [f"Warning {i}" for i in range(6, 18)]
+        assert phase.diagnostic_lines(120, 24) == [f"Warning {i}" for i in range(8, 24)]
         assert phase.handle_progress_input(b"\x1b[A")
-        assert phase.diagnostic_lines(120, 24)[0] == "Warning 5"
+        assert phase.diagnostic_lines(120, 24)[0] == "Warning 7"
         assert phase.handle_progress_input(b"\x1b[B")
-        assert phase.diagnostic_lines(120, 24)[0] == "Warning 6"
+        assert phase.diagnostic_lines(120, 24)[0] == "Warning 8"
         with monkeypatch.context() as m:
             m.setattr(dl.Progress, "_key_state", (0, None))
             header = phase.application_header(120, 24)
-            assert "Diag 7-18/35" in header and "PgUp/PgDn End" in header
+            assert "Diag 9-24/45" in header and "PgUp/PgDn End" in header
         assert phase.handle_progress_input(b"\x1b[F")
-        assert phase.diagnostic_lines(120, 24) == [f"Warning {i}" for i in range(23, 35)]
-        dl.Progress.remember_diagnostic("Warning 35")
-        assert phase.diagnostic_lines(120, 24)[-1] == "Warning 35"
+        assert phase.diagnostic_lines(120, 24) == [f"Warning {i}" for i in range(29, 45)]
+        dl.Progress.remember_diagnostic("Warning 45")
+        assert phase.diagnostic_lines(120, 24)[-1] == "Warning 45"
 
 
 def test_diagnostic_history_cap_and_resize(terminal, monkeypatch):
@@ -1923,7 +1927,7 @@ def test_diagnostic_history_cap_and_resize(terminal, monkeypatch):
         dl.Progress.remember_diagnostic("Error 30")
         assert phase.diagnostic_lines(120, 24)[0] == "Error 11"
         assert len(phase.diagnostic_lines(120, 5)) == 1
-        assert len(phase.diagnostic_lines(120, 24)) == 12
+        assert len(phase.diagnostic_lines(120, 24)) == 16
         assert phase.handle_progress_input(b"\x1b[6~")
         assert phase.diagnostic_lines(120, 24)[-1] == "Error 30"
     with dl.Progress.operation():

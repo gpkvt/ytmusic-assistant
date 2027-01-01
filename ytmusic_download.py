@@ -1115,9 +1115,9 @@ class Progress:
         if width is None:
             width = self.terminal_width()
         # Reserve the existing bar/count/timer fields and, as space permits,
-        # up to 27 cells for the optional ETA and processing rate. Every
-        # remaining cell belongs to the task name, with no upper bound.
-        extra_width = min(27, max(0, width - 85))
+        # up to 37 cells for the full-size bar, optional ETA and processing
+        # rate. Every remaining cell belongs to the task name, with no upper bound.
+        extra_width = min(37, max(0, width - 85))
         label_width = max(1, width - 39 - extra_width)
         now = time.monotonic()
         elapsed_exact = max(0.0, now - self.started)
@@ -1998,21 +1998,6 @@ class Progress:
             rows += self.rows
         if not rows:
             return [progress_width(self.line(width, status=self.session_status), width)]
-        if self.rows:
-            prefix = self.prefix(width)
-            indent = min(2, max(0, width - 1))
-            capacity = max(0, height - 1)
-            count = len(rows)
-            visible = [" " * indent + row for row in rows[:capacity]]
-            if count > capacity and visible:
-                suffix = f" (+{count - capacity} more active)"
-                available = max(0, width - indent)
-                if terminal_cells(suffix) < available:
-                    visible[-1] = progress_width(visible[-1], width - terminal_cells(suffix)) + suffix
-                else:
-                    visible[-1] = f"+{count - capacity + 1} active"
-            return [progress_width(prefix, width)] + [
-                progress_width(row, width) for row in visible]
         prefix = self.prefix(width)
         indent = min(2, max(0, width - 1))
         # Use the allocated work region; reserve a header row so workers
@@ -2781,6 +2766,7 @@ def progress_print(*args, **kwargs):
             return
         if root is None or stream is sys.stdout or stream is sys.stderr:
             Progress.clear()
+        kwargs["file"] = stream
         return builtins.print(*args, **kwargs)
 
 
