@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add maintainer instructions for Claude in `CLAUDE.md`, importing the existing development rules from `AGENTS.md` and requiring the owner's approval before merging.
 - Release the project under the MIT License, and include the license in the source archive and Debian package.
 
 ## 0.3.0
