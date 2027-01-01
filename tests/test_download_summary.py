@@ -1420,22 +1420,21 @@ def test_session_exit_replays_full_transcript_and_sets_final_status(monkeypatch)
     monkeypatch.setattr(dl.Progress, "start_keys", Mock())
     monkeypatch.setattr(dl.Progress, "stop_keys", Mock())
     monkeypatch.setattr(dl.Progress, "_tick", lambda self: None)
-    final = []
+    monkeypatch.setattr(dl.Progress, "_render", lambda self, *, force=False: None)
 
-    def render(self, *, force=False):
-        if force:
-            final.append((self.title, self.session_status, tuple(dl.Progress._operation.diagnostics)))
-
-    monkeypatch.setattr(dl.Progress, "_render", render)
     def operation():
         dl.progress_print("Preview row")
         dl.status_print("failure", "Test failure", file=stderr)
         return 1
     assert dl.Progress.run_terminal(operation) == 1
-    assert stdout.getvalue() == "Preview row\n"
-    assert "Test failure" in stderr.getvalue()
-    assert final[0][:2] == ("Exited (exit 1)", "stopped")
-    assert any("Exited (exit 1)" in row for row in final[0][2])
+    report, log = stdout.getvalue().split("<", 1)
+    assert "Exited (exit 1)" in report
+    records = ("<" + log).splitlines()
+    assert len(records) == 2
+    assert records[0].startswith("<14>1 ") and records[0].endswith(" stdout - Preview row")
+    assert records[1].startswith("<11>1 ") and "stderr - " in records[1]
+    assert records[1].endswith("Error: Test failure")
+    assert stderr.getvalue() == ""
     assert dl.Progress._session_root is None and dl.Progress._current is None
 
 
@@ -1503,6 +1502,7 @@ def test_nested_phase_diagnostics_do_not_clear_live_frame(monkeypatch):
     stdout, stderr = Terminal(), Terminal()
     monkeypatch.setattr(dl.sys, "stdout", stdout)
     monkeypatch.setattr(dl.sys, "stderr", stderr)
+    monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setattr(dl, "VERBOSE_DOWNLOADS", False)
     monkeypatch.setattr(dl.Progress, "clear", Mock())
     phase = dl.Progress("Processing audio")
@@ -1520,13 +1520,13 @@ def test_nested_phase_diagnostics_do_not_clear_live_frame(monkeypatch):
             dl.progress_print("MusicBrainz: unavailable", file=stderr)
             dl.progress_print("Manifest saved")
             assert "WARNING: provider warning" in dl.Progress._operation.diagnostics
-            assert "MusicBrainz: unavailable" in dl.Progress._operation.diagnostics
+            assert "⠿ MusicBrainz: unavailable" in dl.Progress._operation.diagnostics
             assert stdout.getvalue() == stderr.getvalue() == ""
             dl.Progress.clear.assert_not_called()
             monkeypatch.setattr(dl.Progress, "_current", phase)
         assert stdout.getvalue().count("provider warning") == 1
         assert "Manifest saved" in stdout.getvalue()
-        assert stderr.getvalue() == "MusicBrainz: unavailable\n"
+        assert stderr.getvalue() == "⠿ MusicBrainz: unavailable\n"
         dl.Progress.clear.assert_called_once()
         assert phase.deferred_terminal_output is None
 

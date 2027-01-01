@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Restore the processing rate beside the full-size progress bar and ETA on wide terminals, and the worker bullets for explicitly listed active items; both were lost in PR #202.
+- Report a playlist renamed after the duplicate-cleanup preview as a title change before re-reading contents, instead of an uncertain deletion outcome. No playlist was deleted in either case.
+- Keep the simulated terminal active while progress tests run under pytest output capture, isolate progress settings between tests, and align stale expectations with the documented sixteen-row message area, one-second graph sampling, status glyphs and final syslog transcript.
 - Fix playlist download dispatch when option objects are truthy but do not explicitly enable album selection; preserve ordinary playlist and all-playlists target resolution.
 - Match dated Last.fm loved-track history by title and artist rather than treating the event timestamp as a track field.
 - Accept ordinary iterators in listening-report exports, and retain partial-period and bounded-sample coverage labels in the generated overview.

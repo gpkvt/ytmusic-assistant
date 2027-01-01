@@ -3460,6 +3460,17 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             current_by_id = {p.get("playlistId"): p for p in current if isinstance(p, dict)}
             if keeper_id not in current_by_id or duplicate_id not in current_by_id:
                 raise AssistantError("Playlist library changed after preview; stopped before deleting another playlist.")
+            keeper_title_changed = (
+                current_by_id[keeper_id].get("title") != snapshots[keeper_id][0].get("title")
+            )
+            duplicate_title_changed = (
+                current_by_id[duplicate_id].get("title") != snapshots[duplicate_id][0].get("title")
+            )
+            # A renamed duplicate alone invalidates the reviewed candidate.
+            # If both playlists were renamed together, exact IDs and fresh
+            # track evidence still establish the same content relationship.
+            if duplicate_title_changed and not keeper_title_changed:
+                raise AssistantError("Playlist titles changed after preview; stopped before deleting another playlist.")
             keeper_detail = yt.get_playlist(keeper_id, limit=None)
             duplicate_detail = yt.get_playlist(duplicate_id, limit=None)
             keeper_tracks = keeper_detail.get("tracks") if isinstance(keeper_detail, dict) else None
@@ -3477,17 +3488,6 @@ def delete_duplicate_playlists(yt, args, confirm=input):
             duplicate_counts = Counter(track["videoId"] for track in duplicate_tracks)
             keeper_sequence = tuple(track["videoId"] for track in keeper_tracks)
             duplicate_sequence = tuple(track["videoId"] for track in duplicate_tracks)
-            keeper_title_changed = (
-                current_by_id[keeper_id].get("title") != snapshots[keeper_id][0].get("title")
-            )
-            duplicate_title_changed = (
-                current_by_id[duplicate_id].get("title") != snapshots[duplicate_id][0].get("title")
-            )
-            # A renamed duplicate alone invalidates the reviewed candidate.
-            # If both playlists were renamed together, exact IDs and fresh
-            # track evidence still establish the same content relationship.
-            if duplicate_title_changed and not keeper_title_changed:
-                raise AssistantError("Playlist titles changed after preview; stopped before deleting another playlist.")
             if (not duplicate_playlist_match(
                         duplicate_sequence, duplicate_counts, keeper_sequence,
                         keeper_counts, tolerance,
