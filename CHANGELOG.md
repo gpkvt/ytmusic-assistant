@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Copy songs whose MP3 names differ only in upper or lower case instead of skipping all of them: give conflicting files stable `[case-…]` suffixes, reuse existing destination folder spelling, and protect existing case variants during planning and publication. Names such as `Maße` and `Masse` are no longer treated as conflicting.
 - Describe the repository as public in the development guidance, and require passing CI checks before merging.
 - Ask for a name or link when a request names a single playlist without saying which (`Download playlist`, `Download my playlist`) instead of downloading the whole library. Redirected and JSON runs stop with guidance. `Download all playlists`, `Download every playlist` and `Download my playlists` still select every playlist.
 - Restore the processing rate beside the full-size progress bar and ETA on wide terminals, and the worker bullets for explicitly listed active items; both were lost in PR #202.
