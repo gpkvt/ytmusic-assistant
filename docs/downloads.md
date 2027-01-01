@@ -92,6 +92,8 @@ ytmusic-assistant \
 
 By default, playlist tracks are stored by artist and album, and the M3U8 file is saved in `~/Music/Playlists/`. The download preview warns about this layout before confirmation, including in dry-run and `--yes` mode.
 
+`Download playlist` or `Download my playlist` without a name asks for a name or link; press Enter to cancel. Non-interactive and JSON runs stop and ask for a name instead. To download every playlist in your library, use `Download all playlists`, `Download every playlist` or `Download my playlists`.
+
 To store tracks and the M3U together in a dedicated playlist directory:
 
 ```bash

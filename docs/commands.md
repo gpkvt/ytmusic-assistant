@@ -644,6 +644,7 @@ ytmusic-assistant --select-albums --dry-run 'Download the 5 most successful albu
 ```bash
 ytmusic-assistant --dry-run 'Download my Indie playlist'
 ytmusic-assistant --dry-run 'Download playlist Alternative Rock'
+ytmusic-assistant --dry-run 'Download all playlists'
 ytmusic-assistant --dry-run 'Download all my liked songs'
 ytmusic-assistant --playlist-directory --dry-run 'Download my Indie playlist'
 ```
