@@ -19,7 +19,7 @@
 - `ytmusic_reports.py`: private offline calendar listening reports; include in installation, release packaging and syntax checks.
 - `sync_mp3.py`: shared additive MP3 synchronization engine and legacy FRITZ!NAS CLI; include in installation, release packaging and syntax checks.
 - `README.md`: concise project overview, quick start and links to the documentation.
-- `docs/`, `mkdocs.yml`, `requirements-docs.txt`: structured MkDocs documentation, optional development dependency and local preview; do not publish private documentation without explicit authorization.
+- `docs/`, `mkdocs.yml`, `requirements-docs.txt`: structured MkDocs documentation, optional development dependency and local preview; the repository is public, but do not deploy a hosted documentation site without explicit authorization.
 - `VERSION`: stable MAJOR.MINOR.PATCH base version (initially 0.1.0), retained in release headings, Git tags, package metadata and filenames. Store the assigned PR number as a positive decimal integer in `PR_NUMBER`; update it for every project PR on its branch after opening and before final review and merge, including documentation-only changes. Never predict numbers or stamp main directly. Display `VERSION+pr.NUMBER` in application version/help, installer version announcements, helper version/help and shared application HTTP user agents. Include both files in installed copies and release artifacts. Version detection must be offline and fall back to the base version for older installations.
 - `CHANGELOG.md`: relevant changes, collected under Unreleased and moved into a matching version heading before tagging.
 - `scripts/build-release.sh`, `.github/workflows/release.yml`: build versioned Debian and source tarball artifacts from committed tracked sources, with SHA-256 checksums. Validate before release; never create or push release tags without authorization. The Debian package installs system-managed source and prepares runtime dependencies per user, without root-time pip, model downloads or maintainer-script network calls. Preserve user configuration.
@@ -171,7 +171,7 @@
 - Sanitize untrusted input and filenames; avoid unsafe shell execution and path traversal.
 - Preserve restrictive permissions on authentication files.
 - Installer browser discovery must inspect only current-user profile and cookie-store file metadata, never open or decrypt browser cookie databases. Request explicit consent for supported request-header setup, hide credential input, and preserve existing authentication.
-- Do not publish private repository content externally or change repository visibility without authorization.
+- The repository is public: treat every commit, branch, issue, pull request and CI log as world-readable, and never include credentials, personal data or private listening information. Do not change repository visibility without authorization.
 
 ## Debugging
 
@@ -209,7 +209,7 @@ python3 -m pytest -q
 
 Run pytest when tests are available. Clearly distinguish tests actually executed from tests merely recommended. Report any environmental limitations or skipped tests.
 
-For private repositories, GitHub Actions/CI is optional and its absence or lack of reported checks is not a completion or merge blocker. Do not wait for, poll repeatedly, or require private-repository CI. Run local validation when the execution environment permits, address known failures, and explicitly disclose checks that could not be run. Keep existing CI workflows intact for environments where they are available. This exception does not authorize direct commits to main or merging without the repository owner's authorization.
+GitHub Actions CI runs for pushes and pull requests in this public repository. Wait for the checks on the exact pull request head, and resolve failures before merging. If CI is unavailable for reasons unrelated to the change, run local validation and explicitly disclose the checks that could not be run. Keep existing CI workflows intact. This does not authorize direct commits to main or merging without the repository owner's authorization.
 
 ## Documentation
 
@@ -228,8 +228,8 @@ For private repositories, GitHub Actions/CI is optional and its absence or lack 
 - Never overwrite unrelated user modifications.
 - A user request to implement repository changes authorizes committing and pushing those requested changes to a dedicated feature branch and opening a pull request. Read-only questions, reviews and planning do not authorize repository modifications.
 - Do not force-push, rewrite history, delete branches or merge pull requests without authorization.
-- All repository changes, including documentation, configuration, CI, releases and small fixes, must be prepared on a separate branch and submitted as a pull request targeting `main`. Never commit or push directly to `main`, even if GitHub permits it. The repository owner has granted standing authorization to merge pull requests created for requested implementation tasks without asking again. Review the final diff and exact PR head, run available validation, resolve known failures and verify mergeability before merging; prefer squash merges. If tests cannot run or CI is unavailable, disclose the limitation; missing checks alone need not block an otherwise reviewed change. Do not merge unrelated pull requests, known broken changes, or changes the owner explicitly asks to leave open. Never bypass required branch protection or CI checks. Report the PR link, merge result, commit SHA and validation limitations.
-- GitHub rejected server-side ruleset enforcement for this private repository (HTTP 403, plan restriction). PR-only development is a mandatory project convention, not a substitute for server-enforced branch protection. Preserve repository privacy; do not change visibility or billing to enable protection without explicit authorization. Do not bypass this convention when CI is unavailable; disclose validation limitations.
+- All repository changes, including documentation, configuration, CI, releases and small fixes, must be prepared on a separate branch and submitted as a pull request targeting `main`. Never commit or push directly to `main`, even if GitHub permits it. The repository owner has granted standing authorization to merge pull requests created for requested implementation tasks without asking again. Review the final diff and exact PR head, run available validation, resolve known failures and verify mergeability before merging; prefer squash merges. If CI is unavailable for reasons unrelated to the change, disclose the limitation; missing checks alone need not block an otherwise reviewed and locally validated change. Do not merge unrelated pull requests, known broken changes, or changes the owner explicitly asks to leave open. Never bypass required branch protection or CI checks. Report the PR link, merge result, commit SHA and validation limitations.
+- PR-only development is a mandatory project convention, whether or not server-side branch protection is configured. Do not change branch protection, visibility or billing without explicit authorization. Do not bypass this convention when CI is unavailable; disclose validation limitations.
 
 ## External dependencies
 
