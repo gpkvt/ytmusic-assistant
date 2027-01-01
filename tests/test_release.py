@@ -46,7 +46,7 @@ def test_release_artifacts(tmp_path):
     version = (ROOT / "VERSION").read_text().strip()
     repo = tmp_path / "repo"
     repo.mkdir()
-    for name in ("VERSION", "PR_NUMBER", "README.md", "AGENTS.md", "CHANGELOG.md", "Makefile",
+    for name in ("VERSION", "PR_NUMBER", "LICENSE", "README.md", "AGENTS.md", "CHANGELOG.md", "Makefile",
                  "install.sh", "ytmusic-assistant", "ytmusic_download.py", "ytmusic_listening.py", "ytmusic_reports.py", "sync_mp3.py", "requirements.txt",
                  "completions/_ytmusic-assistant", "man/ytmusic-assistant.1",
                  "requirements-docs.txt", "mkdocs.yml", ".gitignore",
@@ -76,6 +76,7 @@ def test_release_artifacts(tmp_path):
     assert (share / "VERSION").read_text().strip() == version
     assert (share / "ytmusic_listening.py").read_bytes() == (ROOT / "ytmusic_listening.py").read_bytes()
     assert (extracted / "usr/bin/ytmusic-assistant-setup").is_file()
+    assert (extracted / "usr/share/doc/ytmusic-assistant/copyright").read_bytes() == (ROOT / "LICENSE").read_bytes()
     completion = extracted / "usr/share/zsh/vendor-completions/_ytmusic-assistant"
     assert completion.read_bytes() == (ROOT / "completions/_ytmusic-assistant").read_bytes()
     manual = extracted / "usr/share/man/man1/ytmusic-assistant.1.gz"
@@ -88,6 +89,7 @@ def test_release_artifacts(tmp_path):
         assert f"ytmusic-assistant-{version}/VERSION" in names
         assert f"ytmusic-assistant-{version}/ytmusic_listening.py" in names
         assert f"ytmusic-assistant-{version}/PR_NUMBER" in names
+        assert f"ytmusic-assistant-{version}/LICENSE" in names
         assert f"ytmusic-assistant-{version}/completions/_ytmusic-assistant" in names
         assert f"ytmusic-assistant-{version}/man/ytmusic-assistant.1" in names
         assert not any(name.endswith("/browser.json") for name in names)

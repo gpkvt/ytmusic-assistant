@@ -81,4 +81,8 @@ The generated `site/` directory is self-contained, including full-text search. O
 
 See [CHANGELOG.md](CHANGELOG.md) for recent changes and [AGENTS.md](AGENTS.md) for development conventions.
 
+## License
+
+Released under the [MIT License](LICENSE). Dependencies and downloaded AI models have their own licenses.
+
 Use this independent tool responsibly, with authorized access and in accordance with applicable laws and service terms.

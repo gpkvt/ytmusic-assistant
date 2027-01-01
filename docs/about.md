@@ -15,6 +15,10 @@
 - Qwen:
   https://huggingface.co/Qwen
 
+## License
+
+YouTube Music Assistant is released under the [MIT License](https://github.com/gpkvt/ytmusic-assistant/blob/main/LICENSE). Dependencies and downloaded AI models are separate projects with their own licenses.
+
 ## Disclaimer
 
 This is an independent tool and is not affiliated with Google, YouTube, MusicBrainz or the developers of its dependencies.
