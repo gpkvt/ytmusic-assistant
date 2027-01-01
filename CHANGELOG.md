@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Release the project under the MIT License, and include the license in the source archive and Debian package.
+
 ## 0.3.0
 
 First release with downloadable packages. The v0.2.0 tag was published without files because its build failed; use this version instead.
