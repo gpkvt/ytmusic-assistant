@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add maintainer instructions for Claude in `CLAUDE.md`, importing the existing development rules from `AGENTS.md`.
 - Describe the repository as public in the development guidance, and require passing CI checks before merging.
 - Ask for a name or link when a request names a single playlist without saying which (`Download playlist`, `Download my playlist`) instead of downloading the whole library. Redirected and JSON runs stop with guidance. `Download all playlists`, `Download every playlist` and `Download my playlists` still select every playlist.
 - Restore the processing rate beside the full-size progress bar and ETA on wide terminals, and the worker bullets for explicitly listed active items; both were lost in PR #202.
