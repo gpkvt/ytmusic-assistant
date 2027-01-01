@@ -1503,6 +1503,256 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
         verify_write(yt,pid,ids,created=True)
 
 
+DJ_TITLE = re.compile(r"DJ \d{4}-\d{2}-\d{2}: ")
+DJ_HISTORY = 10  # Earlier DJ playlists whose songs are not served again.
+
+
+def dj_request(command):
+    """Recognize only the personal DJ, never an ordinary playlist that mentions a DJ."""
+    match = re.fullmatch(
+        r"\s*(?:(?:be|start|ask)\s+my\s+(?:personal\s+)?dj(?:\s+(?:with|for)\s+(?P<sets>\d+)\s+playlists?)?|"
+        r"create\s+(?:my|(?P<count>\d+))\s+(?:personal\s+)?dj\s+playlists)"
+        r"(?:\s+(?:with|of)\s+(?P<songs>\d+)\s+(?:songs|tracks)(?:\s+each)?)?\s*[.!]?\s*", command, re.I)
+    if not match:
+        return None
+    sets, songs = int(match["sets"] or match["count"] or 3), int(match["songs"] or 25)
+    if not 1 <= sets <= 5 or not 10 <= songs <= 50:
+        raise AssistantError("The DJ creates 1–5 playlists with 10–50 songs each.")
+    return sets, songs
+
+
+def dj_key(track):
+    """Treat remasters and other editions as the same song."""
+    return track_version(track)[:2]
+
+
+def dj_songs(rows):
+    """Keep catalogue songs; use a music video's song counterpart when supplied."""
+    songs = []
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict):
+            continue
+        for item in (row, row.get("counterpart")):
+            if isinstance(item, dict) and item.get("videoType") in (
+                    None, "MUSIC_VIDEO_TYPE_ATV", "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC"):
+                songs.append(item)
+                break
+    return available(songs, [])
+
+
+def dj_taste():
+    """Split saved taste hints into positive song rankings, dislikes and artist penalties."""
+    rankings, disliked, penalties = [], set(), {}
+    for group, profile in taste_context(CONFIG).items():
+        songs = [{"title": song["name"], "artists": [{"name": name} for name in song["artist"].split(" / ")]}
+                 for song in profile.get("top_songs", ())]
+        if not group.endswith("_hated"):
+            rankings.append(songs)
+            continue
+        disliked.update(map(dj_key, songs))
+        for item in profile.get("artist_penalties", ()):
+            name = norm(item["name"])
+            penalties[name] = max(penalties.get(name, 0), item["penalty_percent"])
+    return rankings, disliked, penalties
+
+
+def dj_seeds(rankings, disliked, served, limit):
+    """Alternate between sources, one song per artist, favorites not served recently first."""
+    from itertools import chain, zip_longest
+
+    ordered = [song for song in chain.from_iterable(zip_longest(*rankings))
+               if song is not None and artists(song) and dj_key(song) not in disliked]
+    ordered.sort(key=lambda song: dj_key(song) in served)
+    seeds, used = [], set()
+    for song in ordered:
+        names = set(map(norm, artists(song)))
+        if names & used:
+            continue
+        used |= names
+        seeds.append(song)
+        if len(seeds) == limit:
+            break
+    return seeds
+
+
+def dj_groups(radios, sets):
+    """Join up to three favorites per playlist whose radios share the most artists."""
+    remaining = [(seed, songs, {norm(name) for song in songs for name in artists(song)})
+                 for seed, songs in radios]
+    groups = []
+    while remaining and len(groups) < sets:
+        group = [remaining.pop(0)]
+        while remaining and len(group) < 3:
+            overlap, index = max((len(group[0][2] & other[2]) / len(group[0][2] | other[2]), -i)
+                                 for i, other in enumerate(remaining))
+            if not overlap:
+                break
+            group.append(remaining.pop(-index))
+        groups.append([(seed, songs) for seed, songs, _ in group])
+    return groups
+
+
+def dj_set(group, count, known, excluded, penalties):
+    """Rank radio songs by agreement and position, with a familiar song in every fifth slot."""
+    scores, songs = Counter(), {}
+    for _, radio in group:
+        for position, song in enumerate(radio):
+            identity = dj_key(song)
+            songs.setdefault(identity, song)
+            scores[identity] += 1 - position / (2 * len(radio))
+    seeds = {dj_key(seed): seed for seed, _ in group}
+
+    def score(identity):
+        penalty = 0 if identity in known else max((penalties.get(name, 0) for name in identity[1]), default=0)
+        return scores[identity] * (100 - penalty)
+
+    ranked = [identity for identity in sorted(songs, key=score, reverse=True)
+              if identity not in excluded and identity not in seeds]
+    liked = {identity for identity in ranked if identity in known or songs[identity].get("likeStatus") == "LIKE"}
+    familiar = [*seeds, *(identity for identity in ranked if identity in liked)]
+    fresh = [identity for identity in ranked if identity not in liked]
+    songs.update(seeds)
+    selected, per_artist, previous = [], Counter(), frozenset()
+    while len(selected) < count:
+        queue = familiar if len(selected) % 5 == 0 and familiar else fresh
+        allowed = [identity for identity in queue if all(per_artist[name] < 2 for name in identity[1])]
+        if not allowed:
+            if queue is fresh:
+                break
+            familiar = []
+            continue
+        identity = next((item for item in allowed if not item[1] & previous), allowed[0])
+        queue.remove(identity)
+        previous = identity[1]
+        per_artist.update(previous)
+        selected.append((songs[identity], queue is familiar))
+    return selected
+
+
+@timed_progress("Preparing your DJ playlists")
+def personal_dj(yt, plan, args, confirm=input):
+    """Turn saved taste, likes and recent plays into new playlists, without local AI."""
+    if any(getattr(args, name, False) for name in (
+            "overwrite_tags", "playlist_directory", "convert_mp3", "prefer_m4a", "select_albums", "recheck")):
+        raise AssistantError("The personal DJ only creates playlists; remove download options.")
+    sets, count = plan
+    phases = ("Reading your music", "Matching favorite songs", "Exploring song radios")
+    Progress.plan_phases(phases if args.dry_run else phases + ("Creating DJ playlists",))
+    rankings, disliked, penalties = dj_taste()
+    if not any(rankings):
+        status_print("info", "No saved taste profile; using YouTube Music likes and history only. "
+                     "Run 'Refresh taste' to include Last.fm, ListenBrainz or Limusic.", file=sys.stderr)
+    playlists = api(yt.get_library_playlists, limit=None)
+    earlier = sorted((row for row in playlists if DJ_TITLE.match(row.get("title") or "") and row.get("playlistId")),
+                     key=lambda row: row["title"], reverse=True)[:DJ_HISTORY]
+    sources = [("liked songs", lambda client: client.get_playlist("LM", limit=500)["tracks"][:500]),
+               ("listening history", lambda client: client.get_history())]
+    sources += [(row["title"], lambda client, pid=row["playlistId"]: client.get_playlist(pid, limit=None)["tracks"])
+                for row in earlier]
+    rows = []
+    for (name, _), result in catalogue_results(yt, sources, phases[0], lambda client, source: source[1](client),
+                                               lambda source: source[0], capture_errors=True):
+        if not isinstance(result, list):
+            status_print("warning", f"Could not read {progress_text(name)}; continuing without it.", file=sys.stderr)
+            result = []
+        rows.append([row for row in result if isinstance(row, dict)])
+    liked, history, *previous = rows
+    # Radio rows cannot report dislikes reliably, but history rows can.
+    disliked.update(dj_key(row) for row in history if row.get("likeStatus") == "DISLIKE")
+    served = {dj_key(row) for tracks in previous for row in tracks}
+    rankings += [dj_songs(liked), dj_songs(history)]
+    known = {dj_key(song) for ranking in rankings for song in ranking} | {dj_key(row) for row in liked + history}
+    known -= disliked
+
+    # A few spares replace favorites that the catalogue cannot match.
+    candidates = dj_seeds(rankings, disliked, served, sets * 3 + 6)
+    if not candidates:
+        raise AssistantError("Not enough musical taste to work with. Like some songs in YouTube Music or run 'Refresh taste' first.")
+    matches = {}
+    for song, result in catalogue_results(
+            yt, [song for song in candidates if not song.get("videoId")], phases[1],
+            lambda client, song: client.search(" ".join([*artists(song), song["title"]]), filter="songs", limit=20),
+            label, capture_errors=True):
+        found = [row for row in dj_songs(result) if norm(row["title"]) == norm(song["title"])
+                 and set(map(norm, artists(song))) <= set(map(norm, artists(row)))]
+        if found:
+            matches[id(song)] = found[0]
+    seeds = [song if song.get("videoId") else matches[id(song)]
+             for song in candidates if song.get("videoId") or id(song) in matches][:sets * 3]
+    radios, failed = [], 0
+    for seed, result in catalogue_results(
+            yt, seeds, phases[2],
+            lambda client, song: client.get_watch_playlist(videoId=song["videoId"], radio=True, limit=50),
+            label, capture_errors=True):
+        songs = dj_songs(result.get("tracks")) if isinstance(result, dict) else []
+        if songs:
+            radios.append((seed, songs))
+        else:
+            failed += 1
+    if failed:
+        status_print("warning", f"{failed} of {len(seeds)} song radios were unavailable.", file=sys.stderr)
+
+    titles = {norm(row.get("title") or "") for row in playlists}
+    planned, excluded = [], disliked | served | {dj_key(seed) for seed in seeds}
+    for group in dj_groups(radios, sets):
+        tracks = dj_set(group, count, known, excluded, penalties)
+        if all(familiar for _, familiar in tracks):
+            continue
+        excluded = excluded | {dj_key(track) for track, _ in tracks}
+        names = ", ".join(artists(seed)[0] for seed, _ in group)
+        base = re.sub(r"[<>]", "", f"DJ {time.strftime('%Y-%m-%d')}: {names}")[:140].rstrip()
+        title, number = base, 2
+        while norm(title) in titles:
+            title, number = f"{base} ({number})", number + 1
+        titles.add(norm(title))
+        planned.append({"title": title, "playlist_id": None, "based_on": [label(seed) for seed, _ in group],
+                        "tracks": [{"videoId": track["videoId"], "title": track["title"],
+                                    "artists": artists(track), "familiar": familiar} for track, familiar in tracks]})
+    if not planned:
+        raise AssistantError("No new songs found for your taste; nothing changed. Try again later or refresh your taste.")
+
+    for item in planned:
+        fresh = sum(not track["familiar"] for track in item["tracks"])
+        print(f"\nNew unlisted playlist: {item['title']}")
+        print("Because you like: " + "; ".join(item["based_on"]))
+        print(f"{len(item['tracks'])} songs, {fresh} new to you (* = familiar):")
+        for track in item["tracks"]:
+            print(f"  {'*' if track['familiar'] else ' '} {track['title']} — {', '.join(track['artists'])}")
+    if len(planned) < sets or any(len(item["tracks"]) < count for item in planned):
+        print("Fewer suitable songs were found than requested.")
+    outcome = {"preview": args.dry_run, "cancelled": False, "playlists": planned}
+    total = sum(len(item["tracks"]) for item in planned)
+    amount = f"{len(planned)} playlist" + ("" if len(planned) == 1 else "s")
+    if args.dry_run:
+        record_json_result("dj_playlists", outcome)
+        command_summary(f"DJ preview: {amount}, {total} songs; no changes made.")
+        return
+    if not args.yes and confirm(f"Create {amount} (unlisted)? [y/N] ").strip().lower() not in ("y", "yes"):
+        outcome["cancelled"] = True
+        record_json_result("dj_playlists", outcome)
+        command_summary("Cancelled; no changes made.")
+        return
+    try:
+        latest = {norm(row.get("title") or "") for row in api(yt.get_library_playlists, limit=None)}
+        if any(norm(item["title"]) in latest for item in planned):
+            raise AssistantError("A DJ playlist title appeared during selection; nothing created.")
+        for item in progress_iter(planned, "Creating DJ playlists", lambda item: item["title"]):
+            ids = [track["videoId"] for track in item["tracks"]]
+            try:
+                pid = yt.create_playlist(item["title"], "", privacy_status="UNLISTED", video_ids=ids)
+            except Exception:
+                pid = None
+            if not isinstance(pid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", pid):
+                # Never repeat an uncertain write; earlier playlists remain.
+                raise AssistantError(f"Creation of {item['title']} not confirmed; inspect your library before retrying.")
+            item["playlist_id"] = pid
+            status_print("success", f"Created playlist: https://music.youtube.com/playlist?list={pid}")
+            verify_write(yt, pid, ids, created=True)
+    finally:
+        record_json_result("dj_playlists", outcome)
+    command_summary(f"Your DJ created {amount} with {total} songs.")
+
+
 # Playlist conversion deliberately bypasses the language model.
 def import_plan(command):
     spotify = re.match(r'^\s*(?:import|convert)\s+(?:this\s+)?(?:(private)\s+)?spotify\s+playlist(?:\s*:\s*|\s+)', command, re.I)
@@ -3721,7 +3971,7 @@ def execute(yt, model, command, args, confirm=input):
         return create_playlist(yt,model,command,(title.strip(),theme.strip(),count),args,confirm,liked=source=='likes',append=raw['action']!='create')
     plan = validate_plan(raw)
     if plan['action']=='unsupported':
-        raise AssistantError('Supported: catalogue searches (Search for QUERY), taste refreshes (Refresh taste, Refresh Limusic taste, Refresh ListenBrainz taste), library maintenance (Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME), adding, recommending, listing, creating, and importing playlists.')
+        raise AssistantError('Supported: a personal DJ (Be my DJ), catalogue searches (Search for QUERY), taste refreshes (Refresh taste, Refresh Limusic taste, Refresh ListenBrainz taste), library maintenance (Add missing metadata, Delete all songs by ARTIST, Delete local playlist NAME), adding, recommending, listing, creating, and importing playlists.')
     if plan['action']=='list':
         return list_library_playlists(yt)
     playlists = yt.get_library_playlists(limit=None)
@@ -5633,6 +5883,7 @@ COMMAND_PICKER = (
         ("Retry saved download", "Download retry file ", "Quoted retry file path"),
     )),
     ("Playlists and recommendations", (
+        ("Be my DJ: playlists from my taste", "Be my DJ", ""),
         ("List playlists", "List all playlists", ""),
         ("Create playlist", "Create a playlist with ", "Theme and optional song count"),
         ("Create from liked songs", "Create a ", "Playlist theme (e.g. Top 25 Rock)"),
@@ -6204,6 +6455,9 @@ def _run_main_impl(args, parser):
         local_import = local_playlist_import_plan(command)
         if local_import:
             return import_library_playlists(yt, local_import, args, input) or 0
+        dj = dj_request(command)
+        if dj:
+            return personal_dj(yt, dj, args, input) or 0
         model=request_model(args)
         if args.command:
             execute(yt,model,' '.join(args.command),args)
@@ -6300,6 +6554,9 @@ def execute(yt, model, command, args, confirm=input):
             return _delete_local_playlist(playlist, args, confirm, config=CONFIG)
         if listening_history_request(command):
             return execute_listening_download(yt, args, confirm)
+        dj = dj_request(command)
+        if dj:
+            return personal_dj(yt, dj, args, confirm)
         if all_taste_request(command):
             return refresh_all_taste(args)
         listenbrainz = listenbrainz_plan(command)

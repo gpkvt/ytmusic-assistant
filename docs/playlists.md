@@ -42,6 +42,23 @@ ytmusic-assistant "List playlists with numeric IDs"
 
 These commands retrieve the entire authenticated YouTube Music library playlist list (all pages via `get_library_playlists(limit=None)`), print one title per entry in the order returned by YouTube Music, and display the total playlist count. The `with numeric IDs` variant prefixes each row with a 1-based numeric reference in that same order, allowing duplicate titles to be selected unambiguously. Same-name entries remain separate. No AI inference, confirmation or playlist writes are needed. The list is limited to playlists returned by the authenticated library API, not every public playlist on YouTube. For local Spotify exports, use `List playlists from "path/to/export.zip"` instead. Numeric references are 1-based positions in the current listing; list them again just before merging if playlist order may have changed.
 
+### Personal DJ
+
+```bash
+ytmusic-assistant 'Refresh taste'
+ytmusic-assistant 'Be my DJ'
+```
+
+The DJ picks the theme for you. It reads your saved Last.fm, ListenBrainz and Limusic taste profiles, up to 500 YouTube Music likes and your recent YouTube Music plays. It then groups favorites whose YouTube Music song radios share artists, and builds one playlist from each group. Songs that appear in several of those radios rank highest. Every fifth song is one you already know, as far as songs are available, with at most two songs per artist in a playlist.
+
+- `Refresh taste` is optional but improves the result; the DJ never refreshes a service itself. Without saved profiles it uses YouTube Music likes and plays only.
+- Known disliked songs are left out, and artists with several disliked songs rank lower. YouTube Music reports dislikes in the recent history only, so older ones can be missed.
+- Songs from your ten latest DJ playlists are not offered as new again. The DJ recognizes these by their `DJ YYYY-MM-DD:` title, so renaming or deleting one makes its songs available again.
+- "New to you" means not found in the sources above. It is not a complete listening history.
+- YouTube Music changes its radios on every request, so a preview and a later run select different songs.
+
+All playlists are previewed together and created as unlisted after one confirmation. Existing playlists are not changed. To keep a set offline, use `Download playlist` with its title.
+
 ### Discover similar music
 
 ```bash
