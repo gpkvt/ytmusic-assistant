@@ -32,6 +32,7 @@ ytmusic-assistant 'Refresh taste'
 ytmusic-assistant 'Refresh Limusic taste'
 ytmusic-assistant 'Refresh ListenBrainz taste'
 ytmusic-assistant 'Show Taste status'
+ytmusic-assistant 'Be my DJ'
 ytmusic-assistant 'Generate taste tag cloud as HTML'
 ytmusic-assistant 'Export monthly stats website from Limusic'
 ytmusic-assistant 'Export monthly stats website from ListenBrainz'
@@ -59,7 +60,7 @@ Versioned Debian packages and source tarballs are produced by the [release workf
 | [Overview](docs/index.md) | Features and quick start |
 | [Installation and setup](docs/installation.md) | Requirements, installer, local models, authentication, updates and uninstallation |
 | [Command reference](docs/commands.md) | Examples for every supported command family, CLI flag, installer option and Makefile target |
-| [Playlists and imports](docs/playlists.md) | Creation, recommendations, liked songs, M3U/CSV/Spotify imports |
+| [Playlists and imports](docs/playlists.md) | Personal DJ, creation, recommendations, liked songs, M3U/CSV/Spotify imports |
 | [Audio downloads](docs/downloads.md) | Songs, albums, ranked selections, playlists, formats, recovery and retry files |
 | [Local music library](docs/library.md) | Album completion, hardlinks, tags, genres, SQLite metadata caching and locking |
 | [Configuration and privacy](docs/configuration.md) | Configuration files, local state and security |
