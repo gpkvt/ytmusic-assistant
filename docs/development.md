@@ -4,7 +4,7 @@
 
 All changes must use a separate branch and a pull request targeting `main`, including documentation and release preparation. Never push changes directly to `main`. Review the changes and run `make check` where available before requesting a merge. The repository owner decides when to merge.
 
-GitHub currently rejects server-side branch rulesets for this private repository due to a plan restriction. This workflow is a project convention, not a server-enforced restriction. Do not make the repository public to enable protection. CI quota exhaustion does not waive the pull-request requirement.
+The repository is public, so every commit, branch, pull request and CI log is world-readable; never include credentials or personal data. The pull-request workflow is a project convention that applies whether or not server-side branch protection is configured, including when CI is unavailable.
 
 ## Makefile shortcuts
 
@@ -62,7 +62,7 @@ git tag -a "v$version" -m "Release v$version"
 git push origin "v$version"
 ```
 
-`.github/workflows/release.yml` runs for pushed version tags. It rejects mismatches, runs the test suite, builds both packages, verifies checksums, and publishes them with version-specific changelog notes through GitHub Releases. Only the publishing job has repository contents write permission. The workflow does not change repository visibility. An existing release is not overwritten. If the private repository's Actions quota is exhausted, build the assets locally; no automated release will appear until a release workflow succeeds. Do not tag or publish without authorization.
+`.github/workflows/release.yml` runs for pushed version tags. It rejects mismatches, runs the test suite, builds both packages, verifies checksums, and publishes them with version-specific changelog notes through GitHub Releases. Only the publishing job has repository contents write permission. The workflow does not change repository visibility. An existing release is not overwritten. If the workflow fails, no automated release appears until a release workflow succeeds; the assets can still be built locally. Do not tag or publish without authorization.
 
 ## Dependency updates
 
@@ -118,7 +118,7 @@ python -m py_compile ytmusic-assistant ytmusic_download.py
 python -m pytest -q
 ```
 
-The GitHub Actions workflow is configured to validate syntax and run tests on Python 3.11–3.14. Private-repository workflow quota can prevent jobs from running; use `make check` locally when CI is unavailable. A quota-blocked run is not evidence that the regression tests failed. Use an isolated development virtual environment to avoid unrelated pytest plugins from the system Python installation. Automated tests must mock external services, not use real authenticated accounts. See [AGENTS.md](https://github.com/gpkvt/ytmusic-assistant/blob/main/AGENTS.md) for development rules.
+The GitHub Actions workflow is configured to validate syntax and run tests on Python 3.11–3.14. Checks must pass before merging. Use `make check` locally before pushing, and when CI is unavailable. Use an isolated development virtual environment to avoid unrelated pytest plugins from the system Python installation. Automated tests must mock external services, not use real authenticated accounts. See [AGENTS.md](https://github.com/gpkvt/ytmusic-assistant/blob/main/AGENTS.md) for development rules.
 
 ## Build and preview the documentation
 
@@ -141,7 +141,7 @@ The strict build generates a self-contained `site/` directory. Open `index.html`
 
 The documentation follows the operating system's light/dark preference by default. Use the palette icon beside search to switch between system, light and dark modes. The bundled theme and icons work offline; no additional dependencies are required.
 
-To distribute the documentation privately, copy or archive the **entire** `site/` directory, not just `index.html`. Verify offline operation by disconnecting from the internet, opening `site/index.html`, searching for `complete-albums` and `refresh-tag-cache`, and following a search result. Browser JavaScript must be enabled.
+To distribute the documentation for offline use, copy or archive the **entire** `site/` directory, not just `index.html`. Verify offline operation by disconnecting from the internet, opening `site/index.html`, searching for `complete-albums` and `refresh-tag-cache`, and following a search result. Browser JavaScript must be enabled.
 
 For live editing:
 
@@ -149,4 +149,4 @@ For live editing:
 make docs-serve
 ```
 
-Open http://127.0.0.1:8000/ while the preview server is running. `make docs-clean` removes only the generated directory. Override `PYTHON` when creating the documentation environment (for example, `make docs-deps PYTHON=python3.12`). `make docs-clean` preserves `.venv-docs/`. No GitHub Pages deployment or public hosting is configured. Keep the documentation private unless publication is explicitly approved. Update the relevant page and the command reference whenever adding or changing a CLI option or operation.
+Open http://127.0.0.1:8000/ while the preview server is running. `make docs-clean` removes only the generated directory. Override `PYTHON` when creating the documentation environment (for example, `make docs-deps PYTHON=python3.12`). `make docs-clean` preserves `.venv-docs/`. No GitHub Pages deployment or public hosting is configured. Do not deploy a hosted site without explicit approval. Update the relevant page and the command reference whenever adding or changing a CLI option or operation.
