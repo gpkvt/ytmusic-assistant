@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.4.0
+
+Highlights:
+
+- Your personal DJ: say `Be my DJ` and get playlists built from your own taste, mostly with songs that are new to you.
+- The project is now open source under the MIT License.
+
+All changes:
+
 - Add a personal DJ: `Be my DJ` turns saved taste profiles, YouTube Music likes and recent plays into new unlisted playlists of mostly unfamiliar songs, without a theme or local AI. It avoids known dislikes and songs from its recent playlists.
 - Add maintainer instructions for Claude in `CLAUDE.md`, importing the existing development rules from `AGENTS.md` and requiring the owner's approval before merging.
 - Release the project under the MIT License, and include the license in the source archive and Debian package.

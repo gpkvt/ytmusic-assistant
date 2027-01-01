@@ -56,12 +56,12 @@ The installer does not change shell configuration or require Zsh to be installed
 
 ### Debian package (versioned releases)
 
-Download the `.deb` and `SHA256SUMS` for the same version from the repository's [Releases](https://github.com/gpkvt/ytmusic-assistant/releases) page. Check the package hash against the published checksum. For example, for 0.3.0, from the download directory:
+Download the `.deb` and `SHA256SUMS` for the same version from the repository's [Releases](https://github.com/gpkvt/ytmusic-assistant/releases) page. Check the package hash against the published checksum. For example, for 0.4.0, from the download directory:
 
 ```bash
-sha256sum ytmusic-assistant_0.3.0_all.deb
-grep 'ytmusic-assistant_0.3.0_all.deb' SHA256SUMS
-sudo apt install ./ytmusic-assistant_0.3.0_all.deb
+sha256sum ytmusic-assistant_0.4.0_all.deb
+grep 'ytmusic-assistant_0.4.0_all.deb' SHA256SUMS
+sudo apt install ./ytmusic-assistant_0.4.0_all.deb
 ```
 
 Prepare or update your per-user Python dependencies, JavaScript runtime and local AI model as your normal user:
@@ -78,10 +78,10 @@ The setup command accepts the installer options, including `--model small`, `--s
 Download the matching release archive and checksums, verify the archive's hash, then extract and run the existing installer:
 
 ```bash
-sha256sum ytmusic-assistant-0.3.0.tar.gz
-grep 'ytmusic-assistant-0.3.0.tar.gz' SHA256SUMS
-tar -xzf ytmusic-assistant-0.3.0.tar.gz
-cd ytmusic-assistant-0.3.0
+sha256sum ytmusic-assistant-0.4.0.tar.gz
+grep 'ytmusic-assistant-0.4.0.tar.gz' SHA256SUMS
+tar -xzf ytmusic-assistant-0.4.0.tar.gz
+cd ytmusic-assistant-0.4.0
 bash install.sh
 ```
 
