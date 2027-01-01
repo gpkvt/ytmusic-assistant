@@ -38,7 +38,7 @@ ytmusic-assistant 'Export monthly stats website from ListenBrainz'
 ytmusic-assistant 'Export stats overview website'
 ```
 
-The version command and help identify the installed build using the base version plus a PR suffix, for example `0.1.0+pr.88`. Release tags and package filenames retain the base version.
+The version command and help identify the installed build using the base version plus a PR suffix, for example `0.3.0+pr.88`. Release tags and package filenames retain the base version.
 
 `make install` and `make update` install the [manual page](docs/installation.md#manual-page) (`man ytmusic-assistant`) and [Zsh tab completion](docs/installation.md#zsh-tab-completion). Debian packages also include both. Completion provides offline option, path and command-template suggestions.
 
@@ -80,5 +80,9 @@ On Debian/Ubuntu, install `python3-venv` if virtual environment creation fails (
 The generated `site/` directory is self-contained, including full-text search. Open `site/index.html` directly in your browser without a server or internet connection; keep the entire directory together if copying it elsewhere. For live editing, use `make docs-serve` and open http://127.0.0.1:8000/. Installing the optional documentation dependencies initially requires an internet connection or locally cached packages. No public deployment is configured.
 
 See [CHANGELOG.md](CHANGELOG.md) for recent changes and [AGENTS.md](AGENTS.md) for development conventions.
+
+## License
+
+Released under the [MIT License](LICENSE). Dependencies and downloaded AI models have their own licenses.
 
 Use this independent tool responsibly, with authorized access and in accordance with applicable laws and service terms.

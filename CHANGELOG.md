@@ -2,7 +2,25 @@
 
 ## Unreleased
 
-- Add maintainer instructions for Claude in `CLAUDE.md`, importing the existing development rules from `AGENTS.md`.
+- Add maintainer instructions for Claude in `CLAUDE.md`, importing the existing development rules from `AGENTS.md` and requiring the owner's approval before merging.
+- Release the project under the MIT License, and include the license in the source archive and Debian package.
+
+## 0.3.0
+
+First release with downloadable packages. The v0.2.0 tag was published without files because its build failed; use this version instead.
+
+Highlights:
+
+- Ways to get music: soundtracks for Steam games and Letterboxd films, every playlist in your library, and songs from your listening history.
+- Playlists: two-way sync between local and YouTube Music playlists, Spotify export import, duplicate cleanup, merging and generated covers.
+- Library care: repair of missing metadata, and recoverable cleanup of orphaned or disliked songs.
+- MP3 copies to a local folder or mounted share from the main command, including names that differ only in upper or lower case.
+- Downloads and long maintenance tasks can be resumed after an interruption.
+- One interactive terminal display with a command menu, a manual page and Zsh completion.
+
+All changes:
+
+- Copy songs whose MP3 names differ only in upper or lower case instead of skipping all of them: give conflicting files stable `[case-…]` suffixes, reuse existing destination folder spelling, and protect existing case variants during planning and publication. Names such as `Maße` and `Masse` are no longer treated as conflicting.
 - Describe the repository as public in the development guidance, and require passing CI checks before merging.
 - Ask for a name or link when a request names a single playlist without saying which (`Download playlist`, `Download my playlist`) instead of downloading the whole library. Redirected and JSON runs stop with guidance. `Download all playlists`, `Download every playlist` and `Download my playlists` still select every playlist.
 - Restore the processing rate beside the full-size progress bar and ETA on wide terminals, and the worker bullets for explicitly listed active items; both were lost in PR #202.

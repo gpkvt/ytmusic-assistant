@@ -16,7 +16,7 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/out" "$work/deb/DEBIAN" "$work/deb/usr/bin" "$work/deb/usr/share/ytmusic-assistant" "$work/deb/usr/share/doc/ytmusic-assistant"
 # Only explicitly approved tracked source paths enter the archive.
 git archive --format=tar --prefix="$name/" HEAD -- \
-    VERSION PR_NUMBER README.md AGENTS.md CHANGELOG.md Makefile install.sh \
+    VERSION PR_NUMBER LICENSE README.md AGENTS.md CHANGELOG.md Makefile install.sh \
     ytmusic-assistant ytmusic_download.py ytmusic_listening.py ytmusic_reports.py sync_mp3.py requirements.txt requirements-docs.txt \
     mkdocs.yml docs tests scripts completions man .github .gitignore | gzip -n > "$work/out/$name.tar.gz"
 tar -xzf "$work/out/$name.tar.gz" -C "$work"
@@ -30,6 +30,8 @@ install -m 644 "$source/completions/_ytmusic-assistant" "$work/deb/usr/share/zsh
 install -d -m 755 "$work/deb/usr/share/man/man1"
 gzip -n -c "$source/man/ytmusic-assistant.1" > "$work/deb/usr/share/man/man1/ytmusic-assistant.1.gz"
 install -m 644 "$source/README.md" "$source/CHANGELOG.md" "$source/mkdocs.yml" "$source/requirements-docs.txt" "$doc/"
+# Debian expects the license text at this path.
+install -m 644 "$source/LICENSE" "$doc/copyright"
 cp -r "$source/docs" "$doc/docs"
 # Package-managed code, user-owned runtime. No root-time pip, downloads, or model setup.
 cat > "$work/deb/usr/bin/ytmusic-assistant" <<'LAUNCHER'
