@@ -352,10 +352,11 @@ ytmusic-assistant --dry-run 'Add songs similar to First Aid Kit to my Indie play
 ytmusic-assistant --dry-run 'Be my DJ'
 ytmusic-assistant 'Be my DJ'
 ytmusic-assistant 'Be my DJ with 2 playlists of 40 songs'
+ytmusic-assistant 'Be my DJ, but make long playlists'
 ytmusic-assistant 'Create 5 DJ playlists with 20 songs each'
 ```
 
-Defaults to three playlists with 25 songs; supports 1–5 playlists with 10–50 songs. `Start my DJ` and `Create my DJ playlists` are aliases. No theme or local AI is needed. With `--json`, the `dj_playlists` result lists each playlist, the favorites it is based on, and its tracks. See [personal DJ](playlists.md#personal-dj) for how songs are chosen.
+Defaults to three playlists with 25 songs; supports 1–5 playlists with 10–50 songs. `long playlists` requests 50 songs each unless you give a number; a playlist can end up shorter if too few suitable songs are found. `Start my DJ` and `Create my DJ playlists` are aliases. No theme or local AI is needed. With `--json`, the `dj_playlists` result lists each playlist, the favorites it is based on, and its tracks. See [personal DJ](playlists.md#personal-dj) for how songs are chosen.
 
 #### Recommendations only: no playlist modification
 
