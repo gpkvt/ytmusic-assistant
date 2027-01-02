@@ -4,13 +4,16 @@
 PYTHON ?= python3
 BUILD_JOBS ?= 2
 MODEL ?=
+# Set to 0 to install the checkout as it is, without pulling.
+UPDATE ?= 1
 export PYTHON BUILD_JOBS MODEL
 
-.PHONY: help install install-dry-run update dev-deps syntax test check clean docs-deps docs-build docs-serve docs-clean release-build
+.PHONY: help install install-current install-dry-run update dev-deps syntax test check clean docs-deps docs-build docs-serve docs-clean release-build
 
 help:
 	@printf '%s\n' \
-	  'make install          Install application, dependencies, AI model, manpage and Zsh completion' \
+	  'make install          Clear the terminal, pull, then run the full installer' \
+	  'make install-current  Run the full installer without pulling' \
 	  'make install-dry-run  Preview installation without changes' \
 	  'make update           Reinstall application, manpage and completion, skipping system packages' \
 	  'make dev-deps         Install Python dependencies and pytest into PYTHON environment' \
@@ -24,10 +27,17 @@ help:
 	  'make docs-clean       Remove generated documentation site' \
 	  'make release-build    Build versioned Debian and source tarball artifacts' \
 	  '' \
-	  'Overrides: PYTHON=python3.12 BUILD_JOBS=2 MODEL=small|balanced|/path/to/model.gguf' \
-	  'Run git pull --ff-only yourself before make update if desired.'
+	  'Overrides: PYTHON=python3.12 BUILD_JOBS=2 UPDATE=0 MODEL=small|balanced|/path/to/model.gguf' \
+	  'Only make install pulls; run git pull --ff-only yourself before make update if desired.'
 
-install install-dry-run update:
+# Release archives have no Git checkout to pull. The application is a command-line
+# tool without a background process, so nothing needs a restart.
+install:
+	@if [ -t 1 ]; then clear || true; fi
+	@if [ "$(UPDATE)" = 1 ] && [ -e .git ]; then git pull --ff-only; fi
+	@$(MAKE) --no-print-directory install-current
+
+install-current install-dry-run update:
 	@set -e; \
 	set --; \
 	if [ -n "$$MODEL" ]; then set -- "$$@" --model "$$MODEL"; fi; \

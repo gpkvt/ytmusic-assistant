@@ -192,3 +192,30 @@ def test_make_install_preview_and_runtime_only(env):
     assert runtime.returncode == 0, runtime.stderr
     assert "Manual page:" not in runtime.stdout and "Zsh completion:" not in runtime.stdout
     assert not Path(env["XDG_DATA_HOME"]).exists()
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="GNU Make unavailable")
+def test_make_install_pulls_a_checkout_before_installing(tmp_path):
+    shutil.copyfile(INSTALLER.parent / "Makefile", tmp_path / "Makefile")
+    (tmp_path / "install.sh").write_text('echo "installer $*" >> calls\n')
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    git = tools / "git"
+    git.write_text('#!/bin/sh\necho "git $*" >> calls\nexit "${GIT_STATUS:-0}"\n')
+    git.chmod(0o755)
+    calls = tmp_path / "calls"
+
+    def make(*args, **extra):
+        calls.unlink(missing_ok=True)
+        env = {"PATH": f"{tools}:{os.environ['PATH']}", **extra}
+        result = subprocess.run(["make", "--no-print-directory", *args], cwd=tmp_path, env=env,
+                                text=True, capture_output=True, timeout=10)
+        return result.returncode, calls.read_text().splitlines()
+
+    assert make("install") == (0, ["installer "])  # Release archive without .git
+    (tmp_path / ".git").mkdir()
+    assert make("install", "MODEL=small") == (0, ["git pull --ff-only", "installer --model small"])
+    assert make("install", "UPDATE=0") == (0, ["installer "])
+    assert make("update") == (0, ["installer --skip-system"])
+    status, commands = make("install", GIT_STATUS="1")
+    assert status != 0 and commands == ["git pull --ff-only"]
