@@ -54,6 +54,7 @@ The DJ picks the theme for you. It reads your saved Last.fm, ListenBrainz and Li
 - `Refresh taste` is optional but improves the result; the DJ never refreshes a service itself. Without saved profiles it uses YouTube Music likes and plays only.
 - Known disliked songs are left out, and artists with several disliked songs rank lower. YouTube Music reports dislikes in the recent history only, so older ones can be missed.
 - Songs from your ten latest DJ playlists are not offered as new again. The DJ recognizes these by their `DJ YYYY-MM-DD:` title, so renaming or deleting one makes its songs available again.
+- Each playlist gets a made-up name, for example `DJ 2027-01-02: Neon Afterglow – Muse, Placebo`. The name does not describe a mood or genre. Names already in your library are skipped.
 - "New to you" means not found in the sources above. It is not a complete listening history.
 - YouTube Music changes its radios on every request, so a preview and a later run select different songs.
 
