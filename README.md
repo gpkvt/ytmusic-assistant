@@ -45,7 +45,7 @@ The version command and help identify the installed build using the base version
 
 For scripting, use `--json` to keep stdout machine-readable while progress and prompts stay on stderr. See [JSON output](docs/commands.md#json-output) for the result format.
 
-Update an existing installation with `git pull --ff-only` followed by `make update`. Use `make check` for development validation.
+Update an existing installation with `make install`, which pulls first, or with `git pull --ff-only` followed by `make update` to skip system packages. Use `make check` for development validation.
 
 For additive MP3 copying to a local directory, USB drive or mounted NAS, use `ytmusic-assistant --sync-mp3 --destination DIR --dry-run`. See [MP3 sync](docs/library.md#fritznas-mp3-sync) for options and the legacy FRITZ!NAS helper.
 

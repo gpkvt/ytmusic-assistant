@@ -1075,6 +1075,8 @@ Use `--find-browsers` for discovery only; it checks cookie-store presence, not l
 make
 make help
 make install
+make install UPDATE=0
+make install-current
 make install-dry-run
 make update
 make dev-deps
@@ -1088,7 +1090,7 @@ make install MODEL="$HOME/models/model.gguf"
 make check PYTHON=python3.12
 ```
 
-`make update` installs from the current checkout; run `git pull --ff-only` separately if desired. See [Makefile shortcuts](development.md#makefile-shortcuts) for descriptions.
+`make install` clears the terminal and pulls with fast-forward only before running the installer; `UPDATE=0` or `make install-current` skips the pull. `make update` installs from the current checkout; run `git pull --ff-only` separately if desired. See [Makefile shortcuts](development.md#makefile-shortcuts) for descriptions.
 
 ### Application environment variables
 

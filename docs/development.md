@@ -12,7 +12,9 @@ With GNU Make installed (`sudo apt install make` on Debian/Ubuntu), run these co
 
 ```bash
 make                         # Show available targets
-make install                 # Full installer, including local AI
+make install                 # Pull, then run the full installer, including local AI
+make install UPDATE=0        # Full installer without pulling
+make install-current         # Same, without clearing the terminal
 make install MODEL=small     # Select the lightweight GGUF model
 make install-dry-run         # Preview installation
 make update                  # Reinstall, skipping system packages
@@ -22,6 +24,8 @@ make check                   # Syntax checks and pytest
 make test                    # Regression tests only
 make clean                   # Remove repository Python/pytest caches
 ```
+
+`make install` clears the terminal, pulls with fast-forward only and runs the full installer. It stops before installing if the pull fails, and skips the pull in an extracted release archive. The application has no background process, so nothing is restarted.
 
 `make update` reruns the installer with `--skip-system` using the current checkout. It updates Python dependencies and application files, reuses the configured model by default, and does not pull Git changes automatically. `MODEL`, `PYTHON` and `BUILD_JOBS` can be overridden on the command line. For example, `make install MODEL="/path/to/my model.gguf" BUILD_JOBS=4` selects an existing model. Install and update targets delegate to `install.sh`; they preserve user data. The clean target removes only the named repository-local caches, not the installed application, models, configuration or music.
 

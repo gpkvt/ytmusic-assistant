@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `make install` now clears the terminal and pulls the checkout with fast-forward only before running the installer. Use `UPDATE=0` or `make install-current` to install the checkout as it is. Release archives are installed without pulling.
+
 ## 0.4.2
 
 - Show the music request as the first log line (`Request: ...`), so a copied log shows what was asked. It goes to stderr and is not saved to a file.

@@ -14,7 +14,7 @@ From a complete repository checkout on Linux, run as your normal user:
 bash install.sh
 ```
 
-With GNU Make available, `make install` is equivalent. The installer sets up dependencies, llama.cpp and a compatible GGUF model, reusing existing components where possible. See [Installation](installation.md#installation) for model selection and supported platforms.
+With GNU Make available, `make install` does the same after pulling the latest changes. The installer sets up dependencies, llama.cpp and a compatible GGUF model, reusing existing components where possible. See [Installation](installation.md#installation) for model selection and supported platforms.
 
 Complete [YouTube Music authentication](installation.md#youtube-music-authentication), then try:
 
@@ -26,7 +26,7 @@ ytmusic-assistant --dry-run "Download album Showbiz by Muse"
 
 **Migrating from Spotify without Premium?** Request your Account data ZIP and use the [local Spotify export importer](playlists.md#import-spotify-account-data-no-premium-or-spotify-oauth-required). Listing the export works offline; importing matches tracks against YouTube Music and merges into existing uniquely named editable playlists. Live Spotify API access is optional and subject to Spotify's Premium and app-access requirements.
 
-To update an existing installation, run `git pull --ff-only` followed by `make update` (or `bash install.sh --skip-system`). For local development validation, use `make check`.
+To update an existing installation, run `make install`, or to skip system packages `git pull --ff-only` followed by `make update` (or `bash install.sh --skip-system`). For local development validation, use `make check`.
 
 ## Features
 
