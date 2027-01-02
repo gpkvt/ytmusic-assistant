@@ -6131,11 +6131,23 @@ def run_command_picker(args, parser):
             atexit.unregister(model.close)
 
 
+def report_request(command):
+    """Name the request in the log, so a copied log shows what was asked."""
+    try:
+        if _database_request(command):
+            return  # Local database and status commands keep stderr empty.
+    except DownloadError:
+        pass  # The command itself reports the invalid request.
+    if command.strip():
+        status_print("info", f"Request: {progress_text(command, width=None)}", file=sys.stderr)
+
+
 def _run_main(args, parser):
     """Choose one managed download or maintenance recipe, then run normally."""
     from ytmusic_download import choose_resume
     import shlex
     command = ' '.join(args.command)
+    report_request(command)
     try:
         # Never replace explicit commands or maintenance with an automatic resume.
         maintenance = any(getattr(args, name, False) for name in (
@@ -6476,6 +6488,7 @@ def _run_main_impl(args, parser):
                     if command.lower() in ('quit','exit'): break
                     if command:
                         with Progress.operation(reset=True):
+                            report_request(command)
                             recipe = maintenance_resume_recipe(args, command)
                             if recipe is not None and not resume_recipe_compatible(args, recipe):
                                 recipe = None
