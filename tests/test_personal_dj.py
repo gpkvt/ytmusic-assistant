@@ -217,7 +217,26 @@ def test_title_created_during_selection_blocks_writes(dj, assistant):
     yt.create_playlist.assert_not_called()
 
 
-def test_same_day_titles_are_numbered(dj):
+def test_names_are_distinct_and_keep_date_and_artists(dj, assistant):
+    yt = Catalogue()
+    first, _ = dj(yt)
+    yt.contents = {pid: [] for pid in yt.contents}
+    second, _ = dj(yt)
+    titles = [item["title"] for outcome in (first, second) for item in outcome["playlists"]]
+    names = []
+    for title in titles:
+        assert assistant.DJ_TITLE.match(title)
+        name, favorites = title.split(": ", 1)[1].split(" – ")
+        adjective, noun = name.split()
+        assert adjective in assistant.DJ_NAMES[0] and noun in assistant.DJ_NAMES[1]
+        assert favorites in ("F0, F1, F2", "F3, F4, F5")
+        names.append({adjective, noun})
+    assert len(set(titles)) == len(set(map(frozenset, names))) == 4
+    assert not names[0] & names[1] and not names[2] & names[3]
+
+
+def test_same_day_titles_are_numbered_when_names_run_out(dj, assistant, monkeypatch):
+    monkeypatch.setattr(assistant, "dj_name", lambda seed, titles, used: "Neon Echoes")
     yt = Catalogue()
     first, _ = dj(yt)
     yt.contents = {pid: [] for pid in yt.contents}

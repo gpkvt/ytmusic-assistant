@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Show the music request as the first log line (`Request: ...`), so a copied log shows what was asked. It goes to stderr and is not saved to a file.
+- Give personal DJ playlists names, such as `Neon Afterglow`, before the artists they are based on.
+
 ## 0.4.1
 
 - Accept `long playlists` in personal DJ requests, such as `Be my DJ, but make long playlists`, for 50 songs each. Other unrecognized DJ wordings now get a specific hint without starting the local model.

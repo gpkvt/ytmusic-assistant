@@ -1506,6 +1506,11 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
 DJ_TITLE = re.compile(r"DJ \d{4}-\d{2}-\d{2}: ")
 DJ_HISTORY = 10  # Earlier DJ playlists whose songs are not served again.
 DJ_LONG = 50  # Songs per playlist when long playlists are requested.
+# Every pair works as a name and none claims an unverified mood or genre.
+DJ_NAMES = (("Midnight", "Neon", "Golden", "Velvet", "Electric", "Crimson", "Silver", "Starlit",
+             "Amber", "Moonlit", "Indigo", "Hidden", "Endless", "Distant", "Wandering", "Secret"),
+            ("Afterglow", "Echoes", "Horizons", "Skylines", "Signals", "Daydreams", "Detours", "Postcards",
+             "Reverie", "Gardens", "Currents", "Fireworks", "Frequencies", "Constellations", "Avenues", "Tides"))
 
 
 def dj_request(command):
@@ -1637,6 +1642,18 @@ def dj_set(group, count, known, excluded, penalties):
     return selected
 
 
+def dj_name(seed, titles, used):
+    """Pick a stable name for this seed, unused in the library and sharing no word with this set."""
+    import itertools
+    import random
+
+    names = [pair for pair in itertools.product(*DJ_NAMES) if not used & set(pair)]
+    random.Random(seed).shuffle(names)
+    pair = next((pair for pair in names if not any(norm(" ".join(pair)) in title for title in titles)), names[0])
+    used.update(pair)
+    return " ".join(pair)
+
+
 @timed_progress("Preparing your DJ playlists")
 def personal_dj(yt, plan, args, confirm=input):
     """Turn saved taste, likes and recent plays into new playlists, without local AI."""
@@ -1701,14 +1718,16 @@ def personal_dj(yt, plan, args, confirm=input):
         status_print("warning", f"{failed} of {len(seeds)} song radios were unavailable.", file=sys.stderr)
 
     titles = {norm(row.get("title") or "") for row in playlists}
-    planned, excluded = [], disliked | served | {dj_key(seed) for seed in seeds}
+    planned, excluded, words = [], disliked | served | {dj_key(seed) for seed in seeds}, set()
     for group in dj_groups(radios, sets):
         tracks = dj_set(group, count, known, excluded, penalties)
         if all(familiar for _, familiar in tracks):
             continue
         excluded = excluded | {dj_key(track) for track, _ in tracks}
         names = ", ".join(artists(seed)[0] for seed, _ in group)
-        base = re.sub(r"[<>]", "", f"DJ {time.strftime('%Y-%m-%d')}: {names}")[:140].rstrip()
+        day = time.strftime("%Y-%m-%d")
+        name = dj_name(day + names, titles, words)
+        base = re.sub(r"[<>]", "", f"DJ {day}: {name} – {names}")[:140].rstrip()
         title, number = base, 2
         while norm(title) in titles:
             title, number = f"{base} ({number})", number + 1
@@ -6131,11 +6150,23 @@ def run_command_picker(args, parser):
             atexit.unregister(model.close)
 
 
+def report_request(command):
+    """Name the request in the log, so a copied log shows what was asked."""
+    try:
+        if _database_request(command):
+            return  # Local database and status commands keep stderr empty.
+    except DownloadError:
+        pass  # The command itself reports the invalid request.
+    if command.strip():
+        status_print("info", f"Request: {progress_text(command, width=None)}", file=sys.stderr)
+
+
 def _run_main(args, parser):
     """Choose one managed download or maintenance recipe, then run normally."""
     from ytmusic_download import choose_resume
     import shlex
     command = ' '.join(args.command)
+    report_request(command)
     try:
         # Never replace explicit commands or maintenance with an automatic resume.
         maintenance = any(getattr(args, name, False) for name in (
@@ -6476,6 +6507,7 @@ def _run_main_impl(args, parser):
                     if command.lower() in ('quit','exit'): break
                     if command:
                         with Progress.operation(reset=True):
+                            report_request(command)
                             recipe = maintenance_resume_recipe(args, command)
                             if recipe is not None and not resume_recipe_compatible(args, recipe):
                                 recipe = None
