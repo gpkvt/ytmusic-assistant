@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.2
+
 - Show the music request as the first log line (`Request: ...`), so a copied log shows what was asked. It goes to stderr and is not saved to a file.
 - Give personal DJ playlists names, such as `Neon Afterglow`, before the artists they are based on.
 
