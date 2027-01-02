@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Accept `long playlists` in personal DJ requests, such as `Be my DJ, but make long playlists`, for 50 songs each. Other unrecognized DJ wordings now get a specific hint without starting the local model.
+
 ## 0.4.0
 
 Highlights:

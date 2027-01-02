@@ -1505,17 +1505,25 @@ def create_playlist(yt, model, command, plan, args, confirm, *, liked=False, app
 
 DJ_TITLE = re.compile(r"DJ \d{4}-\d{2}-\d{2}: ")
 DJ_HISTORY = 10  # Earlier DJ playlists whose songs are not served again.
+DJ_LONG = 50  # Songs per playlist when long playlists are requested.
 
 
 def dj_request(command):
     """Recognize only the personal DJ, never an ordinary playlist that mentions a DJ."""
+    link = r"(?:\s*,)?(?:\s+(?:but|and))?\s+"
     match = re.fullmatch(
-        r"\s*(?:(?:be|start|ask)\s+my\s+(?:personal\s+)?dj(?:\s+(?:with|for)\s+(?P<sets>\d+)\s+playlists?)?|"
-        r"create\s+(?:my|(?P<count>\d+))\s+(?:personal\s+)?dj\s+playlists)"
-        r"(?:\s+(?:with|of)\s+(?P<songs>\d+)\s+(?:songs|tracks)(?:\s+each)?)?\s*[.!]?\s*", command, re.I)
+        rf"\s*(?:(?:be|start|ask)\s+my\s+(?:personal\s+)?dj"
+        rf"(?:{link}(?:(?:with|for|make|create)\s+(?:(?P<sets>\d+)\s+)?(?P<long>long(?:er)?\s+)?playlists?|"
+        r"make\s+(?:them|the\s+playlists)\s+(?P<them>long(?:er)?)))?|"
+        r"create\s+(?:my|(?P<count>\d+))\s+(?P<my>long(?:er)?\s+)?(?:personal\s+)?dj\s+playlists)"
+        rf"(?:{link}(?:with|of)\s+(?P<songs>\d+)\s+(?:songs|tracks)(?:\s+each)?)?\s*[.!]?\s*", command, re.I)
     if not match:
+        if re.match(r"\s*(?:be|start|ask)\s+my\s+(?:personal\s+)?dj\b", command, re.I):
+            raise AssistantError("The DJ only takes a number and length of playlists, for example 'Be my DJ with long playlists' "
+                                 "or 'Be my DJ with 2 playlists of 40 songs'. For a theme, use 'Create a playlist'.")
         return None
-    sets, songs = int(match["sets"] or match["count"] or 3), int(match["songs"] or 25)
+    default = DJ_LONG if match["long"] or match["them"] or match["my"] else 25
+    sets, songs = int(match["sets"] or match["count"] or 3), int(match["songs"] or default)
     if not 1 <= sets <= 5 or not 10 <= songs <= 50:
         raise AssistantError("The DJ creates 1–5 playlists with 10–50 songs each.")
     return sets, songs

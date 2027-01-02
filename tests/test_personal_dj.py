@@ -73,6 +73,9 @@ def dj(assistant, tmp_path, monkeypatch):
     ("Be my DJ", (3, 25)), ("be my personal dj!", (3, 25)), ("Start my DJ", (3, 25)),
     ("Be my DJ with 2 playlists of 40 songs", (2, 40)), ("Be my DJ with 30 tracks each", (3, 30)),
     ("Create my DJ playlists", (3, 25)), ("Create 5 DJ playlists with 10 songs each", (5, 10)),
+    ("be my dj, but make long playlists", (3, 50)), ("Be my DJ with 2 long playlists", (2, 50)),
+    ("Be my DJ and make them longer!", (3, 50)), ("Create 4 long DJ playlists", (4, 50)),
+    ("Be my DJ with long playlists of 40 songs", (3, 40)), ("Be my DJ, but with 30 songs", (3, 30)),
     ("Create a DJ playlist", None), ("Create my DJ playlist", None), ("Create a DJ Shadow playlist", None),
     ("Add songs by DJ Shadow to my DJ playlist", None), ("Download playlist DJ", None),
 ])
@@ -84,6 +87,12 @@ def test_request_recognition(assistant, command, plan):
                                      "Create 2 DJ playlists with 51 songs"])
 def test_request_bounds(assistant, command):
     with pytest.raises(assistant.AssistantError, match="1–5 playlists"):
+        assistant.dj_request(command)
+
+
+@pytest.mark.parametrize("command", ["Be my DJ, but only jazz", "Start my DJ with short playlists"])
+def test_unsupported_wording_gets_a_hint(assistant, command):
+    with pytest.raises(assistant.AssistantError, match="with long playlists"):
         assistant.dj_request(command)
 
 
