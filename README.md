@@ -39,7 +39,7 @@ ytmusic-assistant 'Export monthly stats website from ListenBrainz'
 ytmusic-assistant 'Export stats overview website'
 ```
 
-The version command and help identify the installed build using the base version plus a PR suffix, for example `0.4.1+pr.88`. Release tags and package filenames retain the base version.
+The version command and help identify the installed build using the base version plus a PR suffix, for example `0.4.2+pr.88`. Release tags and package filenames retain the base version.
 
 `make install` and `make update` install the [manual page](docs/installation.md#manual-page) (`man ytmusic-assistant`) and [Zsh tab completion](docs/installation.md#zsh-tab-completion). Debian packages also include both. Completion provides offline option, path and command-template suggestions.
 
